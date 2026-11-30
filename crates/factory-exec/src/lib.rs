@@ -233,6 +233,37 @@ pub fn docker_args(spec: &TaskSpec) -> Vec<String> {
     args
 }
 
+/// Spawns `cmd` with stdout/stderr piped — `spawn` inherits them by
+/// default, and `wait_with_output` then hands back EMPTY buffers while the
+/// child's output streams through to this process's own terminal (live
+/// runs 4-6: full JSONL on the daemon terminal, 0 B captured, exit 0).
+/// `stdin` is written once before waiting; a child that exits early just
+/// gets a dead pipe, and its exit code/stderr carry whatever it reached.
+fn capture_stdio(
+    cmd: &mut Command,
+    stdin: Option<&str>,
+) -> Result<std::process::Output, ExecError> {
+    // Never inherit the daemon process's own stdin into a task launch: an
+    // interactive terminal or a held-open pipe (the `factory run` session)
+    // must not leak into the child.
+    cmd.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| ExecError::Docker(format!("spawn docker: {e}")))?;
+    if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        let _ = pipe.write_all(text.as_bytes()); // drop closes stdin
+    }
+    child
+        .wait_with_output()
+        .map_err(|e| ExecError::Docker(format!("wait docker: {e}")))
+}
+
 pub struct DockerSandbox;
 
 impl DockerSandbox {
@@ -259,9 +290,7 @@ impl DockerSandbox {
                 // Env assignments arrive as separate `NAME=value` args; mask
                 // anything of that shape that isn't a flag or a path mount.
                 match a.split_once('=') {
-                    Some((k, _))
-                        if !a.starts_with('-') && !a.starts_with('/') && !k.is_empty() =>
-                    {
+                    Some((k, _)) if !a.starts_with('-') && !a.starts_with('/') && !k.is_empty() => {
                         format!("{k}=<set>")
                     }
                     _ => a.clone(),
@@ -269,24 +298,7 @@ impl DockerSandbox {
             })
             .collect();
         eprintln!("factory-exec: launch: docker {}", logged.join(" "));
-        let mut cmd = Command::new("docker");
-        cmd.args(&args);
-        // Never inherit the daemon process's own stdin into a task launch:
-        // an interactive terminal or a held-open pipe (the `factory run`
-        // session) must not leak into the container or keep the CLI's
-        // attach stream semantics unsettled.
-        cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| ExecError::Docker(format!("spawn docker: {e}")))?;
-        if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
-            let _ = pipe.write_all(text.as_bytes()); // drop closes stdin; a
-                                                     // container that exits early just gets a dead pipe, and its exit
-                                                     // code/stderr carry whatever verdict it reached.
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|e| ExecError::Docker(format!("wait docker: {e}")))?;
+        let output = capture_stdio(Command::new("docker").args(&args), stdin)?;
         eprintln!(
             "factory-exec: done {}: exit {:?} stdout {} B, stderr {} B",
             spec.container_name,
@@ -515,5 +527,23 @@ mod tests {
             Err(ExecError::SpecViolations(v)) => assert!(v.iter().any(|x| x.contains("API_KEY"))),
             other => panic!("expected SpecViolations, got {other:?}"),
         }
+    }
+
+    /// Regression for live runs 4-6: with inherited stdout/stderr,
+    /// `wait_with_output` returned 0 B and the child's stream printed to
+    /// the daemon terminal instead of being captured.
+    #[test]
+    fn capture_stdio_pipes_both_streams_and_stdin() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo out-here; echo err-here >&2; echo in-$(cat)"]);
+        let out = capture_stdio(&mut cmd, Some("fed")).expect("capture");
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            stdout.contains("out-here") && stdout.contains("in-fed"),
+            "stdout lost: {stdout:?}"
+        );
+        assert!(stderr.contains("err-here"), "stderr lost: {stderr:?}");
     }
 }
