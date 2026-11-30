@@ -171,10 +171,10 @@ worktrees_root = "/worktrees"
 
 [[repos]]
 name = "discordmod"
-checkout = "/repos/DiscordMod"
+checkout = "/home/factory/DiscordMod"
 base_branch = "master"
 runner_image = "factory-runner-rust:local"
-worktrees_root = "/worktrees"
+worktrees_root = "/home/factory/factory-worktrees"
 checks = [
   "cargo fmt --all -- --check",
   "cargo clippy --workspace --all-targets -- -D warnings",
@@ -201,7 +201,10 @@ repo = "DiscordMod"
         assert_eq!(cfg.github.repo, "DiscordMod");
         assert_eq!(cfg.checks.len(), 3);
         assert_eq!(cfg.protected_paths.len(), 7);
-        assert_eq!(cfg.worktrees_root, PathBuf::from("/worktrees"));
+        assert_eq!(
+            cfg.worktrees_root,
+            PathBuf::from("/home/factory/factory-worktrees")
+        );
     }
 
     #[test]

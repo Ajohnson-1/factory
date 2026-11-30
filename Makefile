@@ -49,17 +49,21 @@ runner:
 
 # one interactive M1 run of the factory CLI (the daemon-side binary) against
 # the host docker daemon; ARGS='run "fix X" --repo discordmod'. GITHUB_TOKEN
-# must be exported on the host for the PR API call.
+# must be exported on the host for the PR API call. Mounts are PATH-IDENTICAL
+# because task containers are siblings: the daemon resolves their -v sources
+# on the HOST, so every path a launch passes through must exist verbatim here
+# too. Only the deploy key (daemon-read, never mounted into a task container)
+# hides behind /run/secrets.
 run: image
-	mkdir -p $(HOME)/factory-worktrees
-	$(DOCKER) run -it --rm \
+	mkdir -p $(HOME)/factory-worktrees $(HOME)/factory-traces
+	$(DOCKER) run -i --rm \
 		-v /var/run/docker.sock:/var/run/docker.sock \
-		-v $(HOME)/DiscordMod:/repos/DiscordMod \
-		-v $(HOME)/factory-worktrees:/worktrees \
+		-v $(HOME)/DiscordMod:$(HOME)/DiscordMod \
+		-v $(HOME)/factory-worktrees:$(HOME)/factory-worktrees \
+		-v $(HOME)/factory-traces:$(HOME)/factory-traces \
+		-v $(HOME)/.omp/agent/config.yml:$(HOME)/.omp/agent/config.yml:ro \
+		-v $(HOME)/.omp/agent/models.yml:$(HOME)/.omp/agent/models.yml:ro \
 		-v $(HOME)/.ssh/factory_github_deploy_discordmod_ed25519:/run/secrets/discordmod_deploy_key:ro \
 		-v $(HOME)/.ssh/known_hosts:/run/secrets/discordmod_known_hosts:ro \
-		-v $(HOME)/.omp/agent/config.yml:/opt/omp/config.yml:ro \
-		-v $(HOME)/.omp/agent/models.yml:/opt/omp/models.yml:ro \
-		-v factory-omp-state:/var/lib/factory/omp-state \
-		-e GITHUB_TOKEN \
+		-e GITHUB_TOKEN -e FACTORY_TRACES_DIR=$(HOME)/factory-traces \
 		factory:local $(ARGS)

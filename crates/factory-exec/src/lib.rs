@@ -6,6 +6,15 @@
 //! security reviewer is advisory; this layer is enforcement — it rejects a
 //! launch spec regardless of any agent's or reviewer's verdict.
 //!
+//! SIBLING PATH RULE: `docker run -v` sources are resolved on the HOST
+//! filesystem by the daemon, not inside the launching container. Every path a
+//! spec carries (worktree, mounts, scratch) must therefore be a host path
+//! verbatim — the daemon and the CLI are mounted path-identically
+//! (compose.yaml, `make run`) so container-internal and host spelling agree.
+//! A container-private path either fails to exist on the host or, worse, is
+//! silently auto-created as an empty directory (an omp settings file mount
+//! once became a directory this way and killed the run).
+//!
 //! The launch path is ordered: `spec_violations` is the gate, `docker_args`
 //! the pure argv mapping that may only be trusted behind it, and
 //! `DockerSandbox::run` the foreground executor (`--rm`, no `-d`, so the run
