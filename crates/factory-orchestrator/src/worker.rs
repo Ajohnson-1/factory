@@ -9,13 +9,17 @@
 //! Lease expiry means RESUMABLE, never failure: recovery appends
 //! `LeaseExpired` + `AgentRunInterrupted` — both state identities — and the
 //! next dispatch resumes the same step. `factory stop` (graceful or forced)
-//! parks every task; only the way runs END differs (12A §9).
+//! parks every task; only the way runs END differs (12A §9). A stop request
+//! that lands WHILE a drive is in flight is consumed by that drive's own
+//! heartbeat/stop-watcher thread: graceful waits out the drain, force kills
+//! the task's unfinished runs immediately — the post-drive mapping then
+//! dedups against the watcher's appends (`interrupt:{run_id}`).
 
 use std::cell::RefCell;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -134,6 +138,68 @@ fn plan_stop(force: bool, unfinished: &[(u64, Vec<RunRow>)]) -> Vec<(u64, RunRow
         .iter()
         .flat_map(|(task, runs)| runs.iter().map(move |r| (*task, r.clone())))
         .collect()
+}
+
+/// What the in-drive stop watcher does at one heartbeat, pure over the
+/// consumed request (if any), the drive's elapsed time, the drain window,
+/// and the driven task's unfinished runs. Graceful never kills (12A §9: the
+/// drain IS the run finishing); past the drain cap it escalates to the same
+/// force bookkeeping tick's post-drive rule applies (`elapsed > drain`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopAction {
+    /// Nothing asked, or graceful with nothing left to drain: drive on.
+    Wait,
+    /// Graceful request inside the drain window: let the drive finish.
+    Drain,
+    /// Force asked — or graceful past the drain cap: kill every unfinished
+    /// run of the driven task now (`plan_stop` + `stop_bookkeeping`). The
+    /// unfinished set may be empty (the run row not launched yet, or already
+    /// closed); then the kill pass is a no-op and re-runs are self-limiting,
+    /// because closing rows is what empties the set.
+    Kill,
+}
+
+fn stop_action(
+    requested: Option<bool>,
+    elapsed: Duration,
+    drain: Duration,
+    unfinished: &[RunRow],
+) -> StopAction {
+    match requested {
+        None => StopAction::Wait,
+        // An asked force is unconditional, whatever the clock or the rows.
+        Some(true) => StopAction::Kill,
+        // Drain overrun escalates to force, on the exact `elapsed > drain`
+        // cap tick's post-drive rule uses.
+        Some(false) if elapsed > drain => StopAction::Kill,
+        Some(false) => {
+            if unfinished.is_empty() {
+                StopAction::Wait
+            } else {
+                StopAction::Drain
+            }
+        }
+    }
+}
+
+/// What the in-drive stop watcher saw and did, reported to `tick` after the
+/// drive returns. The stop request itself is a consumed row (`take_stop`
+/// deletes it), so this report — not the store — is the only record of it.
+#[derive(Debug, Clone, Copy, Default)]
+struct DriveWatch {
+    /// The stop request consumed during the drive, as asked.
+    requested: Option<bool>,
+    /// The watcher ran a force pass in-flight (asked force, or graceful past
+    /// the drain cap).
+    forced: bool,
+    /// Unfinished runs it closed as interrupted while driving.
+    killed: usize,
+}
+
+/// Lock that survives a panicking peer: the watcher thread only stores
+/// `Copy` fields, so a poisoned report is still the truth to read.
+fn shared<T>(cell: &Arc<Mutex<T>>) -> std::sync::MutexGuard<'_, T> {
+    cell.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// Append the recovery events for one claimed task: `LeaseExpired` (dedup
@@ -529,14 +595,33 @@ impl Worker {
                 traces_dir: self.traces_dir.clone(),
             };
             let drive_start = Instant::now();
-            let outcome = self.drive_with_heartbeat(cfg, id, &mut deps, out);
+            let (outcome, watch) = self.drive_with_heartbeat(cfg, id, drive_start, &mut deps, out);
             self.return_gh(deps.gh);
 
-            // Stop after the drive: a graceful request that arrived while
-            // the drive ran is honored now (the run got to finish — that IS
-            // the drain); past the drain cap, treat it as force so the
-            // bookkeeping kills whatever survived.
-            if let Some(force) = self.store.take_stop()? {
+            // Stop after the drive, in two shapes: consumed IN the drive by
+            // the watcher (the `daemon_control` row is gone, the report
+            // carries it), or landed between the drive returning and this
+            // check. A graceful request that arrived while the drive ran is
+            // honored now (the run got to finish — that IS the drain); past
+            // the drain cap, treat it as force so the bookkeeping kills
+            // whatever survived.
+            if let Some(force) = watch.requested {
+                let kind = match (force, watch.forced) {
+                    (true, _) => "force",
+                    (false, true) => "graceful, escalated past the drain cap",
+                    (false, false) => "graceful",
+                };
+                writeln!(
+                    out,
+                    "task {id}: {kind} stop consumed during the drive; {} run(s) signaled in-flight",
+                    watch.killed,
+                )?;
+            }
+            let pending = match watch.requested {
+                Some(force) => Some(force),
+                None => self.store.take_stop()?,
+            };
+            if let Some(force) = pending {
                 let effective =
                     force || drive_start.elapsed() > Duration::from_secs(self.drain_timeout_secs);
                 report.stop_requested = Some(force);
@@ -576,31 +661,72 @@ impl Worker {
         Ok(())
     }
 
-    /// Drive with a lease heartbeat thread for exactly as long as the drive
-    /// runs; `Store` is `Clone` over an `Arc<Mutex<Connection>>` so the
-    /// thread shares the open DB without a second path (12A §4).
+    /// Drive with a lease heartbeat + stop watcher for exactly as long as
+    /// the drive runs; `Store` is `Clone` over an `Arc<Mutex<Connection>>`
+    /// so the thread shares the open DB without a second path (12A §4). The
+    /// same thread also consumes any stop request within one heartbeat
+    /// period (12A §9): graceful only marks (the drive IS the drain), force
+    /// — asked or after the drain cap — removes the task's unfinished run
+    /// containers and closes their rows via `stop_bookkeeping` under the
+    /// SAME `interrupt:{run_id}` dedup keys the post-drive error mapping
+    /// uses, so the drive's abort append lands as a no-op. Whatever the
+    /// thread consumed comes back in the `DriveWatch`: `take_stop` deleted
+    /// the row, so only this report can honor the request.
     fn drive_with_heartbeat(
         &self,
         cfg: &RepoConfig,
         task_id: u64,
+        drive_started: Instant,
         deps: &mut Deps,
         out: &mut impl Write,
-    ) -> Result<StepOutcome, FlowError> {
+    ) -> (Result<StepOutcome, FlowError>, DriveWatch) {
         let stop = Arc::new(AtomicBool::new(false));
         let store = self.store.clone();
         let owner = self.owner.clone();
         let ttl = self.lease_ttl_secs;
+        let drain = Duration::from_secs(self.drain_timeout_secs);
         let thread_stop = Arc::clone(&stop);
+        let watch: Arc<Mutex<DriveWatch>> = Arc::new(Mutex::new(DriveWatch::default()));
+        let thread_watch = Arc::clone(&watch);
         let heartbeat = thread::spawn(move || {
+            // A consumed request is remembered HERE: the row is gone from
+            // `daemon_control`, so forgetting it would lose the stop, and a
+            // run row that appears later (launch races the request) is still
+            // killed on the next heartbeat from the remembered request.
+            let mut requested: Option<bool> = None;
             while !thread_stop.load(Ordering::Relaxed) {
                 let _ = store.heartbeat(task_id, &owner, ttl);
+                if requested.is_none() {
+                    requested = store.take_stop().ok().flatten();
+                    if let Some(force) = requested {
+                        shared(&thread_watch).requested = Some(force);
+                    }
+                }
+                let unfinished = store.unfinished_runs(task_id).unwrap_or_default();
+                if stop_action(requested, drive_started.elapsed(), drain, &unfinished)
+                    == StopAction::Kill
+                {
+                    // Closing the rows in the same pass makes the kill
+                    // self-limiting: the next heartbeat's set is empty and
+                    // nothing is removed again (a gone container is success).
+                    let kill = plan_stop(true, &[(task_id, unfinished.clone())]);
+                    for (_, run) in &kill {
+                        let _ = DockerSandbox::remove(&run.run_id);
+                    }
+                    let _ =
+                        stop_bookkeeping(&store, &[(task_id, unfinished)], &mut std::io::sink());
+                    let mut w = shared(&thread_watch);
+                    w.forced = true;
+                    w.killed += kill.len();
+                }
                 thread::sleep(Duration::from_secs(HEARTBEAT_SECS));
             }
         });
         let result = drive_implementation(cfg, deps, out);
         stop.store(true, Ordering::Relaxed);
         let _ = heartbeat.join();
-        result
+        let watched = *shared(&watch);
+        (result, watched)
     }
 
     /// Error -> events, per docs/specs/12A §5. Every arm leaves the state
@@ -724,7 +850,10 @@ impl Worker {
     /// `factory stop` handling (12A §9): graceful finishes what it runs and
     /// records nothing new; force kills every in-flight run first. Both end
     /// identically — this daemon's leases released, tasks parked, no
-    /// failure event.
+    /// failure event. Runs the in-drive watcher already closed (force kill,
+    /// or graceful escalated past the drain cap) are no longer unfinished,
+    /// so the re-scan records only what is still open: nothing is
+    /// double-counted, and graceful with a completed drive adds nothing.
     fn handle_stop(&self, force: bool, out: &mut impl Write) -> Result<(), WorkerError> {
         let parked_runs: Vec<(u64, Vec<RunRow>)> = if force {
             let mut v = Vec::new();
@@ -1138,6 +1267,190 @@ mod tests {
         assert_eq!(
             stop_bookkeeping(&store, &[], &mut out).expect("force again"),
             0
+        );
+        clean(&path);
+    }
+
+    #[test]
+    fn stop_action_waits_drains_and_escalates_past_the_drain_cap() {
+        let (store, path) = temp_store("stop-action");
+        let id = implementing_task(&store);
+        let runs = store.unfinished_runs(id).expect("runs");
+        let drain = Duration::from_secs(300);
+        // Nothing asked: the drive runs untouched, whatever the clock says.
+        assert_eq!(
+            stop_action(None, Duration::ZERO, drain, &runs),
+            StopAction::Wait
+        );
+        assert_eq!(
+            stop_action(None, Duration::from_secs(600), drain, &runs),
+            StopAction::Wait
+        );
+        // Asked force kills, empty rows or not (the kill pass no-ops).
+        assert_eq!(
+            stop_action(Some(true), Duration::ZERO, drain, &runs),
+            StopAction::Kill
+        );
+        assert_eq!(
+            stop_action(Some(true), Duration::ZERO, drain, &[]),
+            StopAction::Kill
+        );
+        // Graceful never kills inside the drain; with no runs left open
+        // there is nothing to drain either.
+        assert_eq!(
+            stop_action(Some(false), Duration::from_secs(299), drain, &runs),
+            StopAction::Drain
+        );
+        assert_eq!(
+            stop_action(Some(false), Duration::from_secs(299), drain, &[]),
+            StopAction::Wait
+        );
+        // The cap is strict `>`, mirroring tick's post-drive rule: exactly
+        // at the drain boundary still drains.
+        assert_eq!(
+            stop_action(Some(false), drain, drain, &runs),
+            StopAction::Drain
+        );
+        // Past the cap a graceful stop escalates to the force kill path.
+        assert_eq!(
+            stop_action(Some(false), drain + Duration::from_secs(1), drain, &runs),
+            StopAction::Kill
+        );
+        clean(&path);
+    }
+
+    /// The race contract of 12A §9 in one assertion: a run already closed
+    /// as `Signaled` (the watcher's pass) is re-appended by the drive's
+    /// abort mapping (`ProcessExit`, same `interrupt:{run_id}` key) as a
+    /// no-op — exactly one interrupt survives, and it is the Signaled one.
+    fn assert_drive_abort_dedups(store: &Store, id: u64, run_id: &str) {
+        let before = store.replay(id).expect("replay").len();
+        let mut out = Vec::new();
+        append_event(
+            store,
+            id,
+            TaskEvent::AgentRunInterrupted {
+                run_id: run_id.to_string(),
+                reason: InterruptReason::ProcessExit { code: None },
+            },
+            &format!("interrupt:{run_id}"),
+            &mut out,
+        )
+        .expect("drive abort");
+        let log = store.replay(id).expect("replay");
+        assert_eq!(log.len(), before, "the shared dedup key swallows the abort");
+        let interrupts: Vec<_> = log
+            .iter()
+            .filter(|r| matches!(&r.event, TaskEvent::AgentRunInterrupted { .. }))
+            .collect();
+        assert_eq!(interrupts.len(), 1, "Signaled once, never twice");
+        assert!(matches!(
+            &interrupts[0].event,
+            TaskEvent::AgentRunInterrupted { reason: InterruptReason::Signaled { signal }, .. }
+                if signal == "SIGTERM"
+        ));
+        assert_eq!(
+            log.iter()
+                .filter(|r| matches!(&r.event, TaskEvent::AgentRunFailed { .. }))
+                .count(),
+            0,
+            "force stop parks, never fails (12A §9)"
+        );
+    }
+
+    #[test]
+    fn force_stop_during_a_drive_signals_once_and_the_abort_dedups() {
+        let (store, path) = temp_store("watch-force");
+        let id = implementing_task(&store);
+        let run_id = format!("factory-task{id}-implementer-1");
+        // The watcher's in-flight force pass, minus the container removal
+        // (a `DockerSandbox` call, integration-tested like the drive):
+        // it sees the running row and runs exactly `stop_bookkeeping`.
+        let unfinished = store.unfinished_runs(id).expect("unfinished");
+        assert_eq!(unfinished.len(), 1);
+        assert_eq!(
+            stop_action(
+                Some(true),
+                Duration::ZERO,
+                Duration::from_secs(300),
+                &unfinished
+            ),
+            StopAction::Kill
+        );
+        let mut out = Vec::new();
+        assert_eq!(
+            stop_bookkeeping(&store, &[(id, unfinished)], &mut out).expect("watcher force"),
+            1
+        );
+        // The row closed; a re-scan (what `handle_stop` force does next)
+        // finds nothing open, so nothing is double-counted.
+        let recheck = store.unfinished_runs(id).expect("recheck");
+        assert!(recheck.is_empty());
+        assert!(plan_stop(true, &[(id, recheck)]).is_empty());
+        // The drive notices the killed container and aborts under the
+        // shared key: no second event.
+        assert_drive_abort_dedups(&store, id, &run_id);
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::Implementing
+        );
+        assert!(store.verify_projection(id).expect("verify"));
+        // Then the next daemon: leases released like `handle_stop` does,
+        // so its claim is a clean re-drive — the run row is closed, so no
+        // stale orphan recovery evidence exists (same convergence as the
+        // `LeaseExpired` crash path, 12A §3–5).
+        store.release(id, "daemon-current").expect("release");
+        assert!(store.claim(id, "daemon-next", 60).expect("claim"));
+        let rows = store.all_tasks().expect("rows");
+        let row = rows.iter().find(|r| r.id == id).expect("row");
+        assert_eq!(
+            plan_for_task(
+                row.state,
+                true,
+                row.lease_owner.as_deref(),
+                "daemon-next",
+                &[],
+            ),
+            TaskAction::Drive
+        );
+        clean(&path);
+    }
+
+    #[test]
+    fn graceful_under_drain_never_kills_overrun_books_like_force() {
+        let (store, path) = temp_store("drain-escalate");
+        let id = implementing_task(&store);
+        let run_id = format!("factory-task{id}-implementer-1");
+        let drain = Duration::from_secs(300);
+        let unfinished = store.unfinished_runs(id).expect("runs");
+        // Under the cap: the watcher only waits, no kill pass runs, and
+        // the drive closes its own rows — nothing is booked here.
+        assert_eq!(
+            stop_action(Some(false), Duration::from_secs(200), drain, &unfinished),
+            StopAction::Drain
+        );
+        assert!(plan_stop(false, &[(id, unfinished.clone())]).is_empty());
+        // Past the cap: escalate to the force pass — the SAME bookkeeping
+        // an asked force runs: every unfinished run closes as `Signaled`.
+        assert_eq!(
+            stop_action(Some(false), Duration::from_secs(301), drain, &unfinished),
+            StopAction::Kill
+        );
+        let kill = plan_stop(true, &[(id, unfinished.clone())]);
+        assert_eq!(kill.len(), 1);
+        assert_eq!(kill[0].1.run_id, run_id);
+        let mut out = Vec::new();
+        assert_eq!(
+            stop_bookkeeping(&store, &[(id, unfinished)], &mut out).expect("escalated force"),
+            1
+        );
+        assert!(store.unfinished_runs(id).expect("recheck").is_empty());
+        // And the drive's later abort lands on the same key: one Signaled
+        // interrupt total, identical to the asked-force outcome above.
+        assert_drive_abort_dedups(&store, id, &run_id);
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::Implementing
         );
         clean(&path);
     }
