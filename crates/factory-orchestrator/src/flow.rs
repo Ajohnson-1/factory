@@ -383,11 +383,23 @@ fn implementer_launch(
     worktree: &Path,
     seq: u32,
 ) -> Result<OmpLaunch, FlowError> {
+    // The linked worktree's gitdir lives in the PRIMARY checkout
+    // (`<checkout>/.git/worktrees/task-N`, reached via the absolute
+    // path written in `/work/.git`). Without the checkout mounted at the
+    // same absolute path, git in the container cannot resolve the
+    // common dir and the agent invents a private store — live run 11:
+    // commits stranded in a "reconstructed" repo with no origin refs.
+    let mut mounts = agent_mounts(traces_dir, task_id)?;
+    mounts.push(Mount {
+        host: cfg.checkout.clone(),
+        container: cfg.checkout.clone(),
+        read_only: false,
+    });
     Ok(OmpLaunch {
         runner_image: cfg.runner_image.clone(),
         worktree: worktree.to_path_buf(),
         worktree_readonly: false,
-        mounts: agent_mounts(traces_dir, task_id)?,
+        mounts,
         env_assignments: agent_env(),
         cache_volumes: vec![registry_cache(&cfg.name), target_cache(&cfg.name)],
         network: NetworkPolicy::GithubOnly,
