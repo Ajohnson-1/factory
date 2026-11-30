@@ -49,15 +49,26 @@ make test      # cargo test --workspace, in-container
 make clippy    # cargo clippy -- -Dwarnings
 make fmt       # cargo fmt
 make image     # factory:local (daemon + cli; ships docker CLI, git+ssh, prompts, config)
-make run ARGS='run "fix the typo in X" --repo discordmod'   # one M1 run;
-# GITHUB_TOKEN must be exported on the host (PR creation). Mounts: docker.sock,
-# DiscordMod checkout, worktrees root, deploy key + known_hosts, omp config.
+make daemon    # docker compose up: the factory daemon (worker loop, lease TTL 60 s)
+make daemon-logs
+make cli ARGS='status'    # one-shot CLI against the daemon's shared SQLite volume;
+# ARGS also takes `run "..." --repo discordmod` (plan Q&A + approval are interactive;
+# after approval the run exits and the daemon implements), `approve <task>`,
+# `escalate <task> [--abandon]`, `stop [--force]`. GITHUB_TOKEN (or
+# /run/secrets/github_token) is needed for PR creation. Mounts: docker.sock,
+# DiscordMod checkout, worktrees root, factory-home volume (the event DB),
+# deploy key + known_hosts, omp config.
 ```
 
-Status: **M1 done** — the first end-to-end `factory run` against DiscordMod
-shipped: prompt → omp planner (terminal Q&A) → plan approval (hash-bound) →
-worktree + omp implementer in its task container → fmt/clippy/test checks →
-deploy-key push → [DiscordMod#16](https://github.com/Ajohnson-1/DiscordMod/pull/16),
-awaiting human merge. State is in-memory (the CLI drives the flow inline);
-the durable event store and daemon worker loop arrive in M2.
-Next (M2): SQLite event log + orchestrator worker per `docs/specs/12A-*.md`.
+Status: **M2 done** — state is the durable SQLite event log (`docs/specs/12A`):
+the daemon's worker loop leases tasks, drives the resumable implementation chain,
+and survives crashes — proven live: `docker rm -f` of the daemon mid-implementation
+→ restart → the next claim took over the expired lease, recorded the orphan run as
+interrupted (not failed), re-dispatched the same step on the existing worktree, and
+the task ended at exactly one PR ([DiscordMod#17](https://github.com/Ajohnson-1/DiscordMod/pull/17));
+`factory stop --force` signals in-flight runs inside the drive and parks; graceful
+stop drains the current step first; per-tier budgets escalate with a three-section
+decision packet (`factory escalate <task>` resumes or abandons). M1's thin slice
+([DiscordMod#16](https://github.com/Ajohnson-1/DiscordMod/pull/16)) shipped earlier.
+Next (M3): CI watch + fix loop and correctness/security reviewers with SHA-frozen
+rounds per `docs/specs/8A-*.md`.

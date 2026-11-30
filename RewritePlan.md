@@ -115,6 +115,27 @@ deploy key (`fetch_ssh`/`push_branch`); implementer containers mount the
 primary checkout at its host path (`Mount::repo_store`) so the linked
 worktree's gitdir resolves.
 
+Status 2026-11-30: **M2 exit met** — state is now the durable SQLite event log
+and the daemon container owns the workflow. The exit scenario ran live: a prompt
+approved in the terminal (`factory run` hands off at `Approved`) was implemented
+by the daemon; `docker rm -f` of the daemon mid-implementation → restart → the
+next claim took over the expired lease (`LeaseExpired` + the orphan run recorded
+`AgentRunInterrupted` — state-identity appends), re-dispatched the same step on
+the existing worktree, and the task ended at exactly one PR
+([Ajohnson-1/DiscordMod#17](https://github.com/Ajohnson-1/DiscordMod/pull/17)).
+`factory stop --force` signals in-flight runs DURING the drive (watcher thread,
+one heartbeat period) and parks with zero failure events; graceful stop drains
+the current step up to `FACTORY_DRAIN_SECS` and parks the same way. A tier-1
+task really exhausted its token budget mid-drive, escalated with the
+three-section decision packet, and completed after `factory escalate <task>` —
+the packet's resume path in practice. Live runs also forced three fixes: stop
+was only consumed between ticks (watcher fix), budget caps were tuned to the
+first measured task (250K tokens did not fit one docs task plus one crash), and
+planning dedup keys now carry the task id (`dedup_key` is globally UNIQUE, so
+the second task ever collided with the first). Daemon image/operations:
+`make daemon`, `make cli ARGS='status'`, GitHub token mounted read-only at
+`/run/secrets/github_token` (compose), DB on the `factory-home` volume.
+
 ## 7. Cutover order
 
 1. M0–M1 in this checkout on a fresh `master` (history kept; Node tree removed in one commit at M0 exit).

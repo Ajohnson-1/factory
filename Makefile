@@ -14,7 +14,7 @@ CARGO := $(DOCKER) run --rm \
 	-v $(REGISTRY_VOL):/usr/local/cargo/registry \
 	--entrypoint cargo $(RUST_IMAGE)
 
-.PHONY: build test clippy fmt image release-bin runner run daemon cli daemon-logs
+.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs
 
 build:
 	$(CARGO) build --workspace
@@ -47,28 +47,6 @@ runner:
 	$(DOCKER) build -t factory-runner-rust:local images/runner-rust
 	rm images/runner-rust/.omp-binary
 
-# one interactive M1 run of the factory CLI (the daemon-side binary) against
-# the host docker daemon; ARGS='run "fix X" --repo discordmod'. GITHUB_TOKEN
-# must be exported on the host for the PR API call. Mounts are PATH-IDENTICAL
-# because task containers are siblings: the daemon resolves their -v sources
-# on the HOST, so every path a launch passes through must exist verbatim here
-# too. Only the deploy key (daemon-read, never mounted into a task container)
-# hides behind /run/secrets.
-run: image
-	mkdir -p $(HOME)/factory-worktrees $(HOME)/factory-traces
-	$(DOCKER) run -i --rm \
-		-v /var/run/docker.sock:/var/run/docker.sock \
-		-v $(HOME)/DiscordMod:$(HOME)/DiscordMod \
-		-v $(HOME)/factory-worktrees:$(HOME)/factory-worktrees \
-		-v $(HOME)/factory-traces:$(HOME)/factory-traces \
-		-v $(HOME)/.omp/agent/config.yml:$(HOME)/.omp/agent/config.yml:ro \
-		-v $(HOME)/.omp/agent/models.yml:$(HOME)/.omp/agent/models.yml:ro \
-		-v $(HOME)/.ssh/factory_github_deploy_discordmod_ed25519:/run/secrets/discordmod_deploy_key:ro \
-		-v $(HOME)/.ssh/known_hosts:/run/secrets/discordmod_known_hosts:ro \
-		-v factory-home:/var/lib/factory \
-		-e GITHUB_TOKEN -e FACTORY_TRACES_DIR=$(HOME)/factory-traces \
-		factory:local $(ARGS)
-
 # The daemon: same compose service the host runs in production (sibling task
 # launches through the mounted socket; DB on the shared factory-home volume).
 daemon: image
@@ -79,8 +57,13 @@ daemon-logs:
 	docker compose logs -f factory
 
 # One-shot CLI against the daemon's shared SQLite volume (identical mounts to
-# the daemon service, so `run` and `daemon` read the same event log).
-# ARGS='run "fix X" --repo discordmod' — GITHUB_TOKEN exported on the host.
+# the daemon service, so every command reads the same event log);
+# ARGS='run "fix X" --repo discordmod' | 'status' | 'approve N' | 'stop [--force]' | ...
+# GITHUB_TOKEN exported on the host (PR creation). Mounts are PATH-IDENTICAL
+# because task containers are siblings: the daemon resolves their -v sources
+# on the HOST, so every path a launch passes through must exist verbatim here
+# too. Only secrets the daemon itself reads (deploy key, GitHub token) hide
+# behind /run/secrets, never mounted into a task container (11A §2).
 cli: image
 	mkdir -p $(HOME)/factory-worktrees $(HOME)/factory-traces
 	docker compose run --rm -e GITHUB_TOKEN factory $(ARGS)
