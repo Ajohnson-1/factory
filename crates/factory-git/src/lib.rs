@@ -48,6 +48,12 @@ fn run_git(dir: &Path, args: &[&str], ssh_cmd: Option<&str>) -> Result<String, G
     let cmd = format!("git -C {} {}", dir.display(), args.join(" "));
     let mut command = Command::new("git");
     command
+        // The daemon runs as root against host checkouts owned by another
+        // uid; git's ownership guard would reject every call. The wildcard
+        // is scoped to this one invocation - the daemon only ever targets
+        // paths its registry config names.
+        .arg("-c")
+        .arg("safe.directory=*")
         .arg("-C")
         .arg(dir)
         .args(args)
