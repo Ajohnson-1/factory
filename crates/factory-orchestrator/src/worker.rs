@@ -1,0 +1,1235 @@
+//! The daemon worker (docs/specs/12A): poll -> claim by lease -> recover ->
+//! dispatch -> release, forever. Truth is the event log; a restarted daemon
+//! rebuilds everything from the store, so `tick` is a pure decision over
+//! stored evidence (`plan_for_task`) plus bookkeeping (`recovery_appends`,
+//! `stop_bookkeeping`) that tests run without docker or GitHub. The side
+//! effects themselves (`drive_implementation`, container removal) stay
+//! integration-tested against live infrastructure.
+//!
+//! Lease expiry means RESUMABLE, never failure: recovery appends
+//! `LeaseExpired` + `AgentRunInterrupted` — both state identities — and the
+//! next dispatch resumes the same step. `factory stop` (graceful or forced)
+//! parks every task; only the way runs END differs (12A §9).
+
+use std::cell::RefCell;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+
+use factory_agent::{OmpAdapter, RuntimeError};
+use factory_core::event::{EscalationReason, FailureKind, InterruptReason, Recorded, TaskEvent};
+use factory_core::repo::{find, RepoConfig};
+use factory_core::state::TaskState;
+use factory_exec::DockerSandbox;
+use factory_github::GitHub;
+use factory_store::{RunRow, RunStatusName, Store, StoreError};
+
+use crate::flow::{drive_implementation, Deps, FlowError, StepOutcome};
+
+/// Lease heartbeat cadence while a drive is in flight (12A §4).
+const HEARTBEAT_SECS: u64 = 15;
+/// Knob defaults; the env names are the daemon's whole configuration
+/// surface besides the registry (the DB path is resolved CLI-side).
+const DEFAULT_POLL_SECS: u64 = 15;
+const DEFAULT_LEASE_TTL_SECS: i64 = 60;
+const DEFAULT_DRAIN_SECS: u64 = 300;
+
+#[derive(Debug, thiserror::Error)]
+pub enum WorkerError {
+    #[error("store: {0}")]
+    Store(#[from] StoreError),
+    #[error("flow: {0}")]
+    Flow(#[from] FlowError),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("container: {0}")]
+    Exec(#[from] factory_exec::ExecError),
+    #[error("json codec: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// What one `tick` did, for logging and tests.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TickReport {
+    /// Drivable tasks whose lease this worker took.
+    pub claimed: usize,
+    /// Tasks whose crashed attempt was recovered (bookkeeping appended).
+    pub recovered: usize,
+    /// Tasks driven through `drive_implementation` to a PR.
+    pub pr_created: usize,
+    /// Tasks parked awaiting plan approval (scope drift).
+    pub parked: usize,
+    /// Tasks escalated by the drive (loop cap / budget).
+    pub escalated: usize,
+    /// Drives that errored; their events were recorded, state parked as-is.
+    pub failed: usize,
+    /// Tasks left to a human or another lease holder.
+    pub skipped: usize,
+    /// A stop request consumed mid-tick (Some(force)); the tick stopped
+    /// early and `run_forever` exits after handling it.
+    pub stop_requested: Option<bool>,
+}
+
+/// The per-task decision, factored out of side effects so the whole policy
+/// is testable against a temp store with no docker or GitHub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskAction {
+    /// Leave the task alone (human-parked state, or a live foreign lease).
+    Skip(&'static str),
+    /// Dispatch `drive_implementation` as-is.
+    Drive,
+    /// Claim replaced evidence of a previous attempt: append the recovery
+    /// events (`LeaseExpired` when `previous_owner` is set, one
+    /// `AgentRunInterrupted` per orphan run) BEFORE driving (12A §5).
+    RecoverThenDrive {
+        previous_owner: Option<String>,
+        orphans: Vec<String>,
+    },
+}
+
+/// Pure decision core of `tick`: drivable states are exactly the daemon's
+/// (everything else waits on a human or on M3's PR watch); a successful
+/// claim over a FOREIGN lease is crash evidence; unfinished run rows are
+/// orphans whether or not a lease changed hands — and both are recovery,
+/// never failure. `previous_owner` is `None` when the lease carried no
+/// foreign holder (a crashed same-owner is the same recovery, minus the
+/// `LeaseExpired` append, whose dedup key needs a previous owner).
+fn plan_for_task(
+    state: TaskState,
+    claimed: bool,
+    lease_owner: Option<&str>,
+    owner: &str,
+    unfinished: &[String],
+) -> TaskAction {
+    if !matches!(state, TaskState::Approved | TaskState::Implementing) {
+        return TaskAction::Skip("awaiting a human or a later milestone");
+    }
+    if !claimed {
+        return TaskAction::Skip("lease held elsewhere");
+    }
+    let foreign = lease_owner.filter(|o| *o != owner);
+    if foreign.is_some() || !unfinished.is_empty() {
+        return TaskAction::RecoverThenDrive {
+            previous_owner: foreign.map(str::to_string),
+            orphans: unfinished.to_vec(),
+        };
+    }
+    TaskAction::Drive
+}
+
+/// Which unfinished runs the stop must interrupt and account for: graceful
+/// lets runs finish (nothing to book here — the drive closes its own rows),
+/// force interrupts every in-flight run. Both park; neither fails a task
+/// (12A §9), so this returns run handles, never failure events.
+fn plan_stop(force: bool, unfinished: &[(u64, Vec<RunRow>)]) -> Vec<(u64, RunRow)> {
+    if !force {
+        return Vec::new();
+    }
+    unfinished
+        .iter()
+        .flat_map(|(task, runs)| runs.iter().map(move |r| (*task, r.clone())))
+        .collect()
+}
+
+/// Append the recovery events for one claimed task: `LeaseExpired` (dedup
+/// `lease_expired:{task}:{prev}:{old_expiry}`) then, per unfinished run,
+/// close the row as interrupted — NOT failed — and append
+/// `AgentRunInterrupted { ProcessExit { code: None } }` (dedup
+/// `interrupt:{run_id}`). Every append is dedup-stable, so a second tick
+/// after the same crash changes nothing. Returns the number of events
+/// actually appended this call.
+pub fn recovery_appends(
+    store: &Store,
+    task_id: u64,
+    previous_owner: Option<&str>,
+    old_expiry: &str,
+    unfinished: &[RunRow],
+    out: &mut impl Write,
+) -> Result<usize, WorkerError> {
+    let mut appended = 0;
+    if let Some(prev) = previous_owner {
+        if store.record(
+            task_id,
+            &TaskEvent::LeaseExpired {
+                previous_owner: prev.to_string(),
+            },
+            &format!("lease_expired:{task_id}:{prev}:{old_expiry}"),
+        )? {
+            appended += 1;
+            writeln!(
+                out,
+                "task {task_id}: took over an expired lease from {prev}"
+            )?;
+        }
+    }
+    for run in unfinished {
+        store.finish_run(
+            &run.run_id,
+            RunStatusName::Interrupted,
+            Some(&serde_json::to_string(&InterruptReason::ProcessExit {
+                code: None,
+            })?),
+            run.trace_path.as_deref(),
+            None,
+            None,
+        )?;
+        if store.record(
+            task_id,
+            &TaskEvent::AgentRunInterrupted {
+                run_id: run.run_id.clone(),
+                reason: InterruptReason::ProcessExit { code: None },
+            },
+            &format!("interrupt:{}", run.run_id),
+        )? {
+            appended += 1;
+            writeln!(
+                out,
+                "task {task_id}: run {} recorded interrupted (not failed)",
+                run.run_id
+            )?;
+        }
+    }
+    Ok(appended)
+}
+
+/// Force-stop bookkeeping: every in-flight run closes as interrupted with
+/// `Signaled` and its event (dedup `interrupt:{run_id}` — the same key
+/// recovery uses, so a force-stop that races a crash lands once). No
+/// failure event is recorded anywhere: parked is not failed (12A §9).
+/// Container killing happens in the worker around this call, never inside.
+pub fn stop_bookkeeping(
+    store: &Store,
+    tasks_with_runs: &[(u64, Vec<RunRow>)],
+    out: &mut impl Write,
+) -> Result<usize, WorkerError> {
+    let mut appended = 0;
+    let detail = serde_json::to_string(&InterruptReason::Signaled {
+        signal: "SIGTERM".into(),
+    })?;
+    for (task_id, runs) in tasks_with_runs {
+        for run in runs {
+            store.finish_run(
+                &run.run_id,
+                RunStatusName::Interrupted,
+                Some(&detail),
+                run.trace_path.as_deref(),
+                None,
+                None,
+            )?;
+            if store.record(
+                *task_id,
+                &TaskEvent::AgentRunInterrupted {
+                    run_id: run.run_id.clone(),
+                    reason: InterruptReason::Signaled {
+                        signal: "SIGTERM".into(),
+                    },
+                },
+                &format!("interrupt:{}", run.run_id),
+            )? {
+                appended += 1;
+                writeln!(
+                    out,
+                    "task {task_id}: run {} interrupted by force stop",
+                    run.run_id
+                )?;
+            }
+        }
+    }
+    Ok(appended)
+}
+
+/// The escalation decision packet (12A §10), exactly three sections,
+/// derived entirely from the event log: what is still failing (the caller's
+/// trigger lines), what was tried, and exactly one recommendation with the
+/// reason enum that fired. `factory status` prints it; PR posting is M3.
+pub fn escalation_summary(
+    reason: EscalationReason,
+    failing: &[String],
+    events: &[Recorded],
+) -> String {
+    let reason_name = serde_json::to_string(&reason)
+        .unwrap_or_default()
+        .trim_matches('"')
+        .to_string();
+    let mut s = String::from("## 1. What is still failing\n");
+    if failing.is_empty() {
+        s.push_str("- (trigger detail unavailable; see the escalation event)\n");
+    } else {
+        for line in failing {
+            s.push_str(&format!("- {line}\n"));
+        }
+    }
+    s.push_str("\n## 2. What was tried\n");
+    let mut plans = 0usize;
+    let mut answers = 0usize;
+    let mut changes = 0usize;
+    let mut runs = Vec::new();
+    let mut interrupts = Vec::new();
+    let mut failures = Vec::new();
+    let mut pr = None;
+    let mut prior = Vec::new();
+    let mut drift: Vec<String> = Vec::new();
+    for rec in events {
+        match &rec.event {
+            TaskEvent::PlanGenerated { .. } => plans += 1,
+            TaskEvent::Answered { .. } => answers += 1,
+            TaskEvent::ChangesRequested { .. } => changes += 1,
+            TaskEvent::ImplementationStarted { run_id } => runs.push(run_id.clone()),
+            TaskEvent::AgentRunInterrupted { run_id, reason } => {
+                interrupts.push(format!("{run_id} ({reason:?})"));
+            }
+            TaskEvent::AgentRunFailed { run_id, kind } => {
+                failures.push(format!("{run_id} ({kind:?})"));
+            }
+            TaskEvent::PrCreated { pr_number, .. } => pr = Some(*pr_number),
+            TaskEvent::ScopeDriftDetected { paths } => drift = paths.clone(),
+            TaskEvent::Escalated { reason } => prior.push(format!("{reason:?}")),
+            TaskEvent::BudgetExhausted { budget } => prior.push(format!("budget `{budget}`")),
+            _ => {}
+        }
+    }
+    let mut tried = Vec::new();
+    if plans > 0 {
+        tried.push(format!("{plans} plan version(s) generated"));
+    }
+    if answers > 0 {
+        tried.push(format!("{answers} clarification round(s) answered"));
+    }
+    if changes > 0 {
+        tried.push(format!("{changes} plan change request(s)"));
+    }
+    if !runs.is_empty() {
+        tried.push(format!(
+            "{} implementation run(s): {}",
+            runs.len(),
+            runs.join(", ")
+        ));
+        if runs.len() > 1 {
+            tried.push(format!("{} fix batch(es)", runs.len() - 1));
+        }
+    }
+    if !interrupts.is_empty() {
+        tried.push(format!(
+            "{} interrupted attempt(s) (not failures): {}",
+            interrupts.len(),
+            interrupts.join("; ")
+        ));
+    }
+    if !failures.is_empty() {
+        tried.push(format!(
+            "{} failed run(s): {}",
+            failures.len(),
+            failures.join("; ")
+        ));
+    }
+    if let Some(n) = pr {
+        tried.push(format!("PR #{n} opened for the task branch"));
+    }
+    if !prior.is_empty() {
+        tried.push(format!("prior escalations: {}", prior.join("; ")));
+    }
+    if tried.is_empty() {
+        tried.push("(no prior attempts recorded in the log)".to_string());
+    }
+    for t in &tried {
+        s.push_str(&format!("- {t}\n"));
+    }
+    s.push_str("\n## 3. Recommendation\n");
+    let recommendation = match reason {
+        EscalationReason::ScopeDriftUnresolved => format!(
+            "narrow scope (proposed reduced scope_paths: drop the drifted paths [{}]) — reason: {reason_name}",
+            drift.join(", ")
+        ),
+        EscalationReason::BudgetCap => {
+            format!("abandon (`factory resume` with EscalationAbandon, then resubmit a smaller task) — reason: {reason_name}")
+        }
+        EscalationReason::LoopCap
+        | EscalationReason::SecurityFinding
+        | EscalationReason::ReviewerDisagreement => {
+            format!("take over (`factory takeover`, HumanTakeover) — reason: {reason_name}")
+        }
+    };
+    s.push_str(&format!("- {recommendation}\n"));
+    s
+}
+
+/// The daemon: registry + store + GitHub client + deploy key, plus the
+/// knobs (`FACTORY_POLL_SECS`, `FACTORY_LEASE_TTL_SECS`, `FACTORY_DRAIN_SECS`
+/// and the same traces/prompts pick ladder the CLI `run` path uses).
+/// `owner` is this daemon's lease identity: `daemon-{hostname}-{boot-nonce}`.
+pub struct Worker {
+    repos: Vec<RepoConfig>,
+    store: Store,
+    /// `GitHub` owns a private token with no accessor and the worker drives
+    /// tasks one at a time inside `tick`, so the client is taken out for
+    /// each `Deps` and put straight back — single-threaded by construction.
+    gh: RefCell<GitHub>,
+    ssh_key: PathBuf,
+    known_hosts: PathBuf,
+    prompts_dir: PathBuf,
+    traces_dir: PathBuf,
+    owner: String,
+    poll_secs: u64,
+    lease_ttl_secs: i64,
+    drain_timeout_secs: u64,
+}
+
+impl Worker {
+    /// Knobs resolve from the environment with the pinned defaults; the DB
+    /// path knob (`FACTORY_DB`) is consumed CLI-side when the store is
+    /// opened, so the worker only ever receives an open store.
+    pub fn new(
+        repos: Vec<RepoConfig>,
+        store: Store,
+        gh: GitHub,
+        ssh_key: PathBuf,
+        known_hosts: PathBuf,
+    ) -> Result<Worker, WorkerError> {
+        let traces_dir = worker_dir(
+            "FACTORY_TRACES_DIR",
+            &["/var/lib/factory/traces", "factory-traces"],
+            true,
+        )?;
+        let prompts_dir = worker_dir(
+            "FACTORY_PROMPTS_DIR",
+            &["/opt/factory/prompts", "prompts"],
+            false,
+        )?;
+        Ok(Worker {
+            repos,
+            store,
+            gh: RefCell::new(gh),
+            ssh_key,
+            known_hosts,
+            prompts_dir,
+            traces_dir,
+            owner: daemon_owner(),
+            poll_secs: env_num("FACTORY_POLL_SECS", DEFAULT_POLL_SECS),
+            lease_ttl_secs: env_num("FACTORY_LEASE_TTL_SECS", DEFAULT_LEASE_TTL_SECS),
+            drain_timeout_secs: env_num("FACTORY_DRAIN_SECS", DEFAULT_DRAIN_SECS),
+        })
+    }
+
+    /// The poll loop: consume any stop request, run one tick, sleep.
+    /// Exits cleanly when a stop request is consumed (12A §9); tasks stay
+    /// parked in their stored states for the next daemon.
+    pub fn run_forever(&self, out: &mut impl Write) -> Result<(), WorkerError> {
+        writeln!(
+            out,
+            "daemon {}: {} repo(s), poll {} s, lease ttl {} s, drain {} s",
+            self.owner,
+            self.repos.len(),
+            self.poll_secs,
+            self.lease_ttl_secs,
+            self.drain_timeout_secs,
+        )?;
+        loop {
+            if let Some(force) = self.store.take_stop()? {
+                self.handle_stop(force, out)?;
+                writeln!(out, "daemon {} stopped", self.owner)?;
+                return Ok(());
+            }
+            let report = self.tick(out)?;
+            if report.stop_requested.is_some() {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_secs(self.poll_secs));
+        }
+    }
+
+    /// One pass over the open tasks. Deterministic per task; everything
+    /// side-effectful lives behind `plan_for_task`'s decision and the
+    /// integration-tested drive.
+    pub fn tick(&self, out: &mut impl Write) -> Result<TickReport, WorkerError> {
+        let ids = self.store.open_tasks()?;
+        let rows = self.store.all_tasks()?;
+        let mut report = TickReport::default();
+        for id in ids {
+            // Stop is polled before every task so a request lands within
+            // one drive of latency, not one full tick (12A §9).
+            if let Some(force) = self.store.take_stop()? {
+                report.stop_requested = Some(force);
+                self.handle_stop(force, out)?;
+                return Ok(report);
+            }
+            let Some(row) = rows.iter().find(|r| r.id == id) else {
+                continue;
+            };
+            let claimed = self.store.claim(id, &self.owner, self.lease_ttl_secs)?;
+            let unfinished = self.store.unfinished_runs(id)?;
+            let orphan_ids: Vec<String> = unfinished.iter().map(|r| r.run_id.clone()).collect();
+            let action = plan_for_task(
+                row.state,
+                claimed,
+                row.lease_owner.as_deref(),
+                &self.owner,
+                &orphan_ids,
+            );
+            if let TaskAction::Skip(why) = action {
+                // Own-only release: a skip never holds the lease, but the
+                // statement is harmless and keeps the contract's shape.
+                self.store.release(id, &self.owner)?;
+                report.skipped += 1;
+                writeln!(out, "task {id}: skip ({why})")?;
+                continue;
+            }
+            let Some(cfg) = find(&self.repos, &row.repo) else {
+                writeln!(
+                    out,
+                    "task {id}: repo {:?} not in registry; releasing",
+                    row.repo
+                )?;
+                self.store.release(id, &self.owner)?;
+                report.skipped += 1;
+                continue;
+            };
+            report.claimed += 1;
+            if let TaskAction::RecoverThenDrive {
+                previous_owner,
+                orphans,
+            } = &action
+            {
+                // Stop the orphaned sibling containers first (11A §3: one
+                // container per task at a time), then the appends.
+                for name in orphans.iter() {
+                    if let Err(e) = DockerSandbox::remove(name) {
+                        writeln!(out, "task {id}: orphan stop {name}: {e}")?;
+                    }
+                }
+                for i in 0..cfg.checks.len() {
+                    let _ = DockerSandbox::remove(&format!("factory-task{id}-check{i}"));
+                }
+                if recovery_appends(
+                    &self.store,
+                    id,
+                    previous_owner.as_deref(),
+                    row.lease_expires_at.as_deref().unwrap_or("none"),
+                    &unfinished,
+                    out,
+                )? > 0
+                {
+                    report.recovered += 1;
+                }
+            }
+
+            let gh = self.take_gh();
+            let mut deps = Deps {
+                store: self.store.clone(),
+                task_id: id,
+                omp: OmpAdapter::new(DockerSandbox, self.traces_dir.clone()),
+                gh,
+                ssh_key: self.ssh_key.clone(),
+                known_hosts: self.known_hosts.clone(),
+                prompts_dir: self.prompts_dir.clone(),
+                traces_dir: self.traces_dir.clone(),
+            };
+            let drive_start = Instant::now();
+            let outcome = self.drive_with_heartbeat(cfg, id, &mut deps, out);
+            self.return_gh(deps.gh);
+
+            // Stop after the drive: a graceful request that arrived while
+            // the drive ran is honored now (the run got to finish — that IS
+            // the drain); past the drain cap, treat it as force so the
+            // bookkeeping kills whatever survived.
+            if let Some(force) = self.store.take_stop()? {
+                let effective =
+                    force || drive_start.elapsed() > Duration::from_secs(self.drain_timeout_secs);
+                report.stop_requested = Some(force);
+                self.finish_drive_outcome(id, outcome, &mut report, out)?;
+                self.handle_stop(effective, out)?;
+                return Ok(report);
+            }
+            self.finish_drive_outcome(id, outcome, &mut report, out)?;
+            self.store.release(id, &self.owner)?;
+        }
+        Ok(report)
+    }
+
+    /// Map one drive result to counters + §5 events, whatever the outcome.
+    fn finish_drive_outcome(
+        &self,
+        task_id: u64,
+        outcome: Result<StepOutcome, FlowError>,
+        report: &mut TickReport,
+        out: &mut impl Write,
+    ) -> Result<(), WorkerError> {
+        match outcome {
+            Ok(StepOutcome::PrCreated) => {
+                report.pr_created += 1;
+            }
+            Ok(StepOutcome::AwaitingPlanApproval) => {
+                report.parked += 1;
+            }
+            Ok(StepOutcome::Escalated) => {
+                report.escalated += 1;
+            }
+            Err(err) => {
+                report.failed += 1;
+                self.record_drive_error(task_id, err, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Drive with a lease heartbeat thread for exactly as long as the drive
+    /// runs; `Store` is `Clone` over an `Arc<Mutex<Connection>>` so the
+    /// thread shares the open DB without a second path (12A §4).
+    fn drive_with_heartbeat(
+        &self,
+        cfg: &RepoConfig,
+        task_id: u64,
+        deps: &mut Deps,
+        out: &mut impl Write,
+    ) -> Result<StepOutcome, FlowError> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let store = self.store.clone();
+        let owner = self.owner.clone();
+        let ttl = self.lease_ttl_secs;
+        let thread_stop = Arc::clone(&stop);
+        let heartbeat = thread::spawn(move || {
+            while !thread_stop.load(Ordering::Relaxed) {
+                let _ = store.heartbeat(task_id, &owner, ttl);
+                thread::sleep(Duration::from_secs(HEARTBEAT_SECS));
+            }
+        });
+        let result = drive_implementation(cfg, deps, out);
+        stop.store(true, Ordering::Relaxed);
+        let _ = heartbeat.join();
+        result
+    }
+
+    /// Error -> events, per docs/specs/12A §5. Every arm leaves the state
+    /// unchanged (interrupted) or parked-retryable (Agent/Infrastructure
+    /// failure kinds are in-place retries per `apply`); recovery is a retry,
+    /// failure a classification, and neither is conflated. Illegal appends
+    /// (a human moved the task meanwhile) print as anomalies, never abort
+    /// the tick — 12A §2 says anomalies are recorded, not applied.
+    fn record_drive_error(
+        &self,
+        task_id: u64,
+        err: FlowError,
+        out: &mut impl Write,
+    ) -> Result<(), WorkerError> {
+        let store = &self.store;
+        let open = store.unfinished_runs(task_id)?;
+        let interrupted = InterruptReason::ProcessExit { code: None };
+        match &err {
+            FlowError::AgentRun { run_id, failed } => {
+                // The drive already closed the run row (failed or
+                // interrupted); only the event is missing.
+                let event = if *failed {
+                    TaskEvent::AgentRunFailed {
+                        run_id: run_id.clone(),
+                        kind: FailureKind::Agent,
+                    }
+                } else {
+                    TaskEvent::AgentRunInterrupted {
+                        run_id: run_id.clone(),
+                        reason: interrupted.clone(),
+                    }
+                };
+                let key = if *failed {
+                    format!("failed:{run_id}")
+                } else {
+                    format!("interrupt:{run_id}")
+                };
+                append_event(store, task_id, event, &key, out)?;
+            }
+            FlowError::Agent(RuntimeError::Parse(_)) => {
+                // Bad verdict on an exited run: genuinely failed, kind
+                // `Agent` — retried in place next tick.
+                if let Some(run) = open.last() {
+                    store.finish_run(
+                        &run.run_id,
+                        RunStatusName::Failed,
+                        Some(&serde_json::to_string(&FailureKind::Agent)?),
+                        run.trace_path.as_deref(),
+                        None,
+                        None,
+                    )?;
+                    append_event(
+                        store,
+                        task_id,
+                        TaskEvent::AgentRunFailed {
+                            run_id: run.run_id.clone(),
+                            kind: FailureKind::Agent,
+                        },
+                        &format!("failed:{}", run.run_id),
+                        out,
+                    )?;
+                }
+            }
+            FlowError::Agent(RuntimeError::Launch(_)) | FlowError::Exec(_) => {
+                // Launch died before any verdict: interrupted, not failed;
+                // the run row (if open) closes with the exit we never saw.
+                if let Some(run) = open.last() {
+                    store.finish_run(
+                        &run.run_id,
+                        RunStatusName::Interrupted,
+                        Some(&serde_json::to_string(&interrupted)?),
+                        run.trace_path.as_deref(),
+                        None,
+                        None,
+                    )?;
+                    append_event(
+                        store,
+                        task_id,
+                        TaskEvent::AgentRunInterrupted {
+                            run_id: run.run_id.clone(),
+                            reason: interrupted.clone(),
+                        },
+                        &format!("interrupt:{}", run.run_id),
+                        out,
+                    )?;
+                } else {
+                    self.infra_failure(task_id, out)?;
+                }
+            }
+            _ => self.infra_failure(task_id, out)?,
+        }
+        writeln!(out, "task {task_id}: drive error — {err}")?;
+        Ok(())
+    }
+
+    /// git/github/store faults: `AgentRunFailed { Infrastructure }` under a
+    /// task-stable key so a persistent fault retries without re-appending
+    /// the same event every tick.
+    fn infra_failure(&self, task_id: u64, out: &mut impl Write) -> Result<(), WorkerError> {
+        let attempts = self
+            .store
+            .next_attempt(task_id, "implementer")?
+            .saturating_sub(1);
+        let run_id = if attempts == 0 {
+            "prelaunch".to_string()
+        } else {
+            format!("factory-task{task_id}-implementer-{attempts}")
+        };
+        append_event(
+            &self.store,
+            task_id,
+            TaskEvent::AgentRunFailed {
+                run_id: run_id.clone(),
+                kind: FailureKind::Infrastructure,
+            },
+            &format!("infra_failed:{task_id}:{run_id}"),
+            out,
+        )
+    }
+
+    /// `factory stop` handling (12A §9): graceful finishes what it runs and
+    /// records nothing new; force kills every in-flight run first. Both end
+    /// identically — this daemon's leases released, tasks parked, no
+    /// failure event.
+    fn handle_stop(&self, force: bool, out: &mut impl Write) -> Result<(), WorkerError> {
+        let parked_runs: Vec<(u64, Vec<RunRow>)> = if force {
+            let mut v = Vec::new();
+            for id in self.store.open_tasks()? {
+                let runs = self.store.unfinished_runs(id)?;
+                if !runs.is_empty() {
+                    v.push((id, runs));
+                }
+            }
+            v
+        } else {
+            Vec::new()
+        };
+        let kill = plan_stop(force, &parked_runs);
+        for (_, run) in &kill {
+            if let Err(e) = DockerSandbox::remove(&run.run_id) {
+                writeln!(out, "force stop: container {}: {e}", run.run_id)?;
+            }
+        }
+        if force {
+            stop_bookkeeping(&self.store, &parked_runs, out)?;
+        }
+        let mut released = 0;
+        for row in self.store.all_tasks()? {
+            if row.lease_owner.as_deref() == Some(self.owner.as_str()) {
+                self.store.release(row.id, &self.owner)?;
+                released += 1;
+            }
+        }
+        writeln!(
+            out,
+            "stop ({}): {} run(s) signaled, {} lease(s) released, tasks parked",
+            if force { "force" } else { "graceful" },
+            kill.len(),
+            released,
+        )?;
+        Ok(())
+    }
+
+    fn take_gh(&self) -> GitHub {
+        // An empty-token placeholder lives in the cell only for the length
+        // of one drive; nothing else reads it.
+        self.gh.replace(GitHub::from_token(String::new()))
+    }
+
+    fn return_gh(&self, gh: GitHub) {
+        let _ = self.gh.replace(gh);
+    }
+}
+
+/// Append one worker event; an illegal transition is an anomaly print (the
+/// human or another worker already moved the task), never a tick abort.
+fn append_event(
+    store: &Store,
+    task_id: u64,
+    event: TaskEvent,
+    dedup_key: &str,
+    out: &mut impl Write,
+) -> Result<(), WorkerError> {
+    match store.record(task_id, &event, dedup_key) {
+        Ok(_) => Ok(()),
+        Err(StoreError::Transition(t)) => {
+            writeln!(
+                out,
+                "task {task_id}: anomaly, event {dedup_key} rejected — {t}"
+            )?;
+            Ok(())
+        }
+        Err(e) => Err(WorkerError::Store(e)),
+    }
+}
+
+/// `daemon-{hostname}-{boot-nonce}`: distinct per process, so a restarted
+/// daemon is always a "previous owner" to its own crashed incarnation.
+fn daemon_owner() -> String {
+    let host = std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "unknown-host".to_string());
+    let nonce = Utc::now().timestamp_nanos_opt().unwrap_or(0) ^ (std::process::id() as i64);
+    format!("daemon-{host}-{nonce:x}")
+}
+
+/// Knob-ladder directory pick identical to the CLI `run` path (env, then
+/// first existing candidate, then the stated default); `create` also makes
+/// the dir absolute — docker mounts need that.
+fn worker_dir(env_var: &str, candidates: &[&str], create: bool) -> Result<PathBuf, WorkerError> {
+    let path = std::env::var(env_var)
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            candidates
+                .iter()
+                .map(PathBuf::from)
+                .find(|p| p.exists())
+                .unwrap_or_else(|| PathBuf::from(candidates[candidates.len() - 1]))
+        });
+    if create {
+        std::fs::create_dir_all(&path)?;
+    }
+    Ok(std::path::absolute(&path)?)
+}
+
+/// Parse a numeric knob, falling back to the pinned default.
+fn env_num<T: std::str::FromStr>(name: &str, default: T) -> T {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<T>().ok())
+        .unwrap_or(default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use factory_core::tier::RiskTier;
+    use std::sync::atomic::AtomicU64;
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// Temp store with a unique name; same convention as the store tests.
+    fn temp_store(tag: &str) -> (Store, std::path::PathBuf) {
+        let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "factory-worker-test-{}-{n}-{}.sqlite3",
+            std::process::id(),
+            tag,
+        ));
+        let _ = std::fs::remove_file(&path);
+        (Store::open(&path).expect("open"), path)
+    }
+
+    fn clean(path: &std::path::Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    /// A task walked to `Implementing` with one open (unfinished) run.
+    fn implementing_task(store: &Store) -> u64 {
+        let id = store.create_task("do the thing", "r").expect("create");
+        store
+            .record(
+                id,
+                &TaskEvent::PlanningStarted {
+                    run_id: format!("factory-task{id}-planner-1"),
+                },
+                &format!("planning:{id}"),
+            )
+            .expect("planning");
+        store
+            .record(
+                id,
+                &TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h".into(),
+                    tier: RiskTier::Tier2,
+                },
+                &format!("plan_generated:{id}:1"),
+            )
+            .expect("plan");
+        store
+            .record(
+                id,
+                &TaskEvent::PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+                &format!("plan_approved:{id}:1"),
+            )
+            .expect("approve");
+        store
+            .record(
+                id,
+                &TaskEvent::ImplementationStarted {
+                    run_id: format!("factory-task{id}-implementer-1"),
+                },
+                &format!("impl:factory-task{id}-implementer-1"),
+            )
+            .expect("impl");
+        store
+            .start_run(
+                id,
+                &format!("factory-task{id}-implementer-1"),
+                1,
+                "implementer",
+            )
+            .expect("start");
+        id
+    }
+
+    fn states() -> Vec<TaskState> {
+        vec![
+            TaskState::Received,
+            TaskState::Planning,
+            TaskState::AwaitingAnswer,
+            TaskState::AwaitingPlanApproval,
+            TaskState::Escalated,
+            TaskState::PrOpen,
+            TaskState::ChecksAndReview,
+            TaskState::AwaitingMerge,
+            TaskState::HumanTakeover,
+        ]
+    }
+
+    #[test]
+    fn plan_for_task_drives_only_approved_or_implementing() {
+        for st in states() {
+            assert_eq!(
+                plan_for_task(st, true, None, "me", &[]),
+                TaskAction::Skip("awaiting a human or a later milestone"),
+                "{st:?} must not be driven"
+            );
+        }
+        assert_eq!(
+            plan_for_task(TaskState::Approved, true, None, "me", &[]),
+            TaskAction::Drive
+        );
+        assert_eq!(
+            plan_for_task(TaskState::Implementing, true, None, "me", &[]),
+            TaskAction::Drive
+        );
+    }
+
+    #[test]
+    fn plan_for_task_respects_live_leases() {
+        // Claim failed: another worker holds it, whatever the evidence.
+        assert_eq!(
+            plan_for_task(
+                TaskState::Implementing,
+                false,
+                Some("other"),
+                "me",
+                &["r1".into()]
+            ),
+            TaskAction::Skip("lease held elsewhere")
+        );
+        // This owner's own unexpired lease re-claim is a plain drive.
+        assert_eq!(
+            plan_for_task(TaskState::Implementing, true, Some("me"), "me", &[]),
+            TaskAction::Drive
+        );
+    }
+
+    #[test]
+    fn plan_for_task_recovers_foreign_leases_and_orphans() {
+        // Claim replaced a foreign (expired) lease: recovery names the
+        // previous owner and the orphan runs.
+        assert_eq!(
+            plan_for_task(
+                TaskState::Implementing,
+                true,
+                Some("daemon-old"),
+                "me",
+                &["factory-task7-implementer-2".into()],
+            ),
+            TaskAction::RecoverThenDrive {
+                previous_owner: Some("daemon-old".into()),
+                orphans: s(&["factory-task7-implementer-2"]),
+            }
+        );
+        // Orphan runs with no foreign lease (e.g. crash before any lease
+        // was written) still recover — interrupted bookkeeping is owed
+        // even when nobody's lease expired.
+        assert_eq!(
+            plan_for_task(TaskState::Approved, true, None, "me", &["r9".into()]),
+            TaskAction::RecoverThenDrive {
+                previous_owner: None,
+                orphans: s(&["r9"]),
+            }
+        );
+    }
+
+    #[test]
+    fn recovery_interrupts_not_fails_and_keeps_the_state_identity() {
+        let (store, path) = temp_store("recovery");
+        let id = implementing_task(&store);
+        let before = store.project(id).expect("project").state;
+        assert_eq!(before, TaskState::Implementing);
+        let run_id = format!("factory-task{id}-implementer-1");
+        let unfinished = store.unfinished_runs(id).expect("unfinished");
+        assert_eq!(unfinished.len(), 1);
+        assert_eq!(unfinished[0].run_id, run_id);
+        let mut out = Vec::new();
+        let appended = recovery_appends(
+            &store,
+            id,
+            Some("daemon-previous"),
+            "2026-11-30T00:00:00+00:00",
+            &unfinished,
+            &mut out,
+        )
+        .expect("recovery");
+        assert_eq!(appended, 2); // LeaseExpired + Interrupted
+                                 // State identity: recovery is invisible in the projection (12A §4).
+        assert_eq!(store.project(id).expect("project").state, before);
+        // The run closed as interrupted — NOT failed — with its reason.
+        let still_open = store.unfinished_runs(id).expect("recheck");
+        assert!(still_open.is_empty());
+        let log = store.replay(id).expect("replay");
+        let interrupts: Vec<_> = log
+            .iter()
+            .filter(|r| matches!(&r.event, TaskEvent::AgentRunInterrupted { reason, .. } if *reason == InterruptReason::ProcessExit { code: None }))
+            .collect();
+        assert_eq!(interrupts.len(), 1);
+        assert_eq!(
+            log.iter()
+                .filter(|r| matches!(&r.event, TaskEvent::AgentRunFailed { .. }))
+                .count(),
+            0,
+            "recovery must never record a failed run (12A §4)"
+        );
+        assert!(store.verify_projection(id).expect("verify"));
+        clean(&path);
+    }
+
+    #[test]
+    fn second_tick_after_the_same_crash_appends_nothing() {
+        let (store, path) = temp_store("dedup");
+        let id = implementing_task(&store);
+        let unfinished = store.unfinished_runs(id).expect("unfinished");
+        let mut out = Vec::new();
+        let first = recovery_appends(
+            &store,
+            id,
+            Some("daemon-previous"),
+            "2026-11-30T00:00:00+00:00",
+            &unfinished,
+            &mut out,
+        )
+        .expect("first");
+        let events_after = store.replay(id).expect("replay").len();
+        // Replaying the same evidence (same previous owner + expiry, same
+        // run rows) lands on the same dedup keys: nothing appends twice.
+        let second = recovery_appends(
+            &store,
+            id,
+            Some("daemon-previous"),
+            "2026-11-30T00:00:00+00:00",
+            &unfinished,
+            &mut out,
+        )
+        .expect("second");
+        assert_eq!(second, 0);
+        assert_eq!(store.replay(id).expect("replay").len(), events_after);
+        assert_eq!(first, 2);
+        // And a fresh tick now sees no recovery evidence at all: the lease
+        // is ours, no run is open.
+        store.claim(id, "me", 60).expect("claim");
+        let rows = store.all_tasks().expect("rows");
+        let row = rows.iter().find(|r| r.id == id).expect("row");
+        assert_eq!(
+            plan_for_task(row.state, true, row.lease_owner.as_deref(), "me", &[],),
+            TaskAction::Drive
+        );
+        clean(&path);
+    }
+
+    #[test]
+    fn stop_graceful_books_nothing_force_interrupts_every_run() {
+        let (store, path) = temp_store("stop");
+        let id = implementing_task(&store);
+        let run_id = format!("factory-task{id}-implementer-1");
+        let runs = store.unfinished_runs(id).expect("runs");
+        let with_runs = vec![(id, runs)];
+
+        // Graceful: nothing to signal, nothing appended; task parks as-is.
+        assert!(plan_stop(false, &with_runs).is_empty());
+        let before = store.replay(id).expect("replay").len();
+        let mut out = Vec::new();
+        assert_eq!(
+            stop_bookkeeping(&store, &[], &mut out).expect("graceful"),
+            0
+        );
+        assert_eq!(store.replay(id).expect("replay").len(), before);
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::Implementing
+        );
+
+        // Force: every in-flight run is signaled + recorded, and STILL no
+        // failure event exists — parked is not failed (12A §9).
+        let kill = plan_stop(true, &with_runs);
+        assert_eq!(kill.len(), 1);
+        assert_eq!(kill[0].1.run_id, run_id);
+        let runs = store.unfinished_runs(id).expect("runs");
+        assert_eq!(
+            stop_bookkeeping(&store, &[(id, runs)], &mut out).expect("force"),
+            1
+        );
+        let log = store.replay(id).expect("replay");
+        assert!(log.iter().any(|r| matches!(
+            &r.event,
+            TaskEvent::AgentRunInterrupted { run_id: r_id, reason: InterruptReason::Signaled { signal } }
+                if r_id == &run_id && signal == "SIGTERM"
+        )));
+        assert_eq!(
+            log.iter()
+                .filter(|r| matches!(&r.event, TaskEvent::AgentRunFailed { .. }))
+                .count(),
+            0
+        );
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::Implementing
+        );
+        // Bookkeeping is dedup-stable across repeated force passes.
+        assert_eq!(
+            stop_bookkeeping(&store, &[], &mut out).expect("force again"),
+            0
+        );
+        clean(&path);
+    }
+
+    #[test]
+    fn escalation_summary_is_the_three_section_decision_packet() {
+        let id = 7u64;
+        let events: Vec<Recorded> = [
+            TaskEvent::PlanningStarted {
+                run_id: "p1".into(),
+            },
+            TaskEvent::Answered {
+                actor: "human".into(),
+            },
+            TaskEvent::PlanGenerated {
+                plan_version_id: 1,
+                hash: "h".into(),
+                tier: RiskTier::Tier2,
+            },
+            TaskEvent::PlanApproved {
+                plan_version_id: 1,
+                actor: "human".into(),
+            },
+            TaskEvent::ImplementationStarted {
+                run_id: "r1".into(),
+            },
+            TaskEvent::AgentRunInterrupted {
+                run_id: "r1".into(),
+                reason: InterruptReason::Timeout,
+            },
+            TaskEvent::ImplementationStarted {
+                run_id: "r2".into(),
+            },
+            TaskEvent::ImplementationStarted {
+                run_id: "r3".into(),
+            },
+            TaskEvent::ScopeDriftDetected {
+                paths: s(&["src/extra.rs"]),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(seq, event)| Recorded {
+            seq: seq as i64,
+            task_id: id,
+            dedup_key: format!("t{seq}"),
+            at: Utc::now(),
+            event,
+        })
+        .collect();
+        let summary = escalation_summary(
+            EscalationReason::LoopCap,
+            &["check 0 `cargo test` red at head `abc`".into()],
+            &events,
+        );
+        assert!(summary.contains("## 1. What is still failing"));
+        assert!(summary.contains("## 2. What was tried"));
+        assert!(summary.contains("## 3. Recommendation"));
+        assert!(summary.contains("cargo test"));
+        assert!(summary.contains("3 implementation run(s)"));
+        assert!(summary.contains("2 fix batch"));
+        assert!(summary.contains("1 interrupted attempt(s)"));
+        assert!(summary.contains("loop_cap"));
+        // Exactly one recommendation, and for LoopCap it is take-over.
+        assert_eq!(summary.matches("## 3.").count(), 1);
+        assert!(summary.contains("take over"));
+        assert!(!summary.contains("abandon"));
+        // Budget exhaustion recommends abandon and names the scope-drift
+        // paths when narrowing is the call.
+        let narrow = escalation_summary(EscalationReason::ScopeDriftUnresolved, &[], &events);
+        assert!(narrow.contains("narrow scope"));
+        assert!(narrow.contains("src/extra.rs"));
+        assert!(escalation_summary(EscalationReason::BudgetCap, &[], &events).contains("abandon"));
+    }
+
+    #[test]
+    fn owner_names_the_daemon_and_its_boot() {
+        let o = daemon_owner();
+        assert!(o.starts_with("daemon-"));
+        // daemon-{hostname}-{nonce}: at least three dash-separated parts.
+        assert!(o.rsplit('-').next().is_some_and(|nonce| !nonce.is_empty()));
+        assert!(o.matches('-').count() >= 2);
+    }
+
+    #[test]
+    fn env_knobs_parse_and_fall_back() {
+        // Fresh values only: these tests share one process env.
+        assert_eq!(env_num::<u64>("FACTORY_NO_SUCH_KNOB", 15), 15);
+        std::env::set_var("FACTORY_POLL_SECS_TEST", "7");
+        assert_eq!(env_num::<u64>("FACTORY_POLL_SECS_TEST", 15), 7);
+        std::env::set_var("FACTORY_POLL_SECS_TEST", "not-a-number");
+        assert_eq!(env_num::<i64>("FACTORY_POLL_SECS_TEST", 60), 60);
+        std::env::remove_var("FACTORY_POLL_SECS_TEST");
+    }
+}

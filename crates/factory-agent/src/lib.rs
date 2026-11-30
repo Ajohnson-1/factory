@@ -52,6 +52,56 @@ pub struct AgentResult {
     /// redacted before it is stored. Raw material for the Laya dataset.
     pub tool_trace_path: String,
     pub artifacts: Vec<String>,
+    /// Run accounting scraped from the same event stream the trace is
+    /// built from; feeds the store's budget checks (12A §10).
+    pub usage: RunUsage,
+}
+
+/// Per-run accounting (12A §10): model tokens and tool-call count,
+/// extracted from the omp JSONL stream — never by re-running the agent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunUsage {
+    pub tokens: u64,
+    pub tool_calls: u64,
+}
+
+/// Sums run usage out of an omp `--mode json` stdout stream. Tokens come
+/// from `usage.totalTokens` on any event carrying a `usage` object (omp
+/// nests it inside `message` on `message_end` events), falling back to
+/// `usage.input + usage.output + usage.cacheRead + usage.cacheWrite`
+/// when the total is absent. Tool calls count `tool_execution_start`
+/// events; a stream that only carries `tool_execution_end` counts those
+/// instead (one per call — never both, or every call double-counts).
+/// Unparseable lines are skipped and missing usage yields zeros: a run
+/// is never failed over accounting.
+pub fn extract_run_usage(stdout_jsonl: &str) -> RunUsage {
+    let mut usage = RunUsage::default();
+    let mut starts: u64 = 0;
+    let mut ends: u64 = 0;
+    for line in stdout_jsonl.lines() {
+        let Ok(event) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let event_usage = event
+            .get("usage")
+            .or_else(|| event.get("message").and_then(|m| m.get("usage")));
+        if let Some(u) = event_usage {
+            usage.tokens += match u.get("totalTokens").and_then(Value::as_u64) {
+                Some(total) => total,
+                None => ["input", "output", "cacheRead", "cacheWrite"]
+                    .iter()
+                    .map(|k| u.get(*k).and_then(Value::as_u64).unwrap_or(0))
+                    .sum(),
+            };
+        }
+        match event["type"].as_str() {
+            Some("tool_execution_start") => starts += 1,
+            Some("tool_execution_end") => ends += 1,
+            _ => {}
+        }
+    }
+    usage.tool_calls = if starts > 0 { starts } else { ends };
+    usage
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +281,10 @@ impl OmpAdapter {
             &exec.stdout,
             &exec.stderr,
         )?;
+        // Accounting comes from the same captured stdout the trace was
+        // just built from — the run is never re-executed for it, and a
+        // failed run still reports what it burned.
+        let usage = extract_run_usage(&exec.stdout);
         if exec.exit_code != 0 {
             return Ok(AgentResult {
                 run_id: launch.container_name.clone(),
@@ -238,6 +292,7 @@ impl OmpAdapter {
                 output: exec.stdout,
                 tool_trace_path: trace_path.to_string_lossy().into_owned(),
                 artifacts: Vec::new(),
+                usage,
             });
         }
         let final_text = parse_run_output(&exec.stdout, &exec.stderr)?;
@@ -247,6 +302,7 @@ impl OmpAdapter {
             output: final_text,
             tool_trace_path: trace_path.to_string_lossy().into_owned(),
             artifacts: Vec::new(),
+            usage,
         })
     }
 }
@@ -806,5 +862,90 @@ mod tests {
         let ev = serde_json::json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop",
             "content": [{"type": "thinking", "thinking": "hmm"}, {"type": "text", "text": "a"}, {"type": "toolCall", "name": "read"}, {"type": "text", "text": "b"}]}});
         assert_eq!(parse_run_output(&event(ev), "").unwrap(), "a\nb");
+    }
+
+    #[test]
+    fn run_usage_sums_total_tokens_across_events() {
+        // omp nests usage inside message on message_end; top-level usage
+        // is accepted too (any event carrying usage counts).
+        let stdout = event(serde_json::json!({
+            "type": "message_end",
+            "message": {"role": "assistant", "usage": {"totalTokens": 1200, "input": 900, "output": 300}},
+        })) + &event(serde_json::json!({
+            "type": "turn_end", "usage": {"totalTokens": 55},
+        }));
+        assert_eq!(
+            extract_run_usage(&stdout),
+            RunUsage {
+                tokens: 1255,
+                tool_calls: 0
+            }
+        );
+    }
+
+    #[test]
+    fn run_usage_falls_back_to_component_fields() {
+        // No totalTokens: sum input+output+cacheRead+cacheWrite; a missing
+        // component counts as zero, never as a totalTokens hit.
+        let stdout = event(serde_json::json!({
+            "type": "message_end",
+            "usage": {"input": 100, "output": 40, "cacheRead": 8000, "cacheWrite": 12},
+        }));
+        assert_eq!(
+            extract_run_usage(&stdout),
+            RunUsage {
+                tokens: 8152,
+                tool_calls: 0
+            }
+        );
+        let partial = event(serde_json::json!({"type": "x", "usage": {"input": 7}}));
+        assert_eq!(extract_run_usage(&partial).tokens, 7);
+    }
+
+    #[test]
+    fn run_usage_absent_usage_and_garbage_lines_are_zero() {
+        // Never fail over accounting: no usage anywhere, plus a non-JSON
+        // line, yields zeros.
+        let stdout = event(serde_json::json!({"type": "session", "id": "s"}))
+            + "not json at all\n"
+            + &event(assistant_end("stop", &["done"]))
+            + &event(serde_json::json!({"type": "agent_end"}));
+        assert_eq!(extract_run_usage(&stdout), RunUsage::default());
+        assert_eq!(extract_run_usage(""), RunUsage::default());
+    }
+
+    #[test]
+    fn run_usage_counts_tool_execution_starts() {
+        let stdout = event(serde_json::json!({"type": "tool_execution_start", "toolName": "read"}))
+            + &event(serde_json::json!({"type": "tool_execution_end", "toolName": "read"}))
+            + &event(serde_json::json!({"type": "tool_execution_start", "toolName": "bash"}))
+            + &event(serde_json::json!({"type": "tool_execution_end", "toolName": "bash"}))
+            + &event(serde_json::json!({
+                "type": "message_end",
+                "usage": {"totalTokens": 10},
+            }));
+        // start and end describe the same call: counts once per call,
+        // not twice.
+        assert_eq!(
+            extract_run_usage(&stdout),
+            RunUsage {
+                tokens: 10,
+                tool_calls: 2
+            }
+        );
+    }
+
+    #[test]
+    fn run_usage_counts_ends_when_no_starts_present() {
+        // A stream truncated after the ends still counts the calls.
+        let stdout = event(serde_json::json!({"type": "tool_execution_end", "toolName": "read"}))
+            + &event(serde_json::json!({"type": "message_end"}));
+        assert_eq!(
+            extract_run_usage(&stdout),
+            RunUsage {
+                tokens: 0,
+                tool_calls: 1
+            }
+        );
     }
 }

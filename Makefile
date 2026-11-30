@@ -14,7 +14,7 @@ CARGO := $(DOCKER) run --rm \
 	-v $(REGISTRY_VOL):/usr/local/cargo/registry \
 	--entrypoint cargo $(RUST_IMAGE)
 
-.PHONY: build test clippy fmt image release-bin runner run
+.PHONY: build test clippy fmt image release-bin runner run daemon cli daemon-logs
 
 build:
 	$(CARGO) build --workspace
@@ -65,5 +65,22 @@ run: image
 		-v $(HOME)/.omp/agent/models.yml:$(HOME)/.omp/agent/models.yml:ro \
 		-v $(HOME)/.ssh/factory_github_deploy_discordmod_ed25519:/run/secrets/discordmod_deploy_key:ro \
 		-v $(HOME)/.ssh/known_hosts:/run/secrets/discordmod_known_hosts:ro \
+		-v factory-home:/var/lib/factory \
 		-e GITHUB_TOKEN -e FACTORY_TRACES_DIR=$(HOME)/factory-traces \
 		factory:local $(ARGS)
+
+# The daemon: same compose service the host runs in production (sibling task
+# launches through the mounted socket; DB on the shared factory-home volume).
+daemon: image
+	mkdir -p $(HOME)/factory-worktrees $(HOME)/factory-traces
+	docker compose up -d factory
+
+daemon-logs:
+	docker compose logs -f factory
+
+# One-shot CLI against the daemon's shared SQLite volume (identical mounts to
+# the daemon service, so `run` and `daemon` read the same event log).
+# ARGS='run "fix X" --repo discordmod' — GITHUB_TOKEN exported on the host.
+cli: image
+	mkdir -p $(HOME)/factory-worktrees $(HOME)/factory-traces
+	docker compose run --rm -e GITHUB_TOKEN factory $(ARGS)

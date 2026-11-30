@@ -17,6 +17,7 @@
 //!   reserved cleanup budget to post the escalation summary, never more.
 
 pub mod flow;
+pub mod worker;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

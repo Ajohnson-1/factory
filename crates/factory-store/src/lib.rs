@@ -31,6 +31,10 @@ use chrono::Utc;
 use factory_core::event::{Recorded, TaskEvent};
 use factory_core::state::{apply, Task, TaskState, TransitionError};
 
+mod sqlite;
+
+pub use sqlite::{PlanRow, RunRow, RunStatusName, Store, TaskRow};
+
 /// M1's event log: in-memory, same transactional surface the SQLite store
 /// will have in M2 (append + projection update in one step, dedup at insert).
 /// Swapping the backend must not change the flow code, so nothing here leaks
@@ -109,6 +113,23 @@ pub enum StoreError {
     Duplicate(String),
     #[error("transition rejected: {0}")]
     Transition(#[from] TransitionError),
+    /// SQLite/JSON storage failure (`SqliteFailure` message or a codec
+    /// error on stored columns). Workers match this arm apart from
+    /// `Transition` (docs/specs/12A: rejected transition vs storage fault).
+    #[error("sqlite: {0}")]
+    Sql(String),
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sql(e.to_string())
+    }
+}
+
+impl From<serde_json::Error> for StoreError {
+    fn from(e: serde_json::Error) -> Self {
+        Self::Sql(format!("json codec: {e}"))
+    }
 }
 
 #[cfg(test)]

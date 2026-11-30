@@ -93,18 +93,72 @@ impl GitHub {
             .post(format!("/repos/{owner}/{repo}/pulls"), Some(&payload))
             .await
             .map_err(|e| GhError::Api(e.to_string()))?;
-        let number = resp
-            .get("number")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| GhError::Api("pull response missing number".to_string()))?;
-        let head_sha = resp
-            .get("head")
-            .and_then(|h| h.get("sha"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .ok_or_else(|| GhError::Api("pull response missing head.sha".to_string()))?;
-        Ok(PrHead { number, head_sha })
+        map_pr_head(&resp)
     }
+
+    /// Looks for an already-open PR from `head_branch`, the idempotence
+    /// lookup the M2 worker replays need: adopt the existing PR instead of
+    /// opening a duplicate. `GET /repos/{owner}/{repo}/pulls` filtered to
+    /// open state and this head (`{owner}:{branch}`, the fork-qualified
+    /// form GitHub matches on). Empty result => `None`; a found entry maps
+    /// number + head sha exactly like [`GitHub::create_pr`].
+    pub fn find_open_pr(
+        &self,
+        owner: &str,
+        repo: &str,
+        head_branch: &str,
+    ) -> Result<Option<PrHead>, GhError> {
+        let runtime = tokio::runtime::Runtime::new()
+            .map_err(|e| GhError::Api(format!("tokio runtime: {e}")))?;
+        runtime.block_on(self.find_open_pr_async(owner, repo, head_branch))
+    }
+
+    async fn find_open_pr_async(
+        &self,
+        owner: &str,
+        repo: &str,
+        head_branch: &str,
+    ) -> Result<Option<PrHead>, GhError> {
+        let octo = octocrab::Octocrab::builder()
+            .personal_token(self.token.clone())
+            .build()
+            .map_err(|e| GhError::Api(e.to_string()))?;
+        let query = serde_json::json!({
+            "state": "open",
+            "head": format!("{owner}:{head_branch}"),
+        });
+        let resp: serde_json::Value = octo
+            .get(format!("/repos/{owner}/{repo}/pulls"), Some(&query))
+            .await
+            .map_err(|e| GhError::Api(e.to_string()))?;
+        first_pr_head(&resp)
+    }
+}
+
+/// The shared pull-object mapping: number + head sha, both mandatory (a
+/// response missing either is an API failure, never a default).
+fn map_pr_head(resp: &serde_json::Value) -> Result<PrHead, GhError> {
+    let number = resp
+        .get("number")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| GhError::Api("pull response missing number".to_string()))?;
+    let head_sha = resp
+        .get("head")
+        .and_then(|h| h.get("sha"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| GhError::Api("pull response missing head.sha".to_string()))?;
+    Ok(PrHead { number, head_sha })
+}
+
+/// The list response of `GET .../pulls`: the first entry if any, mapped
+/// through [`map_pr_head`]; an empty array is `None` (no open PR, the
+/// caller creates one). A non-array body is an API failure.
+fn first_pr_head(resp: &serde_json::Value) -> Result<Option<PrHead>, GhError> {
+    let list = resp
+        .as_array()
+        .ok_or_else(|| GhError::Api("pulls list response is not an array".to_string()))?;
+    list.first().map(map_pr_head).transpose()
 }
 
 /// The PR body: plan, evidence, the plan hash the implementer was bound to,
@@ -170,5 +224,41 @@ mod tests {
     fn token_file_missing_is_io_error_not_panic() {
         let gh = GitHub::from_token_file(Path::new("/nonexistent/factory-test-token"));
         assert!(matches!(gh, Err(GhError::Io(_))));
+    }
+
+    #[test]
+    fn find_open_pr_empty_list_is_none() {
+        assert_eq!(first_pr_head(&serde_json::json!([])).unwrap(), None);
+    }
+
+    #[test]
+    fn find_open_pr_maps_first_entry_like_create_pr() {
+        let resp = serde_json::json!([
+            {"number": 42, "head": {"sha": "abc123"}},
+            {"number": 41, "head": {"sha": "deadbeef"}},
+        ]);
+        assert_eq!(
+            first_pr_head(&resp).unwrap(),
+            Some(PrHead {
+                number: 42,
+                head_sha: "abc123".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn find_open_pr_missing_fields_are_api_errors() {
+        // same strictness as create_pr: no defaults on missing number/sha
+        for bad in [
+            serde_json::json!([{"head": {"sha": "abc"}}]),
+            serde_json::json!([{"number": 7, "head": {}}]),
+        ] {
+            assert!(matches!(first_pr_head(&bad), Err(GhError::Api(_))), "{bad}");
+        }
+        // non-array body is an API failure, not a silent None
+        assert!(matches!(
+            first_pr_head(&serde_json::json!({"message": "Not Found"})),
+            Err(GhError::Api(_))
+        ));
     }
 }

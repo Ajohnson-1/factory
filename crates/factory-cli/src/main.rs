@@ -8,11 +8,14 @@ use std::path::PathBuf;
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use factory_agent::OmpAdapter;
-use factory_core::repo::{find, parse_registry};
+use factory_core::event::TaskEvent;
+use factory_core::repo::{find, parse_registry, RepoConfig};
+use factory_core::state::TaskState;
 use factory_exec::DockerSandbox;
 use factory_github::GitHub;
 use factory_orchestrator::flow::{run_task, Deps};
-use factory_store::MemoryLog;
+use factory_orchestrator::worker::Worker;
+use factory_store::Store;
 
 #[derive(Parser)]
 #[command(
@@ -21,6 +24,10 @@ use factory_store::MemoryLog;
     about = "poop factory: prompt in, reviewed CI-green PR out"
 )]
 struct Cli {
+    /// Shared SQLite store (default: $FACTORY_DB, /var/lib/factory/
+    /// factory.sqlite3, then ./factory.sqlite3 — first existing wins).
+    #[arg(long, global = true)]
+    db: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Command,
 }
@@ -28,6 +35,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Submit a task; plan questions and approval happen in this terminal.
+    /// On approval the daemon takes over the implementation.
     Run {
         prompt: String,
         #[arg(long)]
@@ -93,8 +101,75 @@ fn pick(explicit: Option<PathBuf>, env_var: &str, candidates: &[&str]) -> PathBu
 }
 
 fn die(msg: String) -> ! {
-    eprintln!("factory run: {msg}");
+    eprintln!("factory: {msg}");
     std::process::exit(2);
+}
+
+/// The store knob, then the open: same `pick` ladder as every other path.
+fn open_store(db: Option<PathBuf>) -> Store {
+    let path = pick(
+        db,
+        "FACTORY_DB",
+        &["/var/lib/factory/factory.sqlite3", "./factory.sqlite3"],
+    );
+    match Store::open(&path) {
+        Ok(s) => s,
+        Err(e) => die(format!("cannot open store {}: {e}", path.display())),
+    }
+}
+
+/// Registry knob ladder (`pick`), read and parsed; every failure dies.
+fn load_registry(config: Option<PathBuf>) -> Vec<RepoConfig> {
+    let config_path = pick(
+        config,
+        "FACTORY_CONFIG",
+        &["/opt/factory/config/repos.toml", "config/repos.toml"],
+    );
+    let text = match std::fs::read_to_string(&config_path) {
+        Ok(t) => t,
+        Err(e) => die(format!(
+            "cannot read registry {}: {e}",
+            config_path.display()
+        )),
+    };
+    match parse_registry(&text) {
+        Ok(r) => r,
+        Err(e) => die(format!("registry {}: {e}", config_path.display())),
+    }
+}
+
+/// Token file if one exists on the knob ladder, else the env token.
+fn resolve_gh(token_file: Option<PathBuf>) -> GitHub {
+    if let Some(tf) = pick_option_exists(
+        token_file,
+        "FACTORY_TOKEN_FILE",
+        &["/run/secrets/github_token"],
+    ) {
+        match GitHub::from_token_file(&tf) {
+            Ok(g) => g,
+            Err(e) => die(format!("token file {}: {e}", tf.display())),
+        }
+    } else if let Ok(token) = std::env::var("GITHUB_TOKEN") {
+        GitHub::from_token(token)
+    } else {
+        die("no GitHub token: pass --token-file or set GITHUB_TOKEN".into());
+    }
+}
+
+/// The two ssh knobs every writer of remote history needs.
+fn ssh_paths(deploy_key: Option<PathBuf>, known_hosts: Option<PathBuf>) -> (PathBuf, PathBuf) {
+    let key_fallback = home_join(".ssh/discordmod_deploy_key");
+    let ssh_key = pick(
+        deploy_key,
+        "FACTORY_DEPLOY_KEY",
+        &["/run/secrets/discordmod_deploy_key", &key_fallback],
+    );
+    let known_hosts = pick(
+        known_hosts,
+        "FACTORY_KNOWN_HOSTS",
+        &["/run/secrets/discordmod_known_hosts", "/dev/null"],
+    );
+    (ssh_key, known_hosts)
 }
 
 // One argument per CLI flag: the flags ARE the interface; bundling would
@@ -109,23 +184,9 @@ fn cmd_run(
     known_hosts: Option<PathBuf>,
     prompts_dir: Option<PathBuf>,
     traces_dir: Option<PathBuf>,
+    db: Option<PathBuf>,
 ) -> ! {
-    let config_path = pick(
-        config,
-        "FACTORY_CONFIG",
-        &["/opt/factory/config/repos.toml", "config/repos.toml"],
-    );
-    let text = match std::fs::read_to_string(&config_path) {
-        Ok(t) => t,
-        Err(e) => die(format!(
-            "cannot read registry {}: {e}",
-            config_path.display()
-        )),
-    };
-    let repos = match parse_registry(&text) {
-        Ok(r) => r,
-        Err(e) => die(format!("registry {}: {e}", config_path.display())),
-    };
+    let repos = load_registry(config);
     let cfg = match find(&repos, repo) {
         Some(c) => c,
         None => die(format!(
@@ -133,33 +194,8 @@ fn cmd_run(
             repos.iter().map(|r| &r.name).collect::<Vec<_>>()
         )),
     };
-
-    let gh = if let Some(tf) = pick_option_exists(
-        token_file,
-        "FACTORY_TOKEN_FILE",
-        &["/run/secrets/github_token"],
-    ) {
-        match GitHub::from_token_file(&tf) {
-            Ok(g) => g,
-            Err(e) => die(format!("token file {}: {e}", tf.display())),
-        }
-    } else if let Ok(token) = std::env::var("GITHUB_TOKEN") {
-        GitHub::from_token(token)
-    } else {
-        die("no GitHub token: pass --token-file or set GITHUB_TOKEN".into());
-    };
-
-    let key_fallback = home_join(".ssh/discordmod_deploy_key");
-    let ssh_key = pick(
-        deploy_key,
-        "FACTORY_DEPLOY_KEY",
-        &["/run/secrets/discordmod_deploy_key", &key_fallback],
-    );
-    let known_hosts = pick(
-        known_hosts,
-        "FACTORY_KNOWN_HOSTS",
-        &["/run/secrets/discordmod_known_hosts", "/dev/null"],
-    );
+    let gh = resolve_gh(token_file);
+    let (ssh_key, known_hosts) = ssh_paths(deploy_key, known_hosts);
     let prompts_dir = pick(
         prompts_dir,
         "FACTORY_PROMPTS_DIR",
@@ -183,9 +219,14 @@ fn cmd_run(
         Err(e) => die(format!("traces dir {}: {e}", traces_dir.display())),
     };
 
-    let task_id = Utc::now().timestamp() as u64;
+    let store = open_store(db);
+    let task_id = match store.create_task(prompt, repo) {
+        Ok(id) => id,
+        Err(e) => die(format!("cannot create task: {e}")),
+    };
     let mut deps = Deps {
-        log: MemoryLog::new(task_id),
+        store,
+        task_id,
         omp: OmpAdapter::new(DockerSandbox, traces_dir.clone()),
         gh,
         ssh_key,
@@ -195,15 +236,137 @@ fn cmd_run(
     };
     match run_task(cfg, prompt, &mut deps, &mut io::stdout()) {
         Ok(outcome) => {
-            println!("task {task_id} finished in state {:?}", outcome.state);
-            println!("plan hash: {}", outcome.plan_hash);
-            if outcome.state == factory_core::state::TaskState::PrOpen {
-                println!("PR: {}", outcome.pr_url);
+            // M2 handoff: the planning half ends here; the daemon leases the
+            // task and drives implementation from the stored events.
+            if outcome.state == TaskState::Approved {
+                println!("task {task_id} approved — daemon will implement");
                 std::process::exit(0);
             }
+            println!("task {task_id} finished in state {:?}", outcome.state);
+            println!("plan hash: {}", outcome.plan_hash);
             std::process::exit(2);
         }
         Err(e) => die(format!("flow aborted: {e}")),
+    }
+}
+
+fn cmd_approve(db: Option<PathBuf>, task: u64) {
+    let store = open_store(db);
+    let approved = match store.approve_plan(task, "human") {
+        Ok(a) => a,
+        Err(e) => die(format!("task {task}: {e}")),
+    };
+    if approved {
+        let hash = match store.latest_plan_version(task) {
+            Ok(Some(p)) => p.hash,
+            Ok(None) => die(format!("task {task}: approved but no plan version stored")),
+            Err(e) => die(format!("task {task}: {e}")),
+        };
+        println!("task {task}: plan approved — bound to hash {hash}");
+    } else {
+        println!("task {task}: nothing pending");
+    }
+}
+
+fn cmd_answer(db: Option<PathBuf>, task: u64, _text: Option<String>) {
+    let store = open_store(db);
+    let dedup = format!("answer:{task}:{}", Utc::now().to_rfc3339());
+    match store.record(
+        task,
+        &TaskEvent::Answered {
+            actor: "human".into(),
+        },
+        &dedup,
+    ) {
+        Ok(true) => println!("answer recorded for task {task}"),
+        Ok(false) => println!("answer already recorded for task {task}"),
+        Err(e) => die(format!("task {task}: {e}")),
+    }
+    println!(
+        "note: plan questions are answered interactively inside `factory run`; \
+         this records the answer for daemon-mode tasks."
+    );
+}
+
+fn cmd_status(db: Option<PathBuf>) {
+    let store = open_store(db);
+    let rows = match store.all_tasks() {
+        Ok(r) => r,
+        Err(e) => die(format!("cannot read tasks: {e}")),
+    };
+    if rows.is_empty() {
+        println!("no tasks");
+        return;
+    }
+    println!(
+        "{:<4} {:<20} {:<20} {:<5} {:<24} {:<25} pr",
+        "id", "repo", "state", "tier", "lease", "expires"
+    );
+    for row in rows {
+        let anomaly = match store.verify_projection(row.id) {
+            Ok(true) => "",
+            Ok(false) => "  ANOMALY(stored != replay)",
+            Err(e) => die(format!("task {}: {e}", row.id)),
+        };
+        // TaskState is a unit-variant enum with no Display; Debug is the
+        // one-word name, which is what the table wants.
+        println!(
+            "{:<4} {:<20} {:<20?} {:<5} {:<24} {:<25} {:<50}{}",
+            row.id,
+            row.repo,
+            row.state,
+            row.tier.as_deref().unwrap_or("-"),
+            row.lease_owner.as_deref().unwrap_or("-"),
+            row.lease_expires_at.as_deref().unwrap_or("-"),
+            row.pr_url.as_deref().unwrap_or("-"),
+            anomaly,
+        );
+        let escalation = match store.latest_escalation(row.id) {
+            Ok(e) => e,
+            Err(e) => die(format!("task {}: {e}", row.id)),
+        };
+        if let Some(summary) = escalation {
+            for line in summary.lines() {
+                println!("    | {line}");
+            }
+        }
+    }
+}
+
+fn cmd_stop(db: Option<PathBuf>, force: bool) {
+    let store = open_store(db);
+    if let Err(e) = store.request_stop(force) {
+        die(format!("cannot request stop: {e}"));
+    }
+    println!(
+        "{}",
+        if force {
+            "force stop requested — running agents are signaled, leases released"
+        } else {
+            "graceful stop requested — the daemon finishes the current step, then parks"
+        }
+    );
+}
+
+fn cmd_takeover(task: u64) {
+    let _ = task;
+    println!(
+        "factory v{}: `takeover` parsed; store/orchestrator wiring lands in Milestone 1-2 (RewritePlan.md §6)",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn cmd_daemon(db: Option<PathBuf>) {
+    let repos = load_registry(None);
+    let gh = resolve_gh(None);
+    let (ssh_key, known_hosts) = ssh_paths(None, None);
+    let store = open_store(db);
+    let worker = match Worker::new(repos, store, gh, ssh_key, known_hosts) {
+        Ok(w) => w,
+        Err(e) => die(format!("worker: {e}")),
+    };
+    if let Err(e) = worker.run_forever(&mut io::stdout()) {
+        die(format!("worker: {e}"));
     }
 }
 
@@ -223,8 +386,8 @@ fn home_join(rel: &str) -> String {
 }
 
 fn main() {
-    let cmd = Cli::parse().cmd;
-    let name: &str = match &cmd {
+    let cli = Cli::parse();
+    match cli.cmd {
         Command::Run {
             prompt,
             repo,
@@ -235,26 +398,23 @@ fn main() {
             prompts_dir,
             traces_dir,
         } => cmd_run(
-            prompt,
-            repo,
-            config.clone(),
-            token_file.clone(),
-            deploy_key.clone(),
-            known_hosts.clone(),
-            prompts_dir.clone(),
-            traces_dir.clone(),
+            &prompt,
+            &repo,
+            config,
+            token_file,
+            deploy_key,
+            known_hosts,
+            prompts_dir,
+            traces_dir,
+            cli.db,
         ),
-        Command::Approve { .. } => "approve",
-        Command::Answer { .. } => "answer",
-        Command::Status => "status",
-        Command::Stop { .. } => "stop",
-        Command::Takeover { .. } => "takeover",
-        Command::Daemon => "daemon",
-    };
-    println!(
-        "factory v{}: `{name}` parsed; store/orchestrator wiring lands in Milestone 1-2 (RewritePlan.md §6)",
-        env!("CARGO_PKG_VERSION")
-    );
+        Command::Approve { task } => cmd_approve(cli.db, task),
+        Command::Answer { task, text } => cmd_answer(cli.db, task, text),
+        Command::Status => cmd_status(cli.db),
+        Command::Stop { force } => cmd_stop(cli.db, force),
+        Command::Takeover { task } => cmd_takeover(task),
+        Command::Daemon => cmd_daemon(cli.db),
+    }
 }
 
 #[cfg(test)]
@@ -293,8 +453,10 @@ mod tests {
     fn cli_grammar_accepts_run_with_all_knobs() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
-        let parsed = <Cli as clap::Parser>::try_parse_from([
+        let cli = <Cli as clap::Parser>::try_parse_from([
             "factory",
+            "--db",
+            "/db.sqlite3",
             "run",
             "add a field",
             "--repo",
@@ -311,8 +473,10 @@ mod tests {
             "/p",
             "--traces-dir",
             "/tr",
-        ]);
-        match parsed.expect("parses").cmd {
+        ])
+        .expect("parses");
+        assert_eq!(cli.db, Some(PathBuf::from("/db.sqlite3")));
+        match cli.cmd {
             Command::Run {
                 prompt,
                 repo,
@@ -332,5 +496,21 @@ mod tests {
         assert!(
             <Cli as clap::Parser>::try_parse_from(["factory", "run", "x", "--repo", "r"]).is_ok()
         );
+    }
+
+    #[test]
+    fn db_flag_works_before_and_after_subcommands() {
+        let before =
+            <Cli as clap::Parser>::try_parse_from(["factory", "--db", "/before.sqlite3", "status"])
+                .expect("parses");
+        assert_eq!(before.db, Some(PathBuf::from("/before.sqlite3")));
+        let after =
+            <Cli as clap::Parser>::try_parse_from(["factory", "daemon", "--db", "/after.sqlite3"])
+                .expect("parses");
+        assert_eq!(after.db, Some(PathBuf::from("/after.sqlite3")));
+        assert!(matches!(after.cmd, Command::Daemon));
+        // Default: no flag means the knob ladder (env/candidates) decides.
+        let none = <Cli as clap::Parser>::try_parse_from(["factory", "stop"]).expect("parses");
+        assert_eq!(none.db, None);
     }
 }

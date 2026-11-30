@@ -1,23 +1,30 @@
-//! The M1 thin slice: one synchronous prompt-to-PR run, terminal-driven.
-//! `run_task` is the deterministic spine — every step it takes is an event
-//! through the store first (abort on any illegal transition), side effects
-//! second. Agents only propose; approval, scope, checks, push, and the PR
-//! belong to this function.
+//! The deterministic spine — every step is an event through the durable
+//! store first (abort on any illegal transition), side effects second.
+//! Agents only propose; approval, scope, checks, push, and the PR belong to
+//! this module.
+//!
+//! M2 split (docs/specs/12A): `run_task` is the interactive PLANNING half
+//! (Q&A -> plan versions -> terminal approval), ending at Approved/Rejected/
+//! Escalated; `drive_implementation` is the daemon's resumable post-approval
+//! chain (worktree -> implementer -> checks -> drift -> push -> PR), a pure
+//! function of durable state so any crash replays it from the store.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use factory_agent::{
-    parse_implementer, parse_planner, OmpAdapter, OmpLaunch, RunStatus, RuntimeError,
+    parse_implementer, parse_planner, ImplementerVerdict, OmpAdapter, OmpLaunch, RunStatus,
+    RuntimeError,
 };
-use factory_core::event::{EscalationReason, FailureKind, TaskEvent};
+use factory_core::budget::default_budgets;
+use factory_core::event::{EscalationReason, FailureKind, InterruptReason, TaskEvent};
 use factory_core::plan::{hash_body, scope_drift};
 use factory_core::repo::RepoConfig;
 use factory_core::state::{TaskState, TransitionError};
 use factory_core::tier::RiskTier;
 use factory_exec::{CacheVolume, DockerSandbox, ExecError, Mount, NetworkPolicy, TaskSpec};
 use factory_github::{pr_body, GitHub, PrHead};
-use factory_store::{MemoryLog, StoreError};
+use factory_store::{PlanRow, RunStatusName, Store, StoreError};
 
 /// Hard loop cap for the planner Q&A + plan-change cycle (v0 §8): the 4th
 /// round asks a human, not the model, to resolve it.
@@ -27,12 +34,14 @@ pub const AGENT_TIMEOUT_SECS: u64 = 1800;
 /// How much failing-check stderr a fixer batch sees.
 pub const CHECK_TAIL_BYTES: usize = 8 * 1024;
 
-/// Everything `run_task` touches that isn't the repo config: the event log
-/// (its seeded `TaskCreated` carries the task id), the agent adapter, the
+/// Everything the flow touches that isn't the repo config: the durable
+/// store (its genesis `TaskCreated` carries the prompt; `task_id` selects
+/// the row every event and side effect belongs to), the agent adapter, the
 /// GitHub client, the ssh identity for daemon-side pushes, and the two host
 /// directories (role prompts, run traces).
 pub struct Deps {
-    pub log: MemoryLog,
+    pub store: Store,
+    pub task_id: u64,
     pub omp: OmpAdapter,
     pub gh: GitHub,
     pub ssh_key: PathBuf,
@@ -41,9 +50,23 @@ pub struct Deps {
     pub traces_dir: PathBuf,
 }
 
-/// What a finished run produced. `pr`/`pr_url` are empty for the non-PR
-/// endings (rejected, escalated); `state` is the projected log state, so the
-/// caller's exit code is derived, never narrated.
+/// Where the daemon's resumable implementation chain parked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepOutcome {
+    /// Chain complete: pushed, PR adopted-or-created, `PrCreated` recorded.
+    PrCreated,
+    /// Scope drift detected: `ScopeDriftDetected` + `PlanGenerated(v+1)`
+    /// recorded; a human `factory approve` unblocks the next drive.
+    AwaitingPlanApproval,
+    /// Second red checks or a spent budget: `Escalated`/`BudgetExhausted`
+    /// recorded with its summary row (docs/specs/12A §10).
+    Escalated,
+}
+
+/// What a finished planning half produced. The M2 planning run never opens
+/// a PR (`pr` is `None`, `pr_url` empty) — implementation is the daemon's
+/// resumable chain; `state` is the projected log state, so the caller's
+/// exit code is derived, never narrated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunOutcome {
     pub pr: Option<PrHead>,
@@ -66,10 +89,18 @@ pub enum FlowError {
     Exec(#[from] ExecError),
     #[error("agent runtime: {0}")]
     Agent(#[from] RuntimeError),
+    /// A named implementer run ended inside the drive and its run row is
+    /// already closed (`failed`: non-zero exit/bad verdict -> `Failed`;
+    /// otherwise -> `Interrupted`). The worker maps this to
+    /// `AgentRunFailed`/`AgentRunInterrupted` (docs/specs/12A §5).
+    #[error("implementer run {run_id} {}", if *failed { "failed" } else { "was interrupted" })]
+    AgentRun { run_id: String, failed: bool },
     #[error("github: {0}")]
     Github(#[from] factory_github::GhError),
     #[error("unusable plan verdict: {0}")]
     Plan(String),
+    #[error("json codec: {0}")]
+    Json(#[from] serde_json::Error),
     #[error("stdin closed before the human decided")]
     Stdin,
 }
@@ -326,27 +357,49 @@ fn target_cache(repo: &str) -> CacheVolume {
     }
 }
 
-/// The run's event recorder: `m1:<step>:<event-name>` dedup keys, and a
-/// rejected transition aborts the flow (the event was not written).
-struct Recorder<'a> {
-    log: &'a mut MemoryLog,
+/// The run's event recorder over the durable store: `m1:<step>:<event-name>`
+/// keys for the interactive planning half, canonical deterministic keys
+/// (`impl:{run_id}`, `worktree:{task}`, ...) for the resumable drive where a
+/// step counter would restart on every tick; a rejected transition aborts
+/// the flow (the event was not written).
+struct Recorder {
+    store: Store,
     task_id: u64,
     step: u32,
 }
 
-impl Recorder<'_> {
+impl Recorder {
+    fn new(store: Store, task_id: u64) -> Self {
+        Recorder {
+            store,
+            task_id,
+            step: 0,
+        }
+    }
+
+    /// Planning-half append: the step counter is stable because the whole
+    /// half runs in one interactive process.
     fn record(&mut self, name: &str, event: TaskEvent) -> Result<(), FlowError> {
         self.step += 1;
         let key = format!("m1:{}:{name}", self.step);
-        match self.log.record(self.task_id, event, &key) {
-            Ok(_) => Ok(()),
+        self.record_keyed(&key, event)?;
+        Ok(())
+    }
+
+    /// Append under a canonical deterministic dedup key: a replayed drive
+    /// step lands on the same key, so the second insert is ignored (12A §6).
+    /// Returns whether THIS call appended.
+    fn record_keyed(&self, key: &str, event: TaskEvent) -> Result<bool, FlowError> {
+        match self.store.record(self.task_id, &event, key) {
+            Ok(appended) => Ok(appended),
             Err(StoreError::Transition(t)) => Err(FlowError::Transition(t)),
             Err(e) => Err(FlowError::Store(e)),
         }
     }
 
-    fn state(&self) -> TaskState {
-        self.log.state()
+    /// The stored projection (the same truth `factory status` prints).
+    fn state(&self) -> Result<TaskState, FlowError> {
+        Ok(self.store.project(self.task_id)?.state)
     }
 }
 
@@ -468,63 +521,41 @@ fn run_checks(
     Ok(failed)
 }
 
-/// Run an implementer role and keep its container on the cleanup list.
-fn implementer_run(
-    omp: &mut OmpAdapter,
-    launch: &OmpLaunch,
-    prompt_text: &str,
-    launched: &mut Vec<String>,
-) -> Result<String, FlowError> {
-    launched.push(launch.container_name.clone());
-    let result = omp.run_role(launch, prompt_text, AGENT_TIMEOUT_SECS)?;
-    match result.status {
-        RunStatus::Completed => Ok(result.output),
-        RunStatus::Interrupted => Err(FlowError::Agent(RuntimeError::Launch(format!(
-            "implementer run {} interrupted",
-            launch.container_name
-        )))),
-        RunStatus::Failed => Err(FlowError::Agent(RuntimeError::Launch(format!(
-            "implementer run {} exited non-zero (trace {})",
-            launch.container_name, result.tool_trace_path
-        )))),
-    }
-}
-
-/// prompt in, PR out. The whole M1 sequence, one pass, no daemon:
-/// plan Q&A -> approval -> worktree -> implementer -> checks -> drift ->
-/// push -> PR. Terminal decisions (answers, approval, drift confirm) read
-/// the process stdin; everything the human sees is written to `out`.
+/// prompt in, approved plan out: the interactive PLANNING half. Plan Q&A ->
+/// `plan_versions` rows -> terminal approval, ending at Approved (handoff to
+/// the daemon), Rejected, or Escalated (loop cap). Terminal decisions
+/// (answers, approval) read the process stdin; everything the human sees is
+/// written to `out`. The post-approval chain lives in
+/// [`drive_implementation`], resumable by the worker from the store.
 pub fn run_task(
     cfg: &RepoConfig,
     prompt: &str,
     deps: &mut Deps,
     out: &mut impl Write,
 ) -> Result<RunOutcome, FlowError> {
-    // Destructure once so the log borrow (held by `rec`) never collides with
+    // Destructure once so the recorder's store clone never collides with
     // the adapter/client borrows the phases take independently.
     let Deps {
-        log,
+        store,
+        task_id,
         omp,
-        gh,
-        ssh_key,
-        known_hosts,
+        gh: _,
+        ssh_key: _,
+        known_hosts: _,
         prompts_dir,
         traces_dir,
     } = deps;
-    let task_id = log.events.first().map(|r| r.task_id).unwrap_or(0);
-    let mut rec = Recorder {
-        log,
-        task_id,
-        step: 0,
-    };
+    let task_id = *task_id;
+    let mut rec = Recorder::new(store.clone(), task_id);
     let mut launched: Vec<String> = Vec::new();
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
 
-    let approved = match plan_and_approve(
+    let outcome = match plan_and_approve(
         cfg,
         prompt,
         omp,
+        store,
         prompts_dir,
         traces_dir,
         &mut rec,
@@ -532,40 +563,103 @@ pub fn run_task(
         out,
         &mut launched,
     )? {
-        ApprovalPhase::Approved(a) => a,
-        ApprovalPhase::Finished(o) => return Ok(o),
+        ApprovalPhase::Approved(plan) => RunOutcome {
+            pr: None,
+            state: rec.state()?,
+            plan_hash: plan.hash,
+            pr_url: String::new(),
+        },
+        ApprovalPhase::Finished(o) => o,
     };
-    let plan_hash = approved.hash.clone();
+    cleanup_containers(&launched);
+    Ok(outcome)
+}
 
-    // Worktree, then one implementer run bound to the approved hash.
-    factory_git::fetch_ssh(&cfg.checkout, &cfg.github.ssh_url(), ssh_key, known_hosts)?;
-    let worktree = factory_git::create_worktree(
-        &cfg.checkout,
-        &cfg.worktrees_root,
-        &cfg.name,
+/// The daemon's resumable post-approval chain — one pass over the whole
+/// 6-step sequence, each step check-exists-before-create so a crash replays
+/// it from the store and lands on the existing artifact (docs/specs/12A
+/// §5, §7): fetch+worktree -> implementer attempt -> checks (one fixer
+/// batch, second red escalates) -> commit/drift gate -> push ->
+/// adopt-or-create PR. The approved plan and the task prompt are read from
+/// storage (hash-bound), never from memory.
+pub fn drive_implementation(
+    cfg: &RepoConfig,
+    deps: &mut Deps,
+    out: &mut impl Write,
+) -> Result<StepOutcome, FlowError> {
+    let Deps {
+        store,
         task_id,
-        &cfg.base_branch,
-    )?;
-    rec.record(
-        "worktree_created",
+        omp,
+        gh,
+        ssh_key,
+        known_hosts,
+        prompts_dir,
+        traces_dir,
+    } = deps;
+    let task_id = *task_id;
+    let rec = Recorder::new(store.clone(), task_id);
+
+    // The approved plan is the newest stored `plan_version` row: an
+    // unapproved latest parks the task in `AwaitingPlanApproval`, so a
+    // drive in flight can only mean the latest row is the approved one.
+    let plan = store
+        .latest_plan_version(task_id)?
+        .ok_or_else(|| FlowError::Plan(format!("task {task_id}: no plan version stored")))?;
+    let tier = plan_tier(&plan);
+    let prompt = task_prompt(store, task_id)?;
+
+    let mut launched: Vec<String> = Vec::new();
+
+    // 1. fetch + worktree, idempotent: the `worktree:{task}` dedup key
+    // suppresses the replayed append, the path check skips `git worktree
+    // add` on the existing tree — the prior attempt's partial diff survives
+    // in it for the agent to continue from (12A §5 step 5).
+    factory_git::fetch_ssh(&cfg.checkout, &cfg.github.ssh_url(), ssh_key, known_hosts)?;
+    let planned =
+        factory_git::worktree_path(&cfg.worktrees_root.to_string_lossy(), &cfg.name, task_id);
+    let worktree = if planned.exists() {
+        planned
+    } else {
+        factory_git::create_worktree(
+            &cfg.checkout,
+            &cfg.worktrees_root,
+            &cfg.name,
+            task_id,
+            &cfg.base_branch,
+        )?
+    };
+    rec.record_keyed(
+        &format!("worktree:{task_id}"),
         TaskEvent::WorktreeCreated {
             path: worktree.to_string_lossy().into_owned(),
         },
     )?;
+
+    // 2.-4. implementer attempt(s) behind the dispatch budget gate.
     let base_prompt = read_prompt_file(prompts_dir, "implementer.md")?;
-    rec.record(
-        "implementation_started",
-        TaskEvent::ImplementationStarted {
-            run_id: format!("factory-task{task_id}-implementer-1"),
-        },
-    )?;
     let impl_prompt = format!(
-        "{base_prompt}\n\n## Approved plan (hash `{plan_hash}`)\n\n{body}\n\n## Task\n\n{prompt}\n",
-        body = approved.body
+        "{base_prompt}\n\n## Approved plan (hash `{}`)\n\n{}\n\n## Task\n\n{}\n",
+        plan.hash, plan.body, prompt
     );
-    let launch = implementer_launch(cfg, traces_dir, task_id, &worktree, 1)?;
-    let impl_text = implementer_run(omp, &launch, &impl_prompt, &mut launched)?;
-    let verdict = parse_implementer(&impl_text)?;
+    let verdict = match run_implementer_attempt(
+        store,
+        &rec,
+        omp,
+        cfg,
+        traces_dir,
+        task_id,
+        &worktree,
+        &impl_prompt,
+        tier,
+        &mut launched,
+    )? {
+        AttemptOutcome::Escalated => {
+            cleanup_containers(&launched);
+            return Ok(StepOutcome::Escalated);
+        }
+        AttemptOutcome::Done { verdict } => verdict,
+    };
     let evidence = format!(
         "{}\n\nrisk: {}\nhow to revert: {}",
         verdict
@@ -593,21 +687,32 @@ pub fn run_task(
                     .map(|(i, cmd, tail)| format!("check {i} `{cmd}` failed:\n{tail}"))
                     .collect::<Vec<_>>()
                     .join("\n\n");
-                rec.record(
-                    "fixer_started",
-                    TaskEvent::ImplementationStarted {
-                        run_id: format!("factory-task{task_id}-implementer-2"),
-                    },
-                )?;
                 let fix_prompt =
                     format!("{impl_prompt}\n\n## Check failures — fix exactly these\n\n{report}\n");
-                let launch = implementer_launch(cfg, traces_dir, task_id, &worktree, 2)?;
-                implementer_run(omp, &launch, &fix_prompt, &mut launched)?;
+                match run_implementer_attempt(
+                    store,
+                    &rec,
+                    omp,
+                    cfg,
+                    traces_dir,
+                    task_id,
+                    &worktree,
+                    &fix_prompt,
+                    tier,
+                    &mut launched,
+                )? {
+                    AttemptOutcome::Escalated => {
+                        cleanup_containers(&launched);
+                        return Ok(StepOutcome::Escalated);
+                    }
+                    AttemptOutcome::Done { .. } => {}
+                }
                 failed = run_checks(cfg, task_id, &worktree, &mut launched, out)?;
             }
             CheckDecision::Escalate => {
-                rec.record(
-                    "escalated",
+                let seq = store.usage(task_id)?.agent_invocations;
+                rec.record_keyed(
+                    &format!("escalated:{task_id}:loop_cap:{seq}"),
                     TaskEvent::Escalated {
                         reason: EscalationReason::LoopCap,
                     },
@@ -615,35 +720,42 @@ pub fn run_task(
                 for (i, cmd, tail) in &failed {
                     writeln!(out, "still red — check {i} `{cmd}`:\n{tail}")?;
                 }
+                let head = factory_git::head_sha(&worktree).unwrap_or_default();
+                let failing = failed
+                    .iter()
+                    .map(|(i, cmd, _)| format!("check {i} `{cmd}` red at head `{head}`"))
+                    .collect::<Vec<_>>();
+                let events = store.replay(task_id)?;
+                store.write_escalation(
+                    task_id,
+                    "loop_cap",
+                    &crate::worker::escalation_summary(
+                        EscalationReason::LoopCap,
+                        &failing,
+                        &events,
+                    ),
+                )?;
                 cleanup_containers(&launched);
-                return Ok(RunOutcome {
-                    pr: None,
-                    state: rec.state(),
-                    plan_hash,
-                    pr_url: String::new(),
-                });
+                return Ok(StepOutcome::Escalated);
             }
         }
     }
 
-    // Commit first: scope drift is a committed-tree question (touched_paths
-    // diffs `origin/<base>...HEAD`), so the drift gate runs post-commit and
-    // only the push waits on it.
-    let first_summary_line = approved
-        .body
-        .lines()
-        .find(|l| !l.trim().is_empty() && !l.starts_with('#'))
-        .unwrap_or("")
-        .to_string();
+    // 5. Commit first: scope drift is a committed-tree question
+    // (touched_paths diffs `origin/<base>...HEAD`), so the drift gate runs
+    // post-commit and only the push waits on it.
+    let first_summary_line = approved_first_summary_line(&plan.body);
     factory_git::commit_all(
         &worktree,
         &format!("factory(task-{task_id}): impl — {first_summary_line}"),
     )?;
     let touched = factory_git::touched_paths(&worktree, &cfg.base_branch)?;
-    let drift = scope_drift(&approved.scope_paths, &touched);
+    let drift = scope_drift(&plan.scope_paths, &touched);
     if !drift.is_empty() {
-        rec.record(
-            "scope_drift_detected",
+        // Content-addressed dedup key: a crash replay that rediscovers the
+        // same drift appends nothing twice (12A §6).
+        rec.record_keyed(
+            &format!("drift:{task_id}:{}", hash_body(&drift.join("\n"))),
             TaskEvent::ScopeDriftDetected {
                 paths: drift.clone(),
             },
@@ -652,54 +764,42 @@ pub fn run_task(
         for p in &drift {
             writeln!(out, "  {p}")?;
         }
-        if confirm(&mut input, out, "approve the extended scope?")? {
-            let body = extend_plan_md(&approved.body, &drift);
-            let hash = hash_body(&body);
-            let version = approved.version + 1;
-            rec.record(
-                "plan_generated",
-                TaskEvent::PlanGenerated {
-                    plan_version_id: version,
-                    hash: hash.clone(),
-                    tier: approved.tier,
-                },
-            )?;
-            rec.record(
-                "plan_approved",
-                TaskEvent::PlanApproved {
-                    plan_version_id: version,
-                    actor: "human".into(),
-                },
-            )?;
-            // Back to Implementing legally: approval ended at Approved and
-            // `PrCreated` binds to Implementing only.
-            rec.record(
-                "implementation_resumed",
-                TaskEvent::ImplementationStarted {
-                    run_id: format!("factory-task{task_id}-drift-{version}"),
-                },
-            )?;
-        } else {
-            rec.record(
-                "plan_rejected",
-                TaskEvent::PlanRejected {
-                    plan_version_id: approved.version,
-                    actor: "human".into(),
-                },
-            )?;
-            cleanup_containers(&launched);
-            return Ok(RunOutcome {
-                pr: None,
-                state: rec.state(),
-                plan_hash,
-                pr_url: String::new(),
-            });
-        }
+        let body = extend_plan_md(&plan.body, &drift);
+        let hash = hash_body(&body);
+        let scope = plan
+            .scope_paths
+            .iter()
+            .chain(drift.iter())
+            .cloned()
+            .collect::<Vec<_>>();
+        let acceptance = parse_acceptance_criteria(&body);
+        // check-exists-before-create: a crash between the insert and the
+        // `PlanGenerated` append must not mint a second extended row.
+        let version = match store.latest_unapproved_plan(task_id)? {
+            Some(pending) if pending.hash == hash => pending.id,
+            _ => store.insert_plan_version(task_id, &hash, &body, tier, &scope, &acceptance)?,
+        };
+        rec.record_keyed(
+            &format!("plan_generated:{task_id}:{version}"),
+            TaskEvent::PlanGenerated {
+                plan_version_id: version,
+                hash,
+                tier,
+            },
+        )?;
+        writeln!(
+            out,
+            "task {task_id}: extended plan v{version} awaiting `factory approve` — daemon continues on approval"
+        )?;
+        cleanup_containers(&launched);
+        return Ok(StepOutcome::AwaitingPlanApproval);
     }
 
-    // Daemon-side push with the deploy key (mechanical master-guard inside
-    // factory-git), then the PR; `PrCreated` records the sha as GitHub saw
-    // it, not what the local repo claims.
+    // 6. Daemon-side push with the deploy key (mechanical master-guard
+    // inside factory-git), then the PR. Idempotence: check GitHub for an
+    // open PR from the task branch FIRST and adopt it — a crash between
+    // push and `PrCreated` must never open a second PR (12A §5 step 6).
+    // `PrCreated` records the sha as GitHub saw it, not what local claims.
     let branch = factory_git::branch_name(task_id);
     factory_git::push_branch(
         &worktree,
@@ -709,40 +809,307 @@ pub fn run_task(
         &branch,
     )?;
     let title = format!("factory(task-{task_id}): {first_summary_line}");
-    let pr = gh.create_pr(
-        &cfg.github.owner,
-        &cfg.github.repo,
-        &title,
-        &branch,
-        &cfg.base_branch,
-        &pr_body(&approved.body, &evidence, &plan_hash),
-    )?;
-    rec.record(
-        "pr_created",
+    let pr = match gh.find_open_pr(&cfg.github.owner, &cfg.github.repo, &branch)? {
+        Some(open) => {
+            writeln!(
+                out,
+                "task {task_id}: adopting open PR #{open_number}",
+                open_number = open.number
+            )?;
+            open
+        }
+        None => gh.create_pr(
+            &cfg.github.owner,
+            &cfg.github.repo,
+            &title,
+            &branch,
+            &cfg.base_branch,
+            &pr_body(&plan.body, &evidence, &plan.hash),
+        )?,
+    };
+    let appended = rec.record_keyed(
+        &format!("pr:{task_id}:{}", pr.number),
         TaskEvent::PrCreated {
             pr_number: pr.number,
             head_sha: pr.head_sha.clone(),
         },
     )?;
-    let pr_url = format!(
-        "https://github.com/{}/{}/pull/{}",
-        cfg.github.owner, cfg.github.repo, pr.number
-    );
+    if appended {
+        store.add_pr_update(task_id)?; // the PR counts against the budget (12A §10)
+    }
+    store.set_pr_url(
+        task_id,
+        &format!(
+            "https://github.com/{}/{}/pull/{}",
+            cfg.github.owner, cfg.github.repo, pr.number
+        ),
+    )?;
     cleanup_containers(&launched);
-    Ok(RunOutcome {
-        pr: Some(pr),
-        state: rec.state(),
-        plan_hash,
-        pr_url,
-    })
+    Ok(StepOutcome::PrCreated)
 }
 
-struct ApprovedPlan {
-    version: u64,
-    body: String,
-    hash: String,
+/// One implementer attempt behind the dispatch budget gate: attempt
+/// numbering comes from durable run rows (identity across restarts), the
+/// run row opens BEFORE the container launches so an interrupted attempt is
+/// recoverable rather than invisible, and every finish closes the row with
+/// its accounting — including a bad verdict, which genuinely FAILS the run
+/// (12A §4: exited-0-but-unparseable is `Failed`, kind `Agent`).
+enum AttemptOutcome {
+    /// The run completed and its verdict parsed.
+    Done { verdict: ImplementerVerdict },
+    /// A budget spent: `BudgetExhausted` (or its Approved-state routing,
+    /// see [`escalate_budget`]) recorded with its summary row; nothing
+    /// launched.
+    Escalated,
+}
+
+// Fixed-sequence private helper: every argument is a distinct dependency
+// one attempt needs; bundling them would only rename the plumbing.
+#[allow(clippy::too_many_arguments)]
+fn run_implementer_attempt(
+    store: &Store,
+    rec: &Recorder,
+    omp: &mut OmpAdapter,
+    cfg: &RepoConfig,
+    traces_dir: &Path,
+    task_id: u64,
+    worktree: &Path,
+    prompt_text: &str,
     tier: RiskTier,
-    scope_paths: Vec<String>,
+    launched: &mut Vec<String>,
+) -> Result<AttemptOutcome, FlowError> {
+    let attempt = store.next_attempt(task_id, "implementer")?;
+    let run_id = format!("factory-task{task_id}-implementer-{attempt}");
+    // Budget check BEFORE dispatch (12A §10): a spent budget escalates and
+    // launches nothing — never start an agent the caps have no room for.
+    if let Some(name) = budget_exhausted(store, task_id, tier)? {
+        escalate_budget(store, task_id, name, &run_id)?;
+        return Ok(AttemptOutcome::Escalated);
+    }
+    store.start_run(task_id, &run_id, attempt, "implementer")?;
+    rec.record_keyed(
+        &format!("impl:{run_id}"),
+        TaskEvent::ImplementationStarted {
+            run_id: run_id.clone(),
+        },
+    )?;
+    let launch = implementer_launch(cfg, traces_dir, task_id, worktree, attempt as u32)?;
+    launched.push(launch.container_name.clone());
+    // `Err` here (launch/io) leaves the run row `running`: the worker
+    // closes it as interrupted and retries next tick (12A §5).
+    let result = omp.run_role(&launch, prompt_text, AGENT_TIMEOUT_SECS)?;
+    let tokens = result.usage.tokens as i64;
+    let tool_calls = result.usage.tool_calls as i64;
+    let trace = result.tool_trace_path.as_str();
+    match result.status {
+        RunStatus::Completed => {
+            store.finish_run(
+                &run_id,
+                RunStatusName::Completed,
+                None,
+                Some(trace),
+                Some(tokens),
+                Some(tool_calls),
+            )?;
+            // Usage-bearing event: re-check before the next dispatch (the
+            // fixer batch below or next tick's attempt).
+            if let Some(name) = budget_exhausted(store, task_id, tier)? {
+                escalate_budget(store, task_id, name, &run_id)?;
+                return Ok(AttemptOutcome::Escalated);
+            }
+            let verdict = match parse_implementer(&result.output) {
+                Ok(v) => v,
+                Err(_) => {
+                    // A completed process with an unusable verdict failed
+                    // for real; close the row as failed WITH its accounting
+                    // (budgets still count the attempt), then hand the
+                    // event mapping to the worker.
+                    store.finish_run(
+                        &run_id,
+                        RunStatusName::Failed,
+                        Some(&serde_json::to_string(&FailureKind::Agent)?),
+                        Some(trace),
+                        Some(tokens),
+                        Some(tool_calls),
+                    )?;
+                    return Err(FlowError::AgentRun {
+                        run_id,
+                        failed: true,
+                    });
+                }
+            };
+            Ok(AttemptOutcome::Done { verdict })
+        }
+        RunStatus::Failed => {
+            store.finish_run(
+                &run_id,
+                RunStatusName::Failed,
+                Some(&serde_json::to_string(&FailureKind::Agent)?),
+                Some(trace),
+                Some(tokens),
+                Some(tool_calls),
+            )?;
+            Err(FlowError::AgentRun {
+                run_id,
+                failed: true,
+            })
+        }
+        RunStatus::Interrupted => {
+            store.finish_run(
+                &run_id,
+                RunStatusName::Interrupted,
+                Some(&serde_json::to_string(&InterruptReason::ProcessExit {
+                    code: None,
+                })?),
+                Some(trace),
+                Some(tokens),
+                Some(tool_calls),
+            )?;
+            Err(FlowError::AgentRun {
+                run_id,
+                failed: false,
+            })
+        }
+    }
+}
+
+/// The first exhausted budget for the task's tier, if any. Tier comes from
+/// the plan row's stored tier (contract: default tier 1 when unparseable —
+/// in practice the column is always `enc(RiskTier)`).
+fn budget_exhausted(
+    store: &Store,
+    task_id: u64,
+    tier: RiskTier,
+) -> Result<Option<&'static str>, FlowError> {
+    let usage = store.usage(task_id)?;
+    let budgets = default_budgets();
+    let caps = match tier {
+        RiskTier::Tier1 => &budgets.0,
+        RiskTier::Tier2 => &budgets.1,
+        RiskTier::Tier3 => &budgets.2,
+    };
+    Ok(usage.first_exhausted(caps))
+}
+
+/// Record budget exhaustion + its decision packet. From
+/// `Implementing`/`ChecksAndReview` the `BudgetExhausted` event IS the
+/// escalation (`apply` saves `pre_escalation` and parks); from `Approved`
+/// those arms are illegal, so the taxonomy's any-state route is an
+/// `AgentRunFailed` whose `BudgetExhaustion` kind decides escalate — the
+/// same move M1's planner loop cap made. `planned_run_id` names the launch
+/// the gate just refused.
+fn escalate_budget(
+    store: &Store,
+    task_id: u64,
+    name: &str,
+    planned_run_id: &str,
+) -> Result<(), FlowError> {
+    let usage = store.usage(task_id)?;
+    match store.project(task_id)?.state {
+        TaskState::Implementing | TaskState::ChecksAndReview => {
+            store.record(
+                task_id,
+                &TaskEvent::BudgetExhausted {
+                    budget: name.to_string(),
+                },
+                &format!("budget:{task_id}:{name}"),
+            )?;
+        }
+        _ => {
+            store.record(
+                task_id,
+                &TaskEvent::AgentRunFailed {
+                    run_id: planned_run_id.to_string(),
+                    kind: FailureKind::BudgetExhaustion,
+                },
+                &format!("escalated:{task_id}:budget_cap:{}", usage.agent_invocations),
+            )?;
+        }
+    }
+    let events = store.replay(task_id)?;
+    let summary = crate::worker::escalation_summary(
+        EscalationReason::BudgetCap,
+        &[format!(
+            "budget `{name}` exhausted: used {}",
+            budget_usage_note(&usage, name)
+        )],
+        &events,
+    );
+    store.write_escalation(task_id, "budget_cap", &summary)?;
+    Ok(())
+}
+
+/// `used` side of an exhaustion line: the named budget's usage number.
+fn budget_usage_note(usage: &factory_core::budget::Usage, name: &str) -> String {
+    match name {
+        "tokens" => format!("{} tokens", usage.tokens),
+        "wall_clock" => format!("{} s wall clock", usage.wall_clock_secs),
+        "agent_invocations" => format!("{} agent invocations", usage.agent_invocations),
+        "tool_calls" => format!("{} tool calls", usage.tool_calls),
+        "ci_reruns" => format!("{} CI reruns", usage.ci_reruns),
+        "pr_updates" => format!("{} PR updates", usage.pr_updates),
+        "review_rounds" => format!("{} review rounds", usage.review_rounds),
+        _ => format!("{} dollars", usage.dollars_cents),
+    }
+}
+
+/// Stored plan tier back to `RiskTier`; anything unparseable defaults to
+/// the tightest cap (tier 1) rather than silently loosening enforcement.
+fn plan_tier(plan: &PlanRow) -> RiskTier {
+    map_tier(&plan.tier).unwrap_or(RiskTier::Tier1)
+}
+
+/// The task prompt lives in the log, not in memory: the genesis
+/// `TaskCreated` row carries it (12A §1).
+fn task_prompt(store: &Store, task_id: u64) -> Result<String, FlowError> {
+    store
+        .replay(task_id)?
+        .iter()
+        .rev()
+        .find_map(|r| match &r.event {
+            TaskEvent::TaskCreated { prompt, .. } if !prompt.is_empty() => Some(prompt.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            FlowError::Plan(format!(
+                "task {task_id}: log carries no TaskCreated prompt to bind implementation to"
+            ))
+        })
+}
+
+/// The commit/PR subject line derived from the plan body: first prose line
+/// after the heading (M1's rule, byte-identical).
+fn approved_first_summary_line(body: &str) -> String {
+    body.lines()
+        .find(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .unwrap_or("")
+        .to_string()
+}
+
+/// The acceptance lines of an assembled/extended plan body, so a drift
+/// re-insert keeps the stored row's `acceptance_criteria` column honest.
+fn parse_acceptance_criteria(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut inside = false;
+    for line in body.lines() {
+        if line.trim() == "## Acceptance criteria" {
+            inside = true;
+        } else if line.trim_start().starts_with("## ") {
+            inside = false;
+        } else if inside {
+            if let Some(item) = line.trim().strip_prefix("- ") {
+                out.push(item.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// The approved plan binding the interactive half hands up: the hash the
+/// implementation must stay bound to (the body itself lives in the
+/// `plan_versions` row `drive_implementation` reads).
+struct ApprovedPlan {
+    hash: String,
 }
 
 enum ApprovalPhase {
@@ -750,9 +1117,13 @@ enum ApprovalPhase {
     Finished(RunOutcome),
 }
 
-/// The planning half: planner runs, Q&A cycles, plan assembly, terminal
-/// approval. Asks and change-cycles share the `MAX_PLAN_CYCLES` budget;
-/// exhausting it parks the task in Escalated rather than looping the model.
+/// The planning half: planner runs, Q&A cycles, plan assembly (every
+/// version persisted as a `plan_versions` row, hash-bound), terminal
+/// approval via `store.approve_plan` — the same transactional path the
+/// daemon-mode `factory approve` uses, so an approval is recorded exactly
+/// once either way. Asks and change-cycles share the `MAX_PLAN_CYCLES`
+/// budget; exhausting it parks the task in Escalated rather than looping
+/// the model.
 // Fixed-sequence private helper: every argument is a distinct dependency
 // the planning loop needs; bundling them would only rename the plumbing.
 #[allow(clippy::too_many_arguments)]
@@ -760,6 +1131,7 @@ fn plan_and_approve(
     cfg: &RepoConfig,
     prompt: &str,
     omp: &mut OmpAdapter,
+    store: &Store,
     prompts_dir: &Path,
     traces_dir: &Path,
     rec: &mut Recorder,
@@ -829,7 +1201,7 @@ fn plan_and_approve(
                 cleanup_containers(launched);
                 return Ok(ApprovalPhase::Finished(RunOutcome {
                     pr: None,
-                    state: rec.state(),
+                    state: rec.state()?,
                     plan_hash: String::new(),
                     pr_url: String::new(),
                 }));
@@ -868,10 +1240,15 @@ fn plan_and_approve(
         version += 1;
         let body = assemble_plan_md(&summary, &scope_paths, &protected, &criteria);
         let hash = hash_body(&body);
-        rec.record(
-            "plan_generated",
+        // The plan body becomes a stored row BEFORE it is an event: approval
+        // binds to `(row id, hash)` and the daemon reads the implementation
+        // contract from storage, never from this process's memory.
+        let plan_id =
+            store.insert_plan_version(rec.task_id, &hash, &body, tier, &scope_paths, &criteria)?;
+        rec.record_keyed(
+            &format!("plan_generated:{}:{plan_id}", rec.task_id),
             TaskEvent::PlanGenerated {
-                plan_version_id: version,
+                plan_version_id: plan_id,
                 hash: hash.clone(),
                 tier,
             },
@@ -882,33 +1259,30 @@ fn plan_and_approve(
         )?;
         match approval_loop(input, out)? {
             Approval::Approve => {
-                rec.record(
-                    "plan_approved",
-                    TaskEvent::PlanApproved {
-                        plan_version_id: version,
-                        actor: "human".into(),
-                    },
-                )?;
-                return Ok(ApprovalPhase::Approved(ApprovedPlan {
-                    version,
-                    body,
-                    hash,
-                    tier,
-                    scope_paths,
-                }));
+                // The same transactional path `factory approve` uses:
+                // approvals row + `PlanApproved` under the canonical
+                // `plan_approved:{task}:{version}` key, so a later CLI
+                // approval finds nothing pending — never a second event.
+                if !store.approve_plan(rec.task_id, "human")? {
+                    return Err(FlowError::Plan(format!(
+                        "task {}: plan v{plan_id} left pending before approval",
+                        rec.task_id
+                    )));
+                }
+                return Ok(ApprovalPhase::Approved(ApprovedPlan { hash }));
             }
             Approval::Reject => {
                 rec.record(
                     "plan_rejected",
                     TaskEvent::PlanRejected {
-                        plan_version_id: version,
+                        plan_version_id: plan_id,
                         actor: "human".into(),
                     },
                 )?;
                 cleanup_containers(launched);
                 return Ok(ApprovalPhase::Finished(RunOutcome {
                     pr: None,
-                    state: rec.state(),
+                    state: rec.state()?,
                     plan_hash: hash,
                     pr_url: String::new(),
                 }));
@@ -925,7 +1299,7 @@ fn plan_and_approve(
                     cleanup_containers(launched);
                     return Ok(ApprovalPhase::Finished(RunOutcome {
                         pr: None,
-                        state: rec.state(),
+                        state: rec.state()?,
                         plan_hash: hash,
                         pr_url: String::new(),
                     }));
@@ -935,7 +1309,7 @@ fn plan_and_approve(
                 rec.record(
                     "changes_requested",
                     TaskEvent::ChangesRequested {
-                        plan_version_id: version,
+                        plan_version_id: plan_id,
                     },
                 )?;
                 continue;
