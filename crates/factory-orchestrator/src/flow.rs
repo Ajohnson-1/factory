@@ -295,16 +295,19 @@ fn agent_mounts(traces_dir: &Path, task_id: u64) -> Result<Vec<Mount>, FlowError
             host: scratch,
             container: "/agent".into(),
             read_only: false,
+            repo_store: false,
         },
         Mount {
             host: env_or("FACTORY_OMP_CONFIG", "/home/factory/.omp/agent/config.yml"),
             container: "/agent/config.yml".into(),
             read_only: true,
+            repo_store: false,
         },
         Mount {
             host: env_or("FACTORY_OMP_MODELS", "/home/factory/.omp/agent/models.yml"),
             container: "/agent/models.yml".into(),
             read_only: true,
+            repo_store: false,
         },
     ])
 }
@@ -394,6 +397,7 @@ fn implementer_launch(
         host: cfg.checkout.clone(),
         container: cfg.checkout.clone(),
         read_only: false,
+        repo_store: true,
     });
     Ok(OmpLaunch {
         runner_image: cfg.runner_image.clone(),

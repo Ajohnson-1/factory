@@ -43,6 +43,12 @@ pub struct Mount {
     pub host: PathBuf,
     pub container: PathBuf,
     pub read_only: bool,
+    /// The primary checkout backing this task's git store. A linked
+    /// worktree's gitdir is an absolute path inside it, so the mount is
+    /// required at exactly the host path (container == host) even when
+    /// that sits under a forbidden root like `/home`. Orchestrator-set;
+    /// agents never construct launch specs.
+    pub repo_store: bool,
 }
 
 /// Named docker volume for toolchain caches (cargo registry, npm cache). A
@@ -118,18 +124,35 @@ fn credential_shaped(name: &str) -> bool {
 /// A non-empty result means the container MUST NOT start.
 pub fn spec_violations(spec: &TaskSpec) -> Vec<String> {
     let mut violations = Vec::new();
-    let paths = spec.mounts.iter().map(|m| ("mount", &m.container)).chain(
-        spec.cache_volumes
-            .iter()
-            .map(|v| ("cache volume", &v.container)),
-    );
-    for (kind, path) in paths {
-        let c = path.to_string_lossy().into_owned();
+    for m in &spec.mounts {
+        let c = m.container.to_string_lossy().into_owned();
+        if m.repo_store {
+            // The gitdir pointer in the worktree resolves by absolute
+            // host path: a repo-store mount anywhere other than its own
+            // host path is dead plumbing, not a store mount.
+            if m.container != m.host {
+                violations.push(format!(
+                    "repo-store mount {} != host path {}",
+                    m.container.to_string_lossy(),
+                    m.host.to_string_lossy()
+                ));
+            }
+            continue;
+        }
         if let Some(bad) = FORBIDDEN_CONTAINER_PATHS
             .iter()
-            .find(|p| c == **p || c.starts_with(&format!("{p}/")))
+            .find(|bad| c == **bad || c.starts_with(&format!("{bad}/")))
         {
-            violations.push(format!("{kind} {c} is under forbidden path {bad}"));
+            violations.push(format!("mount {c} is under forbidden path {bad}"));
+        }
+    }
+    for v in &spec.cache_volumes {
+        let c = v.container.to_string_lossy().into_owned();
+        if let Some(bad) = FORBIDDEN_CONTAINER_PATHS
+            .iter()
+            .find(|bad| c == **bad || c.starts_with(&format!("{bad}/")))
+        {
+            violations.push(format!("cache volume {c} is under forbidden path {bad}"));
         }
     }
     // Credential material travels as file mounts (rotatable, revocable,
@@ -359,6 +382,7 @@ mod tests {
             host: "/h".into(),
             container: container.into(),
             read_only: false,
+            repo_store: false,
         }
     }
 
@@ -372,6 +396,36 @@ mod tests {
     fn host_home_and_socket_mounts_are_rejected() {
         let s = spec(vec![m("/home/factory"), m("/var/run/docker.sock")], vec![]);
         assert_eq!(spec_violations(&s).len(), 2);
+    }
+
+    #[test]
+    fn repo_store_may_mount_under_forbidden_root_at_its_own_path() {
+        let s = spec(
+            vec![Mount {
+                host: "/home/factory/DiscordMod".into(),
+                container: "/home/factory/DiscordMod".into(),
+                read_only: false,
+                repo_store: true,
+            }],
+            vec![],
+        );
+        assert!(spec_violations(&s).is_empty());
+    }
+
+    #[test]
+    fn repo_store_must_match_its_host_path() {
+        let s = spec(
+            vec![Mount {
+                host: "/home/factory/DiscordMod".into(),
+                container: "/repo".into(),
+                read_only: false,
+                repo_store: true,
+            }],
+            vec![],
+        );
+        let v = spec_violations(&s);
+        assert_eq!(v.len(), 1);
+        assert!(v[0].contains("repo-store mount"), "{v:?}");
     }
 
     #[test]
@@ -389,6 +443,7 @@ mod tests {
                     host: "/h/deploy_key".into(),
                     container: "/run/secrets/deploy_key".into(),
                     read_only: true,
+                    repo_store: false,
                 },
             ],
             vec!["PATH".into()],
@@ -495,6 +550,7 @@ mod tests {
             host: "factory-traces/../omp-state/task-1".into(),
             container: "/agent".into(),
             read_only: false,
+            repo_store: false,
         });
         let v = spec_violations(&s);
         assert_eq!(v.len(), 2);

@@ -496,6 +496,7 @@ mod tests {
                 host: "/run/secrets/discordmod_omp_config.yml".into(),
                 container: "/agent/config.yml".into(),
                 read_only: true,
+                repo_store: false,
             }],
             env_assignments: vec![("GIT_TERMINAL_PROMPT".into(), "0".into())],
             cache_volumes: vec![CacheVolume {
