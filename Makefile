@@ -14,7 +14,7 @@ CARGO := $(DOCKER) run --rm \
 	-v $(REGISTRY_VOL):/usr/local/cargo/registry \
 	--entrypoint cargo $(RUST_IMAGE)
 
-.PHONY: build test clippy fmt image runner run
+.PHONY: build test clippy fmt image release-bin runner run
 
 build:
 	$(CARGO) build --workspace
@@ -28,9 +28,18 @@ clippy:
 fmt:
 	$(CARGO) fmt --all
 
-# factory daemon + cli image
-image:
+# factory daemon + cli image: the release binary is built in-container into
+# the shared target volume (same recipe as every other gate), copied out,
+# and baked into a runtime-only image — no multi-GB build stage layer per
+# rebuild on a finite host disk.
+image: release-bin
 	$(DOCKER) build -t factory:local .
+
+release-bin:
+	$(CARGO) build --release --workspace
+	mkdir -p .docker-bin
+	$(DOCKER) run --rm -v $(TARGET_VOL):/t --entrypoint sh $(RUST_IMAGE) -c 'cat /t/release/factory' > .docker-bin/factory
+	chmod +x .docker-bin/factory
 
 # agent runner for Rust repos; stages the omp binary from the host copy
 runner:

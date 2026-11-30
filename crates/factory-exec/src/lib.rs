@@ -146,6 +146,24 @@ pub fn spec_violations(spec: &TaskSpec) -> Vec<String> {
             ));
         }
     }
+    // A relative host path is silently interpreted by docker as a NAMED
+    // VOLUME, not a bind mount — a policy escape (host state never enters
+    // the container, and a typo warms a random volume). Host paths must be
+    // absolute binds; named caches are `cache_volumes`, by name.
+    if !spec.worktree.is_absolute() {
+        violations.push(format!(
+            "worktree {} is relative; docker would read it as a volume name",
+            spec.worktree.display()
+        ));
+    }
+    for m in &spec.mounts {
+        if !m.host.is_absolute() {
+            violations.push(format!(
+                "mount host path {} is relative; docker would read it as a volume name",
+                m.host.display()
+            ));
+        }
+    }
     if spec.container_name.is_empty() {
         violations.push("container name is empty; every launch needs its cancel handle".into());
     }
@@ -418,6 +436,20 @@ mod tests {
             .iter()
             .any(|x| x.contains("GITHUB_TOKEN") && x.contains("allowlist")));
         assert_eq!(v.len(), 2);
+    }
+
+    #[test]
+    fn relative_host_paths_are_violations() {
+        let mut s = spec(vec![m("/work")], vec![]);
+        s.worktree = "factory-worktrees/1".into();
+        s.mounts.push(Mount {
+            host: "factory-traces/../omp-state/task-1".into(),
+            container: "/agent".into(),
+            read_only: false,
+        });
+        let v = spec_violations(&s);
+        assert_eq!(v.len(), 2);
+        assert!(v.iter().all(|x| x.contains("volume name")), "{v:?}");
     }
 
     #[test]

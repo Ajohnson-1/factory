@@ -176,6 +176,12 @@ fn cmd_run(
             traces_dir.display()
         ));
     }
+    // The flow derives its /agent scratch mount from traces_dir; a relative
+    // path would reach docker as a named volume (see spec_violations).
+    let traces_dir = match std::path::absolute(&traces_dir) {
+        Ok(p) => p,
+        Err(e) => die(format!("traces dir {}: {e}", traces_dir.display())),
+    };
 
     let task_id = Utc::now().timestamp() as u64;
     let mut deps = Deps {
