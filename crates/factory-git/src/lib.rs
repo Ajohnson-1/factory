@@ -77,9 +77,42 @@ fn run_git(dir: &Path, args: &[&str], ssh_cmd: Option<&str>) -> Result<String, G
     }
 }
 
-/// Refresh `origin/*` in the primary checkout before any branch point is cut.
-pub fn fetch(checkout: &Path) -> Result<(), GitError> {
-    git_workdir(checkout, &["fetch", "origin"]).map(|_| ())
+/// Refresh `origin/*` in the primary checkout from an EXPLICIT url before
+/// any branch point is cut. Daemon fetches never rely on the remote name
+/// or user-level git config: the checkout's `origin` may be a plain https
+/// URL (host rewrites are invisible inside containers) and the container
+/// has no https credential at all. A local-path `url` works too — those
+/// remotes ignore `ssh_cmd`.
+pub fn fetch_url(checkout: &Path, url: &str, ssh_cmd: Option<&str>) -> Result<(), GitError> {
+    run_git(
+        checkout,
+        &["fetch", url, "+refs/heads/*:refs/remotes/origin/*"],
+        ssh_cmd,
+    )
+    .map(|_| ())
+}
+
+/// The one ssh identity shape the daemon uses for every wire transport.
+fn ssh_identity(key_path: &Path, known_hosts: &Path) -> String {
+    format!(
+        "ssh -i {} -o UserKnownHostsFile={} -o IdentitiesOnly=yes",
+        key_path.display(),
+        known_hosts.display()
+    )
+}
+
+/// Deploy-key fetch, the mirror of [`push_branch`]'s identity.
+pub fn fetch_ssh(
+    checkout: &Path,
+    ssh_url: &str,
+    key_path: &Path,
+    known_hosts: &Path,
+) -> Result<(), GitError> {
+    fetch_url(
+        checkout,
+        ssh_url,
+        Some(&ssh_identity(key_path, known_hosts)),
+    )
 }
 
 /// `git worktree add -b factory/task-<id> --no-track <root>/<repo>/task-<id>
@@ -195,11 +228,7 @@ pub fn push_branch(
     if !branch.starts_with(GUARD_PREFIX) {
         return Err(GitError::Ref(branch.to_string()));
     }
-    let ssh_cmd = format!(
-        "ssh -i {} -o UserKnownHostsFile={} -o IdentitiesOnly=yes",
-        key_path.display(),
-        known_hosts.display()
-    );
+    let ssh_cmd = ssh_identity(key_path, known_hosts);
     push_ref(
         worktree,
         ssh_url,
@@ -277,7 +306,7 @@ mod tests {
         let remote = root.join("remote");
         let wt_root = root.join("worktrees");
 
-        fetch(&repo).unwrap();
+        fetch_url(&repo, remote.to_str().unwrap(), None).unwrap();
         let wt = create_worktree(&repo, &wt_root, "testrepo", 7, "master").unwrap();
         assert_eq!(
             wt,

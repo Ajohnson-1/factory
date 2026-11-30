@@ -519,7 +519,7 @@ pub fn run_task(
     let plan_hash = approved.hash.clone();
 
     // Worktree, then one implementer run bound to the approved hash.
-    factory_git::fetch(&cfg.checkout)?;
+    factory_git::fetch_ssh(&cfg.checkout, &cfg.github.ssh_url(), ssh_key, known_hosts)?;
     let worktree = factory_git::create_worktree(
         &cfg.checkout,
         &cfg.worktrees_root,
