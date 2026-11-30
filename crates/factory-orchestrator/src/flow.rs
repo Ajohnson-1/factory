@@ -357,11 +357,15 @@ fn target_cache(repo: &str) -> CacheVolume {
     }
 }
 
-/// The run's event recorder over the durable store: `m1:<step>:<event-name>`
+/// The run's event recorder over the durable store: `m1:<task>:<step>:<event-name>`
 /// keys for the interactive planning half, canonical deterministic keys
 /// (`impl:{run_id}`, `worktree:{task}`, ...) for the resumable drive where a
 /// step counter would restart on every tick; a rejected transition aborts
-/// the flow (the event was not written).
+/// the flow (the event was not written). The task id inside the planning key
+/// is load-bearing: `dedup_key` is globally UNIQUE, so a bare step counter
+/// made the SECOND task's first event collide with the FIRST task's (live
+/// task 2: its `PlanningStarted` deduped against task 1's and the plan append
+/// died as Received-rejects-PlanGenerated).
 struct Recorder {
     store: Store,
     task_id: u64,
@@ -381,7 +385,7 @@ impl Recorder {
     /// half runs in one interactive process.
     fn record(&mut self, name: &str, event: TaskEvent) -> Result<(), FlowError> {
         self.step += 1;
-        let key = format!("m1:{}:{name}", self.step);
+        let key = format!("m1:{}:{}:{name}", self.task_id, self.step);
         self.record_keyed(&key, event)?;
         Ok(())
     }
@@ -1335,6 +1339,47 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn planning_keys_survive_a_second_task() {
+        // Live bug (task 2, 2026-11-30): `dedup_key` is globally UNIQUE, so a
+        // bare step counter made the SECOND task's `PlanningStarted` collide
+        // with the FIRST task's — deduped silently (record drops the bool),
+        // the planning flow advanced with state still Received and died on
+        // Received-rejects-PlanGenerated. Keys must carry the task id.
+        let path = std::env::temp_dir().join(format!(
+            "factory-flow-test-{}-planningkeys.sqlite3",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).expect("open");
+        let t1 = store.create_task("first", "discordmod").expect("t1");
+        let t2 = store.create_task("second", "discordmod").expect("t2");
+        let mut r1 = Recorder::new(store.clone(), t1);
+        r1.record(
+            "planning_started",
+            TaskEvent::PlanningStarted {
+                run_id: format!("factory-task{t1}-planner-1"),
+            },
+        )
+        .expect("r1");
+        let mut r2 = Recorder::new(store.clone(), t2);
+        r2.record(
+            "planning_started",
+            TaskEvent::PlanningStarted {
+                run_id: format!("factory-task{t2}-planner-1"),
+            },
+        )
+        .expect("r2");
+        assert_eq!(
+            store.project(t2).expect("project").state,
+            TaskState::Planning,
+            "the second task's planning event must land under its own task id"
+        );
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 
     #[test]
