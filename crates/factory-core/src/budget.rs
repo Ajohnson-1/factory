@@ -61,13 +61,19 @@ impl Usage {
 }
 
 /// Conservative starting caps (review decision 6: start tight, tune with the
-/// first 20 tasks' actual data).
+/// first 20 tasks' actual data). First tuning, live tasks (2026-11-30): a
+/// docs-only tier-1 README task burned 541K tokens across the planner run and
+/// two interrupted implementer attempts, and its whole life — plan, approval,
+/// crash, recovery, checks — ran past 3 h of age (`wall_clock` is task age, so
+/// a crash-and-resume cycle plus one human turnaround blows any cap that only
+/// fits a clean run). The caps now fit a clean run plus two crash-recoveries;
+/// everything else keeps the original shape until the next data says otherwise.
 pub fn default_budgets() -> (Budget, Budget, Budget) {
     let review_rounds = crate::state::MAX_REVIEW_ROUNDS;
     (
         Budget {
-            tokens: 250_000,
-            wall_clock_secs: 1_800,
+            tokens: 1_000_000,
+            wall_clock_secs: 14_400,
             agent_invocations: 6,
             tool_calls: 400,
             ci_reruns: 3,
@@ -76,8 +82,8 @@ pub fn default_budgets() -> (Budget, Budget, Budget) {
             dollars_cents: 1_500,
         },
         Budget {
-            tokens: 1_000_000,
-            wall_clock_secs: 7_200,
+            tokens: 2_000_000,
+            wall_clock_secs: 28_800,
             agent_invocations: 16,
             tool_calls: 2_000,
             ci_reruns: 5,
@@ -86,8 +92,8 @@ pub fn default_budgets() -> (Budget, Budget, Budget) {
             dollars_cents: 6_000,
         },
         Budget {
-            tokens: 2_000_000,
-            wall_clock_secs: 14_400,
+            tokens: 4_000_000,
+            wall_clock_secs: 57_600,
             agent_invocations: 28,
             tool_calls: 4_000,
             ci_reruns: 5,

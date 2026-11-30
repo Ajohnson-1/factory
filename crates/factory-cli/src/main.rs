@@ -68,6 +68,14 @@ enum Command {
     Approve { task: u64 },
     /// Answer a pending agent question.
     Answer { task: u64, text: Option<String> },
+    /// Resolve an escalated task: resume returns it to the state it escalated
+    /// from (the daemon re-dispatches); abandon rejects it terminally.
+    Escalate {
+        task: u64,
+        /// Abandon (Rejected) instead of resume.
+        #[arg(long)]
+        abandon: bool,
+    },
     /// Tasks, states, and what is waiting on the human.
     Status,
     /// Stop all runs and park all tasks; --force signals runs immediately.
@@ -288,6 +296,29 @@ fn cmd_answer(db: Option<PathBuf>, task: u64, _text: Option<String>) {
     );
 }
 
+fn cmd_escalate(db: Option<PathBuf>, task: u64, abandon: bool) {
+    let store = open_store(db);
+    let event = if abandon {
+        TaskEvent::EscalationAbandon
+    } else {
+        TaskEvent::EscalationResume
+    };
+    let dedup = format!("escalate:{task}:{}", Utc::now().to_rfc3339());
+    match store.record(task, &event, &dedup) {
+        Ok(true) => println!(
+            "task {task}: escalation {} — daemon resumes from {}",
+            if abandon { "abandoned" } else { "resumed" },
+            if abandon {
+                "Rejected (terminal)"
+            } else {
+                "the state it parked in"
+            }
+        ),
+        Ok(false) => println!("task {task}: this escalation decision is already recorded"),
+        Err(e) => die(format!("task {task}: {e}")),
+    }
+}
+
 fn cmd_status(db: Option<PathBuf>) {
     let store = open_store(db);
     let rows = match store.all_tasks() {
@@ -410,6 +441,7 @@ fn main() {
         ),
         Command::Approve { task } => cmd_approve(cli.db, task),
         Command::Answer { task, text } => cmd_answer(cli.db, task, text),
+        Command::Escalate { task, abandon } => cmd_escalate(cli.db, task, abandon),
         Command::Status => cmd_status(cli.db),
         Command::Stop { force } => cmd_stop(cli.db, force),
         Command::Takeover { task } => cmd_takeover(task),
