@@ -105,6 +105,16 @@ Full network allowlisting + mount policy harden at M4; self-modification stays g
 
 Success metrics per v0 spec §14, measured from events (human minutes per merged PR is derived from ask/approval event timestamps).
 
+Status 2026-11-30: **M1 exit met** — one prompt produced
+[Ajohnson-1/DiscordMod#16](https://github.com/Ajohnson-1/DiscordMod/pull/16)
+(plan approval → implementer container → in-container fmt/clippy/test →
+deploy-key push → PR), human merge pending. The daemon-side plumbing the
+thin slice proved out: sibling launches capture stdout/stderr via
+`factory-exec::capture_stdio`; git transports carry explicit URLs and the
+deploy key (`fetch_ssh`/`push_branch`); implementer containers mount the
+primary checkout at its host path (`Mount::repo_store`) so the linked
+worktree's gitdir resolves.
+
 ## 7. Cutover order
 
 1. M0–M1 in this checkout on a fresh `master` (history kept; Node tree removed in one commit at M0 exit).

@@ -8,3 +8,6 @@ images/runner-rust/.omp-binary
 .env
 *.log
 .DS_Store
+
+# release binary staged for the daemon image (make release-bin)
+.docker-bin/

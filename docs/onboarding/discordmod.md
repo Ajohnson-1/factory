@@ -155,10 +155,11 @@ controls, not just code.
 - Therefore: **no branch-protection rule exists on master, and no required status checks
   are configured server-side.** CI's comment claims "a red run here means the PR does not
   merge" (`ci.yml:3`), but that is convention only — nothing on GitHub enforces it today.
-  `[needs-human-check]` whether the owner wants protection enabled; if enabled, the
-  required-check names to require are exactly the three §3 names. (The list-branches API
-  exposes only the boolean; exact rule config — strict/deploy keys/admin enforcement —
-  needs the protection endpoint or UI.)
+  RESOLVED 2026-11-30 (owner): the account is GitHub Free, so branch protection AND
+  rulesets are unavailable on this private repo (rulesets API answers 403 on Free private
+  repos). Server-side gating would require a Pro upgrade; until then "a red run means the
+  PR does not merge" is enforced only by factory discipline: never push `master` directly,
+  merge only via PR after all three §3 checks are green on the head sha.
 - `get_file_contents` confirmed remote `ci.yml` == local (blob sha `4989474a…`) — remote
   CI is not drifted from the checkout.
 - `[needs-human-check]` deploy-key write access: `~/.ssh/factory_github_deploy_discordmod_ed25519`
@@ -170,8 +171,10 @@ controls, not just code.
 
 ## 7. Onboarding gaps — ask or preflight at first task
 
-1. **Enable branch protection?** Today anything merges to `master` ungated (§6). Ask
-   whether the factory should require the 3 checks + PR review before it ships code.
+1. ~~Enable branch protection?~~ RESOLVED: impossible on Free for a private repo
+   (protection and rulesets both paywalled, §6). Self-enforce instead: PR-only merges to
+   `master`, and the factory verifies all three §3 check names report success on the head
+   commit via the checks API before calling merge.
 2. **Deploy-key write scope** — first push will reveal it (§6).
 3. **Running deployment drift:** live containers exist (`docker ps`):
    `discordmod-backend-1` (`discordmod-backend:local`, healthy, 2 days, published

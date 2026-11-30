@@ -54,7 +54,10 @@ make run ARGS='run "fix the typo in X" --repo discordmod'   # one M1 run;
 # DiscordMod checkout, worktrees root, deploy key + known_hosts, omp config.
 ```
 
-Status: **M0** — deterministic core compiles and its state machine, plan-scope,
-budget, finding-dedup, and merge-readiness semantics are tested; docker harness
-and specs in place. Next (M1): the first end-to-end `factory run` against
-DiscordMod.
+Status: **M1 done** — the first end-to-end `factory run` against DiscordMod
+shipped: prompt → omp planner (terminal Q&A) → plan approval (hash-bound) →
+worktree + omp implementer in its task container → fmt/clippy/test checks →
+deploy-key push → [DiscordMod#16](https://github.com/Ajohnson-1/DiscordMod/pull/16),
+awaiting human merge. State is in-memory (the CLI drives the flow inline);
+the durable event store and daemon worker loop arrive in M2.
+Next (M2): SQLite event log + orchestrator worker per `docs/specs/12A-*.md`.
