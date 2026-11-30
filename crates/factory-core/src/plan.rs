@@ -2,8 +2,17 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::tier::RiskTier;
+
+/// Content hash binding approval to a plan body: sha256 hex over the exact
+/// markdown. Approval carries this value; implementation that changes the
+/// body changes the hash, so a stale approval is detectable.
+pub fn hash_body(body_markdown: &str) -> String {
+    let digest = Sha256::digest(body_markdown.as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 /// An immutable plan version. Approval binds to `(id, hash)`: it is valid only
 /// while the implementation stays inside the declared scope. The planner does
@@ -89,12 +98,18 @@ fn segment_star(pattern: &str, segment: &str) -> bool {
         }
         match (i == 0, i == parts.len() - 1) {
             (true, _) => {
-                let Some(s) = rest.strip_prefix(part) else { return false };
+                let Some(s) = rest.strip_prefix(part) else {
+                    return false;
+                };
                 rest = s;
             }
-            (_, true) => return rest.ends_with(part) && !rest[..rest.len() - part.len()].contains('/'),
+            (_, true) => {
+                return rest.ends_with(part) && !rest[..rest.len() - part.len()].contains('/')
+            }
             _ => {
-                let Some(idx) = rest.find(part) else { return false };
+                let Some(idx) = rest.find(part) else {
+                    return false;
+                };
                 if rest[..idx].contains('/') {
                     return false;
                 }
@@ -126,6 +141,33 @@ mod tests {
         // implementer adds a migration file.
         let scope = s(&["src/api/**"]);
         let touched = s(&["src/api/resp.rs", "migrations/0002_add_field.sql"]);
-        assert_eq!(scope_drift(&scope, &touched), s(&["migrations/0002_add_field.sql"]));
+        assert_eq!(
+            scope_drift(&scope, &touched),
+            s(&["migrations/0002_add_field.sql"])
+        );
+    }
+
+    #[test]
+    fn hash_body_matches_known_sha256_vectors() {
+        // Stability vector: the binding hash must never drift, or stored
+        // approvals silently unbind.
+        assert_eq!(
+            hash_body(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hash_body("hello"),
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+        assert_eq!(
+            hash_body("## Plan\n\nDo the thing.\n"),
+            "c2991058dc01cfb20c56799a0b036cfe9adc6772baa8e88740a5b8422a9a2e19"
+        );
+    }
+
+    #[test]
+    fn hash_body_is_deterministic_and_content_sensitive() {
+        assert_eq!(hash_body("same body"), hash_body("same body"));
+        assert_ne!(hash_body("same body"), hash_body("same body "));
     }
 }

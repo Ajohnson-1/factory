@@ -10,3 +10,10 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+chrono.workspace = true
+factory-core.workspace = true
+factory-store = { path = "../factory-store" }
+factory-exec = { path = "../factory-exec" }
+factory-github = { path = "../factory-github" }
+factory-agent = { path = "../factory-agent" }
+factory-orchestrator = { path = "../factory-orchestrator" }

@@ -44,11 +44,15 @@ impl Finding {
     /// Three reviewers reporting the same defect at the same site collapse to
     /// one work item; consolidation dedupes on this key.
     pub fn dedup_key(&self) -> String {
-        format!("{}:{}:{:?}:{}", self.head_sha, self.file, self.class, self.line)
+        format!(
+            "{}:{}:{:?}:{}",
+            self.head_sha, self.file, self.class, self.line
+        )
     }
 
     pub fn blocks(&self) -> bool {
-        matches!(self.class, FindingClass::BlockingDefect) || matches!(self.severity, Severity::Blocking | Severity::Security)
+        matches!(self.class, FindingClass::BlockingDefect)
+            || matches!(self.severity, Severity::Blocking | Severity::Security)
     }
 }
 
@@ -71,16 +75,36 @@ mod tests {
 
     #[test]
     fn same_defect_same_site_from_two_reviewers_dedupes() {
-        let a = f("correctness", "src/main.rs", 42, FindingClass::BlockingDefect);
+        let a = f(
+            "correctness",
+            "src/main.rs",
+            42,
+            FindingClass::BlockingDefect,
+        );
         let b = f("security", "src/main.rs", 42, FindingClass::BlockingDefect);
         assert_eq!(a.dedup_key(), b.dedup_key());
     }
 
     #[test]
     fn different_class_or_site_is_not_a_dupe() {
-        let a = f("correctness", "src/main.rs", 42, FindingClass::BlockingDefect);
-        let b = f("correctness", "src/main.rs", 43, FindingClass::BlockingDefect);
-        let c = f("correctness", "src/main.rs", 42, FindingClass::NonBlockingSuggestion);
+        let a = f(
+            "correctness",
+            "src/main.rs",
+            42,
+            FindingClass::BlockingDefect,
+        );
+        let b = f(
+            "correctness",
+            "src/main.rs",
+            43,
+            FindingClass::BlockingDefect,
+        );
+        let c = f(
+            "correctness",
+            "src/main.rs",
+            42,
+            FindingClass::NonBlockingSuggestion,
+        );
         assert_ne!(a.dedup_key(), b.dedup_key());
         assert_ne!(a.dedup_key(), c.dedup_key());
     }

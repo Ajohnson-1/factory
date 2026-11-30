@@ -1,0 +1,29 @@
+# Repo registry — the orchestrator's per-repo policy. Outside every worktree,
+# so a task cannot edit the policy that judges it (docs/specs/11A §2).
+# Commands run inside the runner container against /work (the task worktree).
+
+[[repos]]
+name = "discordmod"
+checkout = "/repos/DiscordMod"
+base_branch = "master"
+runner_image = "factory-runner-rust:local"
+worktrees_root = "/worktrees"
+checks = [
+  "cargo fmt --all -- --check",
+  "cargo clippy --workspace --all-targets -- -D warnings",
+  "cargo test --workspace --all-targets",
+]
+protected_paths = [
+  ".github/workflows/**",
+  "Dockerfile",
+  "Makefile",
+  "deploy/**",
+  "providers/**",
+  "AGENT.MD",
+  "scripts/check_floorplan.py",
+]
+env_allowlist = ["PATH", "HOME", "CARGO_TARGET_DIR", "GIT_TERMINAL_PROMPT", "PI_CODING_AGENT_DIR"]
+
+[repos.github]
+owner = "Ajohnson-1"
+repo = "DiscordMod"

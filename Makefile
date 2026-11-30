@@ -1,7 +1,10 @@
 # Host rule: nothing is installed on the host; every cargo invocation runs in
 # a container with the workspace mounted and named volumes for caches.
 DOCKER ?= docker
-RUST_IMAGE ?= rust:1-slim-bookworm
+# Gates run in the agent runner image, not rust:1-slim: the crate tests need
+# git (rust:1-slim-bookworm ships none — T3 recon), and the runner carries
+# cargo too. ENTRYPOINT is omp there, hence --entrypoint cargo.
+RUST_IMAGE ?= factory-runner-rust:local
 TARGET_VOL ?= factory-cargo-target
 REGISTRY_VOL ?= factory-cargo-registry
 
@@ -9,9 +12,9 @@ CARGO := $(DOCKER) run --rm \
 	-v $(CURDIR):/w -w /w \
 	-v $(TARGET_VOL):/w/target \
 	-v $(REGISTRY_VOL):/usr/local/cargo/registry \
-	$(RUST_IMAGE) cargo
+	--entrypoint cargo $(RUST_IMAGE)
 
-.PHONY: build test clippy fmt image runner
+.PHONY: build test clippy fmt image runner run
 
 build:
 	$(CARGO) build --workspace
@@ -34,3 +37,20 @@ runner:
 	cp $(HOME)/.local/bin/omp images/runner-rust/.omp-binary
 	$(DOCKER) build -t factory-runner-rust:local images/runner-rust
 	rm images/runner-rust/.omp-binary
+
+# one interactive M1 run of the factory CLI (the daemon-side binary) against
+# the host docker daemon; ARGS='run "fix X" --repo discordmod'. GITHUB_TOKEN
+# must be exported on the host for the PR API call.
+run: image
+	mkdir -p $(HOME)/factory-worktrees
+	$(DOCKER) run -it --rm \
+		-v /var/run/docker.sock:/var/run/docker.sock \
+		-v $(HOME)/DiscordMod:/repos/DiscordMod \
+		-v $(HOME)/factory-worktrees:/worktrees \
+		-v $(HOME)/.ssh/factory_github_deploy_discordmod_ed25519:/run/secrets/discordmod_deploy_key:ro \
+		-v $(HOME)/.ssh/known_hosts:/run/secrets/discordmod_known_hosts:ro \
+		-v $(HOME)/.omp/agent/config.yml:/opt/omp/config.yml:ro \
+		-v $(HOME)/.omp/agent/models.yml:/opt/omp/models.yml:ro \
+		-v factory-omp-state:/var/lib/factory/omp-state \
+		-e GITHUB_TOKEN \
+		factory:local $(ARGS)

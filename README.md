@@ -40,14 +40,18 @@ and deterministic verification — humans approve plans and merge PRs.
 ## Dev loop
 
 Nothing is installed on the host — every cargo invocation runs in a container
-(`rust:1-slim-bookworm`, cached volumes):
+(`factory-runner-rust:local` — cargo + git in one image, the crate tests need
+git — with cached target/registry volumes):
 
 ```bash
+make runner    # factory-runner-rust:local (agent sandbox image; also the gate image)
 make test      # cargo test --workspace, in-container
 make clippy    # cargo clippy -- -Dwarnings
 make fmt       # cargo fmt
-make image     # factory:local (daemon + cli)
-make runner    # factory-runner-rust:local (agent sandbox image)
+make image     # factory:local (daemon + cli; ships docker CLI, git+ssh, prompts, config)
+make run ARGS='run "fix the typo in X" --repo discordmod'   # one M1 run;
+# GITHUB_TOKEN must be exported on the host (PR creation). Mounts: docker.sock,
+# DiscordMod checkout, worktrees root, deploy key + known_hosts, omp config.
 ```
 
 Status: **M0** — deterministic core compiles and its state machine, plan-scope,

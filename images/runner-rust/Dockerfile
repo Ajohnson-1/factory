@@ -9,6 +9,9 @@ FROM ${RUST_IMAGE}
 RUN apt-get update \
 	&& apt-get install -y --no-install-recommends git ca-certificates ripgrep \
 	&& rm -rf /var/lib/apt/lists/*
+# Repo gates (`cargo fmt --check`, `cargo clippy -D warnings`) run inside this
+# image — rust:slim ships without the components.
+RUN rustup component add rustfmt clippy
 COPY .omp-binary /usr/local/bin/omp
 RUN chmod +x /usr/local/bin/omp && omp --version
 ENTRYPOINT ["omp"]

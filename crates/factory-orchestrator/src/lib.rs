@@ -16,6 +16,8 @@
 //! - budgets checked on every usage-bearing event; exhaustion spends the
 //!   reserved cleanup budget to post the escalation summary, never more.
 
+pub mod flow;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 

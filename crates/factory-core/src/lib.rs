@@ -6,5 +6,6 @@ pub mod budget;
 pub mod event;
 pub mod finding;
 pub mod plan;
+pub mod repo;
 pub mod state;
 pub mod tier;

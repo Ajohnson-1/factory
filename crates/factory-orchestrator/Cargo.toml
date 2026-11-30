@@ -7,3 +7,11 @@ license.workspace = true
 [dependencies]
 chrono.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+factory-core.workspace = true
+factory-store = { path = "../factory-store" }
+factory-exec = { path = "../factory-exec" }
+factory-git = { path = "../factory-git" }
+factory-github = { path = "../factory-github" }
+factory-agent = { path = "../factory-agent" }

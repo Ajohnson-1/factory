@@ -133,10 +133,13 @@ pub fn apply(task: &Task, event: &TaskEvent) -> Result<Task, TransitionError> {
     match (task.state, event) {
         (TaskState::Received, PlanningStarted { .. }) => t.state = TaskState::Planning,
 
-        (s @ (TaskState::Planning
+        (
+            s @ (TaskState::Planning
             | TaskState::Implementing
             | TaskState::PrOpen
-            | TaskState::ChecksAndReview), AskPending { .. }) => {
+            | TaskState::ChecksAndReview),
+            AskPending { .. },
+        ) => {
             t.asked_from = Some(s);
             t.state = TaskState::AwaitingAnswer;
         }
@@ -162,13 +165,16 @@ pub fn apply(task: &Task, event: &TaskEvent) -> Result<Task, TransitionError> {
         (TaskState::Implementing, ImplementationStarted { .. }) => {}
 
         // Material deviation revokes the approval binding (docs/specs/8A).
-        (TaskState::Implementing, ScopeDriftDetected { .. }) => t.state = TaskState::AwaitingPlanApproval,
+        (TaskState::Implementing, ScopeDriftDetected { .. }) => {
+            t.state = TaskState::AwaitingPlanApproval
+        }
         (TaskState::Implementing, PrCreated { .. }) => t.state = TaskState::PrOpen,
 
         (TaskState::PrOpen, CiStarted { .. }) | (TaskState::PrOpen, ReviewStarted { .. }) => {
             t.state = TaskState::ChecksAndReview
         }
-        (TaskState::ChecksAndReview, CiCompleted { .. }) | (TaskState::ChecksAndReview, PrUpdated { .. }) => {}
+        (TaskState::ChecksAndReview, CiCompleted { .. })
+        | (TaskState::ChecksAndReview, PrUpdated { .. }) => {}
         (TaskState::ChecksAndReview, ReviewStarted { .. }) => t.review_round += 1,
         (TaskState::ChecksAndReview, FindingsConsolidated { blocking, .. }) => {
             if *blocking == 0 {
@@ -190,16 +196,19 @@ pub fn apply(task: &Task, event: &TaskEvent) -> Result<Task, TransitionError> {
             t.state = t
                 .pre_escalation
                 .take()
-                .ok_or(TransitionError::MissingOrigin(task.state, "EscalationResume"))?;
+                .ok_or(TransitionError::MissingOrigin(
+                    task.state,
+                    "EscalationResume",
+                ))?;
         }
         (TaskState::Escalated, EscalationAbandon) => t.state = TaskState::Rejected,
 
         (
             s @ (TaskState::Planning
-                | TaskState::AwaitingAnswer
-                | TaskState::Implementing
-                | TaskState::ChecksAndReview
-                | TaskState::AwaitingMerge),
+            | TaskState::AwaitingAnswer
+            | TaskState::Implementing
+            | TaskState::ChecksAndReview
+            | TaskState::AwaitingMerge),
             HumanTakeover,
         ) => {
             t.pre_takeover = Some(s);
@@ -246,14 +255,16 @@ mod tests {
         apply(task, e).unwrap_or_else(|err| panic!("{e:?}: {err}"))
     }
     fn through(task: Task, events: &[TaskEvent]) -> Task {
-        events.into_iter().fold(task, |t, e| ev(&t, e))
+        events.iter().fold(task, |t, e| ev(&t, e))
     }
 
     fn to_plan_approval() -> Task {
         through(
             Task::new(),
             &[
-                PlanningStarted { run_id: "r1".into() },
+                PlanningStarted {
+                    run_id: "r1".into(),
+                },
                 PlanGenerated {
                     plan_version_id: 1,
                     hash: "h1".into(),
@@ -272,7 +283,9 @@ mod tests {
                     actor: "human".into(),
                 },
                 WorktreeCreated { path: "/w".into() },
-                ImplementationStarted { run_id: "r2".into() },
+                ImplementationStarted {
+                    run_id: "r2".into(),
+                },
                 PrCreated {
                     pr_number: 7,
                     head_sha: "sha1".into(),
@@ -286,8 +299,12 @@ mod tests {
         let t = through(
             to_pr_open(),
             &[
-                CiStarted { head_sha: "sha1".into() },
-                ReviewStarted { head_sha: "sha1".into() },
+                CiStarted {
+                    head_sha: "sha1".into(),
+                },
+                ReviewStarted {
+                    head_sha: "sha1".into(),
+                },
                 FindingsConsolidated {
                     head_sha: "sha1".into(),
                     blocking: 0,
@@ -306,18 +323,31 @@ mod tests {
             &t,
             &AgentRunInterrupted {
                 run_id: "r2".into(),
-                reason: crate::event::InterruptReason::Signaled { signal: "TERM".into() },
+                reason: crate::event::InterruptReason::Signaled {
+                    signal: "TERM".into(),
+                },
             },
         );
         assert_eq!(t.state, TaskState::PrOpen);
-        let t = ev(&t, &LeaseExpired { previous_owner: "worker-1".into() });
+        let t = ev(
+            &t,
+            &LeaseExpired {
+                previous_owner: "worker-1".into(),
+            },
+        );
         assert_eq!(t.state, TaskState::PrOpen);
     }
 
     #[test]
     fn interrupted_is_not_failure_but_reviewer_disagreement_is() {
         let t = to_pr_open();
-        let t = ev(&t, &AgentRunFailed { run_id: "r2".into(), kind: FailureKind::Agent });
+        let t = ev(
+            &t,
+            &AgentRunFailed {
+                run_id: "r2".into(),
+                kind: FailureKind::Agent,
+            },
+        );
         assert_eq!(t.state, TaskState::PrOpen);
         let t = ev(
             &t,
@@ -335,14 +365,22 @@ mod tests {
         let t = through(
             to_pr_open(),
             &[
-                CiStarted { head_sha: "sha1".into() },
+                CiStarted {
+                    head_sha: "sha1".into(),
+                },
                 CiCompleted {
                     head_sha: "sha1".into(),
                     green: false,
                 },
             ],
         );
-        let t = ev(&t, &AgentRunFailed { run_id: "r9".into(), kind: FailureKind::Ci });
+        let t = ev(
+            &t,
+            &AgentRunFailed {
+                run_id: "r9".into(),
+                kind: FailureKind::Ci,
+            },
+        );
         assert_eq!(t.state, TaskState::Implementing);
     }
 
@@ -357,7 +395,9 @@ mod tests {
                         actor: "human".into(),
                     },
                     WorktreeCreated { path: "/w".into() },
-                    ImplementationStarted { run_id: "r2".into() },
+                    ImplementationStarted {
+                        run_id: "r2".into(),
+                    },
                 ],
             ),
             &ScopeDriftDetected {
@@ -378,7 +418,9 @@ mod tests {
                     plan_version_id: 2,
                     actor: "human".into(),
                 },
-                ImplementationStarted { run_id: "r3".into() },
+                ImplementationStarted {
+                    run_id: "r3".into(),
+                },
             ],
         );
         assert_eq!(t.state, TaskState::Implementing);
@@ -387,21 +429,38 @@ mod tests {
     #[test]
     fn answers_return_to_the_asking_state() {
         let t = to_pr_open();
-        let t = ev(&t, &AskPending { run_id: "r2".into() });
+        let t = ev(
+            &t,
+            &AskPending {
+                run_id: "r2".into(),
+            },
+        );
         assert_eq!(t.state, TaskState::AwaitingAnswer);
-        let t = ev(&t, &Answered { actor: "human".into() });
+        let t = ev(
+            &t,
+            &Answered {
+                actor: "human".into(),
+            },
+        );
         assert_eq!(t.state, TaskState::PrOpen);
     }
 
     #[test]
     fn loop_cap_escalates_at_third_round() {
-        let mut t = through(to_pr_open(), &[CiStarted { head_sha: "sha1".into() }]);
+        let mut t = through(
+            to_pr_open(),
+            &[CiStarted {
+                head_sha: "sha1".into(),
+            }],
+        );
         for i in 1..=2 {
             let sha = format!("sha{i}");
             t = through(
                 t,
                 &[
-                    ReviewStarted { head_sha: sha.clone() },
+                    ReviewStarted {
+                        head_sha: sha.clone(),
+                    },
                     FindingsConsolidated {
                         head_sha: sha.clone(),
                         blocking: 1,
@@ -409,7 +468,10 @@ mod tests {
                     ImplementationStarted {
                         run_id: format!("fix{i}"),
                     },
-                    PrCreated { pr_number: 7, head_sha: sha.clone() },
+                    PrCreated {
+                        pr_number: 7,
+                        head_sha: sha.clone(),
+                    },
                     CiStarted { head_sha: sha },
                 ],
             );
@@ -419,7 +481,9 @@ mod tests {
         t = through(
             t,
             &[
-                ReviewStarted { head_sha: "sha3".into() },
+                ReviewStarted {
+                    head_sha: "sha3".into(),
+                },
                 FindingsConsolidated {
                     head_sha: "sha3".into(),
                     blocking: 1,
@@ -435,7 +499,9 @@ mod tests {
         let t = through(
             to_pr_open(),
             &[
-                CiStarted { head_sha: "sha1".into() },
+                CiStarted {
+                    head_sha: "sha1".into(),
+                },
                 Escalated {
                     reason: EscalationReason::SecurityFinding,
                 },
@@ -454,7 +520,9 @@ mod tests {
             &through(
                 to_pr_open(),
                 &[
-                    CiStarted { head_sha: "s".into() },
+                    CiStarted {
+                        head_sha: "s".into(),
+                    },
                     Escalated {
                         reason: EscalationReason::BudgetCap,
                     },
@@ -483,6 +551,9 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(matches!(err, TransitionError::Invalid(TaskState::Received, "PlanApproved")));
+        assert!(matches!(
+            err,
+            TransitionError::Invalid(TaskState::Received, "PlanApproved")
+        ));
     }
 }

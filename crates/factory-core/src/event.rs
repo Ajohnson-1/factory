@@ -10,37 +10,91 @@ use crate::tier::RiskTier;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TaskEvent {
-    TaskCreated { prompt: String, repo: String },
-    PlanningStarted { run_id: String },
+    TaskCreated {
+        prompt: String,
+        repo: String,
+    },
+    PlanningStarted {
+        run_id: String,
+    },
     /// An agent needs human input; the task parks in AwaitingAnswer.
-    AskPending { run_id: String },
-    Answered { actor: String },
-    PlanGenerated { plan_version_id: u64, hash: String, tier: RiskTier },
-    PlanApproved { plan_version_id: u64, actor: String },
-    PlanRejected { plan_version_id: u64, actor: String },
-    ChangesRequested { plan_version_id: u64 },
-    WorktreeCreated { path: String },
-    ImplementationStarted { run_id: String },
+    AskPending {
+        run_id: String,
+    },
+    Answered {
+        actor: String,
+    },
+    PlanGenerated {
+        plan_version_id: u64,
+        hash: String,
+        tier: RiskTier,
+    },
+    PlanApproved {
+        plan_version_id: u64,
+        actor: String,
+    },
+    PlanRejected {
+        plan_version_id: u64,
+        actor: String,
+    },
+    ChangesRequested {
+        plan_version_id: u64,
+    },
+    WorktreeCreated {
+        path: String,
+    },
+    ImplementationStarted {
+        run_id: String,
+    },
     /// Implementation touched paths outside the approved plan's declared
     /// scope: approval binding broken, back to plan approval (docs/specs/8A).
-    ScopeDriftDetected { paths: Vec<String> },
-    PrCreated { pr_number: u64, head_sha: String },
-    PrUpdated { head_sha: String },
-    CiStarted { head_sha: String },
-    CiCompleted { head_sha: String, green: bool },
-    ReviewStarted { head_sha: String },
-    FindingsConsolidated { head_sha: String, blocking: usize },
+    ScopeDriftDetected {
+        paths: Vec<String>,
+    },
+    PrCreated {
+        pr_number: u64,
+        head_sha: String,
+    },
+    PrUpdated {
+        head_sha: String,
+    },
+    CiStarted {
+        head_sha: String,
+    },
+    CiCompleted {
+        head_sha: String,
+        green: bool,
+    },
+    ReviewStarted {
+        head_sha: String,
+    },
+    FindingsConsolidated {
+        head_sha: String,
+        blocking: usize,
+    },
     /// An agent run that died WITHOUT the task failing: daemon restart, kill,
     /// timeout. `apply` keeps the state unchanged; the orchestrator re-leases
     /// and retries. Interrupted must never be recorded as failure
     /// (docs/specs/12A).
-    AgentRunInterrupted { run_id: String, reason: InterruptReason },
+    AgentRunInterrupted {
+        run_id: String,
+        reason: InterruptReason,
+    },
     /// The task lease expired without heartbeat; state unchanged, resumable.
-    LeaseExpired { previous_owner: String },
+    LeaseExpired {
+        previous_owner: String,
+    },
     /// A run that genuinely failed, with the review's failure taxonomy.
-    AgentRunFailed { run_id: String, kind: FailureKind },
-    BudgetExhausted { budget: String },
-    Escalated { reason: EscalationReason },
+    AgentRunFailed {
+        run_id: String,
+        kind: FailureKind,
+    },
+    BudgetExhausted {
+        budget: String,
+    },
+    Escalated {
+        reason: EscalationReason,
+    },
     /// Human resolves an escalation by continuing where it stopped.
     EscalationResume,
     /// Human resolves an escalation by abandoning the task.
@@ -49,7 +103,9 @@ pub enum TaskEvent {
     HumanTakeover,
     /// Hand back to the agent after a takeover.
     AgentResume,
-    Merged { sha: String },
+    Merged {
+        sha: String,
+    },
     /// Legal from every non-terminal state.
     CancelRequested,
 }

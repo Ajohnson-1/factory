@@ -1,60 +1,64 @@
 # Factory stage prompts (repo-owned)
 
-These are the **authoritative role instructions** for each LLM stage
-subagent the scheduler spawns. They are repo-owned, versioned artifacts:
-a prompt change is a normal code change — reviewed, committed, and (with
-C-M11) re-scored like code. The spawn prompts built by
-`scripts/factory-daemon.js` (`buildRunPrompt`) and
-`scripts/lib/factory-comment-resume.js` (`buildResumePrompt`) seed every
-stage subagent with the matching file below; the constant
-`STAGE_PROMPT_FILES` in `scripts/factory-daemon.js` is the single
-stage → file source of truth.
+These are the **authoritative role instructions** for each LLM role the
+factory daemon runs. They are repo-owned, versioned artifacts: a prompt
+change is a normal code change — reviewed, committed, and (with C-M11)
+re-scored like code. The daemon's flow (`factory-orchestrator`) seeds
+every role run by launching `omp` headless through
+`factory-agent::OmpAdapter`, with the matching file below plus the
+per-run inputs (task prompt, approved plan + hash, constraints) embedded
+in the spawn message.
 
-**Authority rule:** when your spawn prompt points you at one of these
+**Authority rule:** when your spawn message points you at one of these
 files, that document is your authoritative role specification and it
 **overrides your harness role defaults**. If your harness role prompt
 says something different, this document wins.
 
-## Stage → prompt file
+## Role → prompt file
 
-| Stage | Subagent role | Prompt file |
+| Role | Prompt file | Status |
 | --- | --- | --- |
-| Plan | planner | [planner.md](planner.md) |
-| Implement | implementer | [implementer.md](implementer.md) |
-| Review | reviewer | [reviewer.md](reviewer.md) |
-| Security (Review sub-pass) | security-reviewer | [security-reviewer.md](security-reviewer.md) |
-| Test/QA | qa | [qa.md](qa.md) |
+| Plan | [planner.md](planner.md) | active (M1) |
+| Implement | [implementer.md](implementer.md) | active (M1) |
+| Review | [reviewer.md](reviewer.md) | M3 — still worded for the legacy pipeline |
+| Security (Review sub-pass) | [security-reviewer.md](security-reviewer.md) | M3 — legacy wording |
+| Test/QA | [qa.md](qa.md) | M3 — legacy wording |
 
-The security checklist itself stays owned by
+The planner and implementer prompts speak the M1 contract: inputs are
+the spawn message plus the repo mounted at `/work`, and the final
+message ends with exactly one fenced ` ```json ` verdict block; the
+schema lives in `crates/factory-agent` (`PlannerVerdict`,
+`ImplementerVerdict`, `parse_planner`, `parse_implementer`) and their
+tests pin the parsing. The security checklist itself stays owned by
 [docs/security-review.md](../security-review.md);
 `security-reviewer.md` owns the role procedure and points at the
 checklist.
 
 ## Ownership split (single sources of truth)
 
-- [docs/factory.md](../factory.md) "Board contract" is authoritative for
-  the **tag set and gate logic** — the scheduler reads gates from card
-  comments; gate semantics are pipeline behavior, not stage role
+- `crates/factory-core/src/state.rs` (`apply`) is authoritative for
+  **state transitions and gate logic** — the daemon advances state from
+  recorded events; gate semantics are pipeline behavior, not role
   behavior.
-- Each stage file here is authoritative for that stage's **role, inputs,
-  verdict/comment procedure, evidence rules, and prohibitions**.
-- `docs/factory.md`'s Stages table keeps one-line scheduler-facing
-  summaries; the per-role detail lives in the stage files, and
-  `tests/factoryStagePrompts.test.js` pins them in sync.
+- The verdict JSON schemas in `crates/factory-agent` are authoritative
+  for the **machine-read result shape**; each prompt file here states
+  the role-side copy of that shape.
+- Each role file is authoritative for that role's **inputs, procedure,
+  evidence rules, and prohibitions**.
+- `crates/factory-agent/src/lib.rs` tests pin the verdict parsing in
+  sync with the prompts' output contracts.
 
-## Stages with no prompt file
+## Roles with no prompt file
 
-**Deploy** and **Verify** are scheduler-run script stages
-(`scripts/deploy.js`, `scripts/verify-deploy.js` posting
-`[DEPLOY]`/`[VERIFY:*]`) — there is no LLM role to prompt, so they have
-no stage prompt document here. The `[SEC:PASS]` **no-op** verdict for a
-non-security-sensitive diff is likewise scheduler-posted, not subagent
-behavior.
+**Deterministic checks** (fmt/clippy/test, from the repo registry) are
+orchestrator-run container commands (`factory-exec` + the repo's
+`checks`) — there is no LLM role to prompt, so they have no role prompt
+document here.
 
 ## Scoring hook (C-M11)
 
 These files are the unit of prompt change for re-scoring: diffing a
-prompt file identifies exactly which stage's behavior changed, so the
-C-M11 scorer can re-score that stage's cards against the new prompt
+prompt file identifies exactly which role's behavior changed, so the
+C-M11 scorer can re-score that role's tasks against the new prompt
 version. (C-M11 itself is out of scope here — this tree only establishes
 the artifacts and the spawn wiring.)
