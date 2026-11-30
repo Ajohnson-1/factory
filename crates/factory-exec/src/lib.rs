@@ -252,9 +252,11 @@ impl DockerSandbox {
         }
         let mut cmd = Command::new("docker");
         cmd.args(&args);
-        if stdin.is_some() {
-            cmd.stdin(Stdio::piped());
-        }
+        // Never inherit the daemon process's own stdin into a task launch:
+        // an interactive terminal or a held-open pipe (the `factory run`
+        // session) must not leak into the container or keep the CLI's
+        // attach stream semantics unsettled.
+        cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
         let mut child = cmd
             .spawn()
             .map_err(|e| ExecError::Docker(format!("spawn docker: {e}")))?;
