@@ -250,6 +250,25 @@ impl DockerSandbox {
         if stdin.is_some() {
             args.insert(1, "-i".into());
         }
+        // Triage line: full argv with env values masked (launches carry
+        // credential-shaped assignments), so a captured-empty or wrong-mount
+        // run is diagnosable from the daemon's own stderr without rerunning.
+        let logged: Vec<String> = args
+            .iter()
+            .map(|a| {
+                // Env assignments arrive as separate `NAME=value` args; mask
+                // anything of that shape that isn't a flag or a path mount.
+                match a.split_once('=') {
+                    Some((k, _))
+                        if !a.starts_with('-') && !a.starts_with('/') && !k.is_empty() =>
+                    {
+                        format!("{k}=<set>")
+                    }
+                    _ => a.clone(),
+                }
+            })
+            .collect();
+        eprintln!("factory-exec: launch: docker {}", logged.join(" "));
         let mut cmd = Command::new("docker");
         cmd.args(&args);
         // Never inherit the daemon process's own stdin into a task launch:
@@ -268,6 +287,13 @@ impl DockerSandbox {
         let output = child
             .wait_with_output()
             .map_err(|e| ExecError::Docker(format!("wait docker: {e}")))?;
+        eprintln!(
+            "factory-exec: done {}: exit {:?} stdout {} B, stderr {} B",
+            spec.container_name,
+            output.status.code(),
+            output.stdout.len(),
+            output.stderr.len()
+        );
         Ok(ExecResult {
             exit_code: output.status.code().unwrap_or(128),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
