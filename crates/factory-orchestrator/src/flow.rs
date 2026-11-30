@@ -419,7 +419,10 @@ fn check_spec(
         cache_volumes: vec![registry_cache(&cfg.name), target_cache(&cfg.name)],
         container_name: format!("factory-task{task_id}-check{index}"),
         worktree_readonly: false,
-        command: vec!["bash".into(), "-lc".into(), command.to_string()],
+        // Non-login shell: `bash -lc` re-sources /etc/profile, which
+        // resets PATH and hides /usr/local/cargo/bin from every check
+        // (live run 9: all checks died with 127).
+        command: vec!["bash".into(), "-c".into(), command.to_string()],
         env_assignments: env,
     }
 }
