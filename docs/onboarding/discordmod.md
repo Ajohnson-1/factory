@@ -1,0 +1,196 @@
+# DiscordMod — Milestone-0 onboarding preflight
+
+Source repo: `/home/factory/DiscordMod` (inspected read-only, 2026-11-30). Every claim is
+sourced (`file:line` from that checkout, or a command/API output recorded below) or marked
+`[INFERENCE]` / `needs-human-check`. The factory never modifies this checkout outside a
+task worktree.
+
+## 1. Repo facts
+
+| Fact | Value | Source |
+|---|---|---|
+| Remote (fetch+push) | `git@github.com-discordmod:Ajohnson-1/DiscordMod.git` | `git remote -v` |
+| SSH alias | `Host github.com-discordmod` → `github.com`, `IdentityFile ~/.ssh/factory_github_deploy_discordmod_ed25519`, `IdentitiesOnly yes` | `~/.ssh/config` |
+| Deploy key | `~/.ssh/factory_github_deploy_discordmod_ed25519` (+ `.pub`), both present | `ls -la ~/.ssh/` (contents never printed) |
+| GitHub repo | `Ajohnson-1/DiscordMod` (private — CI comment at `.github/workflows/ci.yml:51` notes images never render off a private repo) | MCP `list_branches` succeeded |
+| Current checked-out branch | `docs/step-07-operational-plan` @ `f70813a` (exists on remote at the same sha) | `git branch --show-current`; MCP `list_branches` |
+| Working tree | Clean: `git status --porcelain` → 0 lines | command output |
+| Base branch | `master` (`origin/HEAD -> origin/master`) | `git branch -a` |
+| `origin/master` | `6af9b26` ("floorplan: refresh the map to shipped reality + §10 rule + CI gate (#14)") | `git rev-parse origin/master`; matches MCP `list_branches` sha |
+| Local `master` | `15975b6` — **stale**, behind `origin/master`; the factory MUST branch from `origin/master` after fetch, never from local `master` | `git rev-parse master` (`6af9b26` vs `15975b6`) |
+| Linked worktrees | `/tmp/pr13-v2` (detached `7914464`), `/tmp/wt-policy-crud` (`[admin-policy-crud]`) — leftovers outside the checkout | `git worktree list` |
+| Merge style on master | commit subjects end `(#12)`, `(#13)`, `(#14)` — squash-merged PRs `[INFERENCE: pattern match on git log]` | `git log --oneline -5` |
+| Stale ref | `remotes/bot/master` exists but remote `bot` is no longer configured (`git remote` lists only `origin`) | command output |
+
+## 2. Language and build tooling
+
+**One language: Rust** (edition 2024), plus one Python sidecar. **No Node/JS frontend.**
+
+- Workspace (`Cargo.toml:5-10`): members `./backend`, `./frontend`, `./shared`.
+  - `backend` — axum 0.8 HTTP API + admin web UI (askama compile-time templates),
+    sqlx/sqlite, twilight Discord gateway+http behind the `discord` feature
+    (`backend/Cargo.toml` `[features]`: `default = ["sqlite", "discord"]`). Migrations in
+    `backend/migrations/0001..0007`.
+  - `frontend` — a **ratatui/crossterm terminal TUI** (`frontend/Cargo.toml` deps: ratatui
+    0.30.2, crossterm 0.29.0), NOT a web bundle. `backend`/`tokio`/`axum` are dev-only,
+    enforced by an invariant-34 `cargo tree -p frontend -e normal` gate
+    (`frontend/Cargo.toml` `[dev-dependencies]` comments).
+  - `shared` — wire types shared by both crates (`shared/Cargo.toml`).
+- Root `src/main.rs` exists but is not a workspace member (`Cargo.toml` members exclude `.`).
+- `providers/laya-sidecar/` — Python FastAPI/uvicorn sidecar (`app.py`, `requirements.txt`,
+  `run.sh`, own `Dockerfile`); run via venv, listens on `127.0.0.1:8788` (`run.sh:12-13`).
+- `deploy/docker-compose.yml` — host deploy: builds `/home/factory/DiscordMod`, publishes
+  `127.0.0.1:3400:3000`, `./data:/data` volume, `env_file: .env` (required: false).
+- `Dockerfile` — two-stage `rust:1-slim-bookworm` → `debian:bookworm-slim`, builds
+  `cargo build --release -p backend --features discord`, runs as uid 10001, `/dev/tcp`
+  healthcheck (`Dockerfile:11-38`).
+- `floorplan/` — `floorplan.html`, `architecture.json`, `README.md`: a repo map that CI
+  validates against the code (see §3). `scripts/check_floorplan.py` is the checker;
+  `scripts/floorplan_embed.py` also present. `AGENT.MD` is the repo's rulebook (§5/§9/§10
+  are referenced by CI).
+
+**Commands the factory runs inside the runner container.** CI runs bare cargo on
+GitHub runners; locally/in a runner container the Makefile is canonical, and the factory
+MUST replicate these exactly (`Makefile:1-23`):
+
+```
+# Makefile vars (note: SRC is a hardcoded host path — the checkout MUST be bind-mounted
+# at /home/factory/DiscordMod inside the runner, or mount it at /src directly):
+SRC := /home/factory/DiscordMod; VOL := discordmod-test-target;
+RUST := rust:1-slim-bookworm; ENV := -e CARGO_TARGET_DIR=/target;
+MOUNTS := -v $(SRC):/src -v $(VOL):/target -w /src
+
+make test-discord  # Makefile:20 → docker run --rm $(MOUNTS) $(ENV) $(RUST) \
+                   #     cargo test -p backend --features discord
+make test-web      # Makefile:23 → docker run ... cargo test -p backend --lib web::tests
+make smoke         # Makefile:16-17 → docker run ... --network host -e LAYA_SIDECAR_URL=... \
+                   #     cargo test -p backend --test laya_sidecar_smoke -- --nocapture
+```
+
+CI's full gate (what "green" means, `ci.yml` steps): `cargo fmt --all -- --check`,
+`cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace
+--all-targets`, `python3 scripts/check_floorplan.py`.
+
+## 3. CI (`.github/workflows/ci.yml`)
+
+Triggers: `pull_request` (all) and `push` to `master` (`ci.yml:12-15`). Concurrency group
+per ref, cancel-in-progress (`ci.yml:20-22`). Remote copy at `origin/master` matches the
+working tree byte-for-byte (MCP `get_file_contents`, blob sha `4989474…`).
+
+Three jobs; **the `name:` fields are the required-check names** GitHub reports:
+
+| Job id | Check name (`name:`) | Does |
+|---|---|---|
+| `floorplan` | `floorplan matches the code (AGENT.MD §10)` | `python3 scripts/check_floorplan.py` — map in `floorplan/floorplan.html` must match routers/handlers/files/plan text |
+| `pr-images` | `PR details embed images (AGENT.MD §9)` | PR-only: body must contain an inline `![...]()` image; a `raw.githubusercontent.com` image is a hard fail (private repo → proxy fetches without auth) |
+| `gate` | `fmt + clippy + test` | `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test --workspace --all-targets` (rust-cache action, stable toolchain + rustfmt/clippy) |
+
+The factory MUST produce PR bodies satisfying §9 (a committed PNG under
+`pr-assets/<concern>/`, wrapped as data-URI SVG, hosted as a secret gist, embedded via the
+gist raw URL) or the `pr-images` check goes red — this is a *content* gate the agent
+controls, not just code.
+
+## 4. Protected paths (repo-policy candidates)
+
+- `.github/workflows/**` — the only server-side enforcement: all three gates above live
+  here; an agent editing CI can silently ungate its own merge (`ci.yml:3` header comment:
+  "a red run here means the PR does not merge").
+- `Dockerfile` — the shipped-binary contract: `discord` feature baked in, non-root uid
+  10001, `/data` volume, dependency-free healthcheck; an edit changes what deploys, not
+  just what builds (`Dockerfile:11-38`).
+- `Makefile` — the canonical in-container test loop quoted in §2; changing it changes the
+  definition of "green" the factory asserts against (`Makefile:1-23`).
+- `deploy/**` — host topology and secret-loading contract: loopback-only port publish and
+  the `/opt/discordmod/.env` env_file contract (`deploy/docker-compose.yml:2-3,18-20`);
+  a careless edit can expose the admin UI beyond loopback (`docker-compose.yml:12`).
+- `providers/**` — the Python laya sidecar that backs moderation model calls; it has its
+  own Dockerfile/requirements and contract smoke test, so behavior can change here without
+  any Rust change (`providers/laya-sidecar/run.sh`, `backend/tests/laya_sidecar_smoke.rs`).
+- (Additional, recommended) `AGENT.MD` + `scripts/check_floorplan.py` — the rulebook the
+  CI gates quote, and the checker itself; editing either redefines §9/§10. `floorplan/**`
+  is agent-editable by design (the floorplan job *expects* map updates with code changes),
+  so it is NOT a protect candidate.
+
+## 5. Secret surface (names only; no values anywhere in this doc)
+
+- **No `.env` file exists in the checkout** (`find . -name "*.env*"` → empty). `.gitignore`
+  does NOT list `.env` (only `*/target`, `/target`, `*/*/.venv/`, `pelicanOnABike.svg`) —
+  if a task ever creates a repo-local `.env` it is committable-by-accident.
+- **Where secrets live:** the deploy host's `/opt/discordmod/.env` —
+  `deploy/docker-compose.yml:2-3` names `PROVIDER_OPENAI_API_KEY`, `PROVIDER_LAYA_API_KEY`
+  as its contents; loaded via `env_file` (required: false, `docker-compose.yml:18-20`).
+- **How loaded:** the backend reads everything from process env via `std::env::var`
+  (`backend/src/config.rs:265-303`); a module-doc table documents each var
+  (`backend/src/config.rs:24-33`). No dotenv, no secret files in-repo.
+- **Secret-valued names** (never log/echo values): `DISCORD_BOT_TOKEN` (config.rs:124),
+  `DISCORD_LOGIN_CLIENT_SECRET` (config.rs:199), `PROVIDER_OPENAI_API_KEY` (config.rs:371),
+  `PROVIDER_LAYA_API_KEY` (config.rs:375), `PROVIDER_SUSHI_API_KEY` (config.rs:379),
+  `ADMIN_SEED_TOKEN` (`backend/src/main.rs:229`).
+- **Non-secret config names** (config.rs:124-204, 345-384): `DISCORD_ALLOWED_GUILDS`,
+  `DISCORD_COMMAND_PREFIX`, `DISCORD_LOGIN_CLIENT_ID`, `DISCORD_LOGIN_REDIRECT_URI`,
+  `DISCORD_LOGIN_BASE_URL`, `REPOSITORY`, `BIND_ADDR`, `DATABASE_PATH`,
+  `RETENTION_RAW_DAYS`, `RETENTION_METADATA_DAYS`, `RETENTION_SWEEP_SECS`,
+  `PROVIDER_TIMEOUT_MS`, `PROVIDER_MAX_RETRIES`, `PROVIDER_BACKOFF_MS`,
+  `PROVIDER_OPENAI_BASE_URL`, `PROVIDER_LAYA_BASE_URL`, `PROVIDER_SUSHI_BASE_URL`,
+  `LOG_LEVEL`, `ADMIN_COOKIE_SECURE`; seed labels `ADMIN_SEED_LABEL`,
+  `ADMIN_SEED_ACCOUNT_ID` (`main.rs:228,230`).
+- **Test/live-only names:** `LAYA_SIDECAR_URL` (`Makefile:16`,
+  `backend/tests/laya_sidecar_smoke.rs:13`); live Discord smoke reads `DISCORD_BOT_TOKEN`,
+  `DISCORD_TEST_GUILD_ID`, `DISCORD_TEST_CHANNEL_ID`, `DISCORD_TEST_MEMBER_ID` and
+  self-skips without them (`backend/tests/discord_live_smoke.rs:89-92`). Sidecar runner:
+  `LAYA_HOST`, `LAYA_PORT` (`run.sh:12-13`). The sidecar itself reads no secrets
+  (`app.py` env usage = `USE_TF` only).
+- **CI secret:** built-in `secrets.GITHUB_TOKEN` for the pr-images gist/body check
+  (`ci.yml` pr-images `env:`).
+- `Dockerfile` sets non-secret runtime defaults `BIND_ADDR`, `DATABASE_PATH`,
+  `REPOSITORY` (`Dockerfile:31-33`).
+
+## 6. GitHub permissions (live API results, 2026-11-30)
+
+- MCP API access **works** (authenticated as the factory's GitHub account).
+- `list_branches` (Ajohnson-1/DiscordMod): 4 remote branches —
+  `master` (`6af9b26`), `docs/step-07-operational-plan` (`f70813a`),
+  `plan/admin-policy-crud` (`c017cfb`), `web/admin-auth` (`4dfe052`) — **all report
+  `protected: false`**, including `master`.
+- Therefore: **no branch-protection rule exists on master, and no required status checks
+  are configured server-side.** CI's comment claims "a red run here means the PR does not
+  merge" (`ci.yml:3`), but that is convention only — nothing on GitHub enforces it today.
+  `[needs-human-check]` whether the owner wants protection enabled; if enabled, the
+  required-check names to require are exactly the three §3 names. (The list-branches API
+  exposes only the boolean; exact rule config — strict/deploy keys/admin enforcement —
+  needs the protection endpoint or UI.)
+- `get_file_contents` confirmed remote `ci.yml` == local (blob sha `4989474a…`) — remote
+  CI is not drifted from the checkout.
+- `[needs-human-check]` deploy-key write access: `~/.ssh/factory_github_deploy_discordmod_ed25519`
+  authenticates for fetch (branches fetched), but read-only vs read-write deploy-key scope
+  cannot be determined statically; verify with the first push of a throwaway ref (or GitHub
+  UI → deploy keys) at first task.
+- `[INFERENCE]` repo is private (from `ci.yml:51` comment); gist-hosting for PR images
+  (§9) implies the acting GitHub user needs gist scope — same key/token question.
+
+## 7. Onboarding gaps — ask or preflight at first task
+
+1. **Enable branch protection?** Today anything merges to `master` ungated (§6). Ask
+   whether the factory should require the 3 checks + PR review before it ships code.
+2. **Deploy-key write scope** — first push will reveal it (§6).
+3. **Running deployment drift:** live containers exist (`docker ps`):
+   `discordmod-backend-1` (`discordmod-backend:local`, healthy, 2 days, published
+   **0.0.0.0**:3400) and `discordmod-laya-1` (healthy). The repo compose pins
+   `127.0.0.1:3400` (`docker-compose.yml:12`) — so the deployed
+   `/opt/discordmod/docker-compose.yml` differs from the repo copy (or predates it);
+   `[needs-human-check]` read the live compose file before touching deploy/**, and confirm
+   whether 0.0.0.0 publish is intended.
+4. **Ad-hoc runner containers leak:** `discordmod-rust-gate:latest` ×2 with random names on
+   ports 18085/3807, up ~35-37 h — someone's gate runs with `--rm`-less `docker run`; the
+   factory MUST name its containers and clean up (`docker ps` output).
+5. **Stale local state:** local `master` behind origin (§1); two leftover worktrees in
+   `/tmp` (§1). Ask whether to prune them; always `git fetch` before branching.
+6. **Discord OAuth portal state:** `DISCORD_LOGIN_REDIRECT_URI` "must match the Discord dev
+   portal registration **exactly**" (`config.rs:31`); portal config is invisible statically
+   — a task touching login needs the portal (or a human) to confirm.
+7. **Live-credential tests:** the `DISCORD_TEST_*` guild/channel/member ids and a working
+   laya sidecar URL are host facts, not repo facts; preflight whether to run
+   `make smoke`/`discord_live_smoke` against the live sidecar (`LAYA_SIDECAR_URL` is set at
+   deploy time only).
+8. **Merge mechanics:** squash-vs-merge not provable (§1 INFERENCE); confirm with owner
+   before first merge, and whether the factory merges at all or stops at green PR.

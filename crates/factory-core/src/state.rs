@@ -1,0 +1,488 @@
+//! The pure task state machine (docs/specs/12A). `apply` is total over
+//! (projection, event), never IO: the orchestrator appends the event to SQLite
+//! and this projection update in ONE transaction, then dispatches side effects
+//! (spawn run, create worktree, open PR). Agents never call this; deterministic
+//! code owns every transition.
+
+use serde::{Deserialize, Serialize};
+
+use crate::event::{FailureKind, TaskEvent};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaskState {
+    Received,
+    Planning,
+    AwaitingAnswer,
+    AwaitingPlanApproval,
+    Approved,
+    Implementing,
+    PrOpen,
+    ChecksAndReview,
+    AwaitingMerge,
+    Escalated,
+    HumanTakeover,
+    Merged,
+    Cancelled,
+    Rejected,
+}
+
+/// Hard loop cap (v0 §8): the Nth round with blocking findings escalates.
+pub const MAX_REVIEW_ROUNDS: u32 = 3;
+
+impl TaskState {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Merged | Self::Cancelled | Self::Rejected)
+    }
+}
+
+/// Transactional projection of the event log. The full merge-readiness
+/// projection (CI outcomes, reviewer approvals per SHA) lives beside it in
+/// the store; this struct carries only what transitions need.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Task {
+    pub state: TaskState,
+    /// Which state parked the task with `AskPending`; `Answered` returns there.
+    pub asked_from: Option<TaskState>,
+    /// Which state the escalation froze; `EscalationResume` returns there.
+    pub pre_escalation: Option<TaskState>,
+    /// Which state the takeover froze; `AgentResume` returns there.
+    pub pre_takeover: Option<TaskState>,
+    /// Review rounds begun (`ReviewStarted` increments; each round is one
+    /// frozen head SHA, docs/specs/8A).
+    pub review_round: u32,
+}
+
+impl Task {
+    pub fn new() -> Task {
+        Task {
+            state: TaskState::Received,
+            asked_from: None,
+            pre_escalation: None,
+            pre_takeover: None,
+            review_round: 0,
+        }
+    }
+}
+
+impl Default for Task {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum TransitionError {
+    #[error("terminal state {0:?} accepts no events; record a new task")]
+    Terminal(TaskState),
+    #[error("{0:?} cannot handle {1}")]
+    Invalid(TaskState, &'static str),
+    #[error("{0:?} got {1} with no recorded origin state")]
+    MissingOrigin(TaskState, &'static str),
+}
+
+fn event_name(event: &TaskEvent) -> &'static str {
+    use TaskEvent::*;
+    match event {
+        TaskCreated { .. } => "TaskCreated",
+        PlanningStarted { .. } => "PlanningStarted",
+        AskPending { .. } => "AskPending",
+        Answered { .. } => "Answered",
+        PlanGenerated { .. } => "PlanGenerated",
+        PlanApproved { .. } => "PlanApproved",
+        PlanRejected { .. } => "PlanRejected",
+        ChangesRequested { .. } => "ChangesRequested",
+        WorktreeCreated { .. } => "WorktreeCreated",
+        ImplementationStarted { .. } => "ImplementationStarted",
+        ScopeDriftDetected { .. } => "ScopeDriftDetected",
+        PrCreated { .. } => "PrCreated",
+        PrUpdated { .. } => "PrUpdated",
+        CiStarted { .. } => "CiStarted",
+        CiCompleted { .. } => "CiCompleted",
+        ReviewStarted { .. } => "ReviewStarted",
+        FindingsConsolidated { .. } => "FindingsConsolidated",
+        AgentRunInterrupted { .. } => "AgentRunInterrupted",
+        LeaseExpired { .. } => "LeaseExpired",
+        AgentRunFailed { .. } => "AgentRunFailed",
+        BudgetExhausted { .. } => "BudgetExhausted",
+        Escalated { .. } => "Escalated",
+        EscalationResume => "EscalationResume",
+        EscalationAbandon => "EscalationAbandon",
+        HumanTakeover => "HumanTakeover",
+        AgentResume => "AgentResume",
+        Merged { .. } => "Merged",
+        CancelRequested => "CancelRequested",
+    }
+}
+
+pub fn apply(task: &Task, event: &TaskEvent) -> Result<Task, TransitionError> {
+    if task.state.is_terminal() {
+        return Err(TransitionError::Terminal(task.state));
+    }
+    let mut t = task.clone();
+
+    // Cancellation is legal from every non-terminal state.
+    if matches!(event, TaskEvent::CancelRequested) {
+        t.state = TaskState::Cancelled;
+        t.asked_from = None;
+        t.pre_escalation = None;
+        t.pre_takeover = None;
+        return Ok(t);
+    }
+
+    use TaskEvent::*;
+    match (task.state, event) {
+        (TaskState::Received, PlanningStarted { .. }) => t.state = TaskState::Planning,
+
+        (s @ (TaskState::Planning
+            | TaskState::Implementing
+            | TaskState::PrOpen
+            | TaskState::ChecksAndReview), AskPending { .. }) => {
+            t.asked_from = Some(s);
+            t.state = TaskState::AwaitingAnswer;
+        }
+        (TaskState::AwaitingAnswer, Answered { .. }) => {
+            t.state = t
+                .asked_from
+                .take()
+                .ok_or(TransitionError::MissingOrigin(task.state, "Answered"))?;
+        }
+
+        (TaskState::Planning, PlanGenerated { .. }) => t.state = TaskState::AwaitingPlanApproval,
+        // After scope drift the planner regenerates: vN+1 replaces the stale
+        // pending version inside AwaitingPlanApproval.
+        (TaskState::AwaitingPlanApproval, PlanGenerated { .. }) => {}
+        (TaskState::AwaitingPlanApproval, PlanApproved { .. }) => t.state = TaskState::Approved,
+        (TaskState::AwaitingPlanApproval, ChangesRequested { .. }) => t.state = TaskState::Planning,
+        (TaskState::AwaitingPlanApproval, PlanRejected { .. }) => t.state = TaskState::Rejected,
+
+        (TaskState::Approved, WorktreeCreated { .. }) => t.state = TaskState::Approved,
+        (TaskState::Approved, ImplementationStarted { .. }) => t.state = TaskState::Implementing,
+        // Fix batches and retries start new implementation RUNS without
+        // passing through approval again; the state is already Implementing.
+        (TaskState::Implementing, ImplementationStarted { .. }) => {}
+
+        // Material deviation revokes the approval binding (docs/specs/8A).
+        (TaskState::Implementing, ScopeDriftDetected { .. }) => t.state = TaskState::AwaitingPlanApproval,
+        (TaskState::Implementing, PrCreated { .. }) => t.state = TaskState::PrOpen,
+
+        (TaskState::PrOpen, CiStarted { .. }) | (TaskState::PrOpen, ReviewStarted { .. }) => {
+            t.state = TaskState::ChecksAndReview
+        }
+        (TaskState::ChecksAndReview, CiCompleted { .. }) | (TaskState::ChecksAndReview, PrUpdated { .. }) => {}
+        (TaskState::ChecksAndReview, ReviewStarted { .. }) => t.review_round += 1,
+        (TaskState::ChecksAndReview, FindingsConsolidated { blocking, .. }) => {
+            if *blocking == 0 {
+                t.state = TaskState::AwaitingMerge;
+            } else if t.review_round >= MAX_REVIEW_ROUNDS {
+                t.pre_escalation = Some(task.state);
+                t.state = TaskState::Escalated;
+            } else {
+                t.state = TaskState::Implementing;
+            }
+        }
+
+        (s @ (TaskState::Implementing | TaskState::ChecksAndReview), Escalated { .. })
+        | (s @ (TaskState::Implementing | TaskState::ChecksAndReview), BudgetExhausted { .. }) => {
+            t.pre_escalation = Some(s);
+            t.state = TaskState::Escalated;
+        }
+        (TaskState::Escalated, EscalationResume) => {
+            t.state = t
+                .pre_escalation
+                .take()
+                .ok_or(TransitionError::MissingOrigin(task.state, "EscalationResume"))?;
+        }
+        (TaskState::Escalated, EscalationAbandon) => t.state = TaskState::Rejected,
+
+        (
+            s @ (TaskState::Planning
+                | TaskState::AwaitingAnswer
+                | TaskState::Implementing
+                | TaskState::ChecksAndReview
+                | TaskState::AwaitingMerge),
+            HumanTakeover,
+        ) => {
+            t.pre_takeover = Some(s);
+            t.state = TaskState::HumanTakeover;
+        }
+        (TaskState::HumanTakeover, AgentResume) => {
+            t.state = t
+                .pre_takeover
+                .take()
+                .ok_or(TransitionError::MissingOrigin(task.state, "AgentResume"))?;
+        }
+
+        (TaskState::AwaitingMerge, Merged { .. }) => t.state = TaskState::Merged,
+
+        // Crash/restart is NOT failure: interrupted runs and expired leases
+        // leave the state untouched so recovery resumes the same step (12A).
+        (_, AgentRunInterrupted { .. }) | (_, LeaseExpired { .. }) => {}
+        (cur, AgentRunFailed { kind, .. }) => match kind {
+            // Retried in place by the orchestrator.
+            FailureKind::Agent | FailureKind::Infrastructure => {}
+            // Red CI/tests route back to a fix implementation, counted as
+            // budget (v0 §8), not as an escalation.
+            FailureKind::Ci | FailureKind::Test => t.state = TaskState::Implementing,
+            // Everything else needs the human.
+            _ => {
+                t.pre_escalation = Some(cur);
+                t.state = TaskState::Escalated;
+            }
+        },
+
+        (cur, _) => return Err(TransitionError::Invalid(cur, event_name(event))),
+    }
+    Ok(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::EscalationReason;
+    use crate::event::TaskEvent::*;
+    use crate::tier::RiskTier;
+
+    fn ev(task: &Task, e: &TaskEvent) -> Task {
+        apply(task, e).unwrap_or_else(|err| panic!("{e:?}: {err}"))
+    }
+    fn through(task: Task, events: &[TaskEvent]) -> Task {
+        events.into_iter().fold(task, |t, e| ev(&t, e))
+    }
+
+    fn to_plan_approval() -> Task {
+        through(
+            Task::new(),
+            &[
+                PlanningStarted { run_id: "r1".into() },
+                PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h1".into(),
+                    tier: RiskTier::Tier2,
+                },
+            ],
+        )
+    }
+
+    fn to_pr_open() -> Task {
+        through(
+            to_plan_approval(),
+            &[
+                PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+                WorktreeCreated { path: "/w".into() },
+                ImplementationStarted { run_id: "r2".into() },
+                PrCreated {
+                    pr_number: 7,
+                    head_sha: "sha1".into(),
+                },
+            ],
+        )
+    }
+
+    #[test]
+    fn happy_path_reaches_merge() {
+        let t = through(
+            to_pr_open(),
+            &[
+                CiStarted { head_sha: "sha1".into() },
+                ReviewStarted { head_sha: "sha1".into() },
+                FindingsConsolidated {
+                    head_sha: "sha1".into(),
+                    blocking: 0,
+                },
+                Merged { sha: "sha1".into() },
+            ],
+        );
+        assert_eq!(t.state, TaskState::Merged);
+        assert_eq!(t.review_round, 1);
+    }
+
+    #[test]
+    fn interrupted_and_lease_keep_the_task_resumable() {
+        let t = to_pr_open();
+        let t = ev(
+            &t,
+            &AgentRunInterrupted {
+                run_id: "r2".into(),
+                reason: crate::event::InterruptReason::Signaled { signal: "TERM".into() },
+            },
+        );
+        assert_eq!(t.state, TaskState::PrOpen);
+        let t = ev(&t, &LeaseExpired { previous_owner: "worker-1".into() });
+        assert_eq!(t.state, TaskState::PrOpen);
+    }
+
+    #[test]
+    fn interrupted_is_not_failure_but_reviewer_disagreement_is() {
+        let t = to_pr_open();
+        let t = ev(&t, &AgentRunFailed { run_id: "r2".into(), kind: FailureKind::Agent });
+        assert_eq!(t.state, TaskState::PrOpen);
+        let t = ev(
+            &t,
+            &AgentRunFailed {
+                run_id: "r3".into(),
+                kind: FailureKind::ReviewerDisagreement,
+            },
+        );
+        assert_eq!(t.state, TaskState::Escalated);
+        assert_eq!(t.pre_escalation, Some(TaskState::PrOpen));
+    }
+
+    #[test]
+    fn red_ci_routes_to_fix_loop_not_escalation() {
+        let t = through(
+            to_pr_open(),
+            &[
+                CiStarted { head_sha: "sha1".into() },
+                CiCompleted {
+                    head_sha: "sha1".into(),
+                    green: false,
+                },
+            ],
+        );
+        let t = ev(&t, &AgentRunFailed { run_id: "r9".into(), kind: FailureKind::Ci });
+        assert_eq!(t.state, TaskState::Implementing);
+    }
+
+    #[test]
+    fn scope_drift_revokes_approval_binding() {
+        let t = ev(
+            &through(
+                to_plan_approval(),
+                &[
+                    PlanApproved {
+                        plan_version_id: 1,
+                        actor: "human".into(),
+                    },
+                    WorktreeCreated { path: "/w".into() },
+                    ImplementationStarted { run_id: "r2".into() },
+                ],
+            ),
+            &ScopeDriftDetected {
+                paths: vec!["migrations/0002.sql".into()],
+            },
+        );
+        assert_eq!(t.state, TaskState::AwaitingPlanApproval);
+        // v2 of the plan gets approved, implementation restarts.
+        let t = through(
+            t,
+            &[
+                PlanGenerated {
+                    plan_version_id: 2,
+                    hash: "h2".into(),
+                    tier: RiskTier::Tier3,
+                },
+                PlanApproved {
+                    plan_version_id: 2,
+                    actor: "human".into(),
+                },
+                ImplementationStarted { run_id: "r3".into() },
+            ],
+        );
+        assert_eq!(t.state, TaskState::Implementing);
+    }
+
+    #[test]
+    fn answers_return_to_the_asking_state() {
+        let t = to_pr_open();
+        let t = ev(&t, &AskPending { run_id: "r2".into() });
+        assert_eq!(t.state, TaskState::AwaitingAnswer);
+        let t = ev(&t, &Answered { actor: "human".into() });
+        assert_eq!(t.state, TaskState::PrOpen);
+    }
+
+    #[test]
+    fn loop_cap_escalates_at_third_round() {
+        let mut t = through(to_pr_open(), &[CiStarted { head_sha: "sha1".into() }]);
+        for i in 1..=2 {
+            let sha = format!("sha{i}");
+            t = through(
+                t,
+                &[
+                    ReviewStarted { head_sha: sha.clone() },
+                    FindingsConsolidated {
+                        head_sha: sha.clone(),
+                        blocking: 1,
+                    },
+                    ImplementationStarted {
+                        run_id: format!("fix{i}"),
+                    },
+                    PrCreated { pr_number: 7, head_sha: sha.clone() },
+                    CiStarted { head_sha: sha },
+                ],
+            );
+        }
+        assert_eq!(t.state, TaskState::ChecksAndReview);
+        assert_eq!(t.review_round, 2);
+        t = through(
+            t,
+            &[
+                ReviewStarted { head_sha: "sha3".into() },
+                FindingsConsolidated {
+                    head_sha: "sha3".into(),
+                    blocking: 1,
+                },
+            ],
+        );
+        assert_eq!(t.state, TaskState::Escalated);
+        assert_eq!(t.review_round, MAX_REVIEW_ROUNDS);
+    }
+
+    #[test]
+    fn escalation_resume_takeover_and_abandon() {
+        let t = through(
+            to_pr_open(),
+            &[
+                CiStarted { head_sha: "sha1".into() },
+                Escalated {
+                    reason: EscalationReason::SecurityFinding,
+                },
+            ],
+        );
+        assert_eq!(t.state, TaskState::Escalated);
+        let t = ev(&t, &EscalationResume);
+        assert_eq!(t.state, TaskState::ChecksAndReview);
+
+        let t = ev(&t, &HumanTakeover);
+        assert_eq!(t.state, TaskState::HumanTakeover);
+        let t = ev(&t, &AgentResume);
+        assert_eq!(t.state, TaskState::ChecksAndReview);
+
+        let t = ev(
+            &through(
+                to_pr_open(),
+                &[
+                    CiStarted { head_sha: "s".into() },
+                    Escalated {
+                        reason: EscalationReason::BudgetCap,
+                    },
+                ],
+            ),
+            &EscalationAbandon,
+        );
+        assert_eq!(t.state, TaskState::Rejected);
+    }
+
+    #[test]
+    fn cancel_is_legal_anywhere_and_terminals_are_frozen() {
+        let t = ev(&to_pr_open(), &CancelRequested);
+        assert_eq!(t.state, TaskState::Cancelled);
+        let err = apply(&t, &PlanningStarted { run_id: "x".into() }).unwrap_err();
+        assert_eq!(err, TransitionError::Terminal(TaskState::Cancelled));
+    }
+
+    #[test]
+    fn invalid_transitions_are_rejected() {
+        let err = apply(
+            &Task::new(),
+            &PlanApproved {
+                plan_version_id: 1,
+                actor: "h".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, TransitionError::Invalid(TaskState::Received, "PlanApproved")));
+    }
+}

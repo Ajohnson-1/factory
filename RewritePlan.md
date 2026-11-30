@@ -1,0 +1,113 @@
+# Poop Factory — Rust Rewrite Plan
+
+Derived from `Poop Factory v0 Spec.md` + the review in `FreshStartSpec.md`.
+This document is the executable engineering spec for the rewrite. It replaces
+the Node/Trello factory entirely (the old daemon is not running; the checkout
+is available for full cutover).
+
+## 1. Decision record (all closed)
+
+| # | Question | Decision |
+| --- | --- | --- |
+| 1 | Product scope | **Own the entire delivery process.** Agents are replaceable infrastructure; orchestration, policy enforcement, verification, and the audit trail are the asset. |
+| 2 | Trello | **Full retire.** GitHub + terminal are the only surfaces. The board contract (docs/factory.md) is dead; nothing carries its tag/watermark semantics forward. |
+| 3 | Sandbox | **Docker sidecars per task** (docker 29.9.2 on this box, user in docker group). systemd-run kept as a dev-mode fallback behind the same trait. |
+| 4 | First repo | **DiscordMod** (`Ajohnson-1/DiscordMod`, Rust workspace, GH Actions `ci.yml`, deploy key `factory_github_deploy_discordmod_ed25519` already provisioned). |
+| 5 | Agent runtime | `omp` behind the `AgentRuntime` trait, executed **inside the runner container** (binary baked into the image, host copy never invoked directly). Replaceable: new runtime = new runner image layer. |
+| 6 | State storage | SQLite (rusqlite, bundled, WAL), canonical. Plans stored as versioned rows + artifacts; PR links the artifact. |
+| 7 | CI | GitHub Actions via octocrab (DiscordMod already has it). |
+| 8 | Reviewers | Correctness + security first. Maintainability at M5. |
+| 9 | Notifications | Terminal only. |
+| 10 | Budgets | Conservative per-tier defaults, tunable in config; reserved cleanup budget on exhaustion. |
+| 11 | Laya | Existing container at `127.0.0.1:8788` (`laya-typed-decisions`). v1 = record the dataset from day one; scoring via deterministic metrics + LLM judge. Laya adapter is a thin HTTP client, not an architectural dependency. |
+| 12 | Factory deployment | Factory daemon runs as a docker service on this host (same pattern as the discordmod compose stack), so the sandbox mechanism and the daemon runtime are the same thing. |
+| 13 | Toolchain | **Nothing is installed on the host.** cargo/rustc run in `rust:1-slim` containers (mounted workspace + cached target volume); the daemon and CLI ship as images; agent execution uses a per-language runner image with toolchain + `omp` + git baked in (DiscordMod: `factory-runner-rust`). The host needs only what it already has: docker, git, the omp binary (baked into the runner image at build time). |
+
+## 2. What the review fixed in the design (P0/P1 → mechanism)
+
+| Review finding | Mechanism in the Rust design |
+| --- | --- |
+| Worktree ≠ sandbox | `factory-exec` launches every agent as a docker container: worktree bind-mounted rw, repo checkout ro-or-absent, host `$HOME` and `~/.ssh` not mounted, env scrubbed to an explicit allowlist, `--network` set per role (implementer: GitHub-only allowlist where the host supports it; reviewers: none beyond GitHub), short-lived least-privilege token injected as a file mount, not an env var. |
+| Security reviewer is advisory | Enforcement is deterministic code in `factory-verify` (pre-PR) and a CI job (re-check). A reviewer's "approve" never relaxes a policy; only the orchestrator's predicate does. |
+| Orchestration underspecified | Append-only `task_events` log; state is a transactional projection of events; explicit `apply(state, event) -> Result<Transition>` pure function; task lease (`lease_owner` + `lease_expires`, heartbeat, expiry = resumable, NOT failure); dedupe unique index `(source, external_id)` on events; interrupted-run vs failed-task are distinct event codes. |
+| Approval binds nothing | `plan_versions(id, task_id, hash, body, tier, scope_paths, protected_path_decls, acceptance_criteria)`; `approvals(plan_version_id, actor, ts)`. Implementer receives one immutable version. Touched-paths diff vs declared blast radius is computed deterministically; material deviation → `SCOPE_DRIFT_DETECTED` event → back to awaiting-approval for the delta. |
+| Protected paths by prompt | Policy lives **outside the worktree** (factory DB + exported per-repo config), keyed by repo id. `factory-verify` rejects unauthorized paths before PR; CI workflow re-checks. The policy source cannot be edited by a task because it is not in the checkout the task sees. |
+| Round ambiguity | Round = frozen head SHA. `factory-verify` fetches `git diff base...sha`, runs deterministic checks, dispatches all reviewers against that exact SHA, consolidates findings (dedupe by file+line+defect key; classify blocking / suggestion / question / false-positive), one implementer fix batch → new SHA → next round. Max 3. |
+| Merge-readiness semantics | `merge_ready` predicate evaluated against the **current PR head SHA**: plan approval valid for the head (no drift) AND required checks green for that SHA AND all required reviewers approved that SHA AND no open blocking findings AND no pending security escalations. Re-evaluated on every `Synchronize`/check event. |
+| Cost model | Per-tier budgets: tokens, wall-clock, agent invocations, tool calls, CI reruns (≤5), PR updates, review rounds (≤3), concurrent tasks, dollars. Exhaustion emits `BUDGET_EXHAUSTED`, then spends from the reserved cleanup budget to post the escalation summary and park the task. |
+
+## 3. Workspace layout
+
+```
+factory/                    # this repo, rewritten
+├── Cargo.toml              # workspace
+├── Makefile                # host dev loop: every target shells into docker (build/test/clippy in rust:1-slim, target cache volume)
+├── Dockerfile              # factory daemon+cli image (multi-stage: build in rust:1-slim, runtime = minimal + git)
+├── compose.yaml            # factory daemon service, bind mounts (repos, factory-home volume); joins the existing docker host
+├── images/runner-rust/     # agent runner image: cargo toolchain + omp + git baked; registry entry names the runner per repo
+├── crates/
+│   ├── factory-core/       # types, event enum, pure transitions, plan/tier/budget/finding models
+│   ├── factory-store/      # SQLite: events, projections, leases, costs, traces, redaction
+│   ├── factory-orchestrator/# worker loop, scheduling, recovery, cancellation, escalation
+│   ├── factory-agent/      # AgentRuntime trait + omp adapter (exec in runner container, JSONL trace, usage)
+│   ├── factory-exec/       # sandbox backends: docker (default), systemd-run (dev)
+│   ├── factory-git/        # worktree/branch ops via git CLI (runs inside the daemon container; repos bind-mounted)
+│   ├── factory-github/     # octocrab: PRs, checks, reviews, short-lived token mint
+│   ├── factory-verify/     # deterministic checks, rounds, dedupe, merge_ready, policy enforcement
+│   └── factory-cli/        # `factory` binary: run/approve/answer/status/stop/takeover
+├── config/                 # repos.toml registry (path, base branch, CI, runner image, protected paths, reviewer domains)
+├── prompts/                # planner.md, implementer.md, correctness.md, security.md (from old docs/factory-prompts, rewritten)
+├── review-guide/           # carried: per-area ground-truth docs (labeled reviewer data)
+├── eval/                   # carried: cases.jsonl → golden tasks
+└── docs/                   # this plan, lifecycle spec, §11A sandbox model, §12A recovery, §8A verification contracts
+```
+
+CLI ↔ daemon on one host: the `factory` binary ships in the same image as the daemon. Interactive commands (`run`, `answer` with terminal Q&A) run as `docker run -it` against the shared SQLite volume (WAL handles same-host multi-process access; all writes are append-only events); read/decide commands (`approve`, `status`, `takeover`) may also run via `docker exec` into the daemon container. The host just runs `docker`. The daemon container gets `/var/run/docker.sock` (task containers are launched as siblings on the host daemon, not nested) plus read-only mounts of the repo checkouts and the GitHub deploy key; task containers see only their worktree, a token file, and scrubbed env.
+
+State machine (derived from events; the review's event names verbatim plus the deltas):
+
+```
+TASK_CREATED → PLANNING_STARTED → (ASKS...) → PLAN_GENERATED(vN)
+→ PLAN_APPROVED(vN, hash) → WORKTREE_CREATED → IMPLEMENTATION_STARTED
+→ SCOPE_DRIFT_DETECTED? → PLAN_APPROVED(vN+1)?
+→ PR_CREATED → CI_STARTED / REVIEW_STARTED(sha)
+→ FINDINGS_CONSOLIDATED → (IMPLEMENTATION_RESUMED → PR_UPDATED)* ≤3
+→ MERGE_READY(sha) → MERGED | ESCALATED | CANCELLED | REJECTED
++ RUN_INTERRUPTED ≠ TASK_FAILED; LEASE_EXPIRED → RESUME; HUMAN_TAKEOVER as first-class
+```
+
+## 4. Carried forward from the old repo
+
+- `docs/review-guide/*.md` → `review-guide/` (per-area review ground truth; feeds reviewer prompts; part of the day-one Laya dataset).
+- `eval/cases.jsonl` → `eval/` (golden tasks).
+- `docs/factory-prompts/*` → `prompts/` (stage prompts rewritten for terminal/GitHub contract, board references stripped).
+- `.env.example` inventory → per-repo secret registry (what exists, so redaction can be verified).
+- Everything else — Trello daemon, board contract, JS deploy runners, jest suite, package.json — deleted at cutover. git history keeps them.
+
+## 5. Day-one security floor (moved earlier than the review's M4)
+
+Agents execute arbitrary repo code from M1, so even in Milestone 1:
+- env scrubbed to an explicit allowlist; no `~/.ssh`, no host `.env` inside the sandbox;
+- repo-scoped, task-scoped GitHub token that cannot push `master`/`main`, merge, or change settings;
+- one worktree container per task, removed on terminal state (cancel keeps the worktree, deletes the container).
+Full network allowlisting + mount policy harden at M4; self-modification stays gated behind M4 completion.
+
+## 6. Milestones and exit criteria
+
+| M | Build | Exit criterion |
+| --- | --- | --- |
+| 0 | Docker-only build harness (`Makefile` targets → `rust:1-slim` with mounted workspace + named target-cache volume); workspace scaffold with all 9 crates compiling **in-container**; docs/spec 8A/11A/12A written; DiscordMod onboarding preflight recorded (branch cleanliness, build/test commands `cargo test`/`make`, CI config, branch protection, protected paths, secret scan, GitHub permissions) | `make test` green in-container; preflight doc in `docs/onboarding/discordmod.md`; zero host installs performed |
+| 1 | End-to-end thin slice, **in-memory state**: `factory run "prompt" --repo discordmod` → omp planner (terminal Q&A) → plan approval → omp implementer in docker+worktree → `cargo test` locally → PR on GitHub | One real DiscordMod PR born from one prompt, human merges |
+| 2 | SQLite event log + orchestrator worker: restart resume, lease expiry, idempotent replay, `factory stop` (graceful + forced), per-tier budgets | `docker rm -f` the daemon mid-implementation → restart → task resumes at the right step, no duplicate PR |
+| 3 | CI watch + fix loop; correctness + security reviewers; SHA-frozen rounds; finding dedupe/classification; escalation summary; `merge_ready` predicate | A seeded CI failure and a seeded security finding each flow through bounded loops to either MERGE_READY or a useful escalation |
+| 4 | Full docker sandbox policy (network, mounts, token files); protected-path enforcement + CI re-check; `factory takeover` / resume; trace secret redaction; recovery fault-injection tests | Proof test: agent in sandbox cannot read host keys/.env; PR touching a protected path without authorization is rejected before creation |
+| 5 | Maintainability reviewer; repo #2 registered; factory self-modification; deploy ownership (the docker-ssh / self driver logic reimplemented); Laya dataset export + LLM-judge scoring against `127.0.0.1:8788` events | A factory PR to the factory repo merges through the factory itself |
+
+Success metrics per v0 spec §14, measured from events (human minutes per merged PR is derived from ask/approval event timestamps).
+
+## 7. Cutover order
+
+1. M0–M1 in this checkout on a fresh `master` (history kept; Node tree removed in one commit at M0 exit).
+2. Old artifacts (`config/factory-repos.json`, scripts/, tests/, package*.json, docs/factory*.md) deleted at M0 exit — nothing imports them, nothing is running.
+3. Factory daemon container joins the docker host at M2 (same supervision pattern as the discordmod stack).
+4. discord-bot prod keeps its existing containers; deploy ownership returns at M5, not before.

@@ -1,0 +1,214 @@
+# 12A — Orchestration and Recovery
+
+How the daemon turns the event log into state, work, and recovery. Enforcement code:
+`crates/factory-store/src/lib.rs` (log, projection, leases, traces), `crates/factory-core/src/event.rs` (vocabulary),
+`crates/factory-core/src/state.rs` (`apply`, `TaskState`, `MAX_REVIEW_ROUNDS`), `crates/factory-core/src/budget.rs`
+(`Budget`, `Usage`, `CLEANUP_RESERVE_CENTS`), `crates/factory-orchestrator` (worker loop, recovery, cancellation),
+`crates/factory-exec` (container lifecycle, see `docs/specs/11A-execution-security.md`).
+Verification rules that consume these events: `docs/specs/8A-verification-contracts.md`.
+
+## 1. Source of truth: the append-only event log
+
+`factory-store`'s `DDL_TASK_EVENTS`:
+
+```sql
+CREATE TABLE IF NOT EXISTS task_events (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id    INTEGER NOT NULL,
+    dedup_key  TEXT    NOT NULL UNIQUE,
+    at         TEXT    NOT NULL,
+    event      TEXT    NOT NULL
+);
+```
+
+- `task_events` is **append-only**: no UPDATE, no DELETE, forever. `event` is the serde JSON of
+  `factory_core::event::TaskEvent` (`#[serde(tag = "kind", rename_all = "snake_case")]`); the kind names are stable
+  wire format — stored in this table and exported to the Laya dataset, so renames are migrations, not refactors.
+- The task's current state is the projection `Task { state, asked_from, pre_escalation, pre_takeover, review_round }`
+  produced by the pure function `factory_core::state::apply(task, event) -> Result<Task, TransitionError>`, total
+  over (projection, event), never doing IO. **Agents never call it; deterministic code owns every transition.**
+- The event insert and the projection update run in the **same SQLite transaction** (WAL mode, rusqlite bundled).
+  A crash between them cannot exist: replaying any prefix of `task_events` yields the stored projection exactly, so
+  `factory status` and recovery read the same truth. Full-text artifacts (plan bodies, escalation summaries) are
+  rows beside the events, never only on the branch.
+- `TaskState` (the only states that exist): `Received, Planning, AwaitingAnswer, AwaitingPlanApproval, Approved,
+  Implementing, PrOpen, ChecksAndReview, AwaitingMerge, Escalated, HumanTakeover, Merged, Cancelled, Rejected`.
+  Terminal per `TaskState::is_terminal()`: `Merged | Cancelled | Rejected` — `apply` rejects every event in a
+  terminal state (`TransitionError::Terminal`); follow-up work is a new task.
+
+## 2. Event vocabulary
+
+One line of operational semantics each; the state effect is exactly what `apply` implements.
+
+| Event | Semantics |
+| --- | --- |
+| `TaskCreated { prompt, repo }` | Row created; projection `Received`. The prompt and repo id live here, not only in memory. |
+| `PlanningStarted { run_id }` | Planner run dispatched in its container; `Received → Planning`. |
+| `AskPending { run_id }` | An agent needs human input; legal from `Planning`/`Implementing`/`PrOpen`/`ChecksAndReview`; parks in `AwaitingAnswer`, origin saved in `asked_from`. |
+| `Answered { actor }` | Human answered in terminal Q&A; returns to `asked_from` (missing origin ⇒ `TransitionError::MissingOrigin`). |
+| `PlanGenerated { plan_version_id, hash, tier }` | Planner emitted plan version vN; `Planning → AwaitingPlanApproval`; during `AwaitingPlanApproval` a new version replaces the stale pending one (scope-drift re-planning, 8A §4). |
+| `PlanApproved { plan_version_id, actor }` | Human approved `(id, hash)` binding; `AwaitingPlanApproval → Approved`. |
+| `PlanRejected { plan_version_id, actor }` | Human rejected the plan; `AwaitingPlanApproval → Rejected` (terminal). |
+| `ChangesRequested { plan_version_id }` | Human wants a revised plan; `AwaitingPlanApproval → Planning`. |
+| `WorktreeCreated { path }` | Worktree + task branch exist (idempotent creation, §7); `Approved` stays `Approved`. |
+| `ImplementationStarted { run_id }` | Implementer run dispatched against the approved plan version; `Approved → Implementing`; in `Implementing` it records a new attempt (fix batch, CI-fix, or interrupted-run re-dispatch) without re-approval. |
+| `ScopeDriftDetected { paths }` | `plan::scope_drift` found touched paths outside `scope_paths` (8A §4); `Implementing → AwaitingPlanApproval` — approval binding revoked for the delta. |
+| `PrCreated { pr_number, head_sha }` | PR opened for the task branch; `Implementing → PrOpen`. |
+| `PrUpdated { head_sha }` | New head SHA pushed (fix batch, CI fix, or human push); state unchanged; supersedes every verdict recorded for older SHAs (8A §1). |
+| `CiStarted { head_sha }` | Required checks observed running for that SHA; `PrOpen → ChecksAndReview`. |
+| `CiCompleted { head_sha, green }` | Check outcome recorded for that exact SHA; state unchanged (the `MergeReadiness` projection absorbs it; 8A §3). |
+| `ReviewStarted { head_sha }` | A review round began against the frozen SHA; `PrOpen → ChecksAndReview`, or from `ChecksAndReview` increments `review_round` (cap `MAX_REVIEW_ROUNDS`). |
+| `FindingsConsolidated { head_sha, blocking }` | Round closed with `blocks()`-count `blocking` (8A §2): `0 → AwaitingMerge`; `>0` and `review_round >= MAX_REVIEW_ROUNDS → Escalated`; else `→ Implementing` (fix batch). |
+| `AgentRunInterrupted { run_id, reason }` | A run died **without the task failing** (`InterruptReason`: `ProcessExit { code }`, `Signaled { signal }`, `Timeout`). State **unchanged**; recovery re-leases and retries (§4–5). |
+| `LeaseExpired { previous_owner }` | Lease lapsed without heartbeat. State **unchanged**; resumable, never failure (§3). |
+| `AgentRunFailed { run_id, kind }` | A run genuinely failed with `FailureKind` (§5): `Agent`/`Infrastructure` → state unchanged (retried in place); `Ci`/`Test` → `Implementing` (fix loop, budget-counted); `ReviewerDisagreement`/`SecurityEscalation`/`HumanRejection`/`BudgetExhaustion` → `Escalated` with `pre_escalation` saved. |
+| `BudgetExhausted { budget }` | `Usage::first_exhausted` named a budget (`tokens`/`wall_clock_secs`/`agent_invocations`/`tool_calls`/`ci_reruns`/`pr_updates`/`review_rounds`/`dollars_cents`); from `Implementing`/`ChecksAndReview` → `Escalated`; the reserve then funds reporting (§10). |
+| `Escalated { reason }` | Parked for the human (`EscalationReason`: `LoopCap`, `BudgetCap`, `SecurityFinding`, `ScopeDriftUnresolved`, `ReviewerDisagreement`); origin saved in `pre_escalation`; escalation summary written (§10). |
+| `EscalationResume` | Human resolves the escalation by continuing: `Escalated → pre_escalation`. |
+| `EscalationAbandon` | Human resolves the escalation by abandoning: `Escalated → Rejected`. |
+| `HumanTakeover` | First-class takeover (8A §7, §9 below); legal from `Planning`/`AwaitingAnswer`/`Implementing`/`ChecksAndReview`/`AwaitingMerge`; origin saved in `pre_takeover`. |
+| `AgentResume` | Hand back after takeover: `HumanTakeover → pre_takeover`; the new head SHA (if the human pushed) starts the next verification round (8A §1). |
+| `Merged { sha }` | Human merged; `AwaitingMerge → Merged` (terminal); token revoked (11A §5), container removed. |
+| `CancelRequested` | Legal from **every** non-terminal state ⇒ `Cancelled` (terminal), bookkeeping fields cleared (§8). |
+
+Invalid combinations (e.g. `PlanApproved` while `Implementing`) return `TransitionError::Invalid` and are recorded
+as anomalies for `factory status`, never applied.
+
+## 3. Task leases
+
+`tasks.lease_owner` + `tasks.lease_expires_at` implement the execution lease. Claim is **one statement, no lock
+file**:
+
+```sql
+UPDATE tasks SET lease_owner = ?, lease_expires_at = ?
+ WHERE id = ? AND (lease_owner IS NULL OR lease_expires_at < now)
+```
+
+Zero rows changed ⇒ someone else holds it; the worker moves on. The holder heartbeats (pushes
+`lease_expires_at` forward) for as long as it drives the task's container.
+
+**Lease expiry means RESUMABLE, never failure.** When any worker next claims an expired lease, it appends
+`LeaseExpired { previous_owner }` — `apply` leaves the state untouched — then re-claims and re-dispatches the step
+appropriate to the unchanged state (a fresh container, a fresh token per 11A §5). Dead workers are not punished:
+a crashed daemon, an OOM-killed worker, or a `docker rm -f` all converge on "someone claims the lease, records
+`LeaseExpired`, and resumes the same step." `LeaseExpired` is idempotent under duplicate delivery via its
+`dedup_key` (§6).
+
+## 4. Interrupted ≠ failed
+
+Three distinct codes with three distinct meanings; conflating them is the failure mode this whole document exists
+to prevent:
+
+- `RunStatus::Interrupted` / `AgentRunInterrupted` — the run died without judging anything (restart, kill, timeout).
+  Not failure. State unchanged; the work is simply re-attempted under the same task budgets (`agent_invocations`
+  still counts the attempt).
+- `LeaseExpired` — nobody was even watching. Not failure. State unchanged; resumable (§3).
+- `RunStatus::Failed` / `AgentRunFailed { kind }` — the run genuinely failed, and `FailureKind` decides what
+  happens (v0/review §5 taxonomy): retry in place (`Agent`, `Infrastructure`), route back to a budget-counted fix
+  implementation (`Ci`, `Test`), or escalate to the human (`ReviewerDisagreement`, `SecurityEscalation`,
+  `HumanRejection`, `BudgetExhaustion`). Never "blindly implement again" for the escalation kinds.
+
+`agent_runs` rows carry `attempt`; an interrupted attempt and a failed attempt are distinct rows with distinct
+codes, so cost accounting, Laya export, and recovery all read the same distinction the state machine did.
+
+## 5. Crash recovery walk-through
+
+Scenario: daemon `docker rm -f`'d mid-implementation (the M2 exit criterion). The task container is a sibling on
+the host daemon and keeps running briefly with nobody reading its pipe; its token and worktree survive.
+
+1. **Restart.** `compose up` brings the daemon back; `factory-store` opens the same SQLite volume (WAL). Nothing is
+   in memory; truth is `task_events`.
+2. **Scan.** The orchestrator selects non-terminal tasks with `lease_owner IS NULL OR lease_expires_at < now`.
+   The crashed task matches (its heartbeat stopped).
+3. **Lease handoff.** The daemon claims it (single UPDATE, §3) and appends
+   `LeaseExpired { previous_owner: "<old daemon id>" }` — state stays `Implementing`.
+4. **Orphan accounting.** The `agent_runs` row for the old `run_id` has no terminal status. The daemon stops the
+   orphan container (11A §3: one container per task at a time), and appends
+   `AgentRunInterrupted { run_id: "<old>", reason: ProcessExit { code: None } }` — state stays `Implementing`,
+   attempt N is recorded as interrupted, not failed (§4).
+5. **Re-dispatch.** With `state == Implementing` and no open `AskPending`, the daemon launches attempt N+1: rebuild
+   the `TaskSpec` from registry data, mint a fresh task token (old one dies with the container, 11A §5), start the
+   container on the **existing worktree** — `WorktreeCreated` is already in the log, so creation is skipped (§7) —
+   and append `ImplementationStarted { run_id: "<new>", }` after a successful launch. The implementer prompt
+   carries the same approved `plan_version_id`/`plan_hash`; the agent's prior partial diff is simply there in the
+   worktree for it to continue from.
+6. **Downstream idempotence.** If the crash happened after the agent pushed but before `PrCreated` was recorded,
+   the post-run PR step checks GitHub before creating (open PR for the task branch ⇒ record `PrCreated { pr_number,
+   head_sha }` for the existing PR, never a second one). CI/review watches key off the recorded head SHA, so a
+   restart mid-watch re-subscribes and replays check events, deduped by `dedup_key` (§6).
+
+Invariant the exit test asserts: after restart, the task resumes at the right step, state matches replay, and
+**no duplicate PR** exists. Every state change in this walk-through is two appends (`LeaseExpired`,
+`AgentRunInterrupted`) that `apply` maps to identity — recovery is invisible in the state machine by construction.
+
+## 6. Duplicate events
+
+`dedup_key` carries the UNIQUE index, so duplicates die **at insert, not at handling time** (the `Recorded { seq,
+task_id, dedup_key, ... }` row shape pins this). Webhook redeliveries, retried pollers, and replay after a
+half-processed crash all produce the same deterministic `dedup_key` for the same external observation; the second
+insert is ignored and the handler never runs twice. Consequence: side effects (§7) are dispatched only on the
+insert that actually appended, and `apply` never sees the same transition twice. Event handling is therefore
+idempotent without any handler keeping its own "seen" set.
+
+## 7. Idempotent side effects
+
+Side effects are dispatched after the transaction and are check-exists-before-create, so any replay lands on the
+existing artifact:
+
+- **Worktree/branch create** (`factory-git`): create-if-missing at `WorktreeCreated`'s step; a replayed step finds
+  the worktree and records the event once (existing row suppresses the append).
+- **Container start**: keyed by `(task_id, run_id)`; a crashed sibling is stopped before attempt N+1 starts, so
+  two containers never share a worktree.
+- **PR create** (`factory-github`): search for an open PR from the task branch first; found ⇒ adopt it (record
+  `PrCreated` with its number/head SHA), absent ⇒ create then re-verify. The head SHA from GitHub's response is
+  what gets recorded — never a locally guessed SHA.
+- **Token mint**: per launch, revocable, file-mounted (11A §5) — minting twice is harmless; leaking once is not.
+
+## 8. Cancellation
+
+`CancelRequested` is legal from every non-terminal state and sets `Cancelled`; bookkeeping fields (`asked_from`,
+`pre_escalation`, `pre_takeover`) are cleared. On cancel: the task's container is **deleted**, the **worktree is
+kept** (the human may still want the diff), the token is revoked, and any open PR is left in place with a terminal
+comment — deleting history is the human's call, never the daemon's. `Cancelled` is terminal: later external events
+(a late webhook, an old CI callback) hit `TransitionError::Terminal`, are dropped by dedup/anomaly log, and change
+nothing. In-flight agent runs are not recorded as `AgentRunFailed`; the cancel itself is the explanation.
+
+## 9. `factory stop`, takeover, and resume
+
+- **`factory stop` (graceful):** stop dispatching new work; let running runs finish up to a drain timeout; release
+  leases; **park every non-terminal task in its current state**. Parking records no failure event — parked tasks
+  resume from exactly their parked state when the daemon starts.
+- **`factory stop --force`:** kill task containers immediately; each in-flight run records
+  `AgentRunInterrupted { run_id, reason: Signaled { signal } }` — state unchanged (§4) — then leases are released
+  and tasks parked. Graceful and forced differ only in how the runs end; **both park, never fail**. The kill switch
+  (v0 §11) halts all agents and parks all tasks; it never loses state because state is the event log.
+- **Human takeover:** `factory takeover` appends `HumanTakeover` (from any state where a human can usefully
+  intervene, §2 table); the orchestrator stops dispatching agents for that task and releases its lease. The human
+  works in the worktree and pushes to the task branch — the pushed SHA arrives as `PrUpdated { head_sha }` like any
+  other push, so verification treats human code identically (8A §1, §7). `factory answer`/`resume` hand back:
+  `AgentResume` returns to `pre_takeover` and the orchestrator drives the new head through checks and review.
+  Takeover is first-class, not a failure state: nothing about it lowers `review_round` or budgets.
+
+## 10. Escalation summaries and the cleanup reserve
+
+On `Escalated { reason }` (loop cap, budget cap, security finding, unresolved scope drift, reviewer disagreement)
+and on `BudgetExhausted { budget }`, the orchestrator MUST write an escalation summary as a store row (beside the
+events) with exactly three sections — this is the human's decision packet:
+
+1. **What is still failing** — the failing check/finding/trigger with its `head_sha`, file/line for findings, and
+   the named exhausted `Budget` field for `BudgetExhausted`.
+2. **What was tried** — derived from the event log: rounds per SHA (`ReviewStarted`/`FindingsConsolidated` pairs),
+   fix batches, CI reruns, interrupted attempts with `InterruptReason`, prior escalations on the same task.
+3. **A recommendation** — exactly one of: narrow scope (with the proposed reduced `scope_paths`), take over
+   (`HumanTakeover`), or abandon (`EscalationAbandon`) — plus the reason enum that fired.
+
+The summary is posted to the PR and printed by `factory status`; a task never silently stops and never loops
+further while escalated.
+
+**`CLEANUP_RESERVE_CENTS` rule** (`factory_core::budget`, currently `100` cents): a small operational budget always
+reserved **on top of** the task budget. When `Usage::first_exhausted` fires — including on `dollars_cents` — the
+orchestrator is spending from the reserve, and the reserve may be spent **only** to preserve state, redact traces
+(11A §6), post the summary, clean up (container removal, token revocation), and record the escalation. Budget
+exhaustion must never prevent reporting: exhaustion emits `BudgetExhausted { budget }` first, then spends the
+reserve to park the task with a full decision packet. If even the reserve is gone, the events and projection are
+already committed — the packet's section 1–2 content remains reconstructible from `task_events` alone.

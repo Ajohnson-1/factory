@@ -1,23 +1,56 @@
 # factory
 
-Self-operating software factory: a Trello-driven pipeline that plans, implements, reviews, ships, and verifies cards across registered repos.
+A personal agentic software factory: a prompt goes in, a reviewed, CI-green
+pull request comes out — with a human at every decision that matters.
 
-## Deploys
+This repo is the Rust rewrite (`RewritePlan.md`) of the v0 factory
+(`Poop Factory v0 Spec.md`, reviewed in `FreshStartSpec.md`). The Trello-driven
+Node implementation is retired; its history is kept in git. GitHub + terminal
+are the only surfaces.
 
-The authoritative spec is [docs/factory.md § "Deploy drivers (per-repo)"](docs/factory.md#deploy-drivers-per-repo). Each repo deploys through its registered `deploy.driver` — `docker-ssh` for discord-bot prod, `self` for the factory runtime. The `[DEPLOY]`/`[VERIFY:*]`/`[ROLLBACK]` comment contract is identical across drivers; only the runners differ.
+## How it works (one sentence)
 
-The command lines below are reproduced verbatim from `deployCommands()` in `scripts/lib/factory-registry.js` — keep them character-exact with the code so this quick reference cannot drift from the runner.
+The **orchestrator owns the workflow; agents perform work within it**: a pure
+event-sourced state machine (`factory-core`) drives omp agents that execute in
+disposable docker task containers, bounded by plan-version approval, budgets,
+and deterministic verification — humans approve plans and merge PRs.
 
-### docker-ssh (discord-bot prod) — run from the discord-bot checkout
+## Layout
 
-- `build: node scripts/deploy.js build master`
-- `deploy: node scripts/deploy.js deploy <sha>`
-- `rollback (after [VERIFY:FAIL]): node scripts/deploy.js rollback`
-- `verify: node scripts/verify-deploy.js`
+| Path | What |
+| --- | --- |
+| `RewritePlan.md` | The binding engineering plan: decisions, P0/P1 mechanisms, milestones M0–M5 |
+| `docs/specs/8A-verification-contracts.md` | Review rounds, findings, merge-readiness |
+| `docs/specs/11A-execution-security.md` | Sandbox, credentials, enforcement |
+| `docs/specs/12A-orchestration-recovery.md` | Events, leases, crash recovery |
+| `docs/onboarding/discordmod.md` | First-repo preflight |
+| `crates/factory-core` | Events, state machine, plans, tiers, budgets, findings (pure, IO-free) |
+| `crates/factory-store` | SQLite event log + projections (M2) |
+| `crates/factory-orchestrator` | Worker, leases, recovery (M2) |
+| `crates/factory-agent` | Replaceable `AgentRuntime` boundary (omp adapter M1) |
+| `crates/factory-exec` | Docker sandbox launch + enforcement (M1/M4) |
+| `crates/factory-git` | Worktree-per-task operations |
+| `crates/factory-github` | PRs, checks, reviews, scoped tokens |
+| `crates/factory-verify` | Deterministic checks, review aggregation, `merge_ready` |
+| `crates/factory-cli` | The `factory` binary: run/approve/answer/status/stop/takeover/daemon |
+| `review-guide/` | Per-area review ground truth (carried; feeds reviewers + the Laya dataset) |
+| `eval/cases.jsonl` | Golden tasks (carried) |
+| `prompts/` | Stage prompt seeds (being rewritten for the terminal/GitHub contract) |
 
-### self (factory runtime) — run from the factory checkout
+## Dev loop
 
-- `build: none — pushing to master IS the artifact`
-- `deploy: node scripts/deploy-factory.js deploy (git pull --ff-only origin master in the runtime clone + detached daemon restart)`
-- `rollback (after [VERIFY:FAIL]): node scripts/deploy-factory.js rollback (checkout the previous sha + restart)`
-- `verify: node scripts/verify-factory.js (daemon unit active + a board poll logged after the restart)`
+Nothing is installed on the host — every cargo invocation runs in a container
+(`rust:1-slim-bookworm`, cached volumes):
+
+```bash
+make test      # cargo test --workspace, in-container
+make clippy    # cargo clippy -- -Dwarnings
+make fmt       # cargo fmt
+make image     # factory:local (daemon + cli)
+make runner    # factory-runner-rust:local (agent sandbox image)
+```
+
+Status: **M0** — deterministic core compiles and its state machine, plan-scope,
+budget, finding-dedup, and merge-readiness semantics are tested; docker harness
+and specs in place. Next (M1): the first end-to-end `factory run` against
+DiscordMod.

@@ -1,0 +1,10 @@
+//! The deterministic core: events, the task state machine, plan versions,
+//! risk tiers, budgets, findings. No IO, no async, no tokio — `cargo test`
+//! covers all of it. Everything else in the factory reads or feeds these types.
+
+pub mod budget;
+pub mod event;
+pub mod finding;
+pub mod plan;
+pub mod state;
+pub mod tier;

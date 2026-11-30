@@ -1,0 +1,132 @@
+//! Per-tier budgets (v0 §8 + review P1: caps beyond tokens). Exhaustion must
+//! never prevent reporting/escalation: `CLEANUP_RESERVE` is spent only on
+//! summary, cleanup, and escalation work.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Budget {
+    pub tokens: u64,
+    pub wall_clock_secs: u64,
+    pub agent_invocations: u64,
+    pub tool_calls: u64,
+    pub ci_reruns: u64,
+    pub pr_updates: u64,
+    pub review_rounds: u32,
+    pub dollars_cents: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    pub tokens: u64,
+    pub wall_clock_secs: u64,
+    pub agent_invocations: u64,
+    pub tool_calls: u64,
+    pub ci_reruns: u64,
+    pub pr_updates: u64,
+    pub review_rounds: u32,
+    pub dollars_cents: u64,
+}
+
+impl Usage {
+    /// Name of the first exhausted budget, if any. The orchestrator turns
+    /// that into a `BudgetExhausted { budget }` event.
+    pub fn first_exhausted(&self, b: &Budget) -> Option<&'static str> {
+        if self.tokens >= b.tokens {
+            return Some("tokens");
+        }
+        if self.wall_clock_secs >= b.wall_clock_secs {
+            return Some("wall_clock");
+        }
+        if self.agent_invocations >= b.agent_invocations {
+            return Some("agent_invocations");
+        }
+        if self.tool_calls >= b.tool_calls {
+            return Some("tool_calls");
+        }
+        if self.ci_reruns >= b.ci_reruns {
+            return Some("ci_reruns");
+        }
+        if self.pr_updates >= b.pr_updates {
+            return Some("pr_updates");
+        }
+        if self.review_rounds >= b.review_rounds {
+            return Some("review_rounds");
+        }
+        if self.dollars_cents >= b.dollars_cents {
+            return Some("dollars");
+        }
+        None
+    }
+}
+
+/// Conservative starting caps (review decision 6: start tight, tune with the
+/// first 20 tasks' actual data).
+pub fn default_budgets() -> (Budget, Budget, Budget) {
+    let review_rounds = crate::state::MAX_REVIEW_ROUNDS;
+    (
+        Budget {
+            tokens: 250_000,
+            wall_clock_secs: 1_800,
+            agent_invocations: 6,
+            tool_calls: 400,
+            ci_reruns: 3,
+            pr_updates: 5,
+            review_rounds,
+            dollars_cents: 1_500,
+        },
+        Budget {
+            tokens: 1_000_000,
+            wall_clock_secs: 7_200,
+            agent_invocations: 16,
+            tool_calls: 2_000,
+            ci_reruns: 5,
+            pr_updates: 10,
+            review_rounds,
+            dollars_cents: 6_000,
+        },
+        Budget {
+            tokens: 2_000_000,
+            wall_clock_secs: 14_400,
+            agent_invocations: 28,
+            tool_calls: 4_000,
+            ci_reruns: 5,
+            pr_updates: 15,
+            review_rounds,
+            dollars_cents: 15_000,
+        },
+    )
+}
+
+/// Small operational budget always reserved on top of the task budget, spent
+/// only to preserve state, redact, and escalate on exhaustion.
+pub const CLEANUP_RESERVE_CENTS: u64 = 100;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_cap_is_detected_independently() {
+        let (b1, _, _) = default_budgets();
+        let base = Usage {
+            tokens: 1,
+            wall_clock_secs: 0,
+            agent_invocations: 0,
+            tool_calls: 0,
+            ci_reruns: 0,
+            pr_updates: 0,
+            review_rounds: 0,
+            dollars_cents: 0,
+        };
+        assert_eq!(base.first_exhausted(&b1), None);
+
+        let mut u = base;
+        u.ci_reruns = b1.ci_reruns;
+        assert_eq!(u.first_exhausted(&b1), Some("ci_reruns"));
+
+        let mut u = base;
+        u.dollars_cents = b1.dollars_cents;
+        assert_eq!(u.first_exhausted(&b1), Some("dollars"));
+    }
+}

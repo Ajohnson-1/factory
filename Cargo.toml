@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/factory-core",
+    "crates/factory-store",
+    "crates/factory-orchestrator",
+    "crates/factory-agent",
+    "crates/factory-exec",
+    "crates/factory-git",
+    "crates/factory-github",
+    "crates/factory-verify",
+    "crates/factory-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "UNLICENSED"
+
+[workspace.dependencies]
+factory-core = { path = "crates/factory-core" }
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }

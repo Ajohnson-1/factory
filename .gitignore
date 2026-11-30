@@ -1,13 +1,10 @@
-node_modules/
+# Rust workspace
+/target
+
+# runner image staging (the host omp binary, copied by `make runner`)
+images/runner-rust/.omp-binary
+
+# local secrets and scratch
 .env
-data/
 *.log
-*.orig
-*.mjs
 .DS_Store
-
-# Repo rule: this project is ESM via "type": "module", so .js is already an ES
-# module. Scratch probes landed as .mjs in discord-bot and drifted from the tree.
-
-# machine-local registry override (live copies live OUTSIDE the repo tree; FACTORY_REPOS_FILE)
-config/factory-repos.local.json

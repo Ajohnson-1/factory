@@ -1,42 +1,35 @@
-# AGENTS.md — the factory repo
+# AGENTS.md — the factory repo (Rust rewrite)
 
-Trello cards drive headless coding agents. This repo holds the factory itself:
-the board dispatcher daemon, the board CLI, the deploy runners, and the repo
-registry. It was extracted from discord-bot (FM-1, card 4e7nwL3J); the design
-and migration state live in [docs/factory-migration.md](docs/factory-migration.md).
+This repo builds the factory itself: an event-sourced orchestrator that runs
+omp agents in disposable docker containers to turn prompts into reviewed,
+CI-green PRs. Read `RewritePlan.md` before changing anything architectural.
 
-## Board contract
+## Non-negotiables
 
-The full board-is-the-state contract (stages, tags, watermarks, ask protocol,
-risk gate) is [docs/factory.md](docs/factory.md). Stage prompts:
-[docs/factory-prompts/](docs/factory-prompts/). Factory work flows on the
-factory board `LLNG5MAm` (FM-3 flipped the registry); product cards flow
-permanently on `ZHkVYBN1` (discord-bot).
+1. **Host = docker only.** Never install anything on the host; never invoke
+   cargo/omp/builds directly — use `make` targets (they shell into containers).
+   Never run repo task builds on the host either; those run in task containers.
+2. **The orchestrator owns the workflow; agents never decide policy.** State
+   transitions are exactly `factory_core::state::apply`; new states/events go
+   through the event enum, never side channels.
+3. **No Trello, no Node.js.** Anything board-contract or JS-era is legacy; the
+   old daemon's history is in git only.
+4. **Security is mechanical, not advisory.** `factory-exec::spec_violations`
+   and protected-path checks reject launches/PRs regardless of any agent or
+   reviewer verdict; the security reviewer escalates, the code enforces.
+5. **Tests are the contract.** `factory-core` behavior changes without a
+   failing-then-green test don't exist. Tests go in-container via `make test`.
 
-## Repo registry
+## Where things live
 
-`config/factory-repos.json` maps repo ↔ board ↔ worktree ↔ deploy driver;
-machine-local override via `FACTORY_REPOS_FILE`. FM-2 landed the routing:
-`repoForCard` (`repo:<name>` card label beats the board default;
-unknown/ambiguous → fail-closed `[ASK]`, never a guess), `detectRepo`
-(`--repo` flag → cwd worktree/checkout match → `defaultRepo`), the daemon
-polls every registered board (per-board lists + pollers, one global cap),
-and the run/resume prompts carry a REPO CONTEXT block with the exact
-worktree/bootstrap/deploy lines. The `factory` entry carries `LLNG5MAm`
-since FM-3; `discord-bot` stays on `ZHkVYBN1` — product cards live there.
+- Lifecycle semantics: `docs/specs/12A-*.md` + `crates/factory-core/src/{event,state}.rs`
+- Review/merge semantics: `docs/specs/8A-*.md` + `crates/factory-verify/`
+- Sandbox/credentials: `docs/specs/11A-*.md` + `crates/factory-exec/`
+- Per-repo facts (build/test commands, protected paths): `docs/onboarding/`
+- Reviewer ground truth: `review-guide/`
 
-## Runtime rule
+## Milestones
 
-The daemon runs from **exactly one repo checkout at a time** — since the FM-6
-cutover that is the box `/opt/factory` daemon (systemd user unit); the
-discord-bot factory copies were deleted at FM-7 (AGENTS.md pointer only).
-See docs/factory-migration.md §7.
-
-## Dev loop
-
-```bash
-npm install          # devDep: jest
-cp .env.example .env # TRELLO_KEY/TRELLO_TOKEN required for CLI
-npm test             # jest (daemon + stage prompts) + node --test (the rest)
-node scripts/factory.js status
-```
+M0 done (this tree). M1: end-to-end single task → PR on DiscordMod, in-memory
+state. M2: SQLite store + orchestrator worker (durable recovery). M3: CI/review
+loops. M4: full sandbox enforcement + self-modification. M5: autonomy expansion.

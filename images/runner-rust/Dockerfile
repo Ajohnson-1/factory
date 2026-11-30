@@ -1,0 +1,14 @@
+# Agent runner for Rust repos (config/repos.toml names the runner image per
+# repo): cargo toolchain + git + the omp agent binary, baked. Staged build:
+#   cp ~/.local/bin/omp images/runner-rust/.omp-binary
+#   docker build -t factory-runner-rust:local images/runner-rust
+# Task containers start from this image with ONLY their worktree mounted and
+# env scrubbed to the registry allowlist (docs/specs/11A).
+ARG RUST_IMAGE=rust:1-slim-bookworm
+FROM ${RUST_IMAGE}
+RUN apt-get update \
+	&& apt-get install -y --no-install-recommends git ca-certificates ripgrep \
+	&& rm -rf /var/lib/apt/lists/*
+COPY .omp-binary /usr/local/bin/omp
+RUN chmod +x /usr/local/bin/omp && omp --version
+ENTRYPOINT ["omp"]
