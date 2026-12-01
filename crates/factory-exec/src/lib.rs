@@ -455,20 +455,12 @@ pub fn docker_args(spec: &TaskSpec) -> Vec<String> {
             if m.read_only { ":ro" } else { "" }
         ));
     }
-    // The minted token bind (11A §5) rides the ordinary mount mapping —
-    // emitted here (after the mounts, before the caches) so the argv stays
-    // deterministic even if a caller bypassed the agreement rule. The
-    // read-only suffix is unconditional: the gate has already rejected a
-    // writable token bind, and a token must never become writable by an
-    // argv-mapping accident.
-    if let Some(t) = &spec.token_file {
-        args.push("-v".into());
-        args.push(format!(
-            "{}:{}:ro",
-            t.host.to_string_lossy(),
-            t.container.to_string_lossy()
-        ));
-    }
+    // The minted token bind (11A §5) rides the ordinary mount mapping
+    // above: `spec_violations` requires `token_file` to appear in `mounts`
+    // with identical properties, so emitting it again here would duplicate
+    // the bind in argv (observed live in the task-7 launch logs). The
+    // read-only suffix travels with the mount because the gate rejected any
+    // writable token bind before docker was reached.
     for v in &spec.cache_volumes {
         args.push("-v".into());
         args.push(format!("{}:{}", v.name, v.container.to_string_lossy()));
@@ -991,13 +983,19 @@ mod tests {
         }];
         assert!(spec_violations(&s).is_empty(), "{:?}", spec_violations(&s));
         let args = docker_args(&s);
+        let bind = "/home/factory/factory-tokens/f.token:/run/secrets/task_token:ro";
         let token_at = args
             .windows(2)
-            .position(|w| {
-                w[0] == "-v"
-                    && w[1] == "/home/factory/factory-tokens/f.token:/run/secrets/task_token:ro"
-            })
+            .position(|w| w[0] == "-v" && w[1] == bind)
             .expect("token bind");
+        // Exactly once: the token mount is in `mounts` (agreement rule), so
+        // a second emission here would duplicate the bind in argv.
+        assert_eq!(
+            args.windows(2)
+                .filter(|w| w[0] == "-v" && w[1] == bind)
+                .count(),
+            1
+        );
         let hosts_at = args
             .windows(2)
             .position(|w| w[0] == "-v" && w[1] == "/h:/etc/hosts")
