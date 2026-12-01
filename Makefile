@@ -14,7 +14,7 @@ CARGO := $(DOCKER) run --rm \
 	-v $(REGISTRY_VOL):/usr/local/cargo/registry \
 	--entrypoint cargo $(RUST_IMAGE)
 
-.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs
+.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs egress-smoke
 
 build:
 	$(CARGO) build --workspace
@@ -55,6 +55,16 @@ daemon: image
 
 daemon-logs:
 	docker compose logs -f factory
+
+# M4 exit-run helper: launch a container on factory-task-net behind the
+# FACTORY-Egress chain and print what a task agent can see — forbidden host
+# paths, the scrubbed env, and reachability of policy vs non-policy egress.
+# Same image and network a real task uses; takes a probe script path.
+egress-smoke:
+	$(DOCKER) run --rm --network factory-task-net \
+		-v $(HOME)/factory-worktrees:/home/factory/factory-worktrees:ro \
+		-v $(abspath $(PROBE)):/probe.py:ro \
+		--entrypoint python3 factory-runner-rust:local -u /probe.py
 
 # One-shot CLI against the daemon's shared SQLite volume (identical mounts to
 # the daemon service, so every command reads the same event log);
