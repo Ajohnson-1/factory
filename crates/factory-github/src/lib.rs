@@ -23,9 +23,10 @@ pub struct PrHead {
     pub head_sha: String,
 }
 
-/// One GitHub Actions check run on a commit (8A §3 CI gate input). `status`
-/// is the raw GitHub state (`queued`/`in_progress`/`completed`); `conclusion`
-/// only carries meaning once completed (`success`/`failure`/...).
+/// One CI check on a commit (8A §3 CI gate input), observed as a GitHub
+/// Actions job (see [`GitHub::list_check_runs`]). `status` is the raw
+/// GitHub state (`queued`/`in_progress`/`completed`); `conclusion` only
+/// carries meaning once completed (`success`/`failure`/...).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckRun {
     pub name: String,
@@ -156,10 +157,21 @@ impl GitHub {
         first_pr_head(&resp)
     }
 
-    /// Every check run GitHub reports for `sha` (8A §3 CI gate input).
-    /// `GET /repos/{owner}/{repo}/commits/{sha}/check-runs`, 100 per page;
-    /// GitHub's list response carries `more_total` (runs beyond this page),
-    /// so keep paging with `page=2..` until a page runs dry.
+    /// Every check GitHub reports for `sha` (8A §3 CI gate input), read
+    /// through the Actions API instead of `GET .../commits/{sha}/check-runs`
+    /// (which answers 403 "Resource not accessible by personal access
+    /// token" for this fine-grained PAT — it lacks the Checks permission,
+    /// while the Actions permission is granted). Actions jobs carry the
+    /// exact display names the registry pins as `required_checks` and the
+    /// same `status`/`conclusion` vocabulary as check runs, so the job list
+    /// is a drop-in observation source: `GET .../actions/runs?head_sha={sha}`
+    /// to find every workflow run for the commit (push and pull_request
+    /// events both matter), then `GET .../actions/runs/{id}/jobs` per run.
+    /// Both lists page at 100 per page; a full page means more may follow,
+    /// so keep incrementing `page` until a page comes back short. The
+    /// result is deduplicated by job name, newest attempt (highest run id)
+    /// wins, so the store's (task, head, name) UPSERT sees one stable row
+    /// per check.
     pub fn list_check_runs(
         &self,
         owner: &str,
@@ -181,28 +193,50 @@ impl GitHub {
             .personal_token(self.token.clone())
             .build()
             .map_err(|e| GhError::Api(e.to_string()))?;
-        let mut runs = Vec::new();
+        // Every workflow run for this sha, all workflows and all events
+        // (push and pull_request both trigger the required checks).
+        let mut run_ids: Vec<u64> = Vec::new();
         let mut page: u64 = 1;
         loop {
-            let query = serde_json::json!({ "per_page": 100, "page": page });
+            let query = serde_json::json!({ "head_sha": sha, "per_page": 100, "page": page });
             let resp: serde_json::Value = octo
-                .get(
-                    format!("/repos/{owner}/{repo}/commits/{sha}/check-runs"),
-                    Some(&query),
-                )
+                .get(format!("/repos/{owner}/{repo}/actions/runs"), Some(&query))
                 .await
                 .map_err(|e| GhError::Api(e.to_string()))?;
-            let batch = map_check_runs(&resp)?;
-            // Exhausted when `more_total` is absent or zero, or the page
-            // came back empty despite what `more_total` promised.
-            let more = resp.get("more_total").and_then(|v| v.as_u64());
-            let empty = batch.is_empty();
-            runs.extend(batch);
-            if empty || more.is_none_or(|m| m == 0) {
-                return Ok(runs);
+            let batch = map_workflow_run_ids(&resp)?;
+            // A short page is the last page; a full one promises more.
+            let full = batch.len() == 100;
+            run_ids.extend(batch);
+            if !full {
+                break;
             }
             page += 1;
         }
+        // Every job of every run, tagged with its run id so a later
+        // re-attempt (higher run id) of the same job name can supersede
+        // the earlier one deterministically.
+        let mut tagged: Vec<(u64, CheckRun)> = Vec::new();
+        for run_id in run_ids {
+            let mut page: u64 = 1;
+            loop {
+                let query = serde_json::json!({ "per_page": 100, "page": page });
+                let resp: serde_json::Value = octo
+                    .get(
+                        format!("/repos/{owner}/{repo}/actions/runs/{run_id}/jobs"),
+                        Some(&query),
+                    )
+                    .await
+                    .map_err(|e| GhError::Api(e.to_string()))?;
+                let batch = map_jobs(run_id, &resp)?;
+                let full = batch.len() == 100;
+                tagged.extend(batch.into_iter().map(|job| (run_id, job)));
+                if !full {
+                    break;
+                }
+                page += 1;
+            }
+        }
+        Ok(resolve_latest_jobs(tagged))
     }
 
     /// The PR for `head_branch` in any state (`state=all`; M3 must see
@@ -308,31 +342,56 @@ fn first_pr_head(resp: &serde_json::Value) -> Result<Option<PrHead>, GhError> {
     list.first().map(map_pr_head).transpose()
 }
 
-/// The check-runs list response of `GET .../commits/{sha}/check-runs`:
-/// every entry mapped, name + status both mandatory (a response missing
-/// either is an API failure, never a default — a check the CI gate cannot
-/// name is a check it cannot require). `conclusion`/`details_url` are
-/// genuinely optional (absent while queued) => `None`. A missing or
-/// non-array `check_runs` is an API failure.
-fn map_check_runs(resp: &serde_json::Value) -> Result<Vec<CheckRun>, GhError> {
+/// The workflow-run list response of `GET .../actions/runs?head_sha=...`:
+/// every run's `id`, mandatory (a run GitHub cannot identify cannot be
+/// queried for jobs, so a response missing it is an API failure, never a
+/// default). A missing or non-array `workflow_runs` is an API failure.
+fn map_workflow_run_ids(resp: &serde_json::Value) -> Result<Vec<u64>, GhError> {
     let list = resp
-        .get("check_runs")
+        .get("workflow_runs")
         .and_then(|v| v.as_array())
-        .ok_or_else(|| GhError::Api("check-runs response has no check_runs array".to_string()))?;
-    list.iter().map(map_check_run).collect()
+        .ok_or_else(|| GhError::Api("workflow-runs response has no workflow_runs array".to_string()))?;
+    list.iter()
+        .map(|run| {
+            run.get("id")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| GhError::Api("workflow run missing id".to_string()))
+        })
+        .collect()
 }
 
-fn map_check_run(entry: &serde_json::Value) -> Result<CheckRun, GhError> {
+/// The jobs list response of `GET .../actions/runs/{run_id}/jobs`: every
+/// job mapped to a [`CheckRun`] — Actions job names are the check names the
+/// CI gate requires, verbatim. `name` + `status` both mandatory (a check
+/// the CI gate cannot name is a check it cannot require; the error names
+/// the job's `id` when GitHub provides one). `conclusion`/`html_url` are
+/// genuinely optional (`conclusion` is `null` until the job completes) =>
+/// `None`. A missing or non-array `jobs` is an API failure.
+fn map_jobs(run_id: u64, resp: &serde_json::Value) -> Result<Vec<CheckRun>, GhError> {
+    let list = resp
+        .get("jobs")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| GhError::Api(format!("jobs response for run {run_id} has no jobs array")))?;
+    list.iter().map(|job| map_job(run_id, job)).collect()
+}
+
+fn map_job(run_id: u64, entry: &serde_json::Value) -> Result<CheckRun, GhError> {
+    // The job's own id goes into error messages so a malformed response
+    // names the offending job; absent, the run id is the next best locator.
+    let locator = match entry.get("id").and_then(|v| v.as_u64()) {
+        Some(id) => format!("job {id} (run {run_id})"),
+        None => format!("job in run {run_id}"),
+    };
     let name = entry
         .get("name")
         .and_then(|v| v.as_str())
         .map(str::to_string)
-        .ok_or_else(|| GhError::Api("check run missing name".to_string()))?;
+        .ok_or_else(|| GhError::Api(format!("{locator} missing name")))?;
     let status = entry
         .get("status")
         .and_then(|v| v.as_str())
         .map(str::to_string)
-        .ok_or_else(|| GhError::Api(format!("check run {name} missing status")))?;
+        .ok_or_else(|| GhError::Api(format!("{locator} {name} missing status")))?;
     Ok(CheckRun {
         name,
         status,
@@ -341,10 +400,30 @@ fn map_check_run(entry: &serde_json::Value) -> Result<CheckRun, GhError> {
             .and_then(|v| v.as_str())
             .map(str::to_string),
         details_url: entry
-            .get("details_url")
+            .get("html_url")
             .and_then(|v| v.as_str())
             .map(str::to_string),
     })
+}
+
+/// One row per job name out of every (run id, job) pair, deterministically:
+/// sort by (name, run id), and where several runs of the same sha re-attempt
+/// the same job name, the highest run id (newest attempt) wins. The store's
+/// UPSERT keys on (task, head, name), so this ordering must be stable across
+/// polls; output is sorted by name.
+fn resolve_latest_jobs(tagged: Vec<(u64, CheckRun)>) -> Vec<CheckRun> {
+    let mut tagged = tagged;
+    tagged.sort_by(|a, b| a.1.name.cmp(&b.1.name).then(a.0.cmp(&b.0)));
+    let mut latest: Vec<CheckRun> = Vec::new();
+    for (_run_id, job) in tagged {
+        match latest.last_mut() {
+            // Same name as the previous entry => this one has the higher
+            // run id (the sort guarantees it), so it supersedes.
+            Some(prev) if prev.name == job.name => *prev = job,
+            _ => latest.push(job),
+        }
+    }
+    latest
 }
 
 /// The list response of `GET .../pulls?state=all&head=...`: the first entry
@@ -481,29 +560,56 @@ mod tests {
     }
 
     #[test]
-    fn map_check_runs_maps_valid_two_entry_payload() {
+    fn map_workflow_run_ids_maps_valid_payload() {
         let resp = serde_json::json!({
             "total_count": 2,
-            "check_runs": [
-                {"name": "fmt + clippy + test", "status": "completed",
+            "workflow_runs": [
+                {"id": 101, "name": "CI", "head_sha": "abc123"},
+                {"id": 97, "name": "Release", "head_sha": "abc123"},
+            ],
+        });
+        assert_eq!(map_workflow_run_ids(&resp).unwrap(), vec![101, 97]);
+    }
+
+    #[test]
+    fn map_workflow_run_ids_missing_fields_are_api_errors() {
+        // missing array, non-array, and a run without an id all fail
+        for bad in [
+            serde_json::json!({"total_count": 0}),
+            serde_json::json!({"workflow_runs": {"message": "Not Found"}}),
+            serde_json::json!({"workflow_runs": [{"name": "CI"}]}),
+        ] {
+            assert!(
+                matches!(map_workflow_run_ids(&bad), Err(GhError::Api(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_jobs_maps_valid_two_job_payload() {
+        let resp = serde_json::json!({
+            "total_count": 2,
+            "jobs": [
+                {"id": 5001, "name": "fmt + clippy + test", "status": "completed",
                  "conclusion": "success",
-                 "details_url": "https://github.com/o/r/actions/runs/1"},
-                {"name": "floorplan matches the code (AGENT.MD §10)",
-                 "status": "queued"},
+                 "html_url": "https://github.com/o/r/actions/runs/101/job/5001"},
+                {"id": 5002, "name": "floorplan matches the code (AGENT.MD §10)",
+                 "status": "in_progress", "conclusion": null},
             ],
         });
         assert_eq!(
-            map_check_runs(&resp).unwrap(),
+            map_jobs(101, &resp).unwrap(),
             vec![
                 CheckRun {
                     name: "fmt + clippy + test".into(),
                     status: "completed".into(),
                     conclusion: Some("success".into()),
-                    details_url: Some("https://github.com/o/r/actions/runs/1".into()),
+                    details_url: Some("https://github.com/o/r/actions/runs/101/job/5001".into()),
                 },
                 CheckRun {
                     name: "floorplan matches the code (AGENT.MD §10)".into(),
-                    status: "queued".into(),
+                    status: "in_progress".into(),
                     conclusion: None,
                     details_url: None,
                 },
@@ -512,30 +618,54 @@ mod tests {
     }
 
     #[test]
-    fn map_check_runs_non_array_check_runs_is_api_error() {
+    fn map_jobs_non_array_jobs_is_api_error() {
         // missing key, and a key that is not an array, both fail — never an empty vec
         for bad in [
             serde_json::json!({"total_count": 0}),
-            serde_json::json!({"check_runs": {"message": "Not Found"}}),
+            serde_json::json!({"jobs": {"message": "Not Found"}}),
         ] {
             assert!(
-                matches!(map_check_runs(&bad), Err(GhError::Api(_))),
+                matches!(map_jobs(101, &bad), Err(GhError::Api(_))),
                 "{bad}"
             );
         }
     }
 
     #[test]
-    fn map_check_runs_missing_name_is_api_error() {
-        let resp = serde_json::json!({
-            "check_runs": [{"status": "completed", "conclusion": "success"}],
-        });
-        assert!(matches!(map_check_runs(&resp), Err(GhError::Api(_))));
-        // status is mandatory too
-        let resp = serde_json::json!({
-            "check_runs": [{"name": "fmt + clippy + test"}],
-        });
-        assert!(matches!(map_check_runs(&resp), Err(GhError::Api(_))));
+    fn map_jobs_missing_name_or_status_is_api_error_naming_the_job() {
+        // name and status are both mandatory; the error names the job's id
+        for bad in [
+            serde_json::json!({"jobs": [{"id": 5001, "status": "completed"}]}),
+            serde_json::json!({"jobs": [{"id": 5001, "name": "fmt + clippy + test"}]}),
+        ] {
+            let err = map_jobs(101, &bad).unwrap_err();
+            assert!(matches!(err, GhError::Api(_)), "{bad}");
+            assert!(err.to_string().contains("5001"), "{err}");
+        }
+    }
+
+    #[test]
+    fn resolve_latest_jobs_name_collision_resolves_to_higher_run_id() {
+        let job = |name: &str, status: &str, conclusion: Option<&str>| CheckRun {
+            name: name.into(),
+            status: status.into(),
+            conclusion: conclusion.map(str::to_string),
+            details_url: None,
+        };
+        // Out-of-order input: the stale re-attempt (run 97) must lose to
+        // the newest attempt (run 101) for the same name, deterministically.
+        let resolved = resolve_latest_jobs(vec![
+            (97, job("fmt + clippy + test", "completed", Some("failure"))),
+            (101, job("other job", "queued", None)),
+            (101, job("fmt + clippy + test", "completed", Some("success"))),
+        ]);
+        assert_eq!(
+            resolved,
+            vec![
+                job("fmt + clippy + test", "completed", Some("success")),
+                job("other job", "queued", None),
+            ]
+        );
     }
 
     #[test]
