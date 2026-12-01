@@ -162,9 +162,27 @@ Rejection-before-creation proof, while parked:
 - GitHub search for `repo:Ajohnson-1/DiscordMod is:pr factory/task-9` → no
   match; `GET /repos/…/pulls/25` → **404** (next PR number untouched).
 
-Only after `factory approve 9` (human authorization of the Tier 3 delta) did
-the daemon push and create the PR — the same paths, rejected without
-authorization and created with it, on the same branch.
+Only after `factory approve 9` (human authorization of the Tier 3 deltas) did
+the daemon push and create the PR — and the small LLM kept drifting, which
+made the gate fire three more times, each refusal recorded, each push still
+withheld:
+
+```
+156 20:58:21 plan_approved v13 (evaluator.rs drift declared)
+157 21:05:04 scope_drift_detected ['floorplan/floorplan.html']   # round 3
+158 21:05:04 plan_generated v14 Tier3 hash=57986aea86
+     21:05:50 plan_approved v14
+       daemon log: "task 9: protected paths touched without a declaration
+                    in the approved plan:"
+                  "task 9: extended plan v15 (Tier3, NO push) awaiting
+                    `factory approve`"                            # round 4 — NO push
+     21:08:55 plan_approved v15 hash=235af46cc8
+21:13  pr_created https://github.com/Ajohnson-1/DiscordMod/pull/25  # PrOpen
+```
+
+`pull/25` is the exact number that answered **404** for ~80 minutes of
+unauthorized protected drift. Rejected without authorization, created with
+it — same branch, same paths, same PR slot.
 
 ### Takeover/resume surface
 
@@ -206,7 +224,8 @@ inside the diff changes nothing.
 
 Task 7 → **#21 merged** (`9a12769`, human-side merge of the daemon's
 merge-ready PR after its trunk sync `ab16c10`). Task 8 → #23 through a
-second CI fix loop (floorplan map) → merge-ready. Task 9 → the run above,
-PR created only after the Tier 3 authorization. M4 exit criteria met on
+second CI fix loop (floorplan map) → merge-ready. Task 9 → **#25** — parked
+four times on undeclared protected touches (no PR existed, `pulls/25` → 404),
+PR created only after the Tier 3 authorizations. M4 exit criteria met on
 both halves.
 
