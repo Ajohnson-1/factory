@@ -350,7 +350,9 @@ fn map_workflow_run_ids(resp: &serde_json::Value) -> Result<Vec<u64>, GhError> {
     let list = resp
         .get("workflow_runs")
         .and_then(|v| v.as_array())
-        .ok_or_else(|| GhError::Api("workflow-runs response has no workflow_runs array".to_string()))?;
+        .ok_or_else(|| {
+            GhError::Api("workflow-runs response has no workflow_runs array".to_string())
+        })?;
     list.iter()
         .map(|run| {
             run.get("id")
@@ -438,23 +440,38 @@ fn map_pr_state(resp: &serde_json::Value) -> Result<Option<PrState>, GhError> {
 }
 
 /// One pull object: number + head sha as in [`map_pr_head`], plus `merged`
-/// (mandatory — the merge observer must not guess) and `merge_commit_sha`,
-/// optional even when merged (GitHub omits it until the merge commit exists;
-/// never defaulted, the caller treats `None` as "merged, sha unknown").
+/// and `merge_commit_sha`. The PR LIST endpoint `pr_for_branch` reads only
+/// carries `merged_at` (a timestamp, or null when unmerged) — the `merged`
+/// boolean is exclusive to the single-PR `GET /pulls/{n}` — so `merged` is
+/// DERIVED from `merged_at` being present (GitHub sets it exactly on merge).
+/// A response missing `merged_at` entirely is a shape failure, never a
+/// default (the merge observer must not guess open-vs-merged). `merge_sha`
+/// is populated only for a merged PR; GitHub returns a non-null
+/// `merge_commit_sha` (a branch test-merge sha) for open PRs too, so it is
+/// nulled when unmerged — an open row watches `head_sha`, never a phantom
+/// merge commit.
 fn map_pr_entry(entry: &serde_json::Value) -> Result<PrState, GhError> {
     let PrHead { number, head_sha } = map_pr_head(entry)?;
-    let merged = entry
-        .get("merged")
-        .and_then(|v| v.as_bool())
-        .ok_or_else(|| GhError::Api(format!("pull {number} response missing merged")))?;
+    let merged = match entry.get("merged_at") {
+        Some(v) => !v.is_null(),
+        None => {
+            return Err(GhError::Api(format!(
+                "pull {number} response missing merged_at"
+            )));
+        }
+    };
     Ok(PrState {
         number,
         head_sha,
         merged,
-        merge_sha: entry
-            .get("merge_commit_sha")
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
+        merge_sha: if merged {
+            entry
+                .get("merge_commit_sha")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        } else {
+            None
+        },
     })
 }
 
@@ -624,10 +641,7 @@ mod tests {
             serde_json::json!({"total_count": 0}),
             serde_json::json!({"jobs": {"message": "Not Found"}}),
         ] {
-            assert!(
-                matches!(map_jobs(101, &bad), Err(GhError::Api(_))),
-                "{bad}"
-            );
+            assert!(matches!(map_jobs(101, &bad), Err(GhError::Api(_))), "{bad}");
         }
     }
 
@@ -657,7 +671,10 @@ mod tests {
         let resolved = resolve_latest_jobs(vec![
             (97, job("fmt + clippy + test", "completed", Some("failure"))),
             (101, job("other job", "queued", None)),
-            (101, job("fmt + clippy + test", "completed", Some("success"))),
+            (
+                101,
+                job("fmt + clippy + test", "completed", Some("success")),
+            ),
         ]);
         assert_eq!(
             resolved,
@@ -670,8 +687,9 @@ mod tests {
 
     #[test]
     fn map_pr_state_merged_with_merge_sha() {
+        // Real list-endpoint shape: `merged_at` timestamp, NO `merged` bool.
         let resp = serde_json::json!([
-            {"number": 7, "merged": true, "merge_commit_sha": "m456",
+            {"number": 7, "merged_at": "2026-12-01T02:22:28Z", "merge_commit_sha": "m456",
              "head": {"sha": "abc123"}},
         ]);
         assert_eq!(
@@ -688,7 +706,7 @@ mod tests {
     #[test]
     fn map_pr_state_merged_without_merge_sha_is_none_sha() {
         let resp = serde_json::json!([
-            {"number": 7, "merged": true, "merge_commit_sha": null,
+            {"number": 7, "merged_at": "2026-12-01T02:22:28Z", "merge_commit_sha": null,
              "head": {"sha": "abc123"}},
         ]);
         let s = map_pr_state(&resp).unwrap().unwrap();
@@ -698,10 +716,13 @@ mod tests {
 
     #[test]
     fn map_pr_state_unmerged_reports_head() {
+        // `merged_at: null` means open; GitHub still returns a non-null
+        // `merge_commit_sha` (branch test-merge) which must NOT leak as a
+        // merge sha — an open row watches head_sha.
         let resp = serde_json::json!([
-            {"number": 9, "merged": false, "merge_commit_sha": null,
+            {"number": 9, "merged_at": null, "merge_commit_sha": "testmerge",
              "head": {"sha": "head9"}},
-            {"number": 8, "merged": true, "merge_commit_sha": "old",
+            {"number": 8, "merged_at": "2026-12-01T02:22:28Z", "merge_commit_sha": "old",
              "head": {"sha": "stale"}},
         ]);
         assert_eq!(
@@ -722,12 +743,14 @@ mod tests {
 
     #[test]
     fn map_pr_state_shape_errors_are_api_errors() {
-        // non-array body, and missing mandatory fields: never defaults
+        // non-array body, and missing mandatory fields: never defaults. The
+        // last case is the exact regression: the list shape without
+        // `merged_at` (the `merged` bool is not a valid substitute).
         for bad in [
             serde_json::json!({"message": "Not Found"}),
-            serde_json::json!([{"merged": false, "head": {"sha": "a"}}]),
-            serde_json::json!([{"number": 1, "merged": false, "head": {}}]),
-            serde_json::json!([{"number": 1, "head": {"sha": "a"}}]),
+            serde_json::json!([{"merged_at": null, "head": {"sha": "a"}}]),
+            serde_json::json!([{"number": 1, "merged_at": null, "head": {}}]),
+            serde_json::json!([{"number": 1, "merged": true, "head": {"sha": "a"}}]),
         ] {
             assert!(matches!(map_pr_state(&bad), Err(GhError::Api(_))), "{bad}");
         }

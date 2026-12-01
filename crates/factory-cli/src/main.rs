@@ -2,7 +2,7 @@
 //! shared SQLite volume (the daemon owns the DB; writes here are append-only
 //! events). Interactive flows (`run`, `answer`) stream over the mounted TTY.
 
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
 
 use chrono::Utc;
@@ -444,7 +444,7 @@ fn cmd_status(db: Option<PathBuf>) {
             Err(e) => die(format!("task {}: {e}", row.id)),
         };
         if let Some((_pr, sha)) = head {
-            print_gate(&store, &repos, &row, &sha);
+            print_gate(&store, &repos, &row, &sha, &mut io::stdout());
         }
     }
 }
@@ -452,8 +452,8 @@ fn cmd_status(db: Option<PathBuf>) {
 /// The M3 gate block for a task that has a PR head: CI rollup, reviewer
 /// approvals, blocking findings, security acks, and the one-line verdict
 /// from the same predicate the orchestrator gates on (8A §3).
-fn print_gate(store: &Store, repos: &[RepoConfig], row: &TaskRow, sha: &str) {
-    println!("    head {}", &sha[..sha.len().min(12)]);
+fn print_gate(store: &Store, repos: &[RepoConfig], row: &TaskRow, sha: &str, out: &mut impl Write) {
+    let _ = writeln!(out, "    head {}", &sha[..sha.len().min(12)]);
     let cfg = find(repos, &row.repo);
     // Repo not in the registry: the required-check/reviewer sets are unknow-
     // able, so the gate lines (and the verdict that consumes them) skip.
@@ -463,7 +463,7 @@ fn print_gate(store: &Store, repos: &[RepoConfig], row: &TaskRow, sha: &str) {
     });
     if let Some(r) = &rollup {
         if r.failed.is_empty() && !r.pending && r.missing.is_empty() {
-            println!("    ci: green");
+            let _ = writeln!(out, "    ci: green");
         } else if !r.failed.is_empty() {
             let names = r
                 .failed
@@ -471,9 +471,9 @@ fn print_gate(store: &Store, repos: &[RepoConfig], row: &TaskRow, sha: &str) {
                 .map(|f| f.name.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            println!("    ci: red({} failed): {names}", r.failed.len());
+            let _ = writeln!(out, "    ci: red({} failed): {names}", r.failed.len());
         } else {
-            println!("    ci: pending");
+            let _ = writeln!(out, "    ci: pending");
         }
     }
     // Tier 1 runs only the first required role (8A §6); the stored tier is
@@ -489,32 +489,38 @@ fn print_gate(store: &Store, repos: &[RepoConfig], row: &TaskRow, sha: &str) {
             (true, None) => &[],
             (false, _) => &c.reviewers,
         };
-        // Empty roster = nothing required = vacuously approved, same rule as
-        // an empty required-check set.
-        reviewers_ok = roles.is_empty();
+        // One store query, the same predicate the daemon gates on: "every
+        // tier-required reviewer's latest verdict on THIS head is an approve"
+        // (8A §3 — a missing verdict is not an approval; empty roster is
+        // vacuously approved). A hand-rolled `&=` fold here once mis-aggregated
+        // an approved Tier1 head as not-ready, so the CLI must defer to the
+        // single tested implementation rather than recompute it.
+        reviewers_ok = match store.reviewers_approved(row.id, sha, roles) {
+            Ok(a) => a,
+            Err(e) => die(format!("task {}: {e}", row.id)),
+        };
         let mut parts = Vec::new();
         for role in roles {
             let ok = match store.reviewers_approved(row.id, sha, std::slice::from_ref(role)) {
                 Ok(a) => a,
                 Err(e) => die(format!("task {}: {e}", row.id)),
             };
-            reviewers_ok &= ok;
             parts.push(format!("{role}={}", if ok { "yes" } else { "pending" }));
         }
         if !parts.is_empty() {
-            println!("    review: {}", parts.join(" "));
+            let _ = writeln!(out, "    review: {}", parts.join(" "));
         }
     }
     let blocking = match store.open_blocking_count(row.id, sha) {
         Ok(n) => n,
         Err(e) => die(format!("task {}: {e}", row.id)),
     };
-    println!("    blocking findings: {blocking}");
+    let _ = writeln!(out, "    blocking findings: {blocking}");
     let acks = match store.pending_security_escalations(row.id) {
         Ok(n) => n,
         Err(e) => die(format!("task {}: {e}", row.id)),
     };
-    println!("    pending security acks: {acks}");
+    let _ = writeln!(out, "    pending security acks: {acks}");
     let Some(r) = &rollup else { return };
     // Approval binding is intact once Approved and drift cannot restore it:
     // drift moves the state back to AwaitingPlanApproval (contract §7 step
@@ -533,7 +539,7 @@ fn print_gate(store: &Store, repos: &[RepoConfig], row: &TaskRow, sha: &str) {
         acks,
     );
     if verdict.ready() {
-        println!("    merge_ready");
+        let _ = writeln!(out, "    merge_ready");
     } else {
         // Failing MergeReadiness fields, named as the struct names them.
         let mut waiting = Vec::new();
@@ -552,7 +558,7 @@ fn print_gate(store: &Store, repos: &[RepoConfig], row: &TaskRow, sha: &str) {
         if verdict.pending_security_escalations != 0 {
             waiting.push("pending_security_escalations");
         }
-        println!("    waiting: {}", waiting.join(" "));
+        let _ = writeln!(out, "    waiting: {}", waiting.join(" "));
     }
 }
 
@@ -741,5 +747,102 @@ mod tests {
         // Default: no flag means the knob ladder (env/candidates) decides.
         let none = <Cli as clap::Parser>::try_parse_from(["factory", "stop"]).expect("parses");
         assert_eq!(none.db, None);
+    }
+
+    /// M3 gate-renderer regression: the required-reviewer set is tier-aware
+    /// (8A §6). A Tier1 head whose single required reviewer — the first
+    /// roster entry — approved must render `merge_ready`; the old hand-rolled
+    /// `&=` fold seeded `false` printed `waiting: reviewers_approved_head`
+    /// for exactly this head (`false & true == false`). A Tier2 head with the
+    /// same seed but no verdict from the second required reviewer must render
+    /// `waiting: reviewers_approved_head`.
+    #[test]
+    fn tier1_merge_ready_and_tier2_reviewer_gate() {
+        use factory_core::repo::GitHubRepo;
+        use factory_store::CheckObservation;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // Unique temp path: same convention as the worker/store tests.
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "factory-cli-gate-test-{}-{n}.sqlite3",
+            std::process::id(),
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).expect("open temp store");
+
+        let cfg = RepoConfig {
+            name: "gate-repo".into(),
+            github: GitHubRepo {
+                owner: "tester".into(),
+                repo: "GateRepo".into(),
+            },
+            checkout: "/repos/GateRepo".into(),
+            base_branch: "master".into(),
+            runner_image: "factory-runner-rust:local".into(),
+            checks: vec!["cargo test --workspace".into()],
+            protected_paths: vec![],
+            env_allowlist: vec!["PATH".into()],
+            worktrees_root: "/worktrees".into(),
+            required_checks: vec!["fmt".into(), "clippy".into(), "test".into()],
+            ci_repro: vec![],
+            reviewers: vec!["correctness".into(), "security".into()],
+        };
+        let repos = [cfg.clone()];
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+
+        let id = store.create_task("gate probe", &cfg.name).unwrap();
+        // GREEN rollup: every required check observed completed+success
+        // (same seeding as the store's ci_rollup test), so the rollup is
+        // Some and green and the readiness block is reached.
+        let green: Vec<CheckObservation> = cfg
+            .required_checks
+            .iter()
+            .map(|name| CheckObservation {
+                name: name.clone(),
+                status: "completed".into(),
+                conclusion: Some("success".into()),
+                details_url: None,
+            })
+            .collect();
+        store.record_check_states(id, sha, &green).unwrap();
+        // Only the FIRST roster reviewer has a verdict on this head; the
+        // second reviewer's verdict is absent (missing != approved).
+        store
+            .record_verdict(id, "run-1", &cfg.reviewers[0], sha, true)
+            .unwrap();
+
+        // AwaitingMerge is past plan approval (plan_ok); no findings/acks
+        // rows exist, so both blocking counters are 0. row.repo matches
+        // find(repos, &row.repo).
+        let row = |tier: &str| TaskRow {
+            id,
+            repo: cfg.name.clone(),
+            state: TaskState::AwaitingMerge,
+            pr_url: Some("https://github.com/tester/GateRepo/pull/1".into()),
+            tier: Some(tier.into()),
+            lease_owner: None,
+            lease_expires_at: None,
+        };
+
+        let mut buf = Vec::new();
+        print_gate(&store, &repos, &row("Tier1"), sha, &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(text.contains("merge_ready"), "tier1 render: {text}");
+        assert!(!text.contains("waiting"), "tier1 render: {text}");
+
+        let mut buf = Vec::new();
+        print_gate(&store, &repos, &row("Tier2"), sha, &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(text.contains("waiting"), "tier2 render: {text}");
+        assert!(
+            text.contains("reviewers_approved_head"),
+            "tier2 render: {text}"
+        );
+
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 }

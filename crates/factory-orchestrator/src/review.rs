@@ -349,7 +349,9 @@ pub fn drive_review_cycle(
                     )?;
                     // 6. Ready presentation, whatever closed the round.
                     let ci_green = store.ci_rollup(task_id, &sha, &cfg.required_checks)?.green;
-                    present_ready(cfg, store, gh, task_id, pr_number, &sha, ci_green, out)?;
+                    present_ready(
+                        cfg, store, gh, task_id, pr_number, &sha, ci_green, tier, out,
+                    )?;
                     Ok(StepOutcome::Waiting)
                 }
             }
@@ -407,52 +409,60 @@ pub fn observe_merge(
     }
     let sha = pr.merge_sha.clone().unwrap_or_else(|| pr.head_sha.clone());
     let state = store.project(task_id)?.state;
-    // Stale-row closeout: append exactly what the watch would have seen,
-    // under the same keys the watch would have used.
-    if state == TaskState::PrOpen {
-        watch_append(
-            store,
-            task_id,
-            &TaskEvent::CiStarted {
-                head_sha: sha.clone(),
-            },
-            &format!("m3:ci_started:{task_id}:{sha}"),
-            out,
-        )?;
+    // Stale-row closeout: append exactly the watch events this head would
+    // have produced, under the watch's own dedup keys (12A §9). The pure
+    // `merged_closeout` is the single source of that sequence — tested to
+    // project to `Merged` from every non-terminal PR state, so a merged PR
+    // closes cleanly instead of parking (never budget-escalated).
+    for (event, key) in merged_closeout(state, task_id, &sha) {
+        watch_append(store, task_id, &event, &key, out)?;
     }
-    if matches!(state, TaskState::PrOpen | TaskState::ChecksAndReview) {
-        watch_append(
-            store,
-            task_id,
-            &TaskEvent::ReviewStarted {
-                head_sha: sha.clone(),
-            },
-            &format!("m3:review:{task_id}:{sha}"),
-            out,
-        )?;
-        watch_append(
-            store,
-            task_id,
-            &TaskEvent::FindingsConsolidated {
-                head_sha: sha.clone(),
-                blocking: 0,
-            },
-            &format!("m3:consolidated:{task_id}:{sha}"),
-            out,
-        )?;
-    }
-    watch_append(
-        store,
-        task_id,
-        &TaskEvent::Merged { sha: sha.clone() },
-        &format!("m3:merged:{task_id}:{sha}"),
-        out,
-    )?;
     if store.project(task_id)?.state == TaskState::Merged {
         writeln!(out, "task {task_id}: PR merged at {sha} — task closed")?;
         return Ok(StepOutcome::Merged);
     }
     Ok(StepOutcome::Waiting)
+}
+
+/// The closeout event sequence a merged PR's row needs from `state`: exactly
+/// the watch events this head would have produced, under the watch's own
+/// dedup keys, ending in `Merged` (12A §9 human merge / stale-row closeout).
+/// Pure and replayable; `state::apply` accepts the whole sequence for every
+/// non-terminal PR state (verified in the tests), which is what lets a
+/// `PrOpen`/`ChecksAndReview` row whose PR got merged close cleanly instead of
+/// budget-parking on the review dispatch.
+fn merged_closeout(state: TaskState, task_id: u64, sha: &str) -> Vec<(TaskEvent, String)> {
+    let mut seq = Vec::new();
+    if state == TaskState::PrOpen {
+        seq.push((
+            TaskEvent::CiStarted {
+                head_sha: sha.to_string(),
+            },
+            format!("m3:ci_started:{task_id}:{sha}"),
+        ));
+    }
+    if matches!(state, TaskState::PrOpen | TaskState::ChecksAndReview) {
+        seq.push((
+            TaskEvent::ReviewStarted {
+                head_sha: sha.to_string(),
+            },
+            format!("m3:review:{task_id}:{sha}"),
+        ));
+        seq.push((
+            TaskEvent::FindingsConsolidated {
+                head_sha: sha.to_string(),
+                blocking: 0,
+            },
+            format!("m3:consolidated:{task_id}:{sha}"),
+        ));
+    }
+    seq.push((
+        TaskEvent::Merged {
+            sha: sha.to_string(),
+        },
+        format!("m3:merged:{task_id}:{sha}"),
+    ));
+    seq
 }
 
 // ------------------------------------------------------------- internals
@@ -1197,18 +1207,31 @@ fn present_ready(
     pr_number: u64,
     sha: &str,
     ci_green: bool,
+    tier: RiskTier,
     out: &mut dyn Write,
 ) -> Result<(), FlowError> {
     if store.project(task_id)?.state != TaskState::AwaitingMerge {
         return Ok(());
     }
+    // The required-reviewer set is TIER-AWARE (8A §6): Tier 1 = one agent
+    // reviewer, Tier 2/3 = all registry reviewers. Gating `merge_ready` on
+    // the full `cfg.reviewers` for a Tier 1 head would demand a security
+    // verdict that was never dispatched (a docs/style head runs correctness
+    // only), so the head could never present — and the readiness predicate
+    // would disagree with the state machine, which already advanced to
+    // `AwaitingMerge` on blocking==0. Same `required_roles` the round
+    // dispatched against.
+    let required: Vec<String> = required_roles(cfg, tier, out)?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
     let r = readiness(
         sha.to_string(),
         // Same binding rule as the drives: past `AwaitingPlanApproval`
         // means the latest plan row carries the approval for this head.
         true,
         ci_green,
-        store.reviewers_approved(task_id, sha, &cfg.reviewers)?,
+        store.reviewers_approved(task_id, sha, &required)?,
         store.open_blocking_count(task_id, sha)?,
         store.pending_security_escalations(task_id)?,
     );
@@ -1223,7 +1246,7 @@ fn present_ready(
     let body = format!(
         "merge-ready: head `{sha}` — CI green ({}), reviewers approved ({}), no open blocking findings, no pending security escalations. Awaiting human merge.",
         cfg.required_checks.join(", "),
-        cfg.reviewers.join(", "),
+        required.join(", "),
     );
     gh.post_comment(&cfg.github.owner, &cfg.github.repo, pr_number, &body)?;
     store.set_ready_posted(task_id, sha)?;
@@ -1421,6 +1444,75 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_merged_pr_closes_the_row_from_every_pr_state() {
+        use factory_core::state::{apply, Task};
+        // The stale-row closeout must be legal end-to-end and land on
+        // `Merged` from every non-terminal PR state: this is the property
+        // that lets a `PrOpen`/`ChecksAndReview` row whose PR got merged
+        // (human merge) close via the merge observer instead of parking —
+        // and why the watcher must NOT run the budget-gated review dispatch
+        // first (a done task is never budget-escalated). Regression: merged
+        // PRs #17/#18 got BudgetExhausted→Escalated when `drive_review_cycle`
+        // ran before `observe_merge`.
+        let sha = "a".repeat(40);
+        for target in [
+            TaskState::PrOpen,
+            TaskState::ChecksAndReview,
+            TaskState::AwaitingMerge,
+        ] {
+            // Walk a fresh task up to `target` through the canonical path.
+            let walk = [
+                TaskEvent::PlanningStarted {
+                    run_id: "r1".into(),
+                },
+                TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h".into(),
+                    tier: RiskTier::Tier1,
+                },
+                TaskEvent::PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+                TaskEvent::WorktreeCreated { path: "/w".into() },
+                TaskEvent::ImplementationStarted {
+                    run_id: "r2".into(),
+                },
+                TaskEvent::PrCreated {
+                    pr_number: 1,
+                    head_sha: sha.clone(),
+                },
+                TaskEvent::ReviewStarted {
+                    head_sha: sha.clone(),
+                },
+                TaskEvent::FindingsConsolidated {
+                    head_sha: sha.clone(),
+                    blocking: 0,
+                },
+            ];
+            let stop = match target {
+                TaskState::PrOpen => 6,
+                TaskState::ChecksAndReview => 7,
+                _ => 8,
+            };
+            let mut t = Task::default();
+            for ev in &walk[..stop] {
+                t = apply(&t, ev).unwrap_or_else(|e| panic!("walk to {target:?}: {ev:?} -> {e}"));
+            }
+            assert_eq!(t.state, target, "walk landed in {:?}", t.state);
+            // Replay the closeout the merge observer would append.
+            for (ev, _key) in merged_closeout(target, 1, &sha) {
+                t = apply(&t, &ev).unwrap_or_else(|e| panic!("{target:?} closeout: {ev:?} -> {e}"));
+            }
+            assert_eq!(
+                t.state,
+                TaskState::Merged,
+                "{target:?} must close to Merged"
+            );
         }
     }
 }

@@ -671,6 +671,16 @@ impl Worker {
                 // in-drive stop watching as the implementation drive.
                 TaskState::PrOpen | TaskState::ChecksAndReview => {
                     self.drive_with_heartbeat(id, drive_start, &mut deps, out, &mut |d, o| {
+                        // Observe GitHub's PR FIRST (contract §7): a PR a human
+                        // already merged closes the row via `Merged` before the
+                        // budget-gated review dispatch can mis-park a done task
+                        // (the stale-`PrOpen` closeout), and an open PR's live
+                        // head is reconciled so a human push lands as
+                        // `PrUpdated` (12A §9). Then run the review cycle
+                        // against the (possibly updated) head.
+                        if matches!(observe_merge(cfg, d, o)?, StepOutcome::Merged) {
+                            return Ok(StepOutcome::Merged);
+                        }
                         drive_review_cycle(cfg, d, pa, o)
                     })
                 }
