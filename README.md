@@ -71,7 +71,14 @@ protected-path rejection before push (`ProtectedPathsUndeclared`, drift∩protec
 (`recheck.yml` here, `factory-policy` on DiscordMod), `factory takeover`/`resume`
 for human worktree edits, trace secrets redacted before store insert, and
 `factory status` printing each task's effective `TaskSpec`. Proof runs in
-`docs/m4-exit-runs.md`. M3's verification loops
+`docs/m4-exit-runs.md`. The CI re-check backstops are themselves merged and
+green on real PRs: DiscordMod [#22](https://github.com/Ajohnson-1/DiscordMod/pull/22)
+(judge files) and [#24](https://github.com/Ajohnson-1/DiscordMod/pull/24)
+(`factory-policy` job, green on its own protected `ci.yml` diff because the
+body declared it), factory [#1](https://github.com/Ajohnson-1/factory/pull/1)
+(`policy-recheck` success on a protected `Makefile` diff); task 7 shipped via
+its merge-ready PR [#21](https://github.com/Ajohnson-1/DiscordMod/pull/21)
+through the daemon's CI fix loop. M3's verification loops
 ([#19](https://github.com/Ajohnson-1/DiscordMod/pull/19),
 [#20](https://github.com/Ajohnson-1/DiscordMod/pull/20)), M2's durable event log
 ([#17](https://github.com/Ajohnson-1/DiscordMod/pull/17)) and M1's thin slice

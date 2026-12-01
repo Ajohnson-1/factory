@@ -225,14 +225,19 @@ stream, values from the registry secret inventory + every minted token value),
 with boot-time retention purge of `Interrupted`/`Cancelled` traces. `factory
 status` now prints each task's *effective* `TaskSpec` (env values masked; the
 token value is structurally unserializable — it never enters the spec at all).
-Workspace gates: 235 tests green, clippy `-D warnings` clean. The two exit-proof
+Workspace gates: 238 tests green, clippy `-D warnings` clean. The two exit-proof
 runs are recorded verbatim in `docs/m4-exit-runs.md`: an agent-side shell inside
 the live task-7/9 containers saw no `/home`, no `/root/.ssh`, no docker socket,
 no `/var/lib/factory`, zero credential-shaped env names, and could not reach
 example.com / pypi.org / host LAN ports while github, crates.io, and the LLM
 endpoint answered; and a human takeover commit touching `deploy/**` on
-DiscordMod sat rejected — no PR existed — until the Tier 3 delta authorizing it
-was approved. `[settings] self_modification` flipped in the exit-run commit.
+DiscordMod sat rejected — no PR existed (`GET pulls/25` → 404) until the
+Tier 3 delta authorizing it was approved. The re-check backstops dogfooded
+themselves and are merged: DiscordMod #22 (judge files), #24 (`factory-policy`
+job green on its own protected `ci.yml` diff — declared in the body), factory
+#1 (`policy-recheck` success on a protected `Makefile` diff). Task 7 shipped
+through the loop as #21 → trunk `9a12769`. `[settings] self_modification`
+flipped in the exit-run commit.
 
 ## 7. Cutover order
 
