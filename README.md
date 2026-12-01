@@ -61,20 +61,20 @@ make cli ARGS='status'    # one-shot CLI against the daemon's shared SQLite volu
 # deploy key + known_hosts, omp config.
 ```
 
-Status: **M3 done** — the daemon verifies every PR head per
-`docs/specs/8A-verification-contracts.md`: CI watch + fix loop (≤5 reruns, each
-reproducible via the registry `ci_repro` command), correctness + security reviewers
-against one frozen head SHA in read-only worktrees (verdict dedupe, class/severity
-classification, ≤3 rounds), a security-escalation gate cleared by `factory ack`, the
-single `merge_ready` predicate re-evaluated on every relevant event, merge-ready PR
-presentation, and a merge observer that closes rows whose PR a human already merged.
-Proven live on DiscordMod: a seeded red floorplan gate became `merge_ready` PR
-[#19](https://github.com/Ajohnson-1/DiscordMod/pull/19); a seeded hardcoded-token
-Tier 2 change flows through the review round
-[#20](https://github.com/Ajohnson-1/DiscordMod/pull/20); a PR-Agent advisory pass
-runs on every factory PR. M2's durable SQLite event log + worker
+Status: **M4 done** — the sandbox is a policy, not a suggestion: deny-by-default
+egress via the `FACTORY-Egress` nftables chain on `factory-task-net` (github +
+registry + the runtime LLM endpoint by resolved IPv4, everything else dropped,
+fail-closed before launch), per-launch 0400 task-token files mounted at
+`/run/secrets/task_token` (revoked on every return/park/boot bounce),
+protected-path rejection before push (`ProtectedPathsUndeclared`, drift∩protected
+⇒ Tier 3 delta), CI re-checks judging PRs against the base commit's policy
+(`recheck.yml` here, `factory-policy` on DiscordMod), `factory takeover`/`resume`
+for human worktree edits, trace secrets redacted before store insert, and
+`factory status` printing each task's effective `TaskSpec`. Proof runs in
+`docs/m4-exit-runs.md`. M3's verification loops
+([#19](https://github.com/Ajohnson-1/DiscordMod/pull/19),
+[#20](https://github.com/Ajohnson-1/DiscordMod/pull/20)), M2's durable event log
 ([#17](https://github.com/Ajohnson-1/DiscordMod/pull/17)) and M1's thin slice
 ([#16](https://github.com/Ajohnson-1/DiscordMod/pull/16)) shipped earlier.
-Next (M4): full docker sandbox policy (network/mounts/token files), protected-path
-enforcement + CI re-check, `factory takeover`/resume, trace secret redaction, and
-recovery fault-injection tests.
+Next (M5): maintainability reviewer, repo #2, factory self-modification
+(`self_modification` is now raised), deploy ownership, Laya dataset export.

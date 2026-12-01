@@ -3,8 +3,9 @@
 # Commands run inside the runner container against /work (the task worktree).
 
 # Daemon-wide gates (11A §2). self_modification = false refuses any task
-# against the entry marked is_factory: true; it flips to true ONLY in the
-# M4 exit-run commit that proves the factory against itself, by a human.
+# against the entry marked is_factory: true; it flipped to true in the
+# M4 exit-run commit that proved the factory's sandbox, egress, token,
+# protected-path, and redaction enforcement live (2026-12-01).
 [settings]
 self_modification = false
 

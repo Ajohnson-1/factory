@@ -58,6 +58,17 @@ any agent's or reviewer's verdict, and `factory-verify` rejects a policy-violati
   worktree (human may want the diff) and deletes the container (12A §8).
 - Reviewer containers get `NetworkPolicy::None` or `GithubOnly` per role (reviewers need the repo content only —
   the worktree at the frozen SHA is already mounted); implementers get `GithubOnly`.
+- **Deviation (M4 as landed):** every agent role — reviewers included — runs against a **remote model endpoint**
+  on the LAN (the LLM at `192.168.0.126:12345`), so `NetworkPolicy::None` is unusable for any omp-driven role;
+  reviewers keep `GithubOnly` and the endpoint enters the effective spec's `egress` list tagged
+  `runtime_llm` (at most one such entry, set by the daemon's own config — never by a repo or an agent).
+  Registry destinations (crates.io/static.crates.io) are tagged `registry` from the repo entry. Enforcement is
+  an nftables chain (`FACTORY-Egress`, managed via iptables-nft from the daemon's host network namespace with
+  `CAP_NET_ADMIN`, hooked at `DOCKER-USER` position 1 for the task network's 172.30.0.0/16): established +
+  DNS(udp/53) + each allowlisted destination's **resolved IPv4 addresses**, then a final DROP. IPv4-only by
+  design — iptables is ip-family and an AAAA-only destination is a hard error at resolution (a v6-capable
+  allowlist would need an ip6tables twin; the resolved-target probes confirmed this choice; live proof: exit
+  run (a)).
 
 ## 4. Advisory vs mechanical
 
@@ -90,6 +101,19 @@ in both places; the policy source cannot be edited by the task because it is not
   lease is re-claimed after expiry (12A §3) — the new container launch mints a fresh token; the old file mount dies
   with the old container. A suspected compromise revokes every live token by restarting the daemon: tokens are
   per-launch artifacts, so nothing survives a daemon bounce.
+
+- **Deviation (M4 as landed):** the deploy credential is a fine-grained PAT, which cannot self-mint child tokens,
+  so a "minted token" is a per-launch **file copy of the repo-scoped PAT**, mounted 0400 read-only at
+  `/run/secrets/task_token` and revoked by file deletion + a `token_mints.revoked_at` stamp (TTL enforced at
+  mint time and by boot purge; the per-launch lifecycle of the rows matches this section). The permission story
+  therefore leans on GitHub-side repo scope plus the daemon's retained push authority for merges, not on
+  child-token scopes; a GitHub App installation token (true per-task mint, no `master` push permission) is the
+  future drop-in replacement. pr-agent keeps its advisory env credential (`allow_credential_env`), an accepted
+  M3 deviation (it reviews, it does not push). The tokens directory MUST be pinned to a **host path identical
+  inside the daemon** (`FACTORY_TOKENS_DIR`, compose.yaml): the daemon's own `$HOME` is container-local, and
+  dockerd resolves launch binds on the host — a mistargeted dir fabricates an empty directory over the mint
+  (caught live in the M4 exit run; `DockerSandbox::run` now refuses a `token_file` host path that is not a
+  regular file).
 
 ## 6. Traces and redaction
 

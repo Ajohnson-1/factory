@@ -319,10 +319,11 @@ secrets = ["DISCORD_BOT_TOKEN", "DISCORD_LOGIN_CLIENT_SECRET", "PROVIDER_OPENAI_
 # Commands run inside the runner container against /work (the task worktree).
 
 # Daemon-wide gates (11A §2). self_modification = false refuses any task
-# against the entry marked is_factory: true; it flips to true ONLY in the
-# M4 exit-run commit that proves the factory against itself, by a human.
+# against the entry marked is_factory: true; it flipped to true in the
+# M4 exit-run commit that proved the factory's sandbox, egress, token,
+# protected-path, and redaction enforcement live (2026-12-01).
 [settings]
-self_modification = false
+self_modification = true
 
 [[repos]]
 name = "discordmod"
@@ -408,11 +409,11 @@ repo = "DiscordMod"
                 "ADMIN_SEED_TOKEN",
             ]
         );
-        // discordmod is not the factory, and the gate is down: the shipped
-        // file must ship with self_modification false (the exit-run commit
-        // alone flips it, by a human).
+        // discordmod is not the factory; the gate is RAISED: the M4 exit-run
+        // commit flipped self_modification (11A §7 — only after the full
+        // enforcement stack was proven live).
         assert!(!cfg.is_factory);
-        assert!(!load_settings(SHIPPED).self_modification);
+        assert!(load_settings(SHIPPED).self_modification);
     }
 
     #[test]

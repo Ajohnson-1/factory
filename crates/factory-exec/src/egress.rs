@@ -91,6 +91,55 @@ pub fn dedup_targets(resolved: Vec<ResolvedTarget>) -> Vec<ResolvedTarget> {
         .collect()
 }
 
+/// Query a host once and return its IPv4 addresses as strings (empty = the
+/// answer held no A record). Split out so [`resolve_to_convergence`] is
+/// unit-testable with a fake rotator; the real call is std's getaddrinfo.
+fn resolve_host_v4(host: &str, port: u16) -> Result<Vec<String>, String> {
+    let addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve egress {host}:{port}: {e}"))?;
+    Ok(addrs
+        .filter(|a| a.is_ipv4())
+        .map(|a| a.ip().to_string())
+        .collect())
+}
+
+/// Repeatedly resolve until two consecutive full rounds add no new address,
+/// or `max_rounds` is spent. Live-verified necessity: GitHub answers
+/// `github.com`/`api.github.com` with a ROTATING A record — one address per
+/// query — so a single launch-time resolution allowlists one of four
+/// addresses and the container intermittently cannot reach its own policy
+/// destination (exit run (a) caught this: `github.com` answered 140.82.114.3
+/// while the chain held the addresses an earlier query returned). The union
+/// of repeated rounds is the full record set; the quiet-round stop rule
+/// makes the common single-record case one query and the cap bounds the
+/// pathological one.
+pub fn resolve_to_convergence(
+    mut lookup: impl FnMut() -> Result<Vec<String>, String>,
+    max_rounds: usize,
+) -> Result<Vec<String>, String> {
+    let mut union: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for _ in 0..max_rounds {
+        let round = lookup()?;
+        let grew = round.iter().any(|ip| !seen.contains(ip));
+        for ip in round {
+            if seen.insert(ip.clone()) {
+                union.push(ip);
+            }
+        }
+        if !grew {
+            return Ok(union);
+        }
+    }
+    Ok(union)
+}
+
+/// Convergence budget for [`resolve_to_convergence`]: GitHub's rotation
+/// cycle is four addresses, so repeated rounds converge well before this
+/// cap; the cap exists for record sets that rotate more widely.
+const RESOLVE_MAX_ROUNDS: usize = 12;
+
 /// Resolve every destination of the spec to concrete firewall targets:
 /// [`BASELINE_EGRESS`] at tcp 443 ∪ `spec.egress` (port default
 /// [`DEFAULT_EGRESS_PORT`]), every address `ToSocketAddrs` yields per host
@@ -114,25 +163,25 @@ pub fn resolve_egress(spec: &TaskSpec) -> Result<Vec<ResolvedTarget>, ExecError>
     // the host netns, compose.yaml `network_mode: host`).
     let mut resolved = Vec::new();
     for (host, port) in declared {
-        let addrs = (host.as_str(), port)
-            .to_socket_addrs()
-            .map_err(|e| ExecError::Docker(format!("resolve egress {host}:{port}: {e}")))?;
+        // The host's own resolver must be reachable for this to run at all;
+        // std's getaddrinfo reads /etc/resolv.conf directly (the daemon shares
+        // the host netns, compose.yaml `network_mode: host`). Resolution
+        // repeats until the answer set converges (see
+        // [`resolve_to_convergence`] for why one query is not enough).
+        let ips = resolve_to_convergence(|| resolve_host_v4(&host, port), RESOLVE_MAX_ROUNDS)
+            .map_err(ExecError::Docker)?;
         // IPv4 only: the task bridge carries no IPv6 (containers get no v6
         // route), and `iptables` ip-family rules reject v6 literals — the
         // firewall judges exactly the traffic the container can send.
         // A host that answers with v6 records only is unreachable from the
         // sandbox even if allowlisted, so it is a policy mistake: fail hard.
-        let mut v4 = 0usize;
-        for addr in addrs {
-            if addr.is_ipv4() {
-                resolved.push((addr.ip().to_string(), port));
-                v4 += 1;
-            }
-        }
-        if v4 == 0 {
+        if ips.is_empty() {
             return Err(ExecError::Docker(format!(
                 "egress {host}:{port} resolved no IPv4 address; the task bridge is v4-only"
             )));
+        }
+        for ip in ips {
+            resolved.push((ip, port));
         }
     }
     Ok(dedup_targets(resolved))
@@ -326,6 +375,67 @@ pub fn ensure_task_network() -> Result<(), ExecError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exit run (a) regression: GitHub rotates its A record one address per
+    /// query, so a single resolution allowlists 1 of 4 and the container
+    /// intermittently cannot reach its own declared egress. Convergence must
+    /// collect the full rotation, stop after the first quiet round, respect
+    /// the cap, and propagate resolver errors.
+    #[test]
+    fn rotating_answers_converge_to_the_full_record_set() {
+        let cycle = [
+            "140.82.112.3",
+            "140.82.113.9",
+            "140.82.114.3",
+            "140.82.112.4",
+        ];
+        let mut i = 0usize;
+        let got = resolve_to_convergence(
+            || Ok(vec![cycle[i % cycle.len()].to_string()]).inspect(|_| i += 1),
+            12,
+        )
+        .expect("resolve");
+        assert_eq!(
+            got.len(),
+            4,
+            "every rotated address is allowlisted: {got:?}"
+        );
+        assert_eq!(i, 5, "four growth rounds + one quiet round: {i}");
+    }
+
+    #[test]
+    fn single_answer_needs_one_round() {
+        let mut calls = 0usize;
+        let got = resolve_to_convergence(
+            || Ok(vec!["151.101.130.137".to_string()]).inspect(|_| calls += 1),
+            12,
+        )
+        .expect("resolve");
+        assert_eq!(got, vec!["151.101.130.137".to_string()]);
+        assert_eq!(calls, 2, "the quiet second round is the stop rule");
+    }
+
+    #[test]
+    fn endless_rotation_respects_the_cap() {
+        let mut i = 0usize;
+        let got = resolve_to_convergence(
+            || {
+                i += 1;
+                Ok(vec![format!("10.0.0.{i}")])
+            },
+            3,
+        )
+        .expect("resolve");
+        assert_eq!(got.len(), 3, "cap bounds the work: {got:?}");
+        assert_eq!(i, 3);
+    }
+
+    #[test]
+    fn resolver_error_propagates_fail_closed() {
+        let err = resolve_to_convergence(|| Err("dns down".to_string()), 12)
+            .expect_err("error must surface");
+        assert_eq!(err, "dns down");
+    }
 
     #[test]
     fn firewall_rules_are_the_exact_chain() {

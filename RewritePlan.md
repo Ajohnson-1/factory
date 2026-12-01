@@ -192,6 +192,48 @@ and 2 reviewer rounds — parking the task on a second packet (`factory escalate
 Exit criterion met: a packet a human can act on, with every transition in the
 append-only log. PR-Agent's advisory pass reviewed #20 alongside, never gating.
 
+Status 2026-12-01: **M4 exit met** — the sandbox policy is mechanical and the
+production launch path runs through it. `TaskSpec` v2 carries `egress`
+(destination + source tag `registry`|`runtime_llm`) and `token_file`; every task
+container joins `factory-task-net` (172.30.0.0/16) and is policed by a
+deny-by-default nftables chain (`FACTORY-Egress`, iptables-nft, hooked at
+`DOCKER-USER` position 1 by the daemon's host-netns `CAP_NET_ADMIN`): established
++ container DNS + the *resolved IPv4 addresses* of the github baseline, the
+registry's crates.io/static.crates.io, and the single runtime LLM endpoint, then
+DROP. The ordering is fail-closed — chain sync happens before the container
+joins, and a resolution failure refuses the launch (live artifact: task 6 sits
+`Planning` with an unstarted run after raw.githubusercontent's AAAA records hit
+the ip-family wall; resolution is now IPv4-only). Credentials: every implementer
+launch mints a per-launch 0400 file (a copy of the repo-scoped PAT — fine-grained
+PATs cannot self-mint, 11A §5 deviation note) mounted read-only at
+`/run/secrets/task_token`, TTL capped at the tier budget, revoked at every flow
+return, park, lease re-claim, and daemon boot (`boot revoke`), file deleted;
+`DockerSandbox::run` refuses a token bind that is not a regular file (exit-run
+live-caught dockerd fabricating a directory when the daemon's container-$HOME
+default mistargeted the tokens dir — compose now pins the path-identical
+`FACTORY_TOKENS_DIR`). Protected paths: the flow gate runs after scope-drift and
+before push — in-scope undeclared touches append
+`ProtectedPathsUndeclared` (back to `AwaitingPlanApproval`), drift∩protected
+forces a Tier 3 delta declaring the paths; the PR is never pushed, so an
+unauthorized protected touch never becomes a PR. Two CI re-checks judge the same
+discipline outside the daemon, against the **base commit's** policy file
+(`scripts/check_pr_policy.py` + `recheck.yml` here; DiscordMod carries the twin
+judge + `factory-policy` job, PRs #22/#24). `factory takeover <task>` parks a
+task and releases the lease for human worktree edits; `factory resume` hands it
+back. Trace secret redaction runs BEFORE store insert (`redact` on the JSONL
+stream, values from the registry secret inventory + every minted token value),
+with boot-time retention purge of `Interrupted`/`Cancelled` traces. `factory
+status` now prints each task's *effective* `TaskSpec` (env values masked; the
+token value is structurally unserializable — it never enters the spec at all).
+Workspace gates: 235 tests green, clippy `-D warnings` clean. The two exit-proof
+runs are recorded verbatim in `docs/m4-exit-runs.md`: an agent-side shell inside
+the live task-7/9 containers saw no `/home`, no `/root/.ssh`, no docker socket,
+no `/var/lib/factory`, zero credential-shaped env names, and could not reach
+example.com / pypi.org / host LAN ports while github, crates.io, and the LLM
+endpoint answered; and a human takeover commit touching `deploy/**` on
+DiscordMod sat rejected — no PR existed — until the Tier 3 delta authorizing it
+was approved. `[settings] self_modification` flipped in the exit-run commit.
+
 ## 7. Cutover order
 
 1. M0–M1 in this checkout on a fresh `master` (history kept; Node tree removed in one commit at M0 exit).
