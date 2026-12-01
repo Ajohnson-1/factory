@@ -623,7 +623,10 @@ impl Worker {
         for id in self.store.open_tasks()? {
             revoked += revoke_task_tokens(&self.store, id);
         }
-        writeln!(out, "boot revoke: {revoked} stale task token(s) from a previous daemon")?;
+        writeln!(
+            out,
+            "boot revoke: {revoked} stale task token(s) from a previous daemon"
+        )?;
         loop {
             if let Some(force) = self.store.take_stop()? {
                 self.handle_stop(force, out)?;
