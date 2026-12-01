@@ -255,5 +255,10 @@ the head reconciler took the human trunk-sync push; the security reviewer's
 one blocking finding was the protected-path human question, dispositioned by
 `factory ack 9` ("acked 4 security escalation(s)"), the resumed round then
 hit `budget_exhausted` (third live stop-condition); the owner merged →
-trunk `443a2b7`. M4 exit criteria met on both halves.
+trunk `443a2b7`. The merge surfaced one real defect — the merge observer
+only ran in PR states, so the resumed `Implementing` row never saw it —
+fixed (`observe_merge` now runs from any state whose row carries a PR,
+`merged_closeout` replays the full chain from `Implementing`), regression
+test extended, and the rebuilt daemon closed the row on its first pass:
+`PR merged at 443a2b7… — task closed`. M4 exit criteria met on both halves.
 
