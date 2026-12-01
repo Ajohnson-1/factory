@@ -612,6 +612,18 @@ impl Worker {
             expired.len(),
             files_gone,
         )?;
+        // Once per daemon boot (docs/specs/11A §5): "nothing survives a
+        // daemon bounce" — a `docker rm -f` crash bypasses `handle_stop`,
+        // so the boot half revokes every un-revoked mint of an open task.
+        // The old containers are gone (siblings died or get orphan-stopped
+        // at recovery); their credential files die here, and every future
+        // launch mints fresh. Files may already be deleted — that is the
+        // expected shape; the row stamp is the audit record.
+        let mut revoked = 0usize;
+        for id in self.store.open_tasks()? {
+            revoked += revoke_task_tokens(&self.store, id);
+        }
+        writeln!(out, "boot revoke: {revoked} stale task token(s) from a previous daemon")?;
         loop {
             if let Some(force) = self.store.take_stop()? {
                 self.handle_stop(force, out)?;
