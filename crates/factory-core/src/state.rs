@@ -94,6 +94,7 @@ fn event_name(event: &TaskEvent) -> &'static str {
         WorktreeCreated { .. } => "WorktreeCreated",
         ImplementationStarted { .. } => "ImplementationStarted",
         ScopeDriftDetected { .. } => "ScopeDriftDetected",
+        ProtectedPathsUndeclared { .. } => "ProtectedPathsUndeclared",
         PrCreated { .. } => "PrCreated",
         PrUpdated { .. } => "PrUpdated",
         CiStarted { .. } => "CiStarted",
@@ -166,6 +167,14 @@ pub fn apply(task: &Task, event: &TaskEvent) -> Result<Task, TransitionError> {
 
         // Material deviation revokes the approval binding (docs/specs/8A).
         (TaskState::Implementing, ScopeDriftDetected { .. }) => {
+            t.state = TaskState::AwaitingPlanApproval
+        }
+        // A protected-path touch absent from the approved plan version's
+        // declarations: same approval-binding revocation as scope drift
+        // (docs/specs/11A §3, 8A §4), but the gate fires pre-push so no PR
+        // exists for the delta. `pre_takeover`/`asked_from`/
+        // `pre_escalation` stay untouched — this is not an escalation.
+        (TaskState::Implementing, ProtectedPathsUndeclared { .. }) => {
             t.state = TaskState::AwaitingPlanApproval
         }
         (TaskState::Implementing, PrCreated { .. }) => t.state = TaskState::PrOpen,
@@ -436,6 +445,118 @@ mod tests {
             ],
         );
         assert_eq!(t.state, TaskState::Implementing);
+    }
+
+    #[test]
+    fn protected_undeclared_revokes_approval_binding() {
+        // 11A §3 / 8A §4: an undeclared protected touch parks the task for
+        // plan approval from Implementing only — the same binding revoke as
+        // scope drift, no escalation bookkeeping.
+        let t = ev(
+            &through(
+                to_plan_approval(),
+                &[
+                    PlanApproved {
+                        plan_version_id: 1,
+                        actor: "human".into(),
+                    },
+                    WorktreeCreated { path: "/w".into() },
+                    ImplementationStarted {
+                        run_id: "r2".into(),
+                    },
+                ],
+            ),
+            &ProtectedPathsUndeclared {
+                paths: vec!["Makefile".into()],
+            },
+        );
+        assert_eq!(t.state, TaskState::AwaitingPlanApproval);
+        assert_eq!(t.pre_escalation, None);
+        assert_eq!(t.pre_takeover, None);
+        assert_eq!(t.asked_from, None);
+        // The extended version gets approved, implementation restarts.
+        let t = through(
+            t,
+            &[
+                PlanGenerated {
+                    plan_version_id: 2,
+                    hash: "h2".into(),
+                    tier: RiskTier::Tier3,
+                },
+                PlanApproved {
+                    plan_version_id: 2,
+                    actor: "human".into(),
+                },
+                ImplementationStarted {
+                    run_id: "r3".into(),
+                },
+            ],
+        );
+        assert_eq!(t.state, TaskState::Implementing);
+    }
+
+    #[test]
+    fn protected_undeclared_is_legal_only_from_implementing() {
+        // Every other non-terminal state rejects it: the gate fires only on
+        // a committed implementation delta, never on a watched PR or a
+        // parked review.
+        let open = to_pr_open();
+        for t in [
+            Task::new(),
+            to_plan_approval(),
+            through(
+                to_plan_approval(),
+                &[PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                }],
+            ),
+            open.clone(),
+            ev(
+                &open,
+                &CiStarted {
+                    head_sha: "sha1".into(),
+                },
+            ),
+        ] {
+            let err = apply(
+                &t,
+                &ProtectedPathsUndeclared {
+                    paths: vec!["Makefile".into()],
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, TransitionError::Invalid(s, "ProtectedPathsUndeclared") if s == t.state),
+                "legal from {:?}",
+                t.state
+            );
+        }
+        // Terminal states reject it outright (frozen projection).
+        let merged = through(
+            to_pr_open(),
+            &[
+                CiStarted {
+                    head_sha: "sha1".into(),
+                },
+                ReviewStarted {
+                    head_sha: "sha1".into(),
+                },
+                FindingsConsolidated {
+                    head_sha: "sha1".into(),
+                    blocking: 0,
+                },
+                Merged { sha: "sha1".into() },
+            ],
+        );
+        let err = apply(
+            &merged,
+            &ProtectedPathsUndeclared {
+                paths: vec!["Makefile".into()],
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, TransitionError::Terminal(TaskState::Merged));
     }
 
     #[test]

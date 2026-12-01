@@ -12,6 +12,7 @@
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
+use chrono::Utc;
 use factory_agent::{
     parse_implementer, parse_planner, ImplementerVerdict, OmpAdapter, OmpLaunch, RunStatus,
     RuntimeError,
@@ -23,7 +24,10 @@ use factory_core::plan::{hash_body, scope_drift};
 use factory_core::repo::RepoConfig;
 use factory_core::state::{TaskState, TransitionError};
 use factory_core::tier::RiskTier;
-use factory_exec::{CacheVolume, DockerSandbox, ExecError, Mount, NetworkPolicy, TaskSpec};
+use factory_exec::{
+    CacheVolume, DockerSandbox, EgressDest, EgressSource, ExecError, Mount, NetworkPolicy,
+    TaskSpec, TOKEN_CONTAINER_PATH,
+};
 use factory_github::{pr_body, GitHub, PrHead};
 use factory_store::{PlanRow, RunStatusName, Store, StoreError};
 
@@ -49,6 +53,22 @@ pub struct Deps {
     pub known_hosts: PathBuf,
     pub prompts_dir: PathBuf,
     pub traces_dir: PathBuf,
+    /// Where per-launch token mints land (11A §5): the
+    /// `FACTORY_TOKENS_DIR` knob, default `$HOME/factory-tokens`, created
+    /// by whoever builds the Deps. The mint is a 0400 file copy of the
+    /// daemon credential bind-mounted into exactly one implementer
+    /// container at `TOKEN_CONTAINER_PATH`.
+    pub tokens_dir: PathBuf,
+    /// The runtime model endpoint as a firewall destination (`host:port`
+    /// stripped from `FACTORY_LLM_API_BASE`; the egress firewall speaks
+    /// bare host literals, 11A §2). The one allowed `RuntimeLlm` entry per
+    /// spec; `None` = knob unset = baseline GitHub egress only, which fails
+    /// a model call loudly rather than opening a hole.
+    pub llm_endpoint: Option<String>,
+    /// The daemon's GitHub credential CONTENT (the token-file/env ladder)
+    /// — the bytes every per-launch mint copies, and a trace-redaction
+    /// value in its own right (11A §6). Never handed to a container as env.
+    pub gh_credential: String,
 }
 
 /// Where the daemon's resumable implementation chain parked.
@@ -267,6 +287,29 @@ pub fn extend_plan_md(body: &str, extra_scope: &[String]) -> String {
     md
 }
 
+/// The delta body after an UNDECLARED protected-path touch (docs/specs/
+/// 11A §3): the approved body verbatim plus a "Protected paths touched"
+/// section naming the intersecting files and stating the Tier3 floor —
+/// 8A §4 files a protected-path change under "hard to reverse", so the
+/// delta version is never approvable at the plan's original tier. The
+/// wording is part of the hash: approving this body is approving exactly
+/// these files at Tier3.
+pub fn extend_plan_md_protected(body: &str, protected_paths: &[String]) -> String {
+    let mut md = body.trim_end().to_string();
+    md.push_str("\n\n## Protected paths touched\n\n");
+    for p in protected_paths {
+        md.push_str(&format!("- `{p}`\n"));
+    }
+    md.push_str(
+        "\nThe implementation touched these registry-protected paths without a \
+         declaration in the approved plan version. The approval binding is revoked \
+         for the delta (11A §3); this version is forced to Tier3 — protected-path \
+         changes are hard to reverse (8A §4) and ride the forced-rollback policy. \
+         Approving it approves exactly the files named above.\n",
+    );
+    md
+}
+
 /// One finding as a fix-packet line: site, severity/class vocabulary, the
 /// reviewer's rationale, and its suggested fix when the reviewer dared one
 /// (contract §7: findings packets carry file:line, severity, class,
@@ -448,13 +491,144 @@ fn cleanup_containers(names: &[String]) {
     }
 }
 
-/// One planner run: repo checkout read-only at /work, GitHub egress, the
-/// `/agent` scratch plus ro auth files, registry cache warm.
+/// Revoke every live mint of a task (docs/specs/11A §5): delete each 0400
+/// credential file (`revoke` treats already-gone as success) and stamp the
+/// `token_mints` rows; returns how many mints were revoked. Called on EVERY
+/// flow return path next to `cleanup_containers` (a drive that ended left no
+/// container alive; its credential must not outlive it), before a recovery
+/// re-dispatch (the re-claim earns a FRESH mint, 11A §5), in the worker's
+/// stop handling, and on merge. Hygiene never panics and never fails the
+/// caller: a store fault or a vanished file skips that mint, the count is
+/// just honest about what actually died.
+pub fn revoke_task_tokens(store: &Store, task_id: u64) -> usize {
+    let Ok(mints) = store.open_token_mints(task_id) else {
+        return 0;
+    };
+    let now = Utc::now();
+    let mut revoked = 0;
+    for row in mints {
+        // `revoke` reads only `file`; `minted_at` is the row's audit twin,
+        // reconstructed from the stamp time (the pair-delete keeps the
+        // `TokenMint` shape as the single revoke surface).
+        let mint = factory_github::TokenMint {
+            launch: row.launch.clone(),
+            file: PathBuf::from(&row.file),
+            minted_at: now,
+            expires_at: row.expires_at,
+        };
+        if factory_github::revoke(&mint).is_ok()
+            && store.revoke_token_mint(&row.launch, now).is_ok()
+        {
+            revoked += 1;
+        }
+    }
+    revoked
+}
+
+/// End of any flow pass, whatever the outcome: containers out, then every
+/// live mint revoked (11A §5 — the credential never outlives the launch it
+/// authorized; the planning half mints nothing, so the revoke is a counted
+/// zero there). Every return path in this module runs exactly this pair;
+/// the count prints when it is non-zero.
+fn finish_drive(
+    store: &Store,
+    task_id: u64,
+    launched: &[String],
+    out: &mut dyn Write,
+) -> Result<(), FlowError> {
+    cleanup_containers(launched);
+    let revoked = revoke_task_tokens(store, task_id);
+    if revoked > 0 {
+        writeln!(
+            out,
+            "task {task_id}: revoked {revoked} minted task token(s)"
+        )?;
+    }
+    Ok(())
+}
+
+/// The one `RuntimeLlm` egress entry for a networked launch (11A §2/§3:
+/// the daemon-config model endpoint is a config destination, never
+/// agent-chosen; the spec gate caps it at one). Unset knob = empty: the
+/// launch keeps baseline GitHub egress only and a model call fails loudly
+/// rather than the firewall quietly opening whatever the agent picks.
+fn llm_egress(llm_endpoint: Option<&str>) -> Option<EgressDest> {
+    llm_endpoint.map(|destination| EgressDest {
+        destination: destination.to_string(),
+        source: EgressSource::RuntimeLlm,
+    })
+}
+
+/// The registry-declared build registries as `Registry`-tagged egress
+/// entries (11A §2: cargo fetches reach exactly these hosts; adding one is
+/// a `config/repos.toml` policy change, auditable by source tag).
+fn registry_egress(cfg: &RepoConfig) -> Vec<EgressDest> {
+    cfg.registries
+        .iter()
+        .map(|destination| EgressDest {
+            destination: destination.clone(),
+            source: EgressSource::Registry,
+        })
+        .collect()
+}
+
+/// Mint the per-launch credential for one implementer container (docs/
+/// specs/11A §5): a mode-0400 file copy of the daemon's repo-scoped
+/// credential, TTL = the task tier's `Budget::wall_clock_secs` (a token
+/// never outlives the run it authorizes), tracked in `token_mints` BEFORE
+/// the launch, bind-mounted read-only at `TOKEN_CONTAINER_PATH`. Returns
+/// (mount, content): the content rides the launch for trace redaction only
+/// (11A §6) — never env, never argv. An empty `gh_credential` (the ladder
+/// found no token at all) mints nothing and returns `(None, None)`: the
+/// spec's `token_file: None` row means exactly "this launch carries no
+/// credential", the honest shape instead of a doomed mint of empty bytes
+/// (which `mint_token` itself refuses).
+fn mint_task_token(
+    store: &Store,
+    tokens_dir: &Path,
+    task_id: u64,
+    launch: &str,
+    tier: RiskTier,
+    gh_credential: &str,
+) -> Result<(Option<Mount>, Option<String>), FlowError> {
+    if gh_credential.trim().is_empty() {
+        return Ok((None, None));
+    }
+    let budgets = default_budgets();
+    let ttl_secs = match tier {
+        RiskTier::Tier1 => budgets.0,
+        RiskTier::Tier2 => budgets.1,
+        RiskTier::Tier3 => budgets.2,
+    }
+    .wall_clock_secs;
+    let mint = factory_github::mint_token(tokens_dir, task_id, launch, ttl_secs, gh_credential)?;
+    store.insert_token_mint(
+        &mint.launch,
+        task_id,
+        &mint.file.to_string_lossy(),
+        mint.minted_at,
+        mint.expires_at,
+    )?;
+    let mount = Mount {
+        host: mint.file.clone(),
+        container: PathBuf::from(TOKEN_CONTAINER_PATH),
+        read_only: true,
+        repo_store: false,
+    };
+    Ok((Some(mount), Some(gh_credential.to_string())))
+}
+
+/// One planner run: repo checkout read-only at /work, GitHub baseline +
+/// the model endpoint egress (11A §3: every networked omp role needs the
+/// endpoint; the launch is networked because the planner runs `omp`), the
+/// `/agent` scratch plus ro auth files, registry cache warm. NO token
+/// bind: the planner writes no history (11A §5 — mint is implementer-only).
 fn planner_launch(
     cfg: &RepoConfig,
     traces_dir: &Path,
     task_id: u64,
     seq: u64,
+    llm_endpoint: Option<&str>,
 ) -> Result<OmpLaunch, FlowError> {
     Ok(OmpLaunch {
         runner_image: cfg.runner_image.clone(),
@@ -464,16 +638,25 @@ fn planner_launch(
         env_assignments: agent_env(),
         cache_volumes: vec![registry_cache(&cfg.name)],
         network: NetworkPolicy::GithubOnly,
+        egress: llm_egress(llm_endpoint).into_iter().collect(),
+        token_file: None,
+        token_content: None,
         container_name: format!("factory-task{task_id}-planner-{seq}"),
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn implementer_launch(
     cfg: &RepoConfig,
+    store: &Store,
+    tokens_dir: &Path,
+    llm_endpoint: Option<&str>,
+    gh_credential: &str,
     traces_dir: &Path,
     task_id: u64,
     worktree: &Path,
     seq: u32,
+    tier: RiskTier,
 ) -> Result<OmpLaunch, FlowError> {
     // The linked worktree's gitdir lives in the PRIMARY checkout
     // (`<checkout>/.git/worktrees/task-N`, reached via the absolute
@@ -488,6 +671,27 @@ fn implementer_launch(
         read_only: false,
         repo_store: true,
     });
+    // 11A §5: exactly the implementer identity carries a credential — the
+    // per-launch mint, tracked and revoked by the flow. The minted `Mount`
+    // appears BOTH as `token_file` and in `mounts` (the one container path
+    // `/run/secrets/task_token` is reserved for it; `spec_violations`
+    // enforces the pairing at launch).
+    let container_name = format!("factory-task{task_id}-implementer-{seq}");
+    let (token_file, token_content) = mint_task_token(
+        store,
+        tokens_dir,
+        task_id,
+        &container_name,
+        tier,
+        gh_credential,
+    )?;
+    if let Some(mount) = &token_file {
+        mounts.push(mount.clone());
+    }
+    let egress = llm_egress(llm_endpoint)
+        .into_iter()
+        .chain(registry_egress(cfg))
+        .collect();
     Ok(OmpLaunch {
         runner_image: cfg.runner_image.clone(),
         worktree: worktree.to_path_buf(),
@@ -496,7 +700,10 @@ fn implementer_launch(
         env_assignments: agent_env(),
         cache_volumes: vec![registry_cache(&cfg.name), target_cache(&cfg.name)],
         network: NetworkPolicy::GithubOnly,
-        container_name: format!("factory-task{task_id}-implementer-{seq}"),
+        egress,
+        token_file,
+        token_content,
+        container_name,
     })
 }
 
@@ -530,6 +737,11 @@ pub(crate) fn check_spec(
         command: vec!["bash".into(), "-c".into(), command.to_string()],
         env_assignments: env,
         allow_credential_env: false,
+        // 11A §2/§5: checks reach the registry hosts only (no model call,
+        // no credential: bash gates never push); the GitHub baseline is
+        // always open and never needs declaring.
+        egress: registry_egress(cfg),
+        token_file: None,
     }
 }
 
@@ -581,6 +793,9 @@ pub fn run_task(
         known_hosts: _,
         prompts_dir,
         traces_dir,
+        tokens_dir: _,
+        llm_endpoint,
+        gh_credential: _,
     } = deps;
     let task_id = *task_id;
     let mut rec = Recorder::new(store.clone(), task_id);
@@ -595,6 +810,7 @@ pub fn run_task(
         store,
         prompts_dir,
         traces_dir,
+        llm_endpoint.as_deref(),
         &mut rec,
         &mut input,
         out,
@@ -608,7 +824,7 @@ pub fn run_task(
         },
         ApprovalPhase::Finished(o) => o,
     };
-    cleanup_containers(&launched);
+    finish_drive(store, task_id, &launched, out)?;
     Ok(outcome)
 }
 
@@ -633,6 +849,9 @@ pub fn drive_implementation(
         known_hosts,
         prompts_dir,
         traces_dir,
+        tokens_dir,
+        llm_endpoint,
+        gh_credential,
     } = deps;
     let task_id = *task_id;
     let rec = Recorder::new(store.clone(), task_id);
@@ -777,6 +996,9 @@ pub fn drive_implementation(
         &rec,
         omp,
         cfg,
+        tokens_dir,
+        llm_endpoint.as_deref(),
+        gh_credential,
         traces_dir,
         task_id,
         &worktree,
@@ -785,7 +1007,7 @@ pub fn drive_implementation(
         &mut launched,
     )? {
         AttemptOutcome::Escalated => {
-            cleanup_containers(&launched);
+            finish_drive(store, task_id, &launched, out)?;
             return Ok(StepOutcome::Escalated);
         }
         AttemptOutcome::Done { verdict } => verdict,
@@ -824,6 +1046,9 @@ pub fn drive_implementation(
                     &rec,
                     omp,
                     cfg,
+                    tokens_dir,
+                    llm_endpoint.as_deref(),
+                    gh_credential,
                     traces_dir,
                     task_id,
                     &worktree,
@@ -832,7 +1057,7 @@ pub fn drive_implementation(
                     &mut launched,
                 )? {
                     AttemptOutcome::Escalated => {
-                        cleanup_containers(&launched);
+                        finish_drive(store, task_id, &launched, out)?;
                         return Ok(StepOutcome::Escalated);
                     }
                     AttemptOutcome::Done { .. } => {}
@@ -865,7 +1090,7 @@ pub fn drive_implementation(
                         &events,
                     ),
                 )?;
-                cleanup_containers(&launched);
+                finish_drive(store, task_id, &launched, out)?;
                 return Ok(StepOutcome::Escalated);
             }
         }
@@ -894,6 +1119,22 @@ pub fn drive_implementation(
         for p in &drift {
             writeln!(out, "  {p}")?;
         }
+        // 8A §4 emphasis, mechanical: drift that lands ON registry-protected
+        // paths is a Tier3 delta — a protected file is hard to reverse by
+        // definition, so the version that authorizes it may not ride the
+        // plan's original tier. The same intersecting paths become the delta
+        // version's `protected_path_decls`: approving the extension also
+        // declares exactly those protected touches for the gate re-run the
+        // next drive performs (11A §3 — the decls always live in the row,
+        // never in the worktree). Empty-decl drift versions keep the plan's
+        // tier and declare nothing.
+        let drift_protected =
+            factory_verify::undeclared_protected(&drift, &cfg.protected_paths, &[]);
+        let delta_tier = if drift_protected.is_empty() {
+            tier
+        } else {
+            tier.max(RiskTier::Tier3)
+        };
         let body = extend_plan_md(&plan.body, &drift);
         let hash = hash_body(&body);
         let scope = plan
@@ -907,21 +1148,95 @@ pub fn drive_implementation(
         // `PlanGenerated` append must not mint a second extended row.
         let version = match store.latest_unapproved_plan(task_id)? {
             Some(pending) if pending.hash == hash => pending.id,
-            _ => store.insert_plan_version(task_id, &hash, &body, tier, &scope, &acceptance)?,
+            _ => store.insert_plan_version(
+                task_id,
+                &hash,
+                &body,
+                delta_tier,
+                &scope,
+                &acceptance,
+                &drift_protected,
+            )?,
         };
         rec.record_keyed(
             &format!("plan_generated:{task_id}:{version}"),
             TaskEvent::PlanGenerated {
                 plan_version_id: version,
                 hash,
-                tier,
+                tier: delta_tier,
             },
         )?;
         writeln!(
             out,
-            "task {task_id}: extended plan v{version} awaiting `factory approve` — daemon continues on approval"
+            "task {task_id}: extended plan v{version} ({delta_tier:?}) awaiting `factory approve` — daemon continues on approval"
         )?;
-        cleanup_containers(&launched);
+        finish_drive(store, task_id, &launched, out)?;
+        return Ok(StepOutcome::AwaitingPlanApproval);
+    }
+
+    // 5.5. Pre-PR protected-path gate (docs/specs/11A §3, 8A §4): touched
+    // paths that hit a registry `protected_paths` pattern but NO pattern the
+    // APPROVED plan version declared. The decls come from the `approvals`-
+    // joined `plan_versions` row — the approved words, not the newest row,
+    // and never anything inside the worktree — so the implementation cannot
+    // relax its own judge. Non-empty ⇒ the approval binding is revoked for
+    // the delta: the task re-parks for plan approval BEFORE any push, so no
+    // PR exists for an undeclared protected touch. The drift gate parked
+    // first, so everything reaching here is in scope; this gate asks the
+    // second question — was the in-scope protected file DECLARED?
+    let decls = store
+        .approved_plan_version(task_id)?
+        .map(|p| p.protected_path_decls)
+        .unwrap_or_default();
+    let undeclared = factory_verify::undeclared_protected(&touched, &cfg.protected_paths, &decls);
+    if !undeclared.is_empty() {
+        rec.record_keyed(
+            &format!("protected:{task_id}:{}", hash_body(&undeclared.join("\n"))),
+            TaskEvent::ProtectedPathsUndeclared {
+                paths: undeclared.clone(),
+            },
+        )?;
+        writeln!(
+            out,
+            "task {task_id}: protected paths touched without a declaration in the approved plan:"
+        )?;
+        for p in &undeclared {
+            writeln!(out, "  {p}")?;
+        }
+        // The delta version: approved body verbatim + the "Protected paths
+        // touched" section (Tier3 forced-rollback note included, 8A §4);
+        // scope UNCHANGED (drift already parks any out-of-scope touch);
+        // decls = the intersecting paths, so approving this version approves
+        // exactly these files and the gate re-run passes on the same tree.
+        let body = extend_plan_md_protected(&plan.body, &undeclared);
+        let hash = hash_body(&body);
+        let delta_tier = tier.max(RiskTier::Tier3);
+        let acceptance = parse_acceptance_criteria(&body);
+        let version = match store.latest_unapproved_plan(task_id)? {
+            Some(pending) if pending.hash == hash => pending.id,
+            _ => store.insert_plan_version(
+                task_id,
+                &hash,
+                &body,
+                delta_tier,
+                &plan.scope_paths,
+                &acceptance,
+                &undeclared,
+            )?,
+        };
+        rec.record_keyed(
+            &format!("plan_generated:{task_id}:{version}"),
+            TaskEvent::PlanGenerated {
+                plan_version_id: version,
+                hash,
+                tier: delta_tier,
+            },
+        )?;
+        writeln!(
+            out,
+            "task {task_id}: extended plan v{version} ({delta_tier:?}, NO push) awaiting `factory approve`"
+        )?;
+        finish_drive(store, task_id, &launched, out)?;
         return Ok(StepOutcome::AwaitingPlanApproval);
     }
 
@@ -966,7 +1281,7 @@ pub fn drive_implementation(
                 out,
                 "task {task_id}: pushed {pushed_sha} onto PR #{pr_number}"
             )?;
-            cleanup_containers(&launched);
+            finish_drive(store, task_id, &launched, out)?;
             return Ok(StepOutcome::PrCreated);
         }
     }
@@ -1005,7 +1320,7 @@ pub fn drive_implementation(
             cfg.github.owner, cfg.github.repo, pr.number
         ),
     )?;
-    cleanup_containers(&launched);
+    finish_drive(store, task_id, &launched, out)?;
     Ok(StepOutcome::PrCreated)
 }
 
@@ -1032,6 +1347,9 @@ fn run_implementer_attempt(
     rec: &Recorder,
     omp: &mut OmpAdapter,
     cfg: &RepoConfig,
+    tokens_dir: &Path,
+    llm_endpoint: Option<&str>,
+    gh_credential: &str,
     traces_dir: &Path,
     task_id: u64,
     worktree: &Path,
@@ -1054,7 +1372,18 @@ fn run_implementer_attempt(
             run_id: run_id.clone(),
         },
     )?;
-    let launch = implementer_launch(cfg, traces_dir, task_id, worktree, attempt as u32)?;
+    let launch = implementer_launch(
+        cfg,
+        store,
+        tokens_dir,
+        llm_endpoint,
+        gh_credential,
+        traces_dir,
+        task_id,
+        worktree,
+        attempt as u32,
+        tier,
+    )?;
     launched.push(launch.container_name.clone());
     // `Err` here (launch/io) leaves the run row `running`: the worker
     // closes it as interrupted and retries next tick (12A §5).
@@ -1295,6 +1624,7 @@ fn plan_and_approve(
     store: &Store,
     prompts_dir: &Path,
     traces_dir: &Path,
+    llm_endpoint: Option<&str>,
     rec: &mut Recorder,
     input: &mut impl BufRead,
     out: &mut impl Write,
@@ -1320,7 +1650,7 @@ fn plan_and_approve(
 
     loop {
         let seq = version + cycles + 1;
-        let launch = planner_launch(cfg, traces_dir, rec.task_id, seq)?;
+        let launch = planner_launch(cfg, traces_dir, rec.task_id, seq, llm_endpoint)?;
         launched.push(launch.container_name.clone());
         let mut text = format!(
             "{role_prompt}\n\n## Task\n\n{prompt}\n\n## Repo\n\nname: `{}`\nbase branch: `{}`",
@@ -1359,7 +1689,7 @@ fn plan_and_approve(
                         kind: FailureKind::BudgetExhaustion,
                     },
                 )?;
-                cleanup_containers(launched);
+                finish_drive(store, rec.task_id, launched, out)?;
                 return Ok(ApprovalPhase::Finished(RunOutcome {
                     pr: None,
                     state: rec.state()?,
@@ -1403,9 +1733,20 @@ fn plan_and_approve(
         let hash = hash_body(&body);
         // The plan body becomes a stored row BEFORE it is an event: approval
         // binds to `(row id, hash)` and the daemon reads the implementation
-        // contract from storage, never from this process's memory.
-        let plan_id =
-            store.insert_plan_version(rec.task_id, &hash, &body, tier, &scope_paths, &criteria)?;
+        // contract from storage, never from this process's memory. The
+        // verdict's protected-path declarations ride as the row's
+        // `protected_path_decls` column (11A §3): the pre-PR gate judges
+        // every future protected touch against THIS approved row, outside
+        // the worktree — the planner declares, the machine enforces.
+        let plan_id = store.insert_plan_version(
+            rec.task_id,
+            &hash,
+            &body,
+            tier,
+            &scope_paths,
+            &criteria,
+            &protected,
+        )?;
         rec.record_keyed(
             &format!("plan_generated:{}:{plan_id}", rec.task_id),
             TaskEvent::PlanGenerated {
@@ -1440,7 +1781,7 @@ fn plan_and_approve(
                         actor: "human".into(),
                     },
                 )?;
-                cleanup_containers(launched);
+                finish_drive(store, rec.task_id, launched, out)?;
                 return Ok(ApprovalPhase::Finished(RunOutcome {
                     pr: None,
                     state: rec.state()?,
@@ -1457,7 +1798,7 @@ fn plan_and_approve(
                             kind: FailureKind::BudgetExhaustion,
                         },
                     )?;
-                    cleanup_containers(launched);
+                    finish_drive(store, rec.task_id, launched, out)?;
                     return Ok(ApprovalPhase::Finished(RunOutcome {
                         pr: None,
                         state: rec.state()?,
@@ -1619,6 +1960,38 @@ mod tests {
         let no_protected = assemble_plan_md("x", &scope, &[], &criteria);
         assert!(no_protected.contains("- none"));
         assert_ne!(hash_body(&a), hash_body(&no_protected));
+    }
+
+    #[test]
+    fn protected_extension_names_every_path_and_forces_tier3() {
+        // The delta body the pre-PR gate parks on: approved words verbatim,
+        // the intersecting paths listed, and the Tier3 forced-rollback note
+        // IN the hashed body — the tier emphasis is approval-bound, not a
+        // log line (11A §3, 8A §4).
+        let base = assemble_plan_md("add a field", &s(&["src/api/**"]), &[], &s(&["green"]));
+        let extended =
+            extend_plan_md_protected(&base, &s(&["Makefile", ".github/workflows/ci.yml"]));
+        assert!(extended.starts_with(base.trim_end()));
+        assert!(extended.contains("## Protected paths touched"));
+        assert!(extended.contains("- `Makefile`"));
+        assert!(extended.contains("- `.github/workflows/ci.yml`"));
+        assert!(extended.contains("Tier3"));
+        assert_ne!(
+            hash_body(&extended),
+            hash_body(&base),
+            "delta is hash-distinct"
+        );
+        // Same inputs, same bytes (the hash binds the approval).
+        assert_eq!(
+            hash_body(&extended),
+            hash_body(&extend_plan_md_protected(
+                &base,
+                &s(&["Makefile", ".github/workflows/ci.yml"])
+            ))
+        );
+        // parse_acceptance_criteria keeps seeing the original criteria
+        // section, untouched by the appended one.
+        assert_eq!(parse_acceptance_criteria(&extended), s(&["green"]));
     }
 
     #[test]

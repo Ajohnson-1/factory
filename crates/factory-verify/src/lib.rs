@@ -159,6 +159,39 @@ fn matches_protected(pattern: &str, path: &str) -> bool {
     scope_drift(&[pattern.to_string()], &[path.to_string()]).is_empty()
 }
 
+/// The pre-PR protected-path gate (docs/specs/11A §3, 8A §4): touched paths
+/// that hit a registry `protected_paths` pattern but are covered by NO
+/// pattern in `declared` — the approved plan version's
+/// `protected_path_decls` (stored in `plan_versions`, OUTSIDE the worktree,
+/// so the implementation cannot relax its own judge). Matching uses the
+/// exact `matches_protected` prefix/glob semantics as the post-PR security
+/// trigger; output preserves `touched` order and is deduped. A non-empty
+/// result revokes the approval binding for the delta BEFORE the daemon
+/// push: no PR is ever opened for an undeclared protected touch.
+pub fn undeclared_protected(
+    touched: &[String],
+    protected_paths: &[String],
+    declared: &[String],
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for path in touched {
+        let hits_protected = protected_paths
+            .iter()
+            .any(|pat| matches_protected(pat, path));
+        if !hits_protected {
+            continue;
+        }
+        let covered = declared.iter().any(|pat| matches_protected(pat, path));
+        if covered {
+            continue;
+        }
+        if !out.iter().any(|seen| seen == path) {
+            out.push(path.clone());
+        }
+    }
+    out
+}
+
 /// Hand-rolled matchers for the 8A §5 secret patterns (the `regex` crate is
 /// not a dependency here, and none is added):
 /// `gh[pousr]_[A-Za-z0-9]{20,}`, `AKIA[0-9A-Z]{16}`,
@@ -612,5 +645,58 @@ mod tests {
         assert!(!readiness("abc".into(), true, true, false, 0, 0).ready());
         assert!(!readiness("abc".into(), true, true, true, 1, 0).ready());
         assert!(!readiness("abc".into(), true, true, true, 0, 1).ready());
+    }
+
+    #[test]
+    fn undeclared_protected_touches_fire_without_decl() {
+        // 11A §3: a protected touch INSIDE the plan's declared scope still
+        // fires when the approved version never declared the protected
+        // pattern; the decl, not the scope, is the judge.
+        let touched = s(&["src/main.rs", "Makefile", "deploy/run.sh"]);
+        let protected = s(&["Makefile", "deploy/**"]);
+        assert_eq!(
+            undeclared_protected(&touched, &protected, &[]),
+            s(&["Makefile", "deploy/run.sh"]),
+            "touched order preserved; unprotected paths never listed"
+        );
+    }
+
+    #[test]
+    fn declared_patterns_clear_the_gate() {
+        let touched = s(&["Makefile", "deploy/run.sh"]);
+        let protected = s(&["Makefile", "deploy/**"]);
+        // Full decls: every protected touch is covered, the gate is clear.
+        assert!(
+            undeclared_protected(&touched, &protected, &s(&["Makefile", "deploy/**"])).is_empty()
+        );
+        // A DECL BROADER than the protected pattern still counts: `deploy/**`
+        // declared against a protected `deploy/run.sh` covers it — decls are
+        // judged by the same matcher, never by string equality.
+        assert!(undeclared_protected(
+            &s(&["deploy/run.sh"]),
+            &s(&["deploy/run.sh"]),
+            &s(&["deploy/**"])
+        )
+        .is_empty());
+        // Partial decls leave exactly the undeclared remainder.
+        assert_eq!(
+            undeclared_protected(&touched, &protected, &s(&["Makefile"])),
+            s(&["deploy/run.sh"])
+        );
+        assert_eq!(
+            undeclared_protected(&touched, &protected, &s(&["deploy/run.sh"])),
+            s(&["Makefile"])
+        );
+    }
+
+    #[test]
+    fn undeclared_protected_is_empty_on_empty_inputs_and_dedups() {
+        assert!(undeclared_protected(&[], &s(&["Makefile"]), &[]).is_empty());
+        assert!(undeclared_protected(&s(&["Makefile"]), &[], &[]).is_empty());
+        // Repeated touches of the same protected path list once.
+        assert_eq!(
+            undeclared_protected(&s(&["Makefile", "Makefile"]), &s(&["Makefile"]), &[]),
+            s(&["Makefile"])
+        );
     }
 }

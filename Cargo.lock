@@ -382,6 +382,7 @@ version = "0.1.0"
 dependencies = [
  "factory-core",
  "factory-exec",
+ "factory-store",
  "serde",
  "serde_json",
  "thiserror",

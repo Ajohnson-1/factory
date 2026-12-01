@@ -26,7 +26,7 @@ use factory_core::plan::hash_body;
 use factory_core::repo::RepoConfig;
 use factory_core::state::TaskState;
 use factory_core::tier::RiskTier;
-use factory_exec::{DockerSandbox, Mount, NetworkPolicy};
+use factory_exec::{DockerSandbox, EgressDest, EgressSource, Mount, NetworkPolicy};
 use factory_github::GitHub;
 use factory_store::{CheckObservation, PlanRow, RunStatusName, Store, StoreError};
 use factory_verify::{consolidate, readiness, security_triggers, SecurityTrigger};
@@ -184,8 +184,26 @@ pub fn drive_review_cycle(
         known_hosts,
         prompts_dir,
         traces_dir,
+        llm_endpoint,
+        gh_credential,
+        ..
     } = deps;
     let task_id = *task_id;
+    // The trace-redaction inventory for this task's reviewer adapters
+    // (11A §6): the repo's declared secret NAMES against this process's
+    // env (values live only in the daemon env; an unset knob pairs empty —
+    // never a wrong value), plus the daemon's GitHub credential content.
+    // Mirrors the worker/CLI construction; the per-mint `task_token` pair
+    // belongs to the implementer launch, never a reviewer's.
+    let traces_redactions: Vec<(String, String)> = cfg
+        .secrets
+        .iter()
+        .map(|name| (name.clone(), std::env::var(name).unwrap_or_default()))
+        .chain(std::iter::once((
+            "GITHUB_TOKEN".to_string(),
+            gh_credential.clone(),
+        )))
+        .collect();
 
     // 1. The head is the log's, not memory's (contract §0): latest
     // `PrCreated`/`PrUpdated`. No PR yet is not a failure — just unwatchable.
@@ -327,6 +345,8 @@ pub fn drive_review_cycle(
                     &plan,
                     &worktree,
                     pr_agent,
+                    llm_endpoint.as_deref(),
+                    &traces_redactions,
                     fresh,
                     out,
                 )?
@@ -418,7 +438,16 @@ pub fn observe_merge(
         watch_append(store, task_id, &event, &key, out)?;
     }
     if store.project(task_id)?.state == TaskState::Merged {
+        // Revoke-on-terminal (11A §5): a merged task never launches again,
+        // so every un-revoked mint dies here — token file removed and the
+        // `token_mints` row stamped (the pair-delete lives in
+        // `flow::revoke_task_tokens`; an absent file is still a revoke).
+        let revoked = crate::flow::revoke_task_tokens(store, task_id);
         writeln!(out, "task {task_id}: PR merged at {sha} — task closed")?;
+        writeln!(
+            out,
+            "task {task_id}: revoked {revoked} minted task token(s)"
+        )?;
         return Ok(StepOutcome::Merged);
     }
     Ok(StepOutcome::Waiting)
@@ -617,6 +646,8 @@ fn dispatch_round(
     plan: &PlanRow,
     worktree: &std::path::Path,
     pr_agent: Option<(&PrAgentCfg, &str)>,
+    llm_endpoint: Option<&str>,
+    traces_redactions: &[(String, String)],
     fresh_round: bool,
     out: &mut dyn Write,
 ) -> Result<Dispatched, FlowError> {
@@ -659,13 +690,22 @@ fn dispatch_round(
         let attempt = store.next_attempt(task_id, &name)?;
         let run_id = format!("factory-task{task_id}-{name}-{attempt}");
         store.start_run(task_id, &run_id, attempt, &name)?;
-        let launch = reviewer_launch(cfg, traces_dir, task_id, worktree, &name, attempt)?;
+        let launch = reviewer_launch(
+            cfg,
+            traces_dir,
+            task_id,
+            worktree,
+            &name,
+            attempt,
+            llm_endpoint,
+        )?;
         let prompt = reviewer_prompt(cfg, prompts_dir, role, plan, sha, tier)?;
         let store = store.clone();
         let traces = traces_dir.to_path_buf();
         let sha = sha.to_string();
         let interrupt_detail = interrupt_detail.clone();
         let failure_detail = failure_detail.clone();
+        let redactions = traces_redactions.to_vec();
         handles.push(std::thread::spawn(move || {
             reviewer_run(
                 &store,
@@ -678,6 +718,7 @@ fn dispatch_round(
                 &sha,
                 &interrupt_detail,
                 &failure_detail,
+                redactions,
             )
         }));
     }
@@ -862,8 +903,9 @@ fn reviewer_run(
     sha: &str,
     interrupt_detail: &str,
     failure_detail: &str,
+    traces_redactions: Vec<(String, String)>,
 ) -> Result<RoleEnd, StoreError> {
-    let omp = OmpAdapter::new(DockerSandbox, traces_dir.to_path_buf());
+    let omp = OmpAdapter::new(DockerSandbox, traces_dir.to_path_buf(), traces_redactions);
     let result = match omp.run_role(launch, prompt, AGENT_TIMEOUT_SECS) {
         Ok(r) => r,
         // Launch died before any verdict: interrupted, not failed — the row
@@ -960,8 +1002,11 @@ fn reviewer_run(
 /// change nothing), the primary checkout mounted read-only AT ITS HOST PATH
 /// — the same gitdir-identity invariant as `implementer_launch`'s comment
 /// records (live run 11: without it the agent invents a private store) —
-/// the review guide read-only at `/review-guide`, GitHub egress, and NO
-/// cache volumes (nothing compiles).
+/// the review guide read-only at `/review-guide`, GitHub egress + the one
+/// `RuntimeLlm` destination (the daemon-config model endpoint, 11A §2/§3:
+/// every networked omp launch needs it, and it is config, never
+/// agent-chosen), NO token bind (the mint is implementer-only, 11A §5),
+/// and NO cache volumes (nothing compiles).
 fn reviewer_launch(
     cfg: &RepoConfig,
     traces_dir: &std::path::Path,
@@ -969,6 +1014,7 @@ fn reviewer_launch(
     worktree: &std::path::Path,
     role_name: &str,
     attempt: u64,
+    llm_endpoint: Option<&str>,
 ) -> Result<OmpLaunch, FlowError> {
     let mut mounts = agent_mounts(traces_dir, task_id)?;
     mounts.push(Mount {
@@ -994,6 +1040,22 @@ fn reviewer_launch(
         env_assignments: agent_env(),
         cache_volumes: Vec::new(),
         network: NetworkPolicy::GithubOnly,
+        // The firewall baseline already carries GitHub; the one declared
+        // extra is the daemon's model endpoint (11A §2: exactly one
+        // `runtime_llm` host). `None` endpoint = unset knob = baseline
+        // only, which fails the launch loudly at the model call, never
+        // silently opens a hole.
+        egress: llm_endpoint
+            .map(|endpoint| EgressDest {
+                destination: endpoint.to_string(),
+                source: EgressSource::RuntimeLlm,
+            })
+            .into_iter()
+            .collect(),
+        // No credential crosses into a reviewer container: read-only
+        // identity, the mint is implementer-only (11A §5).
+        token_file: None,
+        token_content: None,
         container_name: format!("factory-task{task_id}-{role_name}-{attempt}"),
     })
 }

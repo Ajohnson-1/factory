@@ -10,3 +10,4 @@ serde_json.workspace = true
 thiserror.workspace = true
 factory-core = { path = "../factory-core" }
 factory-exec = { path = "../factory-exec" }
+factory-store = { path = "../factory-store" }

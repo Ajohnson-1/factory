@@ -14,7 +14,10 @@
 //! functions so they are testable without docker, from captured streams.
 
 use factory_core::finding::{Finding, FindingClass, Severity};
-use factory_exec::{CacheVolume, DockerSandbox, ExecError, Mount, NetworkPolicy, TaskSpec};
+use factory_exec::{
+    CacheVolume, DockerSandbox, EgressDest, ExecError, Mount, NetworkPolicy, TaskSpec,
+};
+use factory_store::redaction::redact;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -172,6 +175,25 @@ pub struct OmpLaunch {
     pub cache_volumes: Vec<CacheVolume>,
     /// M1: bridge egress for every role; the GithubOnly firewall is M4.
     pub network: NetworkPolicy,
+    /// Egress destinations beyond `factory_exec::BASELINE_EGRESS` (11A §2
+    /// Network row, M4): orchestrator-set from the registry `registries` /
+    /// `egress_allow` lists and the daemon-config model endpoint — never
+    /// agent-chosen. `build_spec` passes the list through untouched; the
+    /// launch gate (`spec_violations`) judges it at run time.
+    pub egress: Vec<EgressDest>,
+    /// The minted per-launch token bind at `TOKEN_CONTAINER_PATH`
+    /// (11A §5, M4): the 0400 file copy of the repo-scoped credential the
+    /// implementer may push its task branch with. Orchestrator-minted;
+    /// `None` means the launch carries no credential (planner/reviewer/
+    /// check identities). When `Some`, the same `Mount` must also appear
+    /// in `mounts` — the flow mints once and hands both halves down, and
+    /// `build_spec` passes the field through for the launch gate.
+    pub token_file: Option<Mount>,
+    /// The token file's CONTENT, for trace redaction ONLY (11A §6): merged
+    /// into the run's redaction inventory at `run_role` so a trace that
+    /// echoes its own token is scrubbed before disk. Never env, never argv,
+    /// never reaches the container (the file mount carries the bytes).
+    pub token_content: Option<String>,
     /// `factory-task<id>-<role>-<seq>`; doubles as the trace file stem.
     pub container_name: String,
 }
@@ -252,6 +274,9 @@ pub fn build_spec(launch: &OmpLaunch, prompt: &str, timeout_secs: u64) -> TaskSp
         runner_image: launch.runner_image.clone(),
         worktree: launch.worktree.clone(),
         network: launch.network,
+        // Allowlist derivation is name-only and unchanged: the token
+        // CONTENT is never env (it rides the file mount; its only other
+        // appearance is trace redaction, 11A §5/§6).
         env_allowlist,
         mounts: launch.mounts.clone(),
         cache_volumes: launch.cache_volumes.clone(),
@@ -261,6 +286,11 @@ pub fn build_spec(launch: &OmpLaunch, prompt: &str, timeout_secs: u64) -> TaskSp
         env_assignments,
         // Agent launches keep the credential-file rule in full (§10).
         allow_credential_env: false,
+        // M4 pass-through: the orchestrator owns both halves; the flow
+        // also mirrors `token_file` into `mounts` so the field and the
+        // mount list agree (`spec_violations` checks the pair).
+        egress: launch.egress.clone(),
+        token_file: launch.token_file.clone(),
     }
 }
 
@@ -272,28 +302,40 @@ fn task_id_from_container_name(name: &str) -> u64 {
 }
 
 /// Runs roles as omp headless inside runner containers and persists every
-/// run's raw trace next to the flow's other artifacts.
+/// run's redacted trace next to the flow's other artifacts.
 pub struct OmpAdapter {
     pub sandbox: DockerSandbox,
     pub traces_dir: PathBuf,
+    /// The standing trace-redaction inventory (11A §6, M4): secret NAME →
+    /// VALUE pairs resolved daemon-side — `RepoConfig.secrets` names
+    /// against the daemon env, plus the GitHub token content — assembled
+    /// at construction by the worker/CLI callers. `run_role` extends it
+    /// per launch with `OmpLaunch.token_content`; the redactor is applied
+    /// to every trace body before the bytes hit disk.
+    pub traces_redactions: Vec<(String, String)>,
 }
 
 impl OmpAdapter {
-    pub fn new(sandbox: DockerSandbox, traces_dir: PathBuf) -> Self {
+    pub fn new(
+        sandbox: DockerSandbox,
+        traces_dir: PathBuf,
+        traces_redactions: Vec<(String, String)>,
+    ) -> Self {
         Self {
             sandbox,
             traces_dir,
+            traces_redactions,
         }
     }
 
-    /// Launches omp on `prompt_text` per `launch`, persists the raw trace
-    /// *before* interpreting anything, then gates the run on its event
-    /// stream (`parse_run_output`) so `AgentResult.output` is the final
-    /// assistant text — the verdict source for `parse_planner` /
+    /// Launches omp on `prompt_text` per `launch`, persists the redacted
+    /// trace *before* interpreting anything, then gates the run on its
+    /// event stream (`parse_run_output`) so `AgentResult.output` is the
+    /// final assistant text — the verdict source for `parse_planner` /
     /// `parse_implementer`. A run whose stream is missing or gated out
     /// (`stopReason != stop`, e.g. timeout-killed "aborted") is a Parse
     /// failure even when the container exited 0; a non-zero exit is
-    /// `Failed` with the raw stdout kept for triage.
+    /// `Failed` with the (in-memory) stdout kept for triage.
     pub fn run_role(
         &self,
         launch: &OmpLaunch,
@@ -305,11 +347,25 @@ impl OmpAdapter {
             ExecError::SpecViolations(v) => RuntimeError::Launch(format!("launch rejected: {v:?}")),
             ExecError::Docker(d) => RuntimeError::Launch(d),
         })?;
+        // The effective redaction inventory for THIS run: the adapter's
+        // standing pairs (registry secret names + daemon env values + the
+        // GitHub token) plus this launch's minted-token content (11A §6 —
+        // the one pair that is per-launch, hence merged here, not at
+        // construction).
+        let mut redactions: Vec<(&str, &str)> = self
+            .traces_redactions
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        if let Some(token) = &launch.token_content {
+            redactions.push(("task_token", token.as_str()));
+        }
         let trace_path = write_trace(
             &self.traces_dir,
             &launch.container_name,
             &exec.stdout,
             &exec.stderr,
+            &redactions,
         )?;
         // Accounting comes from the same captured stdout the trace was
         // just built from — the run is never re-executed for it, and a
@@ -345,7 +401,8 @@ impl OmpAdapter {
 /// (notably `"aborted"` on timeout-killed runs) fails the run, since a
 /// truncated turn has no trustworthy verdict. No assistant `message_end`
 /// at all is likewise a Parse error (stderr tail quoted for triage).
-/// Trace files stay raw; secret redaction lands in M4.
+/// This parse sees the in-memory streams; on-disk traces are redacted at
+/// write time (`write_trace`, 11A §6), never after the fact.
 pub fn parse_run_output(stdout: &str, stderr: &str) -> Result<String, RuntimeError> {
     let mut last_assistant: Option<Value> = None;
     for line in stdout.lines() {
@@ -399,16 +456,20 @@ fn omp_session_id(stdout: &str) -> Option<String> {
 }
 
 /// Writes `traces_dir/<container_name>.trace.txt` (creating the directory)
-/// as the raw event stream plus stderr under a separator, with the omp
-/// session id in a header line when the stream carried one; returns the
-/// path. Raw for M1 — redaction lands in M4. A trace that cannot be
-/// written fails the run: the trace is a mandated artifact, not a
-/// best-effort side effect.
+/// as the event stream plus stderr under a separator, with the omp session
+/// id in a header line when the stream carried one; returns the path. The
+/// FULL body (header + stdout + stderr) passes through
+/// `factory_store::redaction::redact` against `redactions` (11A §6, M4):
+/// the invariant is redact→write — raw bytes never reach disk, so a
+/// secret that crossed into the container's output cannot survive in the
+/// trace corpus. A trace that cannot be written fails the run: the trace
+/// is a mandated artifact, not a best-effort side effect.
 fn write_trace(
     traces_dir: &Path,
     container_name: &str,
     stdout: &str,
     stderr: &str,
+    redactions: &[(&str, &str)],
 ) -> Result<PathBuf, RuntimeError> {
     std::fs::create_dir_all(traces_dir)
         .map_err(|e| RuntimeError::Launch(format!("traces dir {}: {e}", traces_dir.display())))?;
@@ -416,7 +477,10 @@ fn write_trace(
     let header = omp_session_id(stdout)
         .map(|id| format!("# omp session {id}\n"))
         .unwrap_or_default();
-    let body = format!("{header}{stdout}\n--- stderr ---\n{stderr}");
+    let body = redact(
+        &format!("{header}{stdout}\n--- stderr ---\n{stderr}"),
+        redactions,
+    );
     std::fs::write(&path, body)
         .map_err(|e| RuntimeError::Launch(format!("trace {}: {e}", path.display())))?;
     Ok(path)
@@ -706,6 +770,9 @@ mod tests {
                 container: "/usr/local/cargo/registry".into(),
             }],
             network: NetworkPolicy::GithubOnly,
+            egress: vec![],
+            token_file: None,
+            token_content: None,
             container_name: container_name.into(),
         }
     }
@@ -1067,6 +1134,54 @@ mod tests {
     }
 
     #[test]
+    fn build_spec_passes_egress_and_token_file_through() {
+        // M4 (11A §2/§5): both fields are launch inputs owned by the flow;
+        // `build_spec` mirrors them verbatim and the env gate never sees
+        // the token CONTENT.
+        let mut l = launch("factory-task9-implementer-1", false);
+        l.egress = vec![
+            factory_exec::EgressDest {
+                destination: "192.168.0.126:12345".into(),
+                source: factory_exec::EgressSource::RuntimeLlm,
+            },
+            factory_exec::EgressDest {
+                destination: "crates.io".into(),
+                source: factory_exec::EgressSource::Registry,
+            },
+        ];
+        let token = Mount {
+            host: "/home/factory/factory-tokens/factory-task9-implementer-1.token".into(),
+            container: "/run/secrets/task_token".into(),
+            read_only: true,
+            repo_store: false,
+        };
+        l.token_file = Some(token.clone());
+        // The flow mirrors the mint into the mount list (field == mount).
+        l.mounts.push(token.clone());
+        l.token_content = Some("ghp_taskmintedlaunchcopy01".into());
+        let s = build_spec(&l, "go", 600);
+        assert_eq!(s.egress, l.egress);
+        assert_eq!(s.token_file, Some(token));
+        // Allowlist derivation unchanged: token content is NOT env — the
+        // gate sees the same names as any other implementer launch.
+        let names: Vec<&str> = s.env_allowlist.iter().map(String::as_str).collect();
+        assert_eq!(
+            names,
+            vec!["PATH", "HOME", "PI_CODING_AGENT_DIR", "GIT_TERMINAL_PROMPT"]
+        );
+        assert!(s
+            .env_assignments
+            .iter()
+            .all(|(_, v)| !v.contains("ghp_taskmintedlaunchcopy01")));
+        // The egress + token pair passes the very gate the launch runs.
+        assert!(
+            factory_exec::spec_violations(&s).is_empty(),
+            "{:?}",
+            factory_exec::spec_violations(&s)
+        );
+    }
+
+    #[test]
     fn omp_argv_shape() {
         let argv = omp_argv("hello world", 600);
         assert_eq!(
@@ -1099,7 +1214,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("factory-agent-trace-test-{}", std::process::id()));
         let stdout = "{\"type\":\"session\",\"id\":\"abc123\"}\n{\"type\":\"agent_end\"}\n";
-        let path = write_trace(&dir, "factory-task1-planner-1", stdout, "warn: slow").unwrap();
+        let path = write_trace(&dir, "factory-task1-planner-1", stdout, "warn: slow", &[]).unwrap();
         assert_eq!(path, dir.join("factory-task1-planner-1.trace.txt"));
         let body = std::fs::read_to_string(&path).unwrap();
         // raw stream + separator + stderr; session id in a header line.
@@ -1107,6 +1222,43 @@ mod tests {
             body,
             format!("# omp session abc123\n{stdout}\n--- stderr ---\nwarn: slow")
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_trace_redacts_inventory_and_token_before_write() {
+        // 11A §6 invariant redact→write: the on-disk bytes are the
+        // REDACTED body — the raw pre-redaction text never reaches disk,
+        // header/stdout/stderr alike.
+        let dir = std::env::temp_dir().join(format!(
+            "factory-agent-trace-redact-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let token = "ghp_taskmintedlaunchcopy01";
+        let bot_secret = "discord-bot-secret-value-42";
+        let stdout = format!(
+            "{{\"type\":\"session\",\"id\":\"sess-9\"}}\n{{\"note\":\"pushed with {token}; DISCORD_BOT_TOKEN={bot_secret} in env dump\"}}\n"
+        );
+        let stderr = format!("auth retry with {token}");
+        let redactions: Vec<(&str, &str)> =
+            vec![("task_token", token), ("DISCORD_BOT_TOKEN", bot_secret)];
+        let path = write_trace(
+            &dir,
+            "factory-task2-implementer-1",
+            &stdout,
+            &stderr,
+            &redactions,
+        )
+        .unwrap();
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(!body.contains(token), "raw token on disk: {body}");
+        assert!(!body.contains(bot_secret), "raw secret on disk: {body}");
+        assert!(body.contains("[redacted:task_token]"), "{body}");
+        assert!(body.contains("[redacted:DISCORD_BOT_TOKEN]"), "{body}");
+        // Non-secret structure survives: session header and separator.
+        assert!(body.contains("# omp session sess-9"), "header: {body}");
+        assert!(body.contains("--- stderr ---"), "separator: {body}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand};
 use factory_agent::OmpAdapter;
 use factory_core::event::TaskEvent;
 use factory_core::finding::FindingClass;
-use factory_core::repo::{find, parse_registry, RepoConfig};
+use factory_core::repo::{find, load_settings, parse_registry, schedulable, RepoConfig};
 use factory_core::state::TaskState;
 use factory_exec::DockerSandbox;
 use factory_github::GitHub;
@@ -97,6 +97,10 @@ enum Command {
     },
     /// Freeze the agent, hand the branch to a human; resume hands it back.
     Takeover { task: u64 },
+    /// Hand a taken-over task back to the agent; the daemon drives the
+    /// restored state and a human-pushed head is picked up by the head
+    /// reconciler on the next watch (12A §9).
+    Resume { task: u64 },
     /// Run the orchestrator worker loop (what the daemon container runs).
     Daemon,
 }
@@ -147,42 +151,86 @@ fn open_store(db: Option<PathBuf>) -> Store {
     }
 }
 
-/// Registry knob ladder (`pick`), read and parsed; every failure dies.
-fn load_registry(config: Option<PathBuf>) -> Vec<RepoConfig> {
+/// The registry knob ladder (`pick`) file text; every read failure dies.
+/// One read feeds both the repos parse and the `[settings]` gate — the
+/// self-modification flag must come from the same bytes the repos were
+/// judged on, never a re-read that could race a config edit (11A §2).
+fn read_registry_text(config: Option<PathBuf>) -> String {
     let config_path = pick(
         config,
         "FACTORY_CONFIG",
         &["/opt/factory/config/repos.toml", "config/repos.toml"],
     );
-    let text = match std::fs::read_to_string(&config_path) {
+    match std::fs::read_to_string(&config_path) {
         Ok(t) => t,
         Err(e) => die(format!(
             "cannot read registry {}: {e}",
             config_path.display()
         )),
-    };
+    }
+}
+
+/// Registry read + parse; every failure dies.
+fn load_registry(config: Option<PathBuf>) -> Vec<RepoConfig> {
+    let text = read_registry_text(config);
     match parse_registry(&text) {
         Ok(r) => r,
-        Err(e) => die(format!("registry {}: {e}", config_path.display())),
+        Err(e) => die(format!("registry parse: {e}")),
     }
 }
 
 /// Token file if one exists on the knob ladder, else the env token.
-fn resolve_gh(token_file: Option<PathBuf>) -> GitHub {
+/// Returns the resolved GitHub handle AND the CONTENT it used — the
+/// daemon's own credential is a trace-redaction value (11A §6) and must
+/// not be re-read from the ladder after the choice was made.
+fn resolve_gh(token_file: Option<PathBuf>) -> (GitHub, String) {
     if let Some(tf) = pick_option_exists(
         token_file,
         "FACTORY_TOKEN_FILE",
         &["/run/secrets/github_token"],
     ) {
-        match GitHub::from_token_file(&tf) {
-            Ok(g) => g,
+        let content = match std::fs::read_to_string(&tf) {
+            Ok(t) => t.trim().to_string(),
             Err(e) => die(format!("token file {}: {e}", tf.display())),
-        }
+        };
+        (GitHub::from_token(content.clone()), content)
     } else if let Ok(token) = std::env::var("GITHUB_TOKEN") {
-        GitHub::from_token(token)
+        let content = token.clone();
+        (GitHub::from_token(token), content)
     } else {
         die("no GitHub token: pass --token-file or set GITHUB_TOKEN".into());
     }
+}
+
+/// The runtime model endpoint as a firewall destination: `host[:port]`
+/// stripped from the `FACTORY_LLM_API_BASE` URL knob (same rule as
+/// `factory-agent`'s pr-agent launcher — the egress firewall speaks bare
+/// host literals, 11A §2). Unset or empty knob = `None` = baseline egress
+/// only, which fails a model call loudly rather than opening a hole.
+fn llm_endpoint() -> Option<String> {
+    let base = std::env::var("FACTORY_LLM_API_BASE").ok()?;
+    let rest = match base.find("://") {
+        Some(i) => &base[i + 3..],
+        None => base.as_str(),
+    };
+    let host = rest.split(['/', '?']).next().unwrap_or("").trim();
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+/// The trace-redaction inventory for launches from this process (11A §6):
+/// each repo-declared secret NAME resolved against the local env — values
+/// live only in the daemon env, so an interactive CLI run pairs them
+/// empty, which leaves the `NAME=value` scrub armed without blacking out
+/// wrong bytes — plus the resolved GitHub token content under its env
+/// name. Mirrors the worker-side construction; the per-mint `task_token`
+/// pair is appended per launch by `run_role`.
+fn secret_inventory(names: &[String], gh_token: &str) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> = names
+        .iter()
+        .map(|name| (name.clone(), std::env::var(name).unwrap_or_default()))
+        .collect();
+    pairs.push(("GITHUB_TOKEN".to_string(), gh_token.to_string()));
+    pairs
 }
 
 /// The two ssh knobs every writer of remote history needs.
@@ -215,7 +263,11 @@ fn cmd_run(
     traces_dir: Option<PathBuf>,
     db: Option<PathBuf>,
 ) -> ! {
-    let repos = load_registry(config);
+    let registry_text = read_registry_text(config);
+    let repos = match parse_registry(&registry_text) {
+        Ok(r) => r,
+        Err(e) => die(format!("registry parse: {e}")),
+    };
     let cfg = match find(&repos, repo) {
         Some(c) => c,
         None => die(format!(
@@ -223,7 +275,14 @@ fn cmd_run(
             repos.iter().map(|r| &r.name).collect::<Vec<_>>()
         )),
     };
-    let gh = resolve_gh(token_file);
+    // The self-modification gate (11A §2/§7): a task against the factory's
+    // own registry entry is refused here, before any state is written —
+    // the same predicate the worker applies before claim/drive. The
+    // message is operator-facing and printed verbatim.
+    if let Err(reason) = schedulable(&load_settings(&registry_text), cfg) {
+        die(reason);
+    }
+    let (gh, gh_credential) = resolve_gh(token_file);
     let (ssh_key, known_hosts) = ssh_paths(deploy_key, known_hosts);
     let prompts_dir = pick(
         prompts_dir,
@@ -253,15 +312,24 @@ fn cmd_run(
         Ok(id) => id,
         Err(e) => die(format!("cannot create task: {e}")),
     };
+    // 11A §5/§6 launch plumbing for the interactive planning half: the
+    // tokens dir knob (daemon-side mint land; default under $HOME), the
+    // model endpoint as a firewall destination, and the trace-redaction
+    // inventory (repo secret names against this env + the resolved token).
+    let tokens_dir = pick(None, "FACTORY_TOKENS_DIR", &[&home_join("factory-tokens")]);
+    let traces_redactions = secret_inventory(&cfg.secrets, &gh_credential);
     let mut deps = Deps {
         store,
         task_id,
-        omp: OmpAdapter::new(DockerSandbox, traces_dir.clone()),
+        omp: OmpAdapter::new(DockerSandbox, traces_dir.clone(), traces_redactions),
         gh,
         ssh_key,
         known_hosts,
         prompts_dir,
         traces_dir,
+        tokens_dir,
+        llm_endpoint: llm_endpoint(),
+        gh_credential,
     };
     match run_task(cfg, prompt, &mut deps, &mut io::stdout()) {
         Ok(outcome) => {
@@ -577,17 +645,45 @@ fn cmd_stop(db: Option<PathBuf>, force: bool) {
     );
 }
 
-fn cmd_takeover(task: u64) {
-    let _ = task;
-    println!(
-        "factory v{}: `takeover` parsed; store/orchestrator wiring lands in Milestone 1-2 (RewritePlan.md §6)",
-        env!("CARGO_PKG_VERSION")
-    );
+/// `factory takeover <task>` (12A §9): append `HumanTakeover` through the
+/// store's transactional apply — the daemon stops dispatching the task and
+/// the branch is the human's; nothing here edits git. The dedup key is
+/// task-pinned (`takeover:<id>`), so a double invocation records one
+/// event, never two. An illegal transition (terminal or not-yet-running
+/// state) is printed as the rejection and exits nonzero — the event was
+/// never written, the projection stands.
+fn cmd_takeover(db: Option<PathBuf>, task: u64) {
+    let store = open_store(db);
+    match store.record(task, &TaskEvent::HumanTakeover, &format!("takeover:{task}")) {
+        Ok(true) => println!(
+            "task {task}: takeover recorded — agent parked, branch handed to you; \
+             `factory resume {task}` hands it back"
+        ),
+        Ok(false) => println!("task {task}: takeover already recorded"),
+        // A rejected transition prints as the refusal and exits nonzero,
+        // exactly like every other store fault here (the cmd_approve
+        // voice): the event was rolled back, the projection never moved.
+        Err(e) => die(format!("task {task}: {e}")),
+    }
+}
+
+/// `factory resume <task>` (12A §9): append `AgentResume`, restoring the
+/// pre-takeover state; the daemon drives it from there on its next lease,
+/// and a head the human pushed meanwhile is picked up by the existing head
+/// reconciler on the first watch (review.rs), not by this command. Same
+/// task-pinned dedup and rejected-transition voice as takeover.
+fn cmd_resume(db: Option<PathBuf>, task: u64) {
+    let store = open_store(db);
+    match store.record(task, &TaskEvent::AgentResume, &format!("resume:{task}")) {
+        Ok(true) => println!("task {task}: resumed — daemon drives the restored state"),
+        Ok(false) => println!("task {task}: resume already recorded"),
+        Err(e) => die(format!("task {task}: {e}")),
+    }
 }
 
 fn cmd_daemon(db: Option<PathBuf>) {
     let repos = load_registry(None);
-    let gh = resolve_gh(None);
+    let (gh, _credential) = resolve_gh(None);
     let (ssh_key, known_hosts) = ssh_paths(None, None);
     let store = open_store(db);
     let worker = match Worker::new(repos, store, gh, ssh_key, known_hosts) {
@@ -647,7 +743,8 @@ fn main() {
         }
         Command::Status => cmd_status(cli.db),
         Command::Stop { force } => cmd_stop(cli.db, force),
-        Command::Takeover { task } => cmd_takeover(task),
+        Command::Takeover { task } => cmd_takeover(cli.db, task),
+        Command::Resume { task } => cmd_resume(cli.db, task),
         Command::Daemon => cmd_daemon(cli.db),
     }
 }
@@ -788,6 +885,12 @@ mod tests {
             required_checks: vec!["fmt".into(), "clippy".into(), "test".into()],
             ci_repro: vec![],
             reviewers: vec!["correctness".into(), "security".into()],
+            // M4 required keys (11A §2): explicit lists, an absent key is
+            // a registry typo, not a silent empty policy.
+            registries: vec!["crates.io".into()],
+            egress_allow: vec![],
+            secrets: vec!["GATE_REPO_TOKEN".into()],
+            is_factory: false,
         };
         let repos = [cfg.clone()];
         let sha = "0123456789abcdef0123456789abcdef01234567";
@@ -841,6 +944,136 @@ mod tests {
             "tier2 render: {text}"
         );
 
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn takeover_and_resume_parse_task_numbers() {
+        let t =
+            <Cli as clap::Parser>::try_parse_from(["factory", "takeover", "42"]).expect("parses");
+        assert!(matches!(t.cmd, Command::Takeover { task: 42 }));
+        let r =
+            <Cli as clap::Parser>::try_parse_from(["factory", "--db", "/x.sqlite3", "resume", "7"])
+                .expect("parses");
+        assert!(matches!(r.cmd, Command::Resume { task: 7 }));
+        assert_eq!(r.db, Some(PathBuf::from("/x.sqlite3")));
+        // The task number is required on both.
+        assert!(<Cli as clap::Parser>::try_parse_from(["factory", "takeover"]).is_err());
+        assert!(<Cli as clap::Parser>::try_parse_from(["factory", "resume"]).is_err());
+    }
+
+    /// The `cmd_run` self-modification refusal, composed from the same
+    /// two reads the command does (one registry text → `parse_registry` +
+    /// `load_settings`): the factory's own entry refuses while
+    /// `[settings] self_modification = false`, and a missing/malformed
+    /// table reads as closed, never as permission (11A §2/§7).
+    #[test]
+    fn settings_gate_refuses_factory_entry_in_cmd_run() {
+        let text = r#"
+[[repos]]
+name = "factory"
+github = { owner = "tester", repo = "Factory" }
+checkout = "/src/Factory"
+base_branch = "master"
+runner_image = "factory-runner-rust:local"
+checks = ["make test"]
+protected_paths = ["Makefile"]
+env_allowlist = ["PATH"]
+worktrees_root = "/worktrees"
+required_checks = []
+reviewers = ["correctness"]
+registries = []
+egress_allow = []
+secrets = []
+is_factory = true
+"#;
+        let repos = parse_registry(text).expect("registry parses");
+        let cfg = find(&repos, "factory").expect("factory entry present");
+        // No `[settings]` table at all: every gate closed.
+        let closed = load_settings(text);
+        assert!(!closed.self_modification, "absence is never permission");
+        let reason = schedulable(&closed, cfg).expect_err("factory entry + closed gate refuses");
+        assert!(reason.contains("self-modification gate"), "{reason}");
+        // A human raising the flag opens exactly this gate (11A §2).
+        let open = load_settings(&format!("{text}[settings]\nself_modification = true\n"));
+        assert_eq!(schedulable(&open, cfg), Ok(()));
+        // Any non-factory entry schedules with the flag down.
+        let mut plain = cfg.clone();
+        plain.is_factory = false;
+        plain.name = "somewhere-else".into();
+        assert_eq!(schedulable(&closed, &plain), Ok(()));
+    }
+
+    /// The takeover/resume command surface's store semantics: the pinned
+    /// task-scoped dedup keys, park + restore through the transactional
+    /// apply, and rejection (nothing written) from a state with nothing to
+    /// take over (12A §9). `die` exits the process, so the illegal cases
+    /// are asserted at the `record` call the commands make, not by
+    /// invoking the command functions.
+    #[test]
+    fn takeover_parks_resume_hands_back_pinned_keys_reject_illegal() {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "factory-cli-takeover-test-{}-{n}.sqlite3",
+            std::process::id(),
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).expect("open temp store");
+        let id = store.create_task("takeover probe", "gate-repo").unwrap();
+        // `Received` has no agent activity to freeze: a rejected
+        // transition, and the event row was rolled back with it.
+        let err = store
+            .record(id, &TaskEvent::HumanTakeover, &format!("takeover:{id}"))
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Transition(_)), "{err}");
+        assert_eq!(
+            store.replay(id).map(|l| l.len()).unwrap(),
+            1,
+            "rejected takeover wrote nothing"
+        );
+        // Park the running planner, then the commands' exact appends:
+        // first records, the pinned key dedups the second, resume restores.
+        store
+            .record(
+                id,
+                &TaskEvent::PlanningStarted {
+                    run_id: "r1".into(),
+                },
+                "walk:plan",
+            )
+            .unwrap();
+        assert!(store
+            .record(id, &TaskEvent::HumanTakeover, &format!("takeover:{id}"))
+            .unwrap());
+        assert!(
+            !store
+                .record(id, &TaskEvent::HumanTakeover, &format!("takeover:{id}"))
+                .unwrap(),
+            "task-pinned key dedups a double takeover"
+        );
+        assert_eq!(store.project(id).unwrap().state, TaskState::HumanTakeover);
+        assert!(store
+            .record(id, &TaskEvent::AgentResume, &format!("resume:{id}"))
+            .unwrap());
+        assert_eq!(store.project(id).unwrap().state, TaskState::Planning);
+        // Resume without a takeover has no origin to restore: refused.
+        let id2 = store.create_task("never taken over", "gate-repo").unwrap();
+        store
+            .record(
+                id2,
+                &TaskEvent::PlanningStarted {
+                    run_id: "r2".into(),
+                },
+                "walk:plan2",
+            )
+            .unwrap();
+        let err2 = store
+            .record(id2, &TaskEvent::AgentResume, &format!("resume:{id2}"))
+            .unwrap_err();
+        assert!(matches!(err2, StoreError::Transition(_)), "{err2}");
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }

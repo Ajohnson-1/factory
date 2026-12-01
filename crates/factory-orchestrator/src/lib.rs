@@ -20,6 +20,11 @@ pub mod flow;
 pub mod review;
 pub mod worker;
 
+/// The crate-root revoke surface (docs/specs/11A §5): every caller that ends
+/// a task's right to its minted launch credential — flow returns, worker
+/// recovery/stop, review merge — goes through this one function.
+pub use flow::revoke_task_tokens;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 

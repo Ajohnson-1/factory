@@ -17,7 +17,7 @@
 
 use std::cell::RefCell;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -28,13 +28,13 @@ use chrono::Utc;
 use factory_agent::pr_agent::PrAgentCfg;
 use factory_agent::{OmpAdapter, RuntimeError};
 use factory_core::event::{EscalationReason, FailureKind, InterruptReason, Recorded, TaskEvent};
-use factory_core::repo::{find, RepoConfig};
+use factory_core::repo::{find, load_settings, schedulable, RepoConfig, Settings};
 use factory_core::state::TaskState;
 use factory_exec::DockerSandbox;
 use factory_github::GitHub;
 use factory_store::{RunRow, RunStatusName, Store, StoreError};
 
-use crate::flow::{drive_implementation, Deps, FlowError, StepOutcome};
+use crate::flow::{drive_implementation, revoke_task_tokens, Deps, FlowError, StepOutcome};
 use crate::review::{drive_review_cycle, observe_merge};
 
 /// Lease heartbeat cadence while a drive is in flight (12A §4).
@@ -491,6 +491,27 @@ pub struct Worker {
     /// `resolve_gh` reads).
     pr_agent: Option<PrAgentCfg>,
     gh_token: String,
+    /// Host dir for per-launch token mints (11A §5): `FACTORY_TOKENS_DIR`,
+    /// default `$HOME/factory-tokens`, created at boot. The daemon writes
+    /// the 0400 mint files here; task containers see them only as their
+    /// own `/run/secrets/task_token` bind.
+    tokens_dir: PathBuf,
+    /// The runtime model endpoint as a firewall destination (`host:port`
+    /// stripped from `FACTORY_LLM_API_BASE`, 11A §2): the one
+    /// `RuntimeLlm` egress entry every networked launch may declare.
+    llm_endpoint: Option<String>,
+    /// The daemon's GitHub credential CONTENT (the `resolve_token_content`
+    /// ladder): the bytes every mint copies, and a trace-redaction value
+    /// (11A §6). Advisory like the mint itself: an unreadable ladder is
+    /// empty, which mints nothing and launches without a credential.
+    gh_credential: String,
+    /// Where the registry text lives (`FACTORY_CONFIG` knob, then the
+    /// staged path, then the workdir copy — the CLI's ladder, 11A §2).
+    /// `tick` re-reads it through `load_settings` every pass, so a human
+    /// flipping `[settings] self_modification` on disk takes effect on the
+    /// next tick without a daemon restart; an unreadable file means every
+    /// gate CLOSED, never a silent open.
+    config_path: PathBuf,
     owner: String,
     poll_secs: u64,
     lease_ttl_secs: i64,
@@ -524,8 +545,13 @@ impl Worker {
         // ladder leaves the token empty and the pass skipped at dispatch —
         // advisory, like token minting, never a startup failure.
         let pr_agent = PrAgentCfg::from_env()?;
+        // M4: the credential ladder is no longer pr-agent-only — the flow
+        // mints per-launch token files from these bytes (11A §5) and the
+        // trace redactor pairs them under `GITHUB_TOKEN` (11A §6). An
+        // unreadable ladder stays advisory: empty content mints nothing.
+        let gh_credential = resolve_token_content();
         let gh_token = if pr_agent.is_some() {
-            resolve_token_content()
+            gh_credential.clone()
         } else {
             String::new()
         };
@@ -539,6 +565,10 @@ impl Worker {
             traces_dir,
             pr_agent,
             gh_token,
+            tokens_dir: daemon_tokens_dir()?,
+            llm_endpoint: daemon_llm_endpoint(),
+            gh_credential,
+            config_path: daemon_config_path(),
             owner: daemon_owner(),
             poll_secs: env_num("FACTORY_POLL_SECS", DEFAULT_POLL_SECS),
             lease_ttl_secs: env_num("FACTORY_LEASE_TTL_SECS", DEFAULT_LEASE_TTL_SECS),
@@ -558,6 +588,29 @@ impl Worker {
             self.poll_secs,
             self.lease_ttl_secs,
             self.drain_timeout_secs,
+        )?;
+        // Once per daemon boot (docs/specs/11A §6): drop the expired trace
+        // corpus — files of `Interrupted` runs and of `Cancelled` tasks
+        // that finished ≥30 days ago. Merged/Rejected/Escalated runs are
+        // corpus and never appear here. File first, column second: the
+        // DB must never keep pointing at a path it just lost; an
+        // already-deleted file is the expected state, not an error.
+        let expired = self.store.purge_expired_traces(Utc::now())?;
+        let mut files_gone = 0usize;
+        for (run_id, path) in &expired {
+            match std::fs::remove_file(path) {
+                Ok(()) => files_gone += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => writeln!(out, "boot purge: trace {path} ({run_id}): {e}")?,
+            }
+        }
+        let run_ids: Vec<&str> = expired.iter().map(|(run_id, _)| run_id.as_str()).collect();
+        let cleared = self.store.clear_trace_paths(&run_ids)?;
+        writeln!(
+            out,
+            "boot purge: {} expired trace(s) selected, {} file(s) removed, {cleared} trace_path(s) cleared",
+            expired.len(),
+            files_gone,
         )?;
         loop {
             if let Some(force) = self.store.take_stop()? {
@@ -579,6 +632,9 @@ impl Worker {
     pub fn tick(&self, out: &mut impl Write) -> Result<TickReport, WorkerError> {
         let ids = self.store.open_tasks()?;
         let rows = self.store.all_tasks()?;
+        // Re-read the `[settings]` gates every tick (11A §2): a human flip
+        // of `self_modification` lands within one poll, no restart.
+        let settings = registry_settings(&self.config_path);
         let mut report = TickReport::default();
         for id in ids {
             // Stop is polled before every task so a request lands within
@@ -602,6 +658,20 @@ impl Worker {
                 &orphan_ids,
             );
             if let TaskAction::Skip(why) = action {
+                // 12A §9: a row that projects HumanTakeover under THIS
+                // owner is a task the daemon must stop claiming outright —
+                // `release_lease` (no owner predicate: the takeover itself
+                // is the release reason) clears both lease columns so the
+                // human drives the task until `factory resume`.
+                if row.state == TaskState::HumanTakeover
+                    && row.lease_owner.as_deref() == Some(self.owner.as_str())
+                {
+                    self.store.release_lease(id)?;
+                    writeln!(out, "task {id}: human takeover — lease released (12A §9)")?;
+                    report.skipped += 1;
+                    writeln!(out, "task {id}: skip ({why})")?;
+                    continue;
+                }
                 // Own-only release: a skip never holds the lease, but the
                 // statement is harmless and keeps the contract's shape.
                 self.store.release(id, &self.owner)?;
@@ -619,6 +689,17 @@ impl Worker {
                 report.skipped += 1;
                 continue;
             };
+            // 11A §2 factory-is-a-repo row, gate (b): no task drives the
+            // factory against itself while `[settings] self_modification`
+            // is down — mechanical refusal + log, lease released, before
+            // any dispatch. The refusal reason is operator-facing verbatim
+            // (same string `factory run` prints; the CLI gate is S4's).
+            if let Err(reason) = schedulable(&settings, cfg) {
+                writeln!(out, "task {id}: skip ({reason})")?;
+                self.store.release(id, &self.owner)?;
+                report.skipped += 1;
+                continue;
+            }
             report.claimed += 1;
             if let TaskAction::RecoverThenDrive {
                 previous_owner,
@@ -650,18 +731,54 @@ impl Worker {
                 {
                     report.recovered += 1;
                 }
+                // 11A §5, recovery half: a re-dispatched implementation
+                // step must earn a FRESH mint — every un-revoked file a
+                // crashed launch left behind dies (delete + row stamp)
+                // before the new one is written, so at most one live mint
+                // exists per launch identity and the audit trail shows the
+                // crashed credential's real lifetime. Watch recoveries
+                // (reviewer launches) mint nothing; the check is scoped to
+                // the drive shape.
+                if matches!(action, TaskAction::RecoverThenDrive { .. }) {
+                    let revoked = revoke_task_tokens(&self.store, id);
+                    if revoked > 0 {
+                        writeln!(
+                            out,
+                            "task {id}: recovery revoked {revoked} stale task token(s) before re-dispatch"
+                        )?;
+                    }
+                }
             }
 
             let gh = self.take_gh();
+            // The trace-redaction inventory for this task's implementer
+            // adapter (11A §6): the repo's declared secret NAMES against
+            // this process's env (values live only in the daemon env; an
+            // unset knob pairs empty — never a wrong value), plus the
+            // daemon's GitHub credential content. The per-mint
+            // `task_token` pair rides the launch itself via
+            // `OmpLaunch::token_content` and is merged at `run_role`.
+            let traces_redactions: Vec<(String, String)> = cfg
+                .secrets
+                .iter()
+                .map(|name| (name.clone(), std::env::var(name).unwrap_or_default()))
+                .chain(std::iter::once((
+                    "GITHUB_TOKEN".to_string(),
+                    self.gh_credential.clone(),
+                )))
+                .collect();
             let mut deps = Deps {
                 store: self.store.clone(),
                 task_id: id,
-                omp: OmpAdapter::new(DockerSandbox, self.traces_dir.clone()),
+                omp: OmpAdapter::new(DockerSandbox, self.traces_dir.clone(), traces_redactions),
                 gh,
                 ssh_key: self.ssh_key.clone(),
                 known_hosts: self.known_hosts.clone(),
                 prompts_dir: self.prompts_dir.clone(),
                 traces_dir: self.traces_dir.clone(),
+                tokens_dir: self.tokens_dir.clone(),
+                llm_endpoint: self.llm_endpoint.clone(),
+                gh_credential: self.gh_credential.clone(),
             };
             let drive_start = Instant::now();
             let pa = self.pr_agent.as_ref().map(|c| (c, self.gh_token.as_str()));
@@ -989,9 +1106,17 @@ impl Worker {
                 released += 1;
             }
         }
+        // 11A §5, stop half: this daemon parks every open task and no
+        // container survives the stop, so no live mint may either — each
+        // parked task's un-revoked credential dies (file + row stamp);
+        // whichever daemon re-claims later mints fresh.
+        let mut revoked = 0usize;
+        for id in self.store.open_tasks()? {
+            revoked += revoke_task_tokens(&self.store, id);
+        }
         writeln!(
             out,
-            "stop ({}): {} run(s) signaled, {} lease(s) released, tasks parked",
+            "stop ({}): {} run(s) signaled, {} lease(s) released, {revoked} task token(s) revoked, tasks parked",
             if force { "force" } else { "graceful" },
             kill.len(),
             released,
@@ -1046,6 +1171,71 @@ fn resolve_token_content() -> String {
     std::env::var("GITHUB_TOKEN").unwrap_or_default()
 }
 
+/// The `FACTORY_LLM_API_BASE` URL knob as a firewall destination: the
+/// scheme and the path/query stripped, leaving bare `host[:port]` — the
+/// egress firewall speaks host literals and
+/// `factory_exec::spec_violations` rejects any destination carrying a
+/// scheme or slash (11A §2). Same rule as the CLI/pr-agent readers.
+/// Empty host = `None` = baseline-only egress (a model call then fails
+/// loudly at the firewall, never silently widening it).
+pub(crate) fn parse_llm_endpoint(base: &str) -> Option<String> {
+    let rest = match base.find("://") {
+        Some(i) => &base[i + 3..],
+        None => base,
+    };
+    let host = rest.split(['/', '?']).next().unwrap_or("").trim();
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+fn daemon_llm_endpoint() -> Option<String> {
+    std::env::var("FACTORY_LLM_API_BASE")
+        .ok()
+        .and_then(|base| parse_llm_endpoint(&base))
+}
+
+/// The mint land for per-launch task tokens (11A §5): `FACTORY_TOKENS_DIR`,
+/// default `$HOME/factory-tokens` — the same default the CLI run path and
+/// the daemon compose volume mount use, so daemon and CLI mint into one
+/// auditable directory. Created at boot (minting also creates it; boot
+/// creation makes a missing mount loud at startup, not mid-drive) and
+/// absolutized: docker binds need absolute host paths.
+fn daemon_tokens_dir() -> Result<PathBuf, WorkerError> {
+    let path = std::env::var("FACTORY_TOKENS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/home/factory".into());
+            PathBuf::from(home).join("factory-tokens")
+        });
+    std::fs::create_dir_all(&path)?;
+    Ok(std::path::absolute(&path)?)
+}
+
+/// The registry file ladder identical to the CLI (`FACTORY_CONFIG` knob,
+/// then the staged copy, then the workdir copy).
+fn daemon_config_path() -> PathBuf {
+    std::env::var("FACTORY_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            ["/opt/factory/config/repos.toml", "config/repos.toml"]
+                .iter()
+                .map(PathBuf::from)
+                .find(|p| p.exists())
+                .unwrap_or_else(|| PathBuf::from("config/repos.toml"))
+        })
+}
+
+/// One tick's read of the `[settings]` gates: the same file text the repos
+/// were parsed from at startup, re-read so a human flip lands within one
+/// poll (11A §2); unreadable/unparsable ⇒ every gate closed (`load_settings`
+/// semantics), never a silent open.
+fn registry_settings(path: &Path) -> Settings {
+    std::fs::read_to_string(path)
+        .map(|text| load_settings(&text))
+        .unwrap_or(Settings {
+            self_modification: false,
+        })
+}
+
 /// `daemon-{hostname}-{boot-nonce}`: distinct per process, so a restarted
 /// daemon is always a "previous owner" to its own crashed incarnation.
 fn daemon_owner() -> String {
@@ -1088,6 +1278,7 @@ fn env_num<T: std::str::FromStr>(name: &str, default: T) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use factory_core::repo::parse_registry;
     use factory_core::tier::RiskTier;
     use std::sync::atomic::AtomicU64;
 
@@ -1698,5 +1889,141 @@ mod tests {
         std::env::set_var("FACTORY_POLL_SECS_TEST", "not-a-number");
         assert_eq!(env_num::<i64>("FACTORY_POLL_SECS_TEST", 60), 60);
         std::env::remove_var("FACTORY_POLL_SECS_TEST");
+    }
+
+    // ---- M4: endpoint knob, self-modification gate, mint revoke ----
+
+    #[test]
+    fn llm_endpoint_strips_scheme_and_path_to_host_port() {
+        // 11A §2: the firewall speaks bare `host[:port]` destinations; the
+        // daemon's URL knob must arrive stripped or the spec gate rejects
+        // every networked launch.
+        assert_eq!(
+            parse_llm_endpoint("http://192.168.0.126:12345/v1").as_deref(),
+            Some("192.168.0.126:12345")
+        );
+        assert_eq!(
+            parse_llm_endpoint("https://api.openai.com/v1").as_deref(),
+            Some("api.openai.com")
+        );
+        // No scheme: already a bare host literal.
+        assert_eq!(
+            parse_llm_endpoint("192.168.0.15:8080/v1").as_deref(),
+            Some("192.168.0.15:8080")
+        );
+        assert_eq!(
+            parse_llm_endpoint("https://model.lan/chat?x=1").as_deref(),
+            Some("model.lan")
+        );
+        // Empty/unset knob = None = baseline-only egress, never an empty
+        // destination string.
+        assert_eq!(parse_llm_endpoint(""), None);
+        assert_eq!(parse_llm_endpoint("   "), None);
+        assert_eq!(parse_llm_endpoint("http:///v1"), None);
+    }
+
+    /// A registry carrying the factory's own entry, flag down.
+    const SELFMOD_REGISTRY: &str = r#"
+[[repos]]
+name = "factory"
+github = { owner = "AJohnson-1", repo = "factory" }
+checkout = "/home/factory/factory"
+base_branch = "master"
+runner_image = "factory-runner-rust:local"
+checks = ["make test"]
+protected_paths = [".github/workflows/**"]
+env_allowlist = ["PATH"]
+worktrees_root = "/worktrees"
+required_checks = []
+reviewers = ["correctness"]
+registries = []
+egress_allow = []
+secrets = []
+is_factory = true
+"#;
+
+    #[test]
+    fn tick_refuses_factory_entry_while_selfmod_gate_is_down() {
+        // The tick gate composes exactly like `tick` does (11A §2): one
+        // registry text -> `load_settings` + `schedulable`; the
+        // factory-marked entry refuses while the flag is down, a human
+        // flip opens exactly that gate, and any plain repo schedules.
+        let repos = parse_registry(SELFMOD_REGISTRY).expect("registry parses");
+        let cfg = find(&repos, "factory").expect("factory entry present");
+        let closed = load_settings(SELFMOD_REGISTRY);
+        let reason = schedulable(&closed, cfg).expect_err("closed gate refuses the factory");
+        assert!(reason.contains("self-modification gate"), "{reason}");
+        let open = load_settings(&format!(
+            "{SELFMOD_REGISTRY}[settings]\nself_modification = true\n"
+        ));
+        assert_eq!(schedulable(&open, cfg), Ok(()));
+    }
+
+    #[test]
+    fn registry_settings_unreadable_is_closed_readable_is_exact() {
+        // The per-tick read: missing file = every gate CLOSED (absence is
+        // never permission); a written `[settings]` table is honored on
+        // the next read without any restart (11A §2).
+        let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "factory-worker-test-{}-{n}-settings.toml",
+            std::process::id(),
+        ));
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            !registry_settings(&path).self_modification,
+            "unreadable registry = gates closed"
+        );
+        std::fs::write(&path, "[settings]\nself_modification = true\n").unwrap();
+        assert!(registry_settings(&path).self_modification);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn revoke_task_tokens_counts_files_and_stamps_rows() {
+        // The worker-side revoke helper (11A §5): every live mint of the
+        // task dies — file AND row — and the count is honest. A row whose
+        // file already vanished (crash between delete and stamp) still
+        // counts and still gets stamped; re-running finds nothing.
+        let (store, db_path) = temp_store("revoke-count");
+        let id = implementing_task(&store);
+        let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "factory-worker-test-{}-{n}-tokens",
+            std::process::id(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("factory-task1-implementer-1.token");
+        std::fs::write(&live, "ghp_live_live_live\n").unwrap();
+        let gone = dir.join("factory-task1-implementer-2.token");
+        store
+            .insert_token_mint(
+                "factory-task1-implementer-1",
+                id,
+                &live.to_string_lossy(),
+                Utc::now(),
+                Utc::now(),
+            )
+            .unwrap();
+        store
+            .insert_token_mint(
+                "factory-task1-implementer-2",
+                id,
+                &gone.to_string_lossy(),
+                Utc::now(),
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(revoke_task_tokens(&store, id), 2, "live + already-gone");
+        assert!(!live.exists(), "the live credential file is deleted");
+        assert!(
+            store.open_token_mints(id).unwrap().is_empty(),
+            "both rows stamped revoked_at"
+        );
+        assert_eq!(revoke_task_tokens(&store, id), 0, "idempotent");
+        // Another task's mints are untouched (the count is per task).
+        assert_eq!(revoke_task_tokens(&store, id + 999), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
     }
 }

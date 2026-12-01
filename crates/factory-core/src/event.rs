@@ -51,6 +51,15 @@ pub enum TaskEvent {
     ScopeDriftDetected {
         paths: Vec<String>,
     },
+    /// Implementation touched protected paths the approved plan version did
+    /// not declare (docs/specs/11A §3, 8A §4): the approval binding is
+    /// revoked for the undeclared delta and the task re-parks for plan
+    /// approval BEFORE any push — no PR is ever opened for the touch. The
+    /// machine judge is the registry's protected_paths vs the approved
+    /// version's protected_path_decls, never an agent verdict.
+    ProtectedPathsUndeclared {
+        paths: Vec<String>,
+    },
     PrCreated {
         pr_number: u64,
         head_sha: String,

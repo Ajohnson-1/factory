@@ -16,7 +16,9 @@
 //! reachable (§10).
 
 use crate::RuntimeError;
-use factory_exec::{DockerSandbox, ExecError, ExecResult, NetworkPolicy, TaskSpec};
+use factory_exec::{
+    DockerSandbox, EgressDest, EgressSource, ExecError, ExecResult, NetworkPolicy, TaskSpec,
+};
 use std::path::PathBuf;
 
 /// Default image when `FACTORY_PR_AGENT_IMAGE` is unset.
@@ -89,6 +91,27 @@ fn pr_agent_script(pr_url: &str) -> String {
     format!("pr-agent --pr_url {url} review && pr-agent --pr_url {url} improve")
 }
 
+/// `host[:port]` from an OpenAI-completions base URL (11A §2): the egress
+/// firewall speaks bare host literals, so the scheme and everything from
+/// the first path segment down are stripped — `http://192.168.0.126:12345/v1`
+/// declares exactly `192.168.0.126:12345`. An empty result (bare scheme,
+/// path-only knob) stays empty on purpose: it fails `spec_violations`'s
+/// destination-shape gate at launch, loud not silent.
+fn llm_host_port(api_base: &str) -> String {
+    let rest = match api_base.find("://") {
+        Some(i) => &api_base[i + 3..],
+        None => api_base,
+    };
+    rest.split('/')
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
 /// Pure spec assembly (mirrors `build_spec`: the allowlist is exactly the
 /// assignment names, because landed `spec_violations` gates every
 /// assignment against it — §10's "`&[]` equivalent" predates that gate).
@@ -143,8 +166,20 @@ pub fn pr_agent_spec(
             ),
         ],
         env_assignments,
-        // The one identity carrying the token as env (11A deviation §10).
+        // The one identity carrying the token as env (11A deviation §10):
+        // PR-Agent's documented interface is env variables, so the token
+        // CONTENT rides `GITHUB__USER_TOKEN` here — preserved unchanged,
+        // M4 hardening of agent launches (11A §5) does not touch it.
         allow_credential_env: true,
+        // The advisor's only non-baseline destination is the runtime model
+        // endpoint (11A §2: daemon-config, never agent-chosen); GitHub API
+        // reach is `BASELINE_EGRESS`. No minted token: it authenticates
+        // through the env deviation above, so no token bind (11A §5).
+        egress: vec![EgressDest {
+            destination: llm_host_port(&cfg.api_base),
+            source: EgressSource::RuntimeLlm,
+        }],
+        token_file: None,
     }
 }
 
@@ -348,6 +383,35 @@ mod tests {
         );
         let argv = spec.command.join(" ");
         assert!(!argv.contains("ghp_secretcontents"), "token never in argv");
+        // M4 egress tags (11A §2): exactly the runtime model endpoint,
+        // host[:port] spelled from the api_base knob; no token bind —
+        // this identity keeps the env deviation, not the file mount.
+        assert_eq!(
+            spec.egress,
+            vec![EgressDest {
+                destination: "192.168.0.126:12345".to_string(),
+                source: EgressSource::RuntimeLlm,
+            }]
+        );
+        assert_eq!(spec.token_file, None);
+    }
+
+    #[test]
+    fn llm_host_port_strips_scheme_and_path() {
+        assert_eq!(
+            llm_host_port("http://192.168.0.126:12345/v1"),
+            "192.168.0.126:12345"
+        );
+        assert_eq!(
+            llm_host_port("https://llm.example.com/v1/"),
+            "llm.example.com"
+        );
+        assert_eq!(llm_host_port("http://localhost:8080"), "localhost:8080");
+        assert_eq!(llm_host_port("192.168.0.126:12345"), "192.168.0.126:12345");
+        // Malformed knobs stay loud failures downstream (destination-shape
+        // gate), never silently become an empty host literal.
+        assert_eq!(llm_host_port("http://"), "");
+        assert_eq!(llm_host_port("http:///v1"), "");
     }
 
     #[test]

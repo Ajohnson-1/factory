@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS plan_versions (
     tier                TEXT    NOT NULL,
     scope_paths         TEXT    NOT NULL,
     acceptance_criteria TEXT    NOT NULL,
+    protected_path_decls TEXT   NOT NULL DEFAULT '[]',
     created_at          TEXT    NOT NULL
 );";
 
@@ -171,6 +172,16 @@ const TASK_ADDED_COLUMNS: [(&str, &str); 3] = [
     ),
 ];
 
+/// M4 column added to the pre-M4 `plan_versions` shape: the JSON array of
+/// protected-path patterns the planner declared (docs/specs/11A §3). Fresh
+/// DBs get it from `DDL_PLAN_VERSIONS`; older DBs via idempotent `ALTER
+/// TABLE` in `Store::open`, backfilling `'[]'` so an un-migrated pre-M4 row
+/// declares nothing (a protected touch against it fires the gate).
+const PLAN_ADDED_COLUMNS: [(&str, &str); 1] = [(
+    "protected_path_decls",
+    "ALTER TABLE plan_versions ADD COLUMN protected_path_decls TEXT NOT NULL DEFAULT '[]'",
+)];
+
 /// Terminal projection states (`TaskState::is_terminal`): excluded from
 /// `open_tasks`.
 const TERMINAL_NAMES: [TaskState; 3] =
@@ -197,7 +208,10 @@ impl RunStatusName {
 }
 
 /// One `plan_versions` row. `tier` is the serde name of `RiskTier` as stored
-/// (parsed back on read).
+/// (parsed back on read). `protected_path_decls` is the planner's declared
+/// protected-path patterns (docs/specs/11A §3): the approved row's decls are
+/// the pre-PR gate's judge, stored OUTSIDE the worktree so the
+/// implementation cannot relax them.
 #[derive(Debug, Clone)]
 pub struct PlanRow {
     pub id: u64,
@@ -205,6 +219,7 @@ pub struct PlanRow {
     pub body: String,
     pub tier: String,
     pub scope_paths: Vec<String>,
+    pub protected_path_decls: Vec<String>,
 }
 
 /// One `tasks` row for `factory status`.
@@ -310,6 +325,7 @@ impl Store {
             "{DDL_TASKS}{DDL_TASK_EVENTS}{DDL_PLAN_VERSIONS}{DDL_APPROVALS}{DDL_AGENT_RUNS}{DDL_ESCALATIONS}{DDL_DAEMON_CONTROL}{DDL_CHECK_STATES}{DDL_FINDINGS}{DDL_REVIEW_VERDICTS}{DDL_SECURITY_ESCALATIONS}{DDL_TOKEN_MINTS}"
         ))?;
         migrate_tasks(&conn)?;
+        migrate_plan_versions(&conn)?;
         Ok(Store {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -528,8 +544,29 @@ impl Store {
         Ok(())
     }
 
+    /// Drop a task's lease unconditionally (owner and expiry both NULL),
+    /// regardless of who holds it (docs/specs/12A §9). The worker calls this
+    /// for a task that has projected `HumanTakeover` under THIS owner: the
+    /// daemon releases its claim so the taken-over task is not leased while a
+    /// human drives it. Unlike `release`, no owner predicate — the caller has
+    /// already confirmed the holder.
+    pub fn release_lease(&self, task_id: u64) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE tasks SET lease_owner = NULL, lease_expires_at = NULL WHERE id = ?1",
+            params![task_id as i64],
+        )?;
+        Ok(())
+    }
+
     /// Store a plan version (tier/scope/acceptance beside the events, never
     /// only on the branch); returns its id for `PlanGenerated`/`PlanApproved`.
+    /// `decls` is the planner's protected-path declarations (docs/specs/11A
+    /// §3): stored as a JSON array so the pre-PR gate judges against the
+    /// APPROVED row, outside anything the worktree can touch.
+    // The plan version is one flat record; splitting a 7-field row into a
+    // builder would add a type without adding a check.
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_plan_version(
         &self,
         task_id: u64,
@@ -538,12 +575,14 @@ impl Store {
         tier: RiskTier,
         scope_paths: &[String],
         acceptance: &[String],
+        decls: &[String],
     ) -> Result<u64, StoreError> {
         let conn = self.conn()?;
         conn.execute(
             "INSERT INTO plan_versions \
-             (task_id, hash, body, tier, scope_paths, acceptance_criteria, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             (task_id, hash, body, tier, scope_paths, acceptance_criteria, \
+              protected_path_decls, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 task_id as i64,
                 hash,
@@ -551,6 +590,7 @@ impl Store {
                 enc(&tier)?,
                 serde_json::to_string(scope_paths)?,
                 serde_json::to_string(acceptance)?,
+                serde_json::to_string(decls)?,
                 Utc::now().to_rfc3339(),
             ],
         )?;
@@ -560,6 +600,50 @@ impl Store {
     pub fn latest_plan_version(&self, task_id: u64) -> Result<Option<PlanRow>, StoreError> {
         let conn = self.conn()?;
         latest_plan(&conn, task_id, false)
+    }
+
+    /// The newest `plan_versions` row that carries an `approvals` row: the
+    /// binding the running implementation is under. Distinct from
+    /// `latest_plan_version` (newest overall): while a drift/extension row
+    /// sits pending the newest is NOT approved, and the pre-PR
+    /// protected-path gate must judge against what the human approved
+    /// (`approvals` join, 11A §3) — never against the unapproved delta.
+    pub fn approved_plan_version(&self, task_id: u64) -> Result<Option<PlanRow>, StoreError> {
+        let conn = self.conn()?;
+        let raw = conn
+            .query_row(
+                "SELECT p.id, p.hash, p.body, p.tier, p.scope_paths, \
+                 p.protected_path_decls \
+                 FROM plan_versions p WHERE p.task_id = ?1 \
+                   AND EXISTS (SELECT 1 FROM approvals a WHERE a.plan_version_id = p.id) \
+                 ORDER BY p.id DESC LIMIT 1",
+                params![task_id as i64],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((id, hash, body, tier, scope_json, decls_json)) = raw else {
+            return Ok(None);
+        };
+        Ok(Some(PlanRow {
+            id: id.max(0) as u64,
+            hash,
+            body,
+            tier,
+            scope_paths: serde_json::from_str(&scope_json)
+                .map_err(|e| StoreError::Sql(format!("bad scope_paths for plan {id}: {e}")))?,
+            protected_path_decls: serde_json::from_str(&decls_json).map_err(|e| {
+                StoreError::Sql(format!("bad protected_path_decls for plan {id}: {e}"))
+            })?,
+        }))
     }
 
     /// The plan awaiting a human: the task's newest `plan_versions` row,
@@ -1410,6 +1494,7 @@ fn latest_plan(
     let raw = conn
         .query_row(
             "SELECT p.id, p.hash, p.body, p.tier, p.scope_paths, \
+             p.protected_path_decls, \
              (SELECT COUNT(*) FROM approvals a WHERE a.plan_version_id = p.id) \
              FROM plan_versions p WHERE p.task_id = ?1 ORDER BY p.id DESC LIMIT 1",
             params![task_id as i64],
@@ -1420,12 +1505,13 @@ fn latest_plan(
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
-                    row.get::<_, i64>(5)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some((id, hash, body, tier, scope_json, approvals)) = raw else {
+    let Some((id, hash, body, tier, scope_json, decls_json, approvals)) = raw else {
         return Ok(None);
     };
     if unapproved_only && approvals > 0 {
@@ -1437,6 +1523,7 @@ fn latest_plan(
         body,
         tier,
         scope_paths: serde_json::from_str(&scope_json)?,
+        protected_path_decls: serde_json::from_str(&decls_json)?,
     }))
 }
 
@@ -1454,12 +1541,30 @@ fn is_unique_collision(e: &rusqlite::Error) -> bool {
 /// match the DDL and migrate zero columns; the production DB keeps every
 /// existing row (`ALTER TABLE ADD COLUMN` backfills the declared default).
 fn migrate_tasks(conn: &Connection) -> Result<(), StoreError> {
-    let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
+    migrate_columns(conn, "tasks", &TASK_ADDED_COLUMNS)
+}
+
+/// Same idempotent `ADD COLUMN` pattern for the `plan_versions` table (M4:
+/// `protected_path_decls`, docs/specs/11A §3).
+fn migrate_plan_versions(conn: &Connection) -> Result<(), StoreError> {
+    migrate_columns(conn, "plan_versions", &PLAN_ADDED_COLUMNS)
+}
+
+/// `PRAGMA table_info(<table>)` says what exists; everything in `added` that
+/// is missing gets its `ALTER TABLE` (which backfills existing rows with the
+/// column's declared default). Idempotent: a fresh DB matches the DDL and
+/// migrates zero columns.
+fn migrate_columns(
+    conn: &Connection,
+    table: &str,
+    added: &[(&str, &str)],
+) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let have: Vec<String> = stmt
         .query_map([], |row| row.get(1))?
         .collect::<Result<_, _>>()?;
     drop(stmt);
-    for (name, ddl) in TASK_ADDED_COLUMNS {
+    for (name, ddl) in added {
         if !have.iter().any(|c| c == name) {
             conn.execute(ddl, [])?;
         }
@@ -1549,6 +1654,7 @@ mod tests {
                 RiskTier::Tier2,
                 &["src/a.rs".into()],
                 &["tests pass".into()],
+                &[],
             )
             .unwrap();
         store
@@ -1864,6 +1970,7 @@ mod tests {
                 RiskTier::Tier2,
                 &["src/a.rs".into(), "src/b.rs".into()],
                 &["tests pass".into()],
+                &[],
             )
             .unwrap();
         store
@@ -1958,7 +2065,7 @@ mod tests {
             TaskState::AwaitingPlanApproval
         );
         let v3 = store
-            .insert_plan_version(id, "h3", "## Plan v3\n", RiskTier::Tier2, &[], &[])
+            .insert_plan_version(id, "h3", "## Plan v3\n", RiskTier::Tier2, &[], &[], &[])
             .unwrap();
         store
             .record(
@@ -1987,7 +2094,7 @@ mod tests {
         let id = store.create_task("p", "r").unwrap();
         // Plan stored while the task is still Received: PlanApproved is illegal.
         store
-            .insert_plan_version(id, "h1", "body", RiskTier::Tier2, &[], &[])
+            .insert_plan_version(id, "h1", "body", RiskTier::Tier2, &[], &[], &[])
             .unwrap();
         let err = store
             .approve_plan(id, "human")
@@ -2600,13 +2707,33 @@ CREATE TABLE IF NOT EXISTS tasks (
     created_at       TEXT    NOT NULL
 );";
         let db = TempDb::new("migrate");
+        // The M4 pre-image of `plan_versions` (no protected_path_decls).
+        const OLD_PLAN_VERSIONS: &str = "
+CREATE TABLE IF NOT EXISTS plan_versions (
+    id                  INTEGER PRIMARY KEY,
+    task_id             INTEGER NOT NULL,
+    hash                TEXT    NOT NULL,
+    body                TEXT    NOT NULL,
+    tier                TEXT    NOT NULL,
+    scope_paths         TEXT    NOT NULL,
+    acceptance_criteria TEXT    NOT NULL,
+    created_at          TEXT    NOT NULL
+);";
         let now = Utc::now().to_rfc3339();
         {
             let conn = Connection::open(&db.0).unwrap();
-            conn.execute_batch(OLD_TASKS).unwrap();
+            conn.execute_batch(&format!("{OLD_TASKS}{OLD_PLAN_VERSIONS}"))
+                .unwrap();
             conn.execute(
                 "INSERT INTO tasks (id, prompt, repo, state, review_round, pr_updates, created_at) \
                  VALUES (1, 'in flight', 'discordmod', 'Received', 0, 3, ?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO plan_versions \
+                 (id, task_id, hash, body, tier, scope_paths, acceptance_criteria, created_at) \
+                 VALUES (1, 1, 'h1', '## Plan v1\n', 'tier2', '[\"src/a.rs\"]', '[\"tests pass\"]', ?1)",
                 params![now],
             )
             .unwrap();
@@ -2624,6 +2751,19 @@ CREATE TABLE IF NOT EXISTS tasks (
         for wanted in ["ci_reruns", "ready_posted_sha", "escalation_commented_id"] {
             assert!(cols.iter().any(|c| c == wanted), "{wanted} migrated");
         }
+        // The M4 plan_versions column migrates the same way: the old plan
+        // row survives with the `'[]'` default backfilled — a pre-M4
+        // approved version declares NOTHING, so the protected-path gate
+        // fires against it (docs/specs/11A §3 fail-closed default).
+        let plan = store
+            .latest_plan_version(1)
+            .unwrap()
+            .expect("old plan row survives");
+        assert_eq!(plan.hash, "h1");
+        assert!(
+            plan.protected_path_decls.is_empty(),
+            "migrated pre-M4 plan declares no protected paths"
+        );
         // The old row still projects and budgets.
         assert_eq!(store.project(1).unwrap().state, TaskState::Received);
         let u = store.usage(1).unwrap();
@@ -2729,5 +2869,104 @@ CREATE TABLE IF NOT EXISTS tasks (
             .unwrap();
         assert_eq!(store.open_token_mints(a).unwrap().len(), 1);
         assert_eq!(store.open_token_mints(b).unwrap().len(), 1);
+    }
+
+    // ---- M4: plan-version protected-path declarations (11A §3) ----
+
+    #[test]
+    fn plan_version_decls_roundtrip_through_insert_and_read() {
+        let db = TempDb::new("decls");
+        let store = db.open();
+        let id = store.create_task("p", "r").unwrap();
+        let decls = vec!["Makefile".into(), ".github/workflows/**".into()];
+        let v = store
+            .insert_plan_version(
+                id,
+                "hd",
+                "## Plan with decls\n",
+                RiskTier::Tier3,
+                &["src/a.rs".into()],
+                &["tests pass".into()],
+                &decls,
+            )
+            .unwrap();
+        // Both readers carry the JSON array back, order preserved.
+        let latest = store.latest_plan_version(id).unwrap().unwrap();
+        assert_eq!(latest.id, v);
+        assert_eq!(latest.protected_path_decls, decls);
+        let pending = store.latest_unapproved_plan(id).unwrap().unwrap();
+        assert_eq!(pending.protected_path_decls, decls);
+        // A version stored with no decls reads back empty (not missing).
+        let v2 = store
+            .insert_plan_version(id, "hd2", "## v2\n", RiskTier::Tier2, &[], &[], &[])
+            .unwrap();
+        let latest2 = store.latest_plan_version(id).unwrap().unwrap();
+        assert_eq!(latest2.id, v2);
+        assert!(latest2.protected_path_decls.is_empty());
+    }
+
+    #[test]
+    fn approved_plan_version_joins_approvals_not_latest() {
+        // The gate's judge: with v2 pending on top of an approved v1,
+        // `approved_plan_version` must still return v1 and its decls —
+        // the implementation runs under the APPROVED words, never the
+        // unapproved delta (docs/specs/11A §3).
+        let db = TempDb::new("approved-plan");
+        let store = db.open();
+        let id = store.create_task("p", "r").unwrap();
+        plan_v1(&store, id); // v1 stored + PlanGenerated recorded
+        assert!(
+            store.approved_plan_version(id).unwrap().is_none(),
+            "no approvals row yet"
+        );
+        store.approve_plan(id, "human").unwrap();
+        let approved = store.approved_plan_version(id).unwrap().unwrap();
+        assert_eq!(approved.hash, "h1");
+        // Drift adds a pending v2 with broader decls; approval stays v1's.
+        store
+            .insert_plan_version(
+                id,
+                "h2d",
+                "## v2 extended\n",
+                RiskTier::Tier3,
+                &["src/b.rs".into()],
+                &[],
+                &["src/b.rs".into()],
+            )
+            .unwrap();
+        let approved = store.approved_plan_version(id).unwrap().unwrap();
+        assert_eq!(
+            approved.id,
+            store.latest_plan_version(id).unwrap().unwrap().id - 1
+        );
+        assert!(approved.protected_path_decls.is_empty(), "v1 declared none");
+        assert_eq!(store.latest_plan_version(id).unwrap().unwrap().hash, "h2d");
+    }
+
+    // ---- M4: unconditional lease release for takeover (12A §9) ----
+
+    #[test]
+    fn release_lease_clears_both_columns_any_owner() {
+        let db = TempDb::new("release-lease");
+        let store = db.open();
+        let id = store.create_task("p", "r").unwrap();
+        assert!(store.claim(id, "daemon-a", 120).unwrap());
+        // A non-holder may still release the lease of a taken-over task:
+        // release_lease has no owner predicate (the caller checked the
+        // projection, not the lease).
+        store.release_lease(id).unwrap();
+        let row = store
+            .all_tasks()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == id)
+            .unwrap();
+        assert_eq!(row.lease_owner, None, "owner cleared");
+        assert_eq!(row.lease_expires_at, None, "expiry cleared");
+        // The task is claimable again by anyone.
+        assert!(store.claim(id, "daemon-b", 120).unwrap());
+        // Releasing a free lease is a harmless no-op (idempotent).
+        store.release_lease(id).unwrap();
+        store.release_lease(id).unwrap();
     }
 }
