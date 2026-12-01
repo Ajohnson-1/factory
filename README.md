@@ -54,21 +54,27 @@ make daemon-logs
 make cli ARGS='status'    # one-shot CLI against the daemon's shared SQLite volume;
 # ARGS also takes `run "..." --repo discordmod` (plan Q&A + approval are interactive;
 # after approval the run exits and the daemon implements), `approve <task>`,
-# `escalate <task> [--abandon]`, `stop [--force]`. GITHUB_TOKEN (or
+# `escalate <task> [--abandon]`, `ack <task>` (ack pending security
+# escalations per 8A §5; resumes a task parked Escalated by them), `stop [--force]`. GITHUB_TOKEN (or
 # /run/secrets/github_token) is needed for PR creation. Mounts: docker.sock,
 # DiscordMod checkout, worktrees root, factory-home volume (the event DB),
 # deploy key + known_hosts, omp config.
 ```
 
-Status: **M2 done** — state is the durable SQLite event log (`docs/specs/12A`):
-the daemon's worker loop leases tasks, drives the resumable implementation chain,
-and survives crashes — proven live: `docker rm -f` of the daemon mid-implementation
-→ restart → the next claim took over the expired lease, recorded the orphan run as
-interrupted (not failed), re-dispatched the same step on the existing worktree, and
-the task ended at exactly one PR ([DiscordMod#17](https://github.com/Ajohnson-1/DiscordMod/pull/17));
-`factory stop --force` signals in-flight runs inside the drive and parks; graceful
-stop drains the current step first; per-tier budgets escalate with a three-section
-decision packet (`factory escalate <task>` resumes or abandons). M1's thin slice
-([DiscordMod#16](https://github.com/Ajohnson-1/DiscordMod/pull/16)) shipped earlier.
-Next (M3): CI watch + fix loop and correctness/security reviewers with SHA-frozen
-rounds per `docs/specs/8A-*.md`.
+Status: **M3 done** — the daemon verifies every PR head per
+`docs/specs/8A-verification-contracts.md`: CI watch + fix loop (≤5 reruns, each
+reproducible via the registry `ci_repro` command), correctness + security reviewers
+against one frozen head SHA in read-only worktrees (verdict dedupe, class/severity
+classification, ≤3 rounds), a security-escalation gate cleared by `factory ack`, the
+single `merge_ready` predicate re-evaluated on every relevant event, merge-ready PR
+presentation, and a merge observer that closes rows whose PR a human already merged.
+Proven live on DiscordMod: a seeded red floorplan gate became `merge_ready` PR
+[#19](https://github.com/Ajohnson-1/DiscordMod/pull/19); a seeded hardcoded-token
+Tier 2 change flows through the review round
+[#20](https://github.com/Ajohnson-1/DiscordMod/pull/20); a PR-Agent advisory pass
+runs on every factory PR. M2's durable SQLite event log + worker
+([#17](https://github.com/Ajohnson-1/DiscordMod/pull/17)) and M1's thin slice
+([#16](https://github.com/Ajohnson-1/DiscordMod/pull/16)) shipped earlier.
+Next (M4): full docker sandbox policy (network/mounts/token files), protected-path
+enforcement + CI re-check, `factory takeover`/resume, trace secret redaction, and
+recovery fault-injection tests.

@@ -137,6 +137,61 @@ the second task ever collided with the first). Daemon image/operations:
 `make daemon`, `make cli ARGS='status'`, GitHub token mounted read-only at
 `/run/secrets/github_token` (compose), DB on the `factory-home` volume.
 
+Status 2026-12-01: **M3 exit met** — the daemon now verifies every PR head against
+the 8A contracts. `factory-github` observes CI for the head SHA (the fine-grained
+PAT is denied the Checks API, so `list_check_runs` reads the Actions jobs API
+`actions/runs?head_sha` + `actions/runs/{id}/jobs`, whose job names are exactly the
+registry `required_checks`); `factory-verify` consolidates reviewer verdicts (dedupe
+`head_sha:file:class:line`, class/severity classification, the `blocks()` rule) into
+the single `merge_ready` predicate; `factory-orchestrator` watches one frozen SHA
+through bounded loops (CI fix ≤5 reruns with `ci_repro` replay, review rounds ≤3) and
+posts a merge-ready comment; `factory status` renders the same predicate the daemon
+gates on; a PR-Agent advisory pass runs on every factory PR (inline suggestions, never
+a verdict). A human merges (branch protection makes the agent token physically unable).
+
+Live exit run 1 (seeded CI failure): a human pushed an unmapped
+`GET /ops/uptime` route to DiscordMod master (reddening the AGENT.MD §10 floorplan
+gate); task 4 planned it (Tier 1 docs), synced `floorplan/floorplan.html` +
+`architecture.json`, opened exactly one PR
+([DiscordMod#19](https://github.com/Ajohnson-1/DiscordMod/pull/19)) whose CI went
+green, the correctness reviewer approved that head, and the task presented
+`merge_ready` — Tier 1 requires only one reviewer (8A §6). No duplicate PRs; replay
+== projection (no ANOMALY). Merged PRs #17/#18, left as stale `PrOpen` rows by M2,
+closed via the merge observer (`factory escalate` resumed them out of a mis-park, and
+the new observe-merge-first routing replayed the canonical closeout to `Merged`).
+Five defects the live runs exposed were each fixed with a unit test: CI via the
+Actions API; `merged` DERIVED from `merged_at` (the PR-list shape has no `merged`
+bool); the merge observer runs BEFORE the budget-gated review dispatch (a PR a human
+already merged closes, never gets budget-escalated); `merge_ready` gates on the
+TIER-AWARE required-reviewer set, so a Tier 1 head can actually present; and
+`factory status` aggregates approvals through the tested store predicate instead of a
+`false`-seeded fold.
+
+Live exit run 2 (seeded security finding, Tier 2): task 5 appended
+`FALLBACK_ADMIN_TOKEN: &str = "ghp_16Cfa8KzSampleToken9Xy7Zq"` + `admin_token()` to
+`backend/src/api/auth.rs` — the API gate file, and a credential-shaped literal in
+diff. Its event log is the milestone's densest proof because every leg fired for
+real: crash recovery mid-implementation (`lease_expired` → `agent_run_interrupted`
+→ re-dispatch); CI red on head `c04df8ae` (floorplan gate) → fix batch → the fix
+touched `floorplan/*`, outside the approved plan's scope → `scope_drift_detected` →
+plan v6 → human re-approval (8A §4 exercised unprompted); new head `f5e2cb47` CI
+green → review round: correctness APPROVED (two minor non-blocking suggestions),
+security did NOT approve — finding `auth.rs:42`, class `security`, severity
+`human_question` ("Credential-shaped secret literal committed in the API gate
+file… almost certainly synthetic"), which is exactly what §5 demands the reviewer
+do when a machine trigger fires. Three `security_escalations` rows (mechanical
+`secret_in_diff`, reviewer finding, reviewer escalation) → `findings_consolidated`
+(blocking=1) → `escalated(security_finding)`; the packet and findings digest posted
+on PR #20 — a security finding never enters the silent fix loop. The resolution
+surface then proved itself too: `factory ack 5` acked all three and appended
+`EscalationResume`; the daemon resumed from `ChecksAndReview`, and the next
+required step (a round-2 dispatch, since Tier 2's required set still wanted a
+security approval on that head) hit the M2 budget gate — `budget_exhausted(tokens:
+2,505,850 ≥ Tier 2 cap)` after 4 implementer runs, 3 fix batches, 2 plan versions
+and 2 reviewer rounds — parking the task on a second packet (`factory escalate 5`).
+Exit criterion met: a packet a human can act on, with every transition in the
+append-only log. PR-Agent's advisory pass reviewed #20 alongside, never gating.
+
 ## 7. Cutover order
 
 1. M0–M1 in this checkout on a fresh `master` (history kept; Node tree removed in one commit at M0 exit).
