@@ -193,6 +193,18 @@ a local repro of the floorplan job (`CI repro 'floorplan matches the code
 daemon treated the human sync as trusted state and resumed its own loop on
 top of it; no takeover ceremony was needed for a plain branch push.
 
+### The escalation round (reviewer → human gate → ack)
+
+At head `05d69c7` the dispatched reviewers (`DispatchReviewers
+{ roles: ["correctness", "security"] }`) returned **3 findings, 1 blocking**:
+the security reviewer refused to clear the `deploy/docker-compose.yml`
+protected-path touch itself — *"a protected-path disposition is a human gate
+decision, not mine to clear"* — and posted the escalation packet + findings
+digest on #25; the task parked `Escalated`, token revoked. Two other
+findings (`admin_cookie_secure` default; commit-author casing) were recorded
+minor/non-blocking. `factory ack 9` was the human disposition on the
+comment-only compose delta; the daemon resumes the review round on ack.
+
 ### Takeover/resume surface
 
 - `factory takeover 9` mid-Implementing: event `human_takeover` (139), lease
@@ -236,8 +248,12 @@ merge-ready PR after its trunk sync `ab16c10`). Task 8 → #23 through a
 second CI fix loop (floorplan map), then `budget_exhausted` (tokens) at
 event 146 ⇒ `Escalated` — the per-task budget stop condition firing live,
 second time (task 5 was the first); its content shipped via the trunk
-syncs regardless. Task 9 → **#25** — parked
+syncs regardless. Task 9 → **#25**: parked
 four times on undeclared protected touches (no PR existed, `pulls/25` → 404),
-PR created only after the Tier 3 authorizations. M4 exit criteria met on
-both halves.
+PR created only after the Tier 3 authorizations; CI green on `05d69c7` after
+the head reconciler took the human trunk-sync push; the security reviewer's
+one blocking finding was the protected-path human question, dispositioned by
+`factory ack 9` ("acked 4 security escalation(s)"), the resumed round then
+hit `budget_exhausted` (third live stop-condition); the owner merged →
+trunk `443a2b7`. M4 exit criteria met on both halves.
 

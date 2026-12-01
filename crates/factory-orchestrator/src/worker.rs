@@ -822,6 +822,16 @@ impl Worker {
                     })
                 }
                 _ => self.drive_with_heartbeat(id, drive_start, &mut deps, out, &mut |d, o| {
+                    // A merged PR closes the row from ANY state that already
+                    // has a PR attached (observed on M4 exit run b: a budget
+                    // escalation mid-Implementing resumed after the owner
+                    // merged #25 — the row sat `Implementing` forever, its
+                    // merge invisible to a watch that only runs in PR states).
+                    if d.store.latest_head(id)?.is_some()
+                        && matches!(observe_merge(cfg, d, o)?, StepOutcome::Merged)
+                    {
+                        return Ok(StepOutcome::Merged);
+                    }
                     drive_implementation(cfg, d, o)
                 }),
             };

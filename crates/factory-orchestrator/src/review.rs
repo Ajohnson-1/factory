@@ -462,7 +462,22 @@ pub fn observe_merge(
 /// budget-parking on the review dispatch.
 fn merged_closeout(state: TaskState, task_id: u64, sha: &str) -> Vec<(TaskEvent, String)> {
     let mut seq = Vec::new();
-    if state == TaskState::PrOpen {
+    // A row parked BEFORE the PR watch ran (`Implementing`: escalation
+    // origin after a fix-batch round, or a crash between push and watch):
+    // replay `PrCreated` first — the only legal edge out of `Implementing`.
+    // In production the row may already be `PrOpen` (the real event is
+    // there, with its own dedup key); appending this synthetic one is a
+    // deduped no-op then, and the state walk below is what matters.
+    if state == TaskState::Implementing {
+        seq.push((
+            TaskEvent::PrCreated {
+                pr_number: 0,
+                head_sha: sha.to_string(),
+            },
+            format!("m3:prcreated:{task_id}:{sha}"),
+        ));
+    }
+    if matches!(state, TaskState::PrOpen | TaskState::Implementing) {
         seq.push((
             TaskEvent::CiStarted {
                 head_sha: sha.to_string(),
@@ -470,7 +485,10 @@ fn merged_closeout(state: TaskState, task_id: u64, sha: &str) -> Vec<(TaskEvent,
             format!("m3:ci_started:{task_id}:{sha}"),
         ));
     }
-    if matches!(state, TaskState::PrOpen | TaskState::ChecksAndReview) {
+    if matches!(
+        state,
+        TaskState::PrOpen | TaskState::ChecksAndReview | TaskState::Implementing
+    ) {
         seq.push((
             TaskEvent::ReviewStarted {
                 head_sha: sha.to_string(),
@@ -1510,7 +1528,7 @@ mod tests {
     }
 
     #[test]
-    fn a_merged_pr_closes_the_row_from_every_pr_state() {
+    fn a_merged_pr_closes_the_row_from_every_state_with_a_pr() {
         use factory_core::state::{apply, Task};
         // The stale-row closeout must be legal end-to-end and land on
         // `Merged` from every non-terminal PR state: this is the property
@@ -1522,6 +1540,7 @@ mod tests {
         // ran before `observe_merge`.
         let sha = "a".repeat(40);
         for target in [
+            TaskState::Implementing,
             TaskState::PrOpen,
             TaskState::ChecksAndReview,
             TaskState::AwaitingMerge,
@@ -1557,6 +1576,7 @@ mod tests {
                 },
             ];
             let stop = match target {
+                TaskState::Implementing => 5,
                 TaskState::PrOpen => 6,
                 TaskState::ChecksAndReview => 7,
                 _ => 8,
