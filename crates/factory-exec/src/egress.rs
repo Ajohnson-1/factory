@@ -117,8 +117,22 @@ pub fn resolve_egress(spec: &TaskSpec) -> Result<Vec<ResolvedTarget>, ExecError>
         let addrs = (host.as_str(), port)
             .to_socket_addrs()
             .map_err(|e| ExecError::Docker(format!("resolve egress {host}:{port}: {e}")))?;
+        // IPv4 only: the task bridge carries no IPv6 (containers get no v6
+        // route), and `iptables` ip-family rules reject v6 literals — the
+        // firewall judges exactly the traffic the container can send.
+        // A host that answers with v6 records only is unreachable from the
+        // sandbox even if allowlisted, so it is a policy mistake: fail hard.
+        let mut v4 = 0usize;
         for addr in addrs {
-            resolved.push((addr.ip().to_string(), port));
+            if addr.is_ipv4() {
+                resolved.push((addr.ip().to_string(), port));
+                v4 += 1;
+            }
+        }
+        if v4 == 0 {
+            return Err(ExecError::Docker(format!(
+                "egress {host}:{port} resolved no IPv4 address; the task bridge is v4-only"
+            )));
         }
     }
     Ok(dedup_targets(resolved))
