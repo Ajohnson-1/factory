@@ -7,7 +7,7 @@
 # M4 exit-run commit that proved the factory's sandbox, egress, token,
 # protected-path, and redaction enforcement live (2026-12-01).
 [settings]
-self_modification = false
+self_modification = true
 
 [[repos]]
 name = "discordmod"
