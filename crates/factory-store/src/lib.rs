@@ -12,8 +12,11 @@
 //! - Agent run records carry `attempt`; `AgentRunInterrupted` vs
 //!   `AgentRunFailed` are distinct rows — recovery re-attempts, failure
 //!   classifies.
-//! - `agent_runs.trace_path` points at JSONL traces with secrets redacted
-//!   before insert; retention per docs/specs/11A.
+//! - `agent_runs.trace_path` points at traces whose secrets are redacted
+//!   before insert via [`redact`] (docs/specs/11A §6: the redactor lives
+//!   here, the orchestrator/agent slices wire it ahead of every trace
+//!   write); 30-day retention for Interrupted/Cancelled traces is
+//!   `Store::purge_expired_traces` + `clear_trace_paths` (crate::redaction).
 //! - Full-text artifacts (plan bodies, escalation summaries) are rows beside
 //!   the events, never only on the branch.
 
@@ -31,10 +34,17 @@ use chrono::Utc;
 use factory_core::event::{Recorded, TaskEvent};
 use factory_core::state::{apply, Task, TaskState, TransitionError};
 
+/// Trace redaction + retention (docs/specs/11A §6): the pure secret
+/// scrubber and the purge selection SQL, wired by the orchestrator/agent
+/// slices ahead of every trace write.
+pub mod redaction;
+
 mod sqlite;
 
+pub use redaction::redact;
 pub use sqlite::{
     CheckObservation, CiRollup, FailedCheck, PlanRow, RunRow, RunStatusName, Store, TaskRow,
+    TokenMintRow,
 };
 
 /// M1's event log: in-memory, same transactional surface the SQLite store

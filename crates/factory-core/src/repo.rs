@@ -74,13 +74,70 @@ pub struct RepoConfig {
     /// "correctness" | "security". Tier 1 runs only the first; tier 2/3
     /// run all (8A §6 gates).
     pub reviewers: Vec<String>,
+    /// Declared build registries, `host[:port]`: the egress firewall opens
+    /// exactly these for cargo fetches under a networked policy (11A §2
+    /// Network row — "the repo's declared registries", M4). NO
+    /// `#[serde(default)]`: a registry that builds must carry the field
+    /// explicitly (its entries are pinned in the registry file); absence is
+    /// a startup failure, never a silent empty allowlist that quietly
+    /// changes which fetches succeed.
+    pub registries: Vec<String>,
+    /// Registry-declared extra egress destinations for the `Allowlisted`
+    /// policy (11A §2: adding one is a `config/repos.toml` policy change,
+    /// never an agent decision). Explicit like `registries`: an empty list
+    /// is a declaration, a missing key is a typo.
+    pub egress_allow: Vec<String>,
+    /// Secret NAMES whose values redaction strips from traces (11A §6):
+    /// names live in the registry (public), values are resolved from the
+    /// daemon env at launch. Explicit like the other two — the inventory
+    /// is enforced per repo, not defaulted.
+    pub secrets: Vec<String>,
+    /// Marks the factory repo's own registry entry: tasks against it are
+    /// self-modification and run only while the global
+    /// [`Settings::self_modification`] gate is raised (11A §2: the factory
+    /// is "a registry entry like any other", with a mechanical exception).
+    /// `#[serde(default)]` IS permitted: absence removes the marker (this
+    /// is not the factory), never enforcement.
+    #[serde(default)]
+    pub is_factory: bool,
 }
 
-/// The document shape: `{ repos = [ ... ] }`, written as `[[repos]]` table
-/// arrays. Strictness lives on `RepoConfig`; the wrapper is just the key.
+/// Daemon-wide gates, the optional top-level `[settings]` table of
+/// `config/repos.toml`. Strict like the repos: an invented key inside the
+/// table is a parse failure; a typo'd or malformed gate reads as closed
+/// ([`load_settings`]), never as an open one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    /// The self-modification gate (11A §2 factory-is-a-repo row): with
+    /// `false`, a task may not launch against the entry marked
+    /// `is_factory`. `schedulable` refuses it mechanically; the flag is
+    /// flipped to true only by the human-approved exit-run commit that
+    /// proves the factory end-to-end, never by a task itself.
+    pub self_modification: bool,
+}
+
+/// The document shape: `{ repos = [ ... ], settings = {...}? }`, written as
+/// `[[repos]]` table arrays plus the optional top-level `[settings]` table
+/// (M4). Strictness lives on `RepoConfig`/`Settings`; the wrapper is keys.
 #[derive(Debug, Serialize, Deserialize)]
 struct Registry {
     repos: Vec<RepoConfig>,
+    /// Optional: a registry written before M4 carries no `[settings]`, and
+    /// absence means every gate closed (see [`load_settings`]).
+    #[serde(default)]
+    settings: Option<Settings>,
+}
+
+/// The lenient read of [`load_settings`]: only `settings` is deserialized,
+/// so the settings gate can be read from a document whose `repos` entries
+/// are judged separately (and from text that has no `repos` at all). No
+/// `deny_unknown_fields` here: the rest of the document is not this read's
+/// business.
+#[derive(Deserialize)]
+struct SettingsDoc {
+    #[serde(default)]
+    settings: Option<Settings>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -95,6 +152,37 @@ pub fn parse_registry(text: &str) -> Result<Vec<RepoConfig>, RegistryError> {
     toml::from_str::<Registry>(text)
         .map(|reg| reg.repos)
         .map_err(|e| RegistryError::Parse(e.to_string()))
+}
+
+/// Reads the daemon-wide [`Settings`] from the same registry text, with the
+/// M4 gate semantics: a missing `[settings]` table — or a malformed one
+/// (missing key, wrong type, invented key: the strict inner read fails) —
+/// reads as EVERY GATE CLOSED (`self_modification: false`). Absence is
+/// never permission (11A §2: the factory-as-repo exception must be raised
+/// explicitly, by a human commit, never by omission).
+pub fn load_settings(text: &str) -> Settings {
+    toml::from_str::<SettingsDoc>(text)
+        .ok()
+        .and_then(|doc| doc.settings)
+        .unwrap_or(Settings {
+            self_modification: false,
+        })
+}
+
+/// The self-modification gate (11A §2 factory-is-a-repo row): a task may be
+/// scheduled against `cfg` unless it targets the factory's own registry
+/// entry while the [`Settings::self_modification`] flag is down. Err's
+/// string is operator-facing (the worker/cli print it verbatim as the
+/// refusal reason). Everything else is schedulable — this gate is the ONLY
+/// thing this function judges.
+pub fn schedulable(settings: &Settings, cfg: &RepoConfig) -> Result<(), String> {
+    if cfg.is_factory && !settings.self_modification {
+        return Err(format!(
+            "self-modification gate: {} is the factory's own registry entry and [settings] self_modification = false; a task may not drive the factory against itself until a human raises the flag (11A §2)",
+            cfg.name
+        ));
+    }
+    Ok(())
 }
 
 /// Lookup by name. Linear: registries are a handful of repos, not an index
@@ -133,6 +221,9 @@ ci_repro = [
   { name = "floorplan matches the code (AGENT.MD §10)", command = "python3 scripts/check_floorplan.py" },
 ]
 reviewers = ["correctness", "security"]
+registries = ["crates.io", "static.crates.io"]
+egress_allow = []
+secrets = ["DISCORD_BOT_TOKEN", "DISCORD_LOGIN_CLIENT_SECRET", "PROVIDER_OPENAI_API_KEY", "PROVIDER_LAYA_API_KEY", "PROVIDER_SUSHI_API_KEY", "ADMIN_SEED_TOKEN"]
 "#;
 
     fn example() -> RepoConfig {
@@ -183,6 +274,20 @@ reviewers = ["correctness", "security"]
                 command: "python3 scripts/check_floorplan.py".into(),
             }],
             reviewers: ["correctness".to_string(), "security".to_string()].to_vec(),
+            registries: ["crates.io".to_string(), "static.crates.io".to_string()].to_vec(),
+            egress_allow: vec![],
+            secrets: [
+                "DISCORD_BOT_TOKEN",
+                "DISCORD_LOGIN_CLIENT_SECRET",
+                "PROVIDER_OPENAI_API_KEY",
+                "PROVIDER_LAYA_API_KEY",
+                "PROVIDER_SUSHI_API_KEY",
+                "ADMIN_SEED_TOKEN",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            is_factory: false,
         }
     }
 
@@ -196,6 +301,7 @@ reviewers = ["correctness", "security"]
     fn registry_roundtrips_through_toml() {
         let text = toml::to_string(&Registry {
             repos: vec![example()],
+            settings: None,
         })
         .expect("registry serializes");
         assert_eq!(
@@ -211,6 +317,12 @@ reviewers = ["correctness", "security"]
         const SHIPPED: &str = r#"# Repo registry — the orchestrator's per-repo policy. Outside every worktree,
 # so a task cannot edit the policy that judges it (docs/specs/11A §2).
 # Commands run inside the runner container against /work (the task worktree).
+
+# Daemon-wide gates (11A §2). self_modification = false refuses any task
+# against the entry marked is_factory: true; it flips to true ONLY in the
+# M4 exit-run commit that proves the factory against itself, by a human.
+[settings]
+self_modification = false
 
 [[repos]]
 name = "discordmod"
@@ -242,6 +354,20 @@ ci_repro = [
   { name = "floorplan matches the code (AGENT.MD §10)", command = "python3 scripts/check_floorplan.py" },
 ]
 reviewers = ["correctness", "security"]
+# M4 egress + redaction inventory (11A §2/§6): the build registries the
+# firewall opens for cargo, extra Allowlisted destinations (none today), and
+# the secret NAMES whose values are redacted from traces (values stay
+# outside this file — docs/onboarding/discordmod.md §5).
+registries = ["crates.io", "static.crates.io"]
+egress_allow = []
+secrets = [
+  "DISCORD_BOT_TOKEN",
+  "DISCORD_LOGIN_CLIENT_SECRET",
+  "PROVIDER_OPENAI_API_KEY",
+  "PROVIDER_LAYA_API_KEY",
+  "PROVIDER_SUSHI_API_KEY",
+  "ADMIN_SEED_TOKEN",
+]
 
 [repos.github]
 owner = "Ajohnson-1"
@@ -266,6 +392,27 @@ repo = "DiscordMod"
             cfg.worktrees_root,
             PathBuf::from("/home/factory/factory-worktrees")
         );
+        // M4 fields are pinned to the contract values: the cargo fetches
+        // the firewall may open, no extra Allowlisted destinations, and the
+        // trace-redaction secret inventory (11A §2/§6).
+        assert_eq!(cfg.registries, vec!["crates.io", "static.crates.io"]);
+        assert!(cfg.egress_allow.is_empty());
+        assert_eq!(
+            cfg.secrets,
+            vec![
+                "DISCORD_BOT_TOKEN",
+                "DISCORD_LOGIN_CLIENT_SECRET",
+                "PROVIDER_OPENAI_API_KEY",
+                "PROVIDER_LAYA_API_KEY",
+                "PROVIDER_SUSHI_API_KEY",
+                "ADMIN_SEED_TOKEN",
+            ]
+        );
+        // discordmod is not the factory, and the gate is down: the shipped
+        // file must ship with self_modification false (the exit-run commit
+        // alone flips it, by a human).
+        assert!(!cfg.is_factory);
+        assert!(!load_settings(SHIPPED).self_modification);
     }
 
     #[test]
@@ -309,6 +456,82 @@ repo = "DiscordMod"
         assert_ne!(text, EXAMPLE, "fixture replacement applied");
         let repos = parse_registry(&text).expect("omitted ci_repro parses");
         assert!(repos[0].ci_repro.is_empty());
+    }
+
+    #[test]
+    fn m4_fields_must_be_carried_explicitly() {
+        // registries/egress_allow/secrets have NO serde default: removing
+        // any one is a hard parse failure, never a silently empty list
+        // (the misspelled-key doctrine applied to whole fields — 11A §2).
+        for key in ["registries", "egress_allow", "secrets"] {
+            let needle = match key {
+                "registries" => "registries = [\"crates.io\", \"static.crates.io\"]\n",
+                "egress_allow" => "egress_allow = []\n",
+                _ => "secrets = [\"DISCORD_BOT_TOKEN\", \"DISCORD_LOGIN_CLIENT_SECRET\", \"PROVIDER_OPENAI_API_KEY\", \"PROVIDER_LAYA_API_KEY\", \"PROVIDER_SUSHI_API_KEY\", \"ADMIN_SEED_TOKEN\"]\n",
+            };
+            let text = EXAMPLE.replace(needle, "");
+            assert_ne!(text, EXAMPLE, "{key} fixture replacement applied");
+            let err = parse_registry(&text).expect_err("missing field must fail");
+            assert!(err.to_string().contains(key), "{key}: {err}");
+        }
+    }
+
+    #[test]
+    fn is_factory_defaults_absent_and_parses_explicit() {
+        // Absence removes the marker, not enforcement (11A §2: the gate
+        // still judges; the entry simply is not the factory).
+        let repos = parse_registry(EXAMPLE).expect("registry parses");
+        assert!(!repos[0].is_factory);
+        let text = EXAMPLE.replace(
+            "egress_allow = []\n",
+            "egress_allow = []\nis_factory = true\n",
+        );
+        let repos = parse_registry(&text).expect("explicit is_factory parses");
+        assert!(repos[0].is_factory);
+    }
+
+    #[test]
+    fn missing_settings_table_means_gate_closed() {
+        // No [settings] at all, and a malformed one, both read as
+        // self_modification = false: absence is never permission (11A §2).
+        assert!(!load_settings(EXAMPLE).self_modification);
+        assert!(
+            !load_settings("[settings]\nself_modification = \"yes\"\n").self_modification,
+            "wrong type must read closed"
+        );
+        assert!(
+            !load_settings("[settings]\nself_modifcation = true\n").self_modification,
+            "typo'd gate key must read closed, not open"
+        );
+        assert!(
+            !load_settings("this is not toml ][[[ ").self_modification,
+            "unparseable text must read closed"
+        );
+        // And the explicit true is the only thing that opens it.
+        assert!(load_settings("[settings]\nself_modification = true\n").self_modification);
+    }
+
+    #[test]
+    fn schedulable_refuses_self_modification_while_flagged_off() {
+        let closed = Settings {
+            self_modification: false,
+        };
+        let open = Settings {
+            self_modification: true,
+        };
+        let mut cfg = example();
+        // Non-factory repos schedule regardless of the gate.
+        assert_eq!(schedulable(&closed, &cfg), Ok(()));
+        cfg.is_factory = true;
+        // The factory entry with the gate down: refused, with the
+        // operator-facing reason naming the gate and the repo.
+        let err = schedulable(&closed, &cfg).expect_err("factory + closed gate refuses");
+        assert!(err.starts_with("self-modification gate: "), "{err}");
+        assert!(err.contains("discordmod"), "{err}");
+        // The flag up, or the entry not the factory: allows.
+        assert_eq!(schedulable(&open, &cfg), Ok(()));
+        cfg.is_factory = false;
+        assert_eq!(schedulable(&open, &cfg), Ok(()));
     }
 
     #[test]

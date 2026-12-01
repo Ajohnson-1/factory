@@ -2,6 +2,12 @@
 # so a task cannot edit the policy that judges it (docs/specs/11A §2).
 # Commands run inside the runner container against /work (the task worktree).
 
+# Daemon-wide gates (11A §2). self_modification = false refuses any task
+# against the entry marked is_factory: true; it flips to true ONLY in the
+# M4 exit-run commit that proves the factory against itself, by a human.
+[settings]
+self_modification = false
+
 [[repos]]
 name = "discordmod"
 checkout = "/home/factory/DiscordMod"
@@ -32,6 +38,20 @@ ci_repro = [
   { name = "floorplan matches the code (AGENT.MD §10)", command = "python3 scripts/check_floorplan.py" },
 ]
 reviewers = ["correctness", "security"]
+# M4 egress + redaction inventory (11A §2/§6): the build registries the
+# firewall opens for cargo, extra Allowlisted destinations (none today), and
+# the secret NAMES whose values are redacted from traces (values stay
+# outside this file — docs/onboarding/discordmod.md §5).
+registries = ["crates.io", "static.crates.io"]
+egress_allow = []
+secrets = [
+  "DISCORD_BOT_TOKEN",
+  "DISCORD_LOGIN_CLIENT_SECRET",
+  "PROVIDER_OPENAI_API_KEY",
+  "PROVIDER_LAYA_API_KEY",
+  "PROVIDER_SUSHI_API_KEY",
+  "ADMIN_SEED_TOKEN",
+]
 
 [repos.github]
 owner = "Ajohnson-1"

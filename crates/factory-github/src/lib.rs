@@ -11,8 +11,10 @@
 //! octocrab call rather than forcing every caller (and the CLI) to become
 //! async for one HTTP request.
 
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -316,6 +318,83 @@ impl GitHub {
     }
 }
 
+/// One per-launch token mint (11A §5, M4): the daemon writes a copy of the
+/// repo-scoped registry credential to a mode-0400 file, bind-mounted into
+/// exactly one task container, and tracks it in `Store::insert_token_mint`.
+/// Minting is a FILE COPY, not a scoped
+/// server-side token: the fine-grained PAT cannot mint children, so TTL +
+/// file-delete revoke is the honest client-side model (11A deviation,
+/// recorded; server-side revocation needs a GitHub App). TTL is capped by
+/// the caller at the task tier's `Budget::wall_clock_secs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenMint {
+    /// Launch identity the mint belongs to (`factory-task<id>-<role>-<seq>`):
+    /// one credential per launch, the file stem.
+    pub launch: String,
+    /// `tokens_dir/<launch>.token`, mode 0400.
+    pub file: PathBuf,
+    pub minted_at: DateTime<Utc>,
+    /// `minted_at + ttl_secs`; the store row mirrors both for audit.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Mint the per-launch credential file (11A §5): `tokens_dir/<launch>.token`,
+/// created with mode 0400 (owner read only — the runner user can read the
+/// mount, nobody else on the host), content written trimmed plus the
+/// trailing newline every editor expects. Refusals are `Api` failures, not
+/// writes: a zero TTL is a spec bug (the launch would outlive its token
+/// instantly), and empty content would hand the agent a credential that
+/// authenticates nothing. `ttl_secs` must fit `i64`.
+pub fn mint_token(
+    tokens_dir: &Path,
+    task_id: u64,
+    launch: &str,
+    ttl_secs: u64,
+    content: &str,
+) -> Result<TokenMint, GhError> {
+    if ttl_secs == 0 {
+        return Err(GhError::Api(format!(
+            "mint refused: ttl_secs is 0 (task {task_id} launch {launch})"
+        )));
+    }
+    let content = content.trim();
+    if content.is_empty() {
+        return Err(GhError::Api(format!(
+            "mint refused: empty token content (task {task_id} launch {launch})"
+        )));
+    }
+    std::fs::create_dir_all(tokens_dir)
+        .map_err(|e| GhError::Io(format!("{}: {e}", tokens_dir.display())))?;
+    let file = tokens_dir.join(format!("{launch}.token"));
+    std::fs::write(&file, format!("{content}\n"))
+        .map_err(|e| GhError::Io(format!("{}: {e}", file.display())))?;
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400))
+        .map_err(|e| GhError::Io(format!("{}: {e}", file.display())))?;
+    let ttl = TimeDelta::try_seconds(
+        i64::try_from(ttl_secs)
+            .map_err(|_| GhError::Api(format!("mint refused: ttl {ttl_secs} out of range")))?,
+    )
+    .ok_or_else(|| GhError::Api(format!("mint refused: ttl {ttl_secs} out of range")))?;
+    let minted_at = Utc::now();
+    Ok(TokenMint {
+        launch: launch.to_string(),
+        file,
+        minted_at,
+        expires_at: minted_at + ttl,
+    })
+}
+
+/// Revoke the mint by deleting its file (11A §5): the mounted path is gone,
+/// so the agent loses the credential at the next read; the caller stamps the
+/// store row with `Store::revoke_token_mint`. Already-deleted is success —
+/// revoke runs on every terminal/park path and re-running must be harmless.
+pub fn revoke(mint: &TokenMint) -> Result<(), GhError> {
+    match std::fs::remove_file(&mint.file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        r => r.map_err(|e| GhError::Io(format!("{}: {e}", mint.file.display()))),
+    }
+}
+
 /// The shared pull-object mapping: number + head sha, both mandatory (a
 /// response missing either is an API failure, never a default).
 fn map_pr_head(resp: &serde_json::Value) -> Result<PrHead, GhError> {
@@ -538,6 +617,98 @@ mod tests {
     fn token_file_missing_is_io_error_not_panic() {
         let gh = GitHub::from_token_file(Path::new("/nonexistent/factory-test-token"));
         assert!(matches!(gh, Err(GhError::Io(_))));
+    }
+
+    /// Throwaway mint dir per test; cleaned at the end of the test body.
+    fn mint_dir(tag: &str) -> PathBuf {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("factory-github-mint-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn mint_writes_owner_only_file_with_trimmed_content() {
+        let dir = mint_dir("write");
+        let mint = mint_token(
+            &dir,
+            9,
+            "factory-task9-implementer-1",
+            3600,
+            "  ghp_secretvalue123 \n",
+        )
+        .expect("mint");
+        assert_eq!(
+            mint.file,
+            dir.join("factory-task9-implementer-1.token"),
+            "file is <launch>.token in tokens_dir"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&mint.file).unwrap(),
+            "ghp_secretvalue123\n",
+            "trimmed content plus one trailing newline"
+        );
+        let mode = std::fs::metadata(&mint.file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o400, "owner read only, no writes");
+        assert_eq!(
+            (mint.expires_at - mint.minted_at).num_seconds(),
+            3600,
+            "expires_at is minted_at + ttl"
+        );
+        assert!(mint.minted_at <= Utc::now(), "minted_at is a real UTC now");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mint_refuses_zero_ttl_without_writing() {
+        let dir = mint_dir("ttl0");
+        let err = mint_token(
+            &dir,
+            1,
+            "factory-task1-implementer-1",
+            0,
+            "ghp_secretvalue123",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, GhError::Api(m) if m.starts_with("mint refused:")),
+            "{err}"
+        );
+        assert!(
+            !dir.join("factory-task1-implementer-1.token").exists(),
+            "refusal writes no credential"
+        );
+    }
+
+    #[test]
+    fn mint_refuses_empty_content() {
+        let dir = mint_dir("empty");
+        let err = mint_token(&dir, 1, "factory-task1-implementer-1", 60, " \n\t ").unwrap_err();
+        assert!(
+            matches!(&err, GhError::Api(m) if m.starts_with("mint refused:")),
+            "{err}"
+        );
+        assert!(
+            !dir.join("factory-task1-implementer-1.token").exists(),
+            "refusal writes no credential"
+        );
+    }
+
+    #[test]
+    fn revoke_deletes_file_and_missing_is_ok() {
+        let dir = mint_dir("revoke");
+        let mint = mint_token(
+            &dir,
+            2,
+            "factory-task2-implementer-1",
+            60,
+            "ghp_secretvalue123",
+        )
+        .expect("mint");
+        revoke(&mint).expect("revoke");
+        assert!(!mint.file.exists(), "revoke removes the credential file");
+        revoke(&mint).expect("re-revoke is idempotent");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

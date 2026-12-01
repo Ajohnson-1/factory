@@ -26,6 +26,11 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+/// The M4 egress firewall: task-network provisioning, destination
+/// resolution, and the (pure, argv-tested) nftables rule builder the
+/// daemon installs before every networked launch (11A §2 Network row).
+pub mod egress;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NetworkPolicy {
@@ -36,6 +41,67 @@ pub enum NetworkPolicy {
     /// Registry-declared extra egress; adding one is a policy change, not an
     /// agent decision.
     Allowlisted,
+}
+
+/// The dedicated docker network every networked launch joins (11A §2:
+/// per-role egress, deny-by-default). The firewall's `DOCKER-USER` jump
+/// matches this network's subnet verbatim, so network creation and rule
+/// installation must agree on both constants (`egress::ensure_task_network`
+/// pins `TASK_NETWORK_SUBNET` onto `TASK_NETWORK`).
+pub const TASK_NETWORK: &str = "factory-task-net";
+
+/// The pinned subnet of [`TASK_NETWORK`]. The firewall scopes its
+/// deny-by-default chain to traffic from this range, which is exactly the
+/// task containers (the daemon shares the host netns for rule installation,
+/// compose.yaml `network_mode: host`, and is not in this range).
+pub const TASK_NETWORK_SUBNET: &str = "172.30.0.0/16";
+
+/// Where the minted per-launch token is bind-mounted inside a task
+/// container (11A §2 Filesystem row: "worktree + token file"). `spec_violations`
+/// reserves this container path for [`TaskSpec::token_file`] alone; the
+/// orchestrator mounts a 0400 file copy of the repo-scoped credential here,
+/// never an agent-constructed path.
+pub const TOKEN_CONTAINER_PATH: &str = "/run/secrets/task_token";
+
+/// The always-open https destinations of every networked policy (tcp 443),
+/// the mechanical twin of 11A §2's "github.com + the repo's declared
+/// registries" row: the GitHub transport (push/PR via the token mount) plus
+/// release tarball fetches. Declared destinations in [`TaskSpec::egress`]
+/// open ports **beyond** this baseline; the baseline is never agent-hidden,
+/// even by `NetworkPolicy::None`-plus-empty-egress, because `None` removes
+/// the network outright.
+pub const BASELINE_EGRESS: &[&str] = &[
+    "github.com",
+    "api.github.com",
+    "codeload.github.com",
+    "raw.githubusercontent.com",
+];
+
+/// Why a declared egress destination is open (11A §2 Privilege-escalation
+/// row: every new destination is a human-approved registry/daemon-config
+/// entry, never an agent decision; the source tags which config file the
+/// auditor must diff).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EgressSource {
+    /// Declared in `config/repos.toml` (`registries` / `egress_allow`).
+    Registry,
+    /// The daemon-configured runtime model endpoint (the runner image's
+    /// `omp` reaches it to serve every role; 11A §3 deviation note: the
+    /// endpoint is a remote LAN host, so it is a daemon-config destination,
+    /// never agent-chosen, and every networked launch needs it).
+    RuntimeLlm,
+}
+
+/// One egress destination beyond [`BASELINE_EGRESS`]: `host` or `host:port`
+/// (default 443), plus the config source that declared it. Resolution to IP
+/// addresses happens at launch (`egress::resolve_egress`); a destination
+/// that does not resolve is a hard launch failure, never an open hole.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct EgressDest {
+    pub destination: String,
+    pub source: EgressSource,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -91,6 +157,25 @@ pub struct TaskSpec {
     /// assignment-must-be-in-allowlist rule is unconditional either way.
     /// Only the pr-agent launcher sets this true.
     pub allow_credential_env: bool,
+    /// Egress destinations **beyond** [`BASELINE_EGRESS`] (11A §2 Network
+    /// row, M4): each opens tcp `port` (default 443) to one resolved address
+    /// of `destination` on the `FACTORY-Egress` chain for the lifetime of a
+    /// networked launch. The list is orchestrator-built from registry
+    /// `Registry`-source entries (`registries` / `egress_allow`) and the
+    /// daemon-config `RuntimeLlm` model endpoint — never agent-set, and
+    /// adding an entry is a `config/repos.toml`/daemon-config change, not a
+    /// launch-time decision. `NetworkPolicy::None` must leave it empty: no
+    /// network, no egress to declare.
+    pub egress: Vec<EgressDest>,
+    /// The minted per-launch token bind at [`TOKEN_CONTAINER_PATH`]
+    /// (11A §5, M4): a 0400 file copy of the repo-scoped registry credential
+    /// the container may push its task branch with. Orchestrator-set at mint
+    /// time, never agent-set; `None` means the launch carries no credential
+    /// at all (planner/reviewer/check identities — the token is minted only
+    /// for the implementer). When `Some`, the very same mount must appear in
+    /// `mounts` (the field and the mount list agree), it is read-only by
+    /// rule, and `docker_args` emits it after the ordinary mounts.
+    pub token_file: Option<Mount>,
 }
 
 /// A finished foreground container run: docker's own exit code (`--rm` makes
@@ -127,6 +212,37 @@ fn credential_shaped(name: &str) -> bool {
         || name.contains("TOKEN")
         || name.contains("KEY")
         || name.contains("PASSWORD")
+}
+
+/// Why `destination` is not a bare `host` / `host:port` literal, or `None`
+/// when it is. The firewall resolves it verbatim (`egress::resolve_egress`),
+/// so a scheme, a path segment, whitespace, or a non-numeric port is a
+/// spec that would silently misresolve into the wrong open port or a dead
+/// destination — a policy escape either way (11A §3: the destination is a
+/// machine-readable config entry, not prose).
+fn destination_shape(destination: &str) -> Option<&'static str> {
+    if destination.is_empty() {
+        return Some("destination is empty");
+    }
+    if destination.contains("://") {
+        return Some("destination carries a scheme");
+    }
+    if destination.contains('/') {
+        return Some("destination carries a path");
+    }
+    if destination.chars().any(char::is_whitespace) {
+        return Some("destination carries whitespace");
+    }
+    match destination.split_once(':') {
+        None => None,
+        Some((host, port)) => {
+            if host.is_empty() || port.is_empty() || port.parse::<u16>().is_err() {
+                Some("port after ':' is not numeric")
+            } else {
+                None
+            }
+        }
+    }
 }
 
 /// Deterministic launch-time validation (also asserted in CI, docs/specs/11A).
@@ -213,14 +329,110 @@ pub fn spec_violations(spec: &TaskSpec) -> Vec<String> {
     if spec.command.is_empty() {
         violations.push("command is empty; the image default CMD is not policy".into());
     }
+    // M4 egress: every declared destination must be a mechanically
+    // resolvable host[:port] literal — the firewall opens exactly what the
+    // spec spells, so prose-shaped destinations are a policy escape
+    // (11A §2/§3).
+    for d in &spec.egress {
+        if let Some(why) = destination_shape(&d.destination) {
+            violations.push(format!(
+                "egress destination `{}` is not host[:port]: {why}",
+                d.destination
+            ));
+        }
+    }
+    // The runtime model endpoint is exactly one daemon-config host; two
+    // runtime_llm entries smuggle a second "endpoint" into every launch
+    // (11A §3 deviation note — the model destination is daemon config, not
+    // an agent choice).
+    let llm_hosts = spec
+        .egress
+        .iter()
+        .filter(|d| d.source == EgressSource::RuntimeLlm)
+        .count();
+    if llm_hosts > 1 {
+        violations.push(format!(
+            "{llm_hosts} egress destinations declare source runtime_llm; the runtime model endpoint is exactly one host"
+        ));
+    }
+    // `None` removes the network outright (`--network none`); egress
+    // declared under `None` promises an opening on a network that does not
+    // exist — the launch would silently ignore the declaration (11A §2
+    // Network row).
+    if spec.network == NetworkPolicy::None && !spec.egress.is_empty() {
+        violations.push(
+            "network policy None forbids egress declarations; None removes the network".into(),
+        );
+    }
+    // The token container path is reserved (11A §2 Filesystem row: the
+    // container sees "worktree + token file" and nothing else): whatever
+    // mounts at or under TOKEN_CONTAINER_PATH must be the declared
+    // token_file mount itself — a different bind there sneaks host state
+    // in under the credential's name.
+    let on_token_path =
+        |c: &str| c == TOKEN_CONTAINER_PATH || c.starts_with(&format!("{TOKEN_CONTAINER_PATH}/"));
+    for m in &spec.mounts {
+        let c = m.container.to_string_lossy().into_owned();
+        if on_token_path(&c) && spec.token_file.as_ref() != Some(m) {
+            violations.push(format!(
+                "mount {c} sits on the token path; only token_file may mount at or under {TOKEN_CONTAINER_PATH}"
+            ));
+        }
+    }
+    // A named cache volume is daemon-owned directory state, never a
+    // credential bind, so it may never squat the token path at all.
+    for v in &spec.cache_volumes {
+        let c = v.container.to_string_lossy().into_owned();
+        if on_token_path(&c) {
+            violations.push(format!(
+                "cache volume {c} sits on the token path; {TOKEN_CONTAINER_PATH} is reserved for token_file"
+            ));
+        }
+    }
+    if let Some(t) = &spec.token_file {
+        // The minted credential is read once at launch; a writable token
+        // bind lets the agent rewrite its own capability — rotation
+        // replaces the host file, never from inside the container (11A §5).
+        if !t.read_only {
+            violations.push(
+                "token_file mount is writable; the token bind must be read-only (11A §5)".into(),
+            );
+        }
+        // The container path is the constant the prompts name and the
+        // reservation rules key on; any other path breaks both.
+        if t.container.to_string_lossy() != TOKEN_CONTAINER_PATH {
+            violations.push(format!(
+                "token_file mount container path {} is not {TOKEN_CONTAINER_PATH}",
+                t.container.to_string_lossy()
+            ));
+        }
+        // A relative host path is read by docker as a named volume: the
+        // "token" would be empty daemon state, not the minted file.
+        if !t.host.is_absolute() {
+            violations.push(format!(
+                "token_file host path {} is relative; docker would read it as a volume name",
+                t.host.display()
+            ));
+        }
+        // The mount list is what `docker_args` binds; the field is what the
+        // rules above reserve. If the two disagree the credential silently
+        // does not arrive — the field must name a mount that is actually
+        // there, with identical properties.
+        if !spec.mounts.iter().any(|m| m == t) {
+            violations.push(
+                "token_file mount is not present in the mount list with the same properties; the field and the mount list must agree".into(),
+            );
+        }
+    }
     violations
 }
 
 /// Pure argv mapping for `docker`; the caller must gate on `spec_violations`
-/// first. Foreground (no `-d`) with `--rm`. M1 maps GithubOnly/Allowlisted to
-/// the default bridge — the egress firewall is M4; `None` gets the network
-/// literally removed. The worktree is always mounted at /work, rw unless
-/// `worktree_readonly`.
+/// first. Foreground (no `-d`) with `--rm`. M4: `None` gets the network
+/// literally removed; every networked policy lands on [`TASK_NETWORK`], the
+/// deny-by-default firewall network (`egress::firewall_rules` scopes its
+/// chain to that subnet — the flag and the chain must agree). The worktree
+/// is always mounted at /work, rw unless `worktree_readonly`.
 pub fn docker_args(spec: &TaskSpec) -> Vec<String> {
     let mut args = vec![
         "run".into(),
@@ -243,6 +455,20 @@ pub fn docker_args(spec: &TaskSpec) -> Vec<String> {
             if m.read_only { ":ro" } else { "" }
         ));
     }
+    // The minted token bind (11A §5) rides the ordinary mount mapping —
+    // emitted here (after the mounts, before the caches) so the argv stays
+    // deterministic even if a caller bypassed the agreement rule. The
+    // read-only suffix is unconditional: the gate has already rejected a
+    // writable token bind, and a token must never become writable by an
+    // argv-mapping accident.
+    if let Some(t) = &spec.token_file {
+        args.push("-v".into());
+        args.push(format!(
+            "{}:{}:ro",
+            t.host.to_string_lossy(),
+            t.container.to_string_lossy()
+        ));
+    }
     for v in &spec.cache_volumes {
         args.push("-v".into());
         args.push(format!("{}:{}", v.name, v.container.to_string_lossy()));
@@ -251,9 +477,15 @@ pub fn docker_args(spec: &TaskSpec) -> Vec<String> {
         args.push("-e".into());
         args.push(format!("{name}={value}"));
     }
-    if spec.network == NetworkPolicy::None {
-        args.push("--network".into());
-        args.push("none".into());
+    match spec.network {
+        NetworkPolicy::None => {
+            args.push("--network".into());
+            args.push("none".into());
+        }
+        _ => {
+            args.push("--network".into());
+            args.push(TASK_NETWORK.into());
+        }
     }
     args.push("-w".into());
     args.push("/work".into());
@@ -310,6 +542,23 @@ impl DockerSandbox {
         let violations = spec_violations(spec);
         if !violations.is_empty() {
             return Err(ExecError::SpecViolations(violations));
+        }
+        // M4 fail-closed ordering: the deny-by-default firewall must be in
+        // place BEFORE the container joins the task network — a container
+        // that starts while the chain is missing has full-internet egress
+        // until the rules land, and the whole point of the chain is that
+        // egress is the exception, never the default (11A §2 Network row).
+        // `None` skips all three steps: `--network none` has no egress to
+        // police. `FACTORY_EXEC_NO_FIREWALL=1` skips them in unit tests
+        // (cargo test runs without NET_ADMIN or a docker daemon; the run-
+        // gating tests below prove the spec gate runs before ANY spawn, so
+        // they never reach here); the daemon never sets it (compose.yaml).
+        if spec.network != NetworkPolicy::None
+            && std::env::var_os("FACTORY_EXEC_NO_FIREWALL").is_none()
+        {
+            egress::ensure_task_network()?;
+            let targets = egress::resolve_egress(spec)?;
+            egress::sync_egress_firewall(&targets)?;
         }
         let mut args = docker_args(spec);
         if stdin.is_some() {
@@ -387,6 +636,8 @@ mod tests {
             command: vec!["true".into()],
             env_assignments: vec![],
             allow_credential_env: false,
+            egress: vec![],
+            token_file: None,
         }
     }
     fn m(container: &str) -> Mount {
@@ -483,6 +734,8 @@ mod tests {
                 "factory-task1-cargo-registry:/usr/local/cargo/registry",
                 "-e",
                 "PATH=/usr/bin:/bin",
+                "--network",
+                "factory-task-net",
                 "-w",
                 "/work",
                 "--entrypoint",
@@ -510,14 +763,19 @@ mod tests {
     }
 
     #[test]
-    fn bridge_policies_take_no_network_flag() {
+    fn networked_policies_take_the_task_network_flag() {
+        // M4: the M1 "default bridge, no flag" era is over — networked
+        // policies now join the pinned deny-by-default task network
+        // (11A §2).
         for n in [NetworkPolicy::GithubOnly, NetworkPolicy::Allowlisted] {
             let mut s = spec(vec![m("/work")], vec![]);
             s.network = n;
-            assert!(
-                !docker_args(&s).iter().any(|a| a == "--network"),
-                "{n:?} is M1 default bridge"
-            );
+            let args = docker_args(&s);
+            let i = args
+                .iter()
+                .position(|a| a == "--network")
+                .unwrap_or_else(|| panic!("{n:?} must take the task network"));
+            assert_eq!(args[i + 1], TASK_NETWORK, "{n:?}");
         }
     }
 
@@ -597,6 +855,254 @@ mod tests {
         let v = spec_violations(&s);
         assert_eq!(v.len(), 2);
         assert!(v.iter().all(|x| x.contains("volume name")), "{v:?}");
+    }
+
+    fn token_mount(host: &str) -> Mount {
+        Mount {
+            host: host.into(),
+            container: TOKEN_CONTAINER_PATH.into(),
+            read_only: true,
+            repo_store: false,
+        }
+    }
+    fn dest(destination: &str, source: EgressSource) -> EgressDest {
+        EgressDest {
+            destination: destination.into(),
+            source,
+        }
+    }
+
+    #[test]
+    fn egress_destinations_must_be_bare_host_or_host_port() {
+        // The firewall resolves each destination verbatim; a scheme, a
+        // path, whitespace, or a junk port would silently open the wrong
+        // thing (or nothing) — every shape gets its own exact string
+        // (11A §3: machine-readable config entries, not prose).
+        for (bad, why) in [
+            ("", "destination is empty"),
+            ("https://example.com", "destination carries a scheme"),
+            ("example.com/pool", "destination carries a path"),
+            ("example .com", "destination carries whitespace"),
+            ("host:notaport", "port after ':' is not numeric"),
+            ("host:", "port after ':' is not numeric"),
+            (":443", "port after ':' is not numeric"),
+            ("h:1:2", "port after ':' is not numeric"),
+        ] {
+            let mut s = spec(vec![m("/work")], vec![]);
+            s.egress = vec![dest(bad, EgressSource::Registry)];
+            let v = spec_violations(&s);
+            assert_eq!(
+                v,
+                vec![format!(
+                    "egress destination `{bad}` is not host[:port]: {why}"
+                )],
+                "destination {bad:?}"
+            );
+        }
+        // The accepted shapes: bare host and host:port, IPv4 included.
+        for good in ["crates.io", "192.168.0.126:12345", "static.crates.io:443"] {
+            let mut s = spec(vec![m("/work")], vec![]);
+            s.egress = vec![dest(good, EgressSource::RuntimeLlm)];
+            assert!(
+                spec_violations(&s).is_empty(),
+                "{good:?}: {:?}",
+                spec_violations(&s)
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_llm_is_exactly_one_destination() {
+        // The model endpoint is daemon config (11A §3 deviation note);
+        // declaring it twice smuggles a second "endpoint" into every
+        // launch. Registry entries have no such cap.
+        let mut s = spec(vec![m("/work")], vec![]);
+        s.egress = vec![
+            dest("192.168.0.126:12345", EgressSource::RuntimeLlm),
+            dest("backup.llm:12345", EgressSource::RuntimeLlm),
+            dest("crates.io", EgressSource::Registry),
+        ];
+        let v = spec_violations(&s);
+        assert_eq!(
+            v,
+            vec![
+                "2 egress destinations declare source runtime_llm; the runtime model endpoint is exactly one host"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn network_none_takes_no_egress_and_no_network() {
+        // None means the network is literally removed: egress under None
+        // promises an opening on a network that is not there.
+        let mut s = spec(vec![m("/work")], vec![]);
+        s.network = NetworkPolicy::None;
+        s.egress = vec![dest("crates.io", EgressSource::Registry)];
+        let v = spec_violations(&s);
+        assert_eq!(
+            v,
+            vec![
+                "network policy None forbids egress declarations; None removes the network"
+                    .to_string()
+            ]
+        );
+        // And the argv keeps its M1 shape: --network none, and with the
+        // declarations gone the spec is clean.
+        s.egress.clear();
+        assert!(spec_violations(&s).is_empty());
+        let args = docker_args(&s);
+        let i = args.iter().position(|a| a == "--network").expect("none");
+        assert_eq!(args[i + 1], "none");
+    }
+
+    #[test]
+    fn token_mount_is_emitted_read_only_after_the_ordinary_mounts() {
+        // The minted token bind rides the mount mapping (11A §5) and the
+        // ro suffix is unconditional in the argv.
+        let mut s = spec(
+            vec![
+                m("/etc/hosts"),
+                token_mount("/home/factory/factory-tokens/f.token"),
+            ],
+            vec![],
+        );
+        s.token_file = Some(token_mount("/home/factory/factory-tokens/f.token"));
+        s.cache_volumes = vec![CacheVolume {
+            name: "cache".into(),
+            container: "/cache".into(),
+        }];
+        assert!(spec_violations(&s).is_empty(), "{:?}", spec_violations(&s));
+        let args = docker_args(&s);
+        let token_at = args
+            .windows(2)
+            .position(|w| {
+                w[0] == "-v"
+                    && w[1] == "/home/factory/factory-tokens/f.token:/run/secrets/task_token:ro"
+            })
+            .expect("token bind");
+        let hosts_at = args
+            .windows(2)
+            .position(|w| w[0] == "-v" && w[1] == "/h:/etc/hosts")
+            .expect("ordinary bind");
+        let cache_at = args
+            .windows(2)
+            .position(|w| w[0] == "-v" && w[1] == "cache:/cache")
+            .expect("cache bind");
+        assert!(
+            hosts_at < token_at && token_at < cache_at,
+            "token bind must follow the ordinary mounts and precede the caches: {args:?}"
+        );
+    }
+
+    #[test]
+    fn token_field_and_mount_list_must_agree() {
+        // The field reserves the container path; the mount list is what
+        // actually reaches docker. Disagreement = the credential silently
+        // never arrives.
+        let mut s = spec(vec![m("/work")], vec![]);
+        s.token_file = Some(token_mount("/home/factory/factory-tokens/f.token"));
+        let v = spec_violations(&s);
+        assert_eq!(
+            v,
+            vec![
+                "token_file mount is not present in the mount list with the same properties; the field and the mount list must agree"
+                    .to_string()
+            ]
+        );
+        // Same path, different properties (writable host mount) is also
+        // disagreement: the token rule fires, and the squat rule names the
+        // intruding mount.
+        let mut s = spec(vec![token_mount("/elsewhere")], vec![]);
+        s.mounts[0].read_only = false;
+        s.token_file = Some(token_mount("/home/factory/factory-tokens/f.token"));
+        let v = spec_violations(&s);
+        assert_eq!(
+            v,
+            vec![
+                "mount /run/secrets/task_token sits on the token path; only token_file may mount at or under /run/secrets/task_token".to_string(),
+                "token_file mount is not present in the mount list with the same properties; the field and the mount list must agree".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn writable_token_mount_is_a_violation() {
+        // Rotation replaces the host file; the container never rewrites
+        // its own capability (11A §5).
+        let mut s = spec(
+            vec![token_mount("/home/factory/factory-tokens/f.token")],
+            vec![],
+        );
+        s.mounts[0].read_only = false;
+        s.token_file = Some(s.mounts[0].clone());
+        let v = spec_violations(&s);
+        assert_eq!(
+            v,
+            vec![
+                "token_file mount is writable; the token bind must be read-only (11A §5)"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn token_mount_must_use_the_pinned_container_path_and_absolute_host() {
+        // The prompts and the reservation rules key on TOKEN_CONTAINER_PATH;
+        // a relative host path is docker volume-name plumbing, not the mint.
+        let mut s = spec(
+            vec![Mount {
+                host: "factory-tokens/f.token".into(),
+                container: "/run/secrets/agent_token".into(),
+                read_only: true,
+                repo_store: false,
+            }],
+            vec![],
+        );
+        s.token_file = Some(s.mounts[0].clone());
+        let v = spec_violations(&s);
+        assert!(
+            v.contains(&"token_file mount container path /run/secrets/agent_token is not /run/secrets/task_token".to_string()),
+            "{v:?}"
+        );
+        assert!(
+            v.contains(&"token_file host path factory-tokens/f.token is relative; docker would read it as a volume name".to_string()),
+            "{v:?}"
+        );
+        // The mount-list relative-host rule (pre-existing) also fires.
+        assert_eq!(v.len(), 3, "{v:?}");
+    }
+
+    #[test]
+    fn only_token_file_may_sit_on_the_token_path() {
+        // Without a token_file declaration, nothing binds at or under the
+        // reserved path — and a named cache volume never may.
+        let s = spec(vec![m(TOKEN_CONTAINER_PATH)], vec![]);
+        let v = spec_violations(&s);
+        assert_eq!(
+            v,
+            vec![
+                "mount /run/secrets/task_token sits on the token path; only token_file may mount at or under /run/secrets/task_token"
+                    .to_string()
+            ]
+        );
+        let s = spec(vec![m("/run/secrets/task_token/sub/credential")], vec![]);
+        let v = spec_violations(&s);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].contains("sits on the token path"), "{v:?}");
+        let mut s = spec(vec![], vec![]);
+        s.cache_volumes = vec![CacheVolume {
+            name: "creds".into(),
+            container: TOKEN_CONTAINER_PATH.into(),
+        }];
+        let v = spec_violations(&s);
+        assert_eq!(
+            v,
+            vec![
+                "cache volume /run/secrets/task_token sits on the token path; /run/secrets/task_token is reserved for token_file"
+                    .to_string()
+            ]
+        );
     }
 
     #[test]

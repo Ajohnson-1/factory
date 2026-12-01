@@ -6,9 +6,12 @@
 ARG BASE_IMAGE=debian:bookworm-slim
 FROM ${BASE_IMAGE}
 # docker-cli: task containers are launched as siblings on the mounted socket;
-# openssh-client: git push over the deploy key (11A §3).
+# openssh-client: git push over the deploy key (11A §3); iptables+nftables+
+# iproute2: the daemon installs the FACTORY-Egress nft rules for the M4 egress
+# firewall (factory-exec/egress.rs; the nftables package also carries the
+# nft-CLI fallback, iproute2 the netns inspection the exit runs use).
 RUN apt-get update \
-	&& apt-get install -y --no-install-recommends git ca-certificates docker.io openssh-client \
+	&& apt-get install -y --no-install-recommends git ca-certificates docker.io openssh-client iptables nftables iproute2 \
 	&& rm -rf /var/lib/apt/lists/*
 COPY .docker-bin/factory /usr/local/bin/factory
 # Stage prompts + repo registry travel with the binary (policy outside the worktree).
