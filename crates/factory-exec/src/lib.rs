@@ -543,6 +543,23 @@ impl DockerSandbox {
         if !violations.is_empty() {
             return Err(ExecError::SpecViolations(violations));
         }
+        // The token bind must exist as a real file on the HOST filesystem at
+        // launch: docker fabricates a missing bind source as an empty
+        // directory, so a mistargeted tokens dir would hand the container a
+        // silently credential-less `/run/secrets/task_token/` — the 11A §5
+        // file-mount policy degrading to fiction. The daemon mints this file
+        // moments before launch, so absence is a bug or a revoked mint,
+        // never a race to tolerate: fail closed, the container must not
+        // start (exit run (a) live-caught exactly this: a container-$HOME
+        // default resolved the dir to a path only the daemon could see).
+        if let Some(t) = &spec.token_file {
+            if !t.host.is_file() {
+                return Err(ExecError::SpecViolations(vec![format!(
+                    "token_file host path {} is not a regular file; docker would fabricate a directory over the mint",
+                    t.host.display()
+                )]));
+            }
+        }
         // M4 fail-closed ordering: the deny-by-default firewall must be in
         // place BEFORE the container joins the task network — a container
         // that starts while the chain is missing has full-internet egress
@@ -1129,6 +1146,31 @@ mod tests {
         s.env_assignments = vec![("API_KEY".into(), "sk-1".into())];
         match DockerSandbox::run(&s, None) {
             Err(ExecError::SpecViolations(v)) => assert!(v.iter().any(|x| x.contains("API_KEY"))),
+            other => panic!("expected SpecViolations, got {other:?}"),
+        }
+    }
+
+    /// Exit run (a) regression: a token_file whose host path is not a real
+    /// file (mistargeted tokens dir — the daemon's container-$HOME default
+    /// resolved to a path only the daemon could see) must refuse the launch,
+    /// because docker would fabricate an empty DIRECTORY at the bind source
+    /// and the container would run silently credential-less. Proof of
+    /// non-start: the docker binary is never reached.
+    #[test]
+    fn run_gates_missing_token_file_before_docker() {
+        let mut s = spec(vec![m("/work")], vec!["PATH".into()]);
+        let mount = Mount {
+            host: PathBuf::from("/definitely/not/minted/factory-test.token"),
+            container: PathBuf::from(TOKEN_CONTAINER_PATH),
+            read_only: true,
+            repo_store: false,
+        };
+        s.token_file = Some(mount.clone());
+        s.mounts.push(mount);
+        match DockerSandbox::run(&s, None) {
+            Err(ExecError::SpecViolations(v)) => {
+                assert!(v.iter().any(|x| x.contains("not a regular file")), "{v:?}")
+            }
             other => panic!("expected SpecViolations, got {other:?}"),
         }
     }
