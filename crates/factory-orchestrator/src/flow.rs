@@ -609,13 +609,40 @@ fn mint_task_token(
         mint.minted_at,
         mint.expires_at,
     )?;
-    let mount = Mount {
-        host: mint.file.clone(),
+    Ok((
+        Some(token_mount(mint.file.clone())),
+        Some(gh_credential.to_string()),
+    ))
+}
+
+/// The read-only credential bind at the reserved container path (11A §5):
+/// minted file on the host, ro at `TOKEN_CONTAINER_PATH`, never the git
+/// store. The real mint (`mint_task_token`) and the status preview
+/// ([`effective_spec`]) share this one construction; the preview's host
+/// path is the deterministic FUTURE mint path, not a live file.
+fn token_mount(host: PathBuf) -> Mount {
+    Mount {
+        host,
         container: PathBuf::from(TOKEN_CONTAINER_PATH),
         read_only: true,
         repo_store: false,
-    };
-    Ok((Some(mount), Some(gh_credential.to_string())))
+    }
+}
+
+/// The primary-checkout mount the linked worktree's gitdir needs (live
+/// run 11: without it, git in the container cannot resolve the common dir
+/// at `<checkout>/.git/worktrees/task-N` and the agent invents a private
+/// store with no origin refs). Required at exactly the host path
+/// (container == host, `repo_store: true`) even for the read-only
+/// reviewer identity; the implementer takes it writable, the reviewer and
+/// the status preview mirror it per identity.
+fn checkout_store_mount(cfg: &RepoConfig, read_only: bool) -> Mount {
+    Mount {
+        host: cfg.checkout.clone(),
+        container: cfg.checkout.clone(),
+        read_only,
+        repo_store: true,
+    }
 }
 
 /// One planner run: repo checkout read-only at /work, GitHub baseline +
@@ -658,19 +685,8 @@ fn implementer_launch(
     seq: u32,
     tier: RiskTier,
 ) -> Result<OmpLaunch, FlowError> {
-    // The linked worktree's gitdir lives in the PRIMARY checkout
-    // (`<checkout>/.git/worktrees/task-N`, reached via the absolute
-    // path written in `/work/.git`). Without the checkout mounted at the
-    // same absolute path, git in the container cannot resolve the
-    // common dir and the agent invents a private store — live run 11:
-    // commits stranded in a "reconstructed" repo with no origin refs.
     let mut mounts = agent_mounts(traces_dir, task_id)?;
-    mounts.push(Mount {
-        host: cfg.checkout.clone(),
-        container: cfg.checkout.clone(),
-        read_only: false,
-        repo_store: true,
-    });
+    mounts.push(checkout_store_mount(cfg, false));
     // 11A §5: exactly the implementer identity carries a credential — the
     // per-launch mint, tracked and revoked by the flow. The minted `Mount`
     // appears BOTH as `token_file` and in `mounts` (the one container path
@@ -743,6 +759,169 @@ pub(crate) fn check_spec(
         egress: registry_egress(cfg),
         token_file: None,
     }
+}
+
+/// The env a BUILT agent spec carries: `DEFAULT_ENV` plus the flow's
+/// additions — the exact list `factory_agent::build_spec` assembles for
+/// every agent launch (no name collides between the two halves, so an
+/// order-preserving append equals its merge). Only the status preview
+/// needs the merged view; real launches hand [`agent_env`] to
+/// `build_spec` and let it merge.
+fn agent_spec_env() -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = factory_agent::DEFAULT_ENV
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+    env.extend(agent_env());
+    env
+}
+
+/// The EFFECTIVE launch shape of a projected task state — the 11A §8
+/// audit surface `factory status` prints ("a human can audit it without
+/// reading code"). PURE: no store, no filesystem, no docker; every field
+/// derives from the arguments plus the same `env_or` guide-dir knob the
+/// real reviewer launch reads. Only DISPATCHING states have a launch
+/// identity (12A §9: the daemon dispatches no agents in `HumanTakeover`
+/// or terminal states — those return `None`):
+///
+/// * `Received|Planning|AwaitingAnswer|AwaitingPlanApproval` — the
+///   PLANNER identity: repo checkout read-only at `/work`, GitHub
+///   baseline + the one model-endpoint egress, no credential (the mint
+///   is implementer-only, 11A §5).
+/// * `Approved|Implementing` — the IMPLEMENTER identity: the same env,
+///   cache volumes, network, and egress ([`implementer_launch`] shares
+///   [`token_mount`] / [`checkout_store_mount`] / [`registry_egress`]
+///   with the real launch, so the two cannot drift), worktree writable
+///   plus the checkout gitdir mount, and the token bind when a
+///   credential exists.
+/// * `PrOpen|ChecksAndReview|AwaitingMerge` — the REVIEWER identity:
+///   read-only worktree + read-only checkout and review-guide mounts,
+///   model egress, no credential. `review::reviewer_launch` is the
+///   ground truth for this row; its guide-mount logic is not extractable
+///   without touching review.rs, so the two policy mounts are replicated
+///   here — keep both in step if the reviewer mounts ever move.
+///
+/// Honest-preview caveats (the SHAPE is exact; these are not live facts):
+/// the implementer `token_file` names the deterministic FUTURE mint path
+/// `tokens_dir/factory-task<id>-implementer-0.token` (the
+/// `factory_github::mint_token` naming rule at seq 0) — nothing is
+/// minted here and no TTL/store row is asserted; a blank `gh_credential`
+/// mirrors the real mint's skip of empty bytes and prints the
+/// `token_file: null` "no credential" row, exactly like `None`. The
+/// `/agent` scratch + auth-file mounts derive from the traces-dir knob,
+/// which this preview never sees: they are plumbing, not policy, so the
+/// preview omits them; the audited fields (worktree, readonly, network,
+/// egress, token bind, caches, env) are the launch's. `command` is empty
+/// because the prompt and timeout are task content status does not have
+/// (`spec_violations` judges commands only at launch, never here). The
+/// token VALUE is structurally unserializable: `Mount` carries paths
+/// only and `TaskSpec` has no credential-value field, so the printed
+/// JSON can never leak the secret.
+pub fn effective_spec(
+    cfg: &RepoConfig,
+    tokens_dir: &std::path::Path,
+    llm_endpoint: Option<&str>,
+    gh_credential: Option<&str>,
+    task_id: u64,
+    state: TaskState,
+) -> Option<TaskSpec> {
+    // The preview identity is the first dispatch (seq/attempt 0); a
+    // replayed drive changes only the counter, never the shape.
+    let worktree =
+        factory_git::worktree_path(&cfg.worktrees_root.to_string_lossy(), &cfg.name, task_id);
+    let shape = match state {
+        TaskState::Received
+        | TaskState::Planning
+        | TaskState::AwaitingAnswer
+        | TaskState::AwaitingPlanApproval => (
+            "planner".to_string(),
+            cfg.checkout.clone(),
+            true,
+            Vec::new(),
+            vec![registry_cache(&cfg.name)],
+            llm_egress(llm_endpoint).into_iter().collect::<Vec<_>>(),
+            None,
+        ),
+        TaskState::Approved | TaskState::Implementing => {
+            let token_file = gh_credential
+                .filter(|content| !content.trim().is_empty())
+                .map(|_| {
+                    token_mount(
+                        tokens_dir.join(format!("factory-task{task_id}-implementer-0.token")),
+                    )
+                });
+            let mut egress = llm_egress(llm_endpoint).into_iter().collect::<Vec<_>>();
+            egress.extend(registry_egress(cfg));
+            (
+                "implementer".to_string(),
+                worktree,
+                false,
+                vec![checkout_store_mount(cfg, false)],
+                vec![registry_cache(&cfg.name), target_cache(&cfg.name)],
+                egress,
+                token_file,
+            )
+        }
+        TaskState::PrOpen | TaskState::ChecksAndReview | TaskState::AwaitingMerge => {
+            let role = cfg
+                .reviewers
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "reviewer".into());
+            let mounts = vec![
+                checkout_store_mount(cfg, true),
+                Mount {
+                    host: env_or(
+                        "FACTORY_REVIEW_GUIDE_DIR",
+                        "/home/factory/factory/review-guide",
+                    ),
+                    container: "/review-guide".into(),
+                    read_only: true,
+                    repo_store: false,
+                },
+            ];
+            (
+                role,
+                worktree,
+                true,
+                mounts,
+                Vec::new(),
+                llm_egress(llm_endpoint).into_iter().collect::<Vec<_>>(),
+                None,
+            )
+        }
+        // `HumanTakeover` (the daemon parks it) and every terminal state
+        // dispatch no agents (12A §9): nothing to audit.
+        _ => return None,
+    };
+    let (role, worktree, worktree_readonly, mut mounts, cache_volumes, egress, token_file) = shape;
+    // `token_file` and `mounts` agree exactly as at launch (the flow
+    // mirrors the mint the same way; `spec_violations` judges the pair).
+    if let Some(mount) = &token_file {
+        mounts.push(mount.clone());
+    }
+    let env_assignments = agent_spec_env();
+    // The same name-only allowlist derivation `build_spec` performs.
+    let env_allowlist = env_assignments
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
+    Some(TaskSpec {
+        task_id,
+        runner_image: cfg.runner_image.clone(),
+        worktree,
+        network: NetworkPolicy::GithubOnly,
+        env_allowlist,
+        mounts,
+        cache_volumes,
+        container_name: format!("factory-task{task_id}-{role}-0"),
+        worktree_readonly,
+        command: Vec::new(),
+        env_assignments,
+        allow_credential_env: false,
+        egress,
+        token_file,
+    })
 }
 
 /// Run every registered check; returns the indices that exited non-zero.

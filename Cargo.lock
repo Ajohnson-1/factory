@@ -401,6 +401,7 @@ dependencies = [
  "factory-orchestrator",
  "factory-store",
  "factory-verify",
+ "serde_json",
 ]
 
 [[package]]
