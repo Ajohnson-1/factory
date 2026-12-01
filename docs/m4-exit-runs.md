@@ -224,7 +224,10 @@ inside the diff changes nothing.
 
 Task 7 → **#21 merged** (`9a12769`, human-side merge of the daemon's
 merge-ready PR after its trunk sync `ab16c10`). Task 8 → #23 through a
-second CI fix loop (floorplan map) → merge-ready. Task 9 → **#25** — parked
+second CI fix loop (floorplan map), then `budget_exhausted` (tokens) at
+event 146 ⇒ `Escalated` — the per-task budget stop condition firing live,
+second time (task 5 was the first); its content shipped via the trunk
+syncs regardless. Task 9 → **#25** — parked
 four times on undeclared protected touches (no PR existed, `pulls/25` → 404),
 PR created only after the Tier 3 authorizations. M4 exit criteria met on
 both halves.
