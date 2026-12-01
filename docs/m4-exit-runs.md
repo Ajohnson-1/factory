@@ -184,6 +184,15 @@ withheld:
 unauthorized protected drift. Rejected without authorization, created with
 it — same branch, same paths, same PR slot.
 
+Post-creation the PR hit trunk drift; the human-side sync push
+(`bd7884d`, trunk merge) was picked up by the head reconciler exactly as
+12A §9 specifies: `task 9: head reconciled 08f59d5… -> bd7884d… (human
+push)` — then `CI red at bd7884d… (1 failing check(s)) — fix batch next`,
+a local repro of the floorplan job (`CI repro 'floorplan matches the code
+(AGENT.MD §10)' red (exit 1)`), and `pushed 05d69c7… onto PR #25`. The
+daemon treated the human sync as trusted state and resumed its own loop on
+top of it; no takeover ceremony was needed for a plain branch push.
+
 ### Takeover/resume surface
 
 - `factory takeover 9` mid-Implementing: event `human_takeover` (139), lease
