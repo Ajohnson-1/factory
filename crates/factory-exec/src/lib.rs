@@ -82,6 +82,15 @@ pub struct TaskSpec {
     /// orchestrator puts values in the spec instead of relying on the docker
     /// CLI's ambient env.
     pub env_assignments: Vec<(String, String)>,
+    /// Declared identity of the pr-agent advisory container only (M3 §10):
+    /// PR-Agent accepts its GitHub token and model key as env variables —
+    /// its documented interface. This is a 11A deviation scoped to that
+    /// launch identity (12A/8A: policy is mechanical; the flag makes the
+    /// deviation auditable, never a global name exemption). When false the
+    /// credential-via-file-mount rule applies in full; the
+    /// assignment-must-be-in-allowlist rule is unconditional either way.
+    /// Only the pr-agent launcher sets this true.
+    pub allow_credential_env: bool,
 }
 
 /// A finished foreground container run: docker's own exit code (`--rm` makes
@@ -156,9 +165,11 @@ pub fn spec_violations(spec: &TaskSpec) -> Vec<String> {
         }
     }
     // Credential material travels as file mounts (rotatable, revocable,
-    // unlisted in `/proc/*/environ`), never as environment variables.
+    // unlisted in `/proc/*/environ`), never as environment variables —
+    // except for the one identity that declares otherwise (`allow_credential_env`,
+    // pr-agent §10; auditable scope, not a name whitelist).
     for k in &spec.env_allowlist {
-        if credential_shaped(k) {
+        if !spec.allow_credential_env && credential_shaped(k) {
             violations.push(format!(
                 "env var {} looks like a credential; use a file mount",
                 k.to_ascii_uppercase()
@@ -171,7 +182,7 @@ pub fn spec_violations(spec: &TaskSpec) -> Vec<String> {
         if !spec.env_allowlist.iter().any(|a| a == name) {
             violations.push(format!("env assignment {name} is not in the allowlist"));
         }
-        if credential_shaped(name) {
+        if !spec.allow_credential_env && credential_shaped(name) {
             violations.push(format!(
                 "env assignment {} looks like a credential; use a file mount",
                 name.to_ascii_uppercase()
@@ -375,6 +386,7 @@ mod tests {
             worktree_readonly: false,
             command: vec!["true".into()],
             env_assignments: vec![],
+            allow_credential_env: false,
         }
     }
     fn m(container: &str) -> Mount {
@@ -540,6 +552,36 @@ mod tests {
             .iter()
             .any(|x| x.contains("GITHUB_TOKEN") && x.contains("allowlist")));
         assert_eq!(v.len(), 2);
+    }
+
+    #[test]
+    fn credential_env_flag_scopes_the_deviation_to_the_launch_identity() {
+        // pr-agent identity (§10): token/key names pass when allowlisted…
+        let mut s = spec(
+            vec![m("/work")],
+            vec!["GITHUB__USER_TOKEN".into(), "OPENAI__KEY".into()],
+        );
+        s.env_assignments = vec![
+            ("GITHUB__USER_TOKEN".into(), "ghp_x".into()),
+            ("OPENAI__KEY".into(), "none".into()),
+        ];
+        s.allow_credential_env = true;
+        assert!(spec_violations(&s).is_empty(), "{:?}", spec_violations(&s));
+        // …but the allowlist gate stays unconditional even when flagged.
+        s.env_allowlist.retain(|n| n != "OPENAI__KEY");
+        let v = spec_violations(&s);
+        assert_eq!(v.len(), 1);
+        assert!(v[0].contains("OPENAI__KEY") && v[0].contains("allowlist"));
+        // Unflagged launches keep the full rule (an implementer must not
+        // smuggle the advisor's env shape): cf. the unflagged rejection in
+        // `credential_shaped_assignment_is_a_violation`.
+        let mut u = s.clone();
+        u.allow_credential_env = false;
+        u.env_allowlist.push("OPENAI__KEY".into());
+        let v = spec_violations(&u);
+        assert!(v
+            .iter()
+            .any(|x| x.contains("OPENAI__KEY") && x.contains("credential")));
     }
 
     #[test]

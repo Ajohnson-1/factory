@@ -7,6 +7,10 @@
 //! never merges. Human merge remains the final authorization; this predicate
 //! only ever says "safe to present for merge".
 
+use std::collections::HashSet;
+
+use factory_core::finding::{Finding, FindingClass};
+use factory_core::plan::scope_drift;
 use serde::Serialize;
 
 /// All inputs must be computed FOR the head SHA the predicate is evaluated
@@ -39,9 +43,266 @@ impl MergeReadiness {
     }
 }
 
+/// One consolidated review round (8A §2): the deduped set plus the routing
+/// the orchestrator acts on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Consolidation {
+    /// Findings deduped by `Finding::dedup_key` (first wins).
+    pub unique: Vec<Finding>,
+    /// Count of `unique` whose `blocks()` is true — the same predicate the
+    /// store's `open_blocking_count` applies, so both numbers always agree.
+    pub blocking: usize,
+    /// Needs human judgment; never part of the fix batch.
+    pub questions: Vec<Finding>,
+    /// Optional items for the fix batch.
+    pub suggestions: Vec<Finding>,
+}
+
+/// Pure round consolidation (8A §2): dedupe, `blocks()` count, route:
+/// HumanQuestion → questions (human, never the fix batch); blocking →
+/// blocking; everything else → suggestions (optional items for the fix
+/// batch). A HumanQuestion that `blocks()` (e.g. severity `security`) is
+/// counted in `blocking` and carried in `questions`, never in `suggestions`.
+pub fn consolidate(findings: &[Finding]) -> Consolidation {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut unique: Vec<Finding> = Vec::new();
+    for f in findings {
+        if seen.insert(f.dedup_key()) {
+            unique.push(f.clone());
+        }
+    }
+    let blocking = unique.iter().filter(|f| f.blocks()).count();
+    let mut questions = Vec::new();
+    let mut suggestions = Vec::new();
+    for f in &unique {
+        match f.class {
+            FindingClass::HumanQuestion => questions.push(f.clone()),
+            _ if f.blocks() => {} // counted; mandatory fix-batch item, not a suggestion
+            _ => suggestions.push(f.clone()),
+        }
+    }
+    Consolidation {
+        unique,
+        blocking,
+        questions,
+        suggestions,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecurityTrigger {
+    /// Secret-shaped string on an ADDED diff line (payload: the match).
+    SecretInDiff(String),
+    /// Touched path matched a protected-path pattern (payload: the path).
+    ProtectedPath(String),
+    /// Touched path has an auth/crypto-class segment (payload: the path).
+    AuthCryptoPath(String),
+}
+
+/// Deterministic security-escalation triggers (8A §5 subset enforced NOW;
+/// new-dep and egress triggers land with M4's CI re-check):
+/// - SecretInDiff: secret-shaped strings added in the diff (patterns:
+///   `gh[pousr]_[A-Za-z0-9]{20,}`, `AKIA[0-9A-Z]{16}`,
+///   `-----BEGIN [A-Z ]*PRIVATE KEY-----`,
+///   `(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*['"][^'"]{8,}`;
+///   added lines ONLY (diff `+` lines)).
+/// - ProtectedPath: scope_drift-style prefix/glob match of touched paths
+///   vs protected_paths.
+/// - AuthCryptoPath: touched path components matching
+///   `auth|crypto|secrets|deploy|providers` (segment, case-insensitive).
+pub fn security_triggers(
+    diff_added: &str,
+    touched: &[String],
+    protected_paths: &[String],
+) -> Vec<SecurityTrigger> {
+    let mut out: Vec<SecurityTrigger> = Vec::new();
+    for raw in diff_added.lines() {
+        // '+' content lines only: context lines (' '), deletions ('-') and
+        // the '+++' file header carry nothing newly added to the head.
+        if !raw.starts_with('+') || raw.starts_with("+++") {
+            continue;
+        }
+        if let Some(m) = secret_on_added_line(&raw[1..]) {
+            push_unique(&mut out, SecurityTrigger::SecretInDiff(m));
+        }
+    }
+    for path in touched {
+        if protected_paths
+            .iter()
+            .any(|pat| matches_protected(pat, path))
+        {
+            push_unique(&mut out, SecurityTrigger::ProtectedPath(path.clone()));
+        }
+    }
+    for path in touched {
+        if path
+            .split('/')
+            .any(|seg| AUTH_SEGMENTS.iter().any(|a| seg.eq_ignore_ascii_case(a)))
+        {
+            push_unique(&mut out, SecurityTrigger::AuthCryptoPath(path.clone()));
+        }
+    }
+    out
+}
+
+const AUTH_SEGMENTS: [&str; 5] = ["auth", "crypto", "secrets", "deploy", "providers"];
+
+fn push_unique(out: &mut Vec<SecurityTrigger>, t: SecurityTrigger) {
+    if !out.contains(&t) {
+        out.push(t);
+    }
+}
+
+/// Same prefix/glob semantics as plan scope enforcement: a protected
+/// pattern matches exactly the paths that are NOT drift against it.
+fn matches_protected(pattern: &str, path: &str) -> bool {
+    scope_drift(&[pattern.to_string()], &[path.to_string()]).is_empty()
+}
+
+/// Hand-rolled matchers for the 8A §5 secret patterns (the `regex` crate is
+/// not a dependency here, and none is added):
+/// `gh[pousr]_[A-Za-z0-9]{20,}`, `AKIA[0-9A-Z]{16}`,
+/// `-----BEGIN [A-Z ]*PRIVATE KEY-----`,
+/// `(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*['"][^'"]{8,}`.
+fn secret_on_added_line(line: &str) -> Option<String> {
+    match_gh_token(line)
+        .or_else(|| match_aws_key(line))
+        .or_else(|| match_private_key(line))
+        .or_else(|| match_secret_kv(line))
+}
+
+fn match_gh_token(line: &str) -> Option<String> {
+    let b = line.as_bytes();
+    let mut i = 0;
+    while i + 4 <= b.len() {
+        if b[i] == b'g'
+            && b[i + 1] == b'h'
+            && b[i + 3] == b'_'
+            && matches!(b[i + 2], b'p' | b'o' | b'u' | b's' | b'r')
+        {
+            let mut j = i + 4;
+            while j < b.len() && b[j].is_ascii_alphanumeric() {
+                j += 1;
+            }
+            if j - (i + 4) >= 20 {
+                return Some(line[i..j].to_string());
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn match_aws_key(line: &str) -> Option<String> {
+    let b = line.as_bytes();
+    let mut i = 0;
+    while i + 20 <= b.len() {
+        if &b[i..i + 4] == b"AKIA"
+            && b[i + 4..i + 20]
+                .iter()
+                .all(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
+        {
+            return Some(line[i..i + 20].to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn match_private_key(line: &str) -> Option<String> {
+    const HEAD: &str = "-----BEGIN ";
+    const TAIL: &str = "PRIVATE KEY-----";
+    let mut at = 0;
+    while let Some(hit) = line[at..].find(HEAD) {
+        let i = at + hit;
+        let rest = &line[i + HEAD.len()..];
+        if let Some(j) = rest.find(TAIL) {
+            if rest[..j]
+                .bytes()
+                .all(|c| c.is_ascii_uppercase() || c == b' ')
+            {
+                return Some(line[i..i + HEAD.len() + j + TAIL.len()].to_string());
+            }
+        }
+        at = i + 1;
+    }
+    None
+}
+
+/// `(?i)(api[_-]?key|secret|token|password)` alternatives, longest-optional
+/// form first.
+const SECRET_KV_KEYS: [&str; 6] = [
+    "api_key", "api-key", "apikey", "secret", "token", "password",
+];
+
+fn match_secret_kv(line: &str) -> Option<String> {
+    let b = line.as_bytes();
+    let low: Vec<u8> = b.iter().map(|c| c.to_ascii_lowercase()).collect();
+    for i in 0..low.len() {
+        for key in SECRET_KV_KEYS {
+            if !low[i..].starts_with(key.as_bytes()) {
+                continue;
+            }
+            if let Some(end) = quoted_secret_tail(b, i + key.len()) {
+                return Some(line[i..end].to_string());
+            }
+        }
+    }
+    None
+}
+
+/// `\s*[:=]\s*['"][^'"]{8,}` after a keyword; returns the index just past
+/// the quoted run, or None if the tail does not match.
+fn quoted_secret_tail(b: &[u8], mut j: usize) -> Option<usize> {
+    while j < b.len() && b[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if j >= b.len() || (b[j] != b':' && b[j] != b'=') {
+        return None;
+    }
+    j += 1;
+    while j < b.len() && b[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if j >= b.len() || (b[j] != b'\'' && b[j] != b'"') {
+        return None;
+    }
+    let start = j + 1;
+    let mut k = start;
+    while k < b.len() && b[k] != b'\'' && b[k] != b'"' {
+        k += 1;
+    }
+    if k - start >= 8 {
+        Some(k)
+    } else {
+        None
+    }
+}
+
+/// One construction point for the predicate inputs (CLI status +
+/// orchestrator share it).
+pub fn readiness(
+    head_sha: String,
+    plan_approved_for_head: bool,
+    ci_green_for_head: bool,
+    reviewers_approved_head: bool,
+    open_blocking_findings: usize,
+    pending_security_escalations: usize,
+) -> MergeReadiness {
+    MergeReadiness {
+        head_sha,
+        plan_approved_for_head,
+        ci_green_for_head,
+        reviewers_approved_head,
+        open_blocking_findings,
+        pending_security_escalations,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use factory_core::finding::Severity;
 
     fn ready_all() -> MergeReadiness {
         MergeReadiness {
@@ -72,5 +333,284 @@ mod tests {
         let mut r = ready_all();
         r.pending_security_escalations = 1;
         assert!(!r.ready(), "pending security escalation must block");
+    }
+
+    fn f(
+        reviewer: &str,
+        sha: &str,
+        file: &str,
+        line: u32,
+        severity: Severity,
+        class: FindingClass,
+    ) -> Finding {
+        Finding {
+            reviewer: reviewer.into(),
+            head_sha: sha.into(),
+            file: file.into(),
+            line,
+            severity,
+            class,
+            rationale: "r".into(),
+            suggested_fix: None,
+        }
+    }
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn same_site_same_class_collapses_across_reviewers_first_wins() {
+        let found = consolidate(&[
+            f(
+                "correctness",
+                "abc",
+                "src/a.rs",
+                10,
+                Severity::Major,
+                FindingClass::BlockingDefect,
+            ),
+            f(
+                "security",
+                "abc",
+                "src/a.rs",
+                10,
+                Severity::Blocking,
+                FindingClass::BlockingDefect,
+            ),
+            f(
+                "qa",
+                "abc",
+                "src/a.rs",
+                10,
+                Severity::Info,
+                FindingClass::BlockingDefect,
+            ),
+        ]);
+        assert_eq!(
+            found.unique.len(),
+            1,
+            "same sha+file+line+class = one work item"
+        );
+        assert_eq!(
+            found.unique[0].reviewer, "correctness",
+            "first reviewer wins"
+        );
+    }
+
+    #[test]
+    fn different_class_or_sha_does_not_collapse() {
+        let found = consolidate(&[
+            f(
+                "correctness",
+                "abc",
+                "src/a.rs",
+                10,
+                Severity::Major,
+                FindingClass::BlockingDefect,
+            ),
+            f(
+                "security",
+                "abc",
+                "src/a.rs",
+                10,
+                Severity::Minor,
+                FindingClass::NonBlockingSuggestion,
+            ),
+            f(
+                "qa",
+                "def",
+                "src/a.rs",
+                10,
+                Severity::Major,
+                FindingClass::BlockingDefect,
+            ),
+        ]);
+        assert_eq!(
+            found.unique.len(),
+            3,
+            "different class or sha = distinct findings"
+        );
+    }
+
+    #[test]
+    fn blocking_count_routes_questions_and_suggestions() {
+        let blocking_a = f(
+            "correctness",
+            "abc",
+            "src/a.rs",
+            1,
+            Severity::Major,
+            FindingClass::BlockingDefect,
+        );
+        let blocking_b = f(
+            "security",
+            "abc",
+            "src/b.rs",
+            2,
+            Severity::Security,
+            FindingClass::NonBlockingSuggestion,
+        );
+        let suggestion = f(
+            "correctness",
+            "abc",
+            "src/c.rs",
+            3,
+            Severity::Minor,
+            FindingClass::NonBlockingSuggestion,
+        );
+        let question = f(
+            "security",
+            "abc",
+            "src/d.rs",
+            4,
+            Severity::Info,
+            FindingClass::HumanQuestion,
+        );
+        let found = consolidate(&[
+            blocking_a.clone(),
+            blocking_b.clone(),
+            suggestion.clone(),
+            question.clone(),
+        ]);
+        assert_eq!(found.unique.len(), 4);
+        assert_eq!(found.blocking, 2, "blocks() count drives blocking");
+        assert_eq!(found.questions, vec![question]);
+        assert_eq!(found.suggestions, vec![suggestion]);
+        assert!(!found
+            .suggestions
+            .iter()
+            .any(|x| x.class == FindingClass::HumanQuestion));
+    }
+
+    #[test]
+    fn human_question_never_lands_in_suggestions_even_when_blocking() {
+        // A question with severity `security` still counts toward the
+        // blocks()-count (same predicate as `open_blocking_count`) but is
+        // routed to the human, never to the fix batch.
+        let q = f(
+            "security",
+            "abc",
+            "src/a.rs",
+            1,
+            Severity::Security,
+            FindingClass::HumanQuestion,
+        );
+        let found = consolidate(std::slice::from_ref(&q));
+        assert_eq!(found.blocking, 1);
+        assert_eq!(found.questions, vec![q]);
+        assert!(
+            found.suggestions.is_empty(),
+            "questions are never fix-batch suggestions"
+        );
+    }
+
+    #[test]
+    fn secret_in_diff_fires_only_on_added_lines() {
+        let added = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n- token = \"old00000000\"\n+ token = \"abc12345678\"\n context stays\n";
+        let hits = security_triggers(added, &[], &[]);
+        assert_eq!(hits.len(), 1);
+        assert!(
+            matches!(&hits[0], SecurityTrigger::SecretInDiff(m) if m.contains("abc12345678")),
+            "added line must fire: {hits:?}"
+        );
+        // Same text, only as context or deletion: nothing was added.
+        let context_only =
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n token = \"abc12345678\"\n";
+        assert!(
+            security_triggers(context_only, &[], &[]).is_empty(),
+            "context line must not fire"
+        );
+        let deleted_only =
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +0,0 @@\n-token = \"abc12345678\"\n";
+        assert!(
+            security_triggers(deleted_only, &[], &[]).is_empty(),
+            "deleted line must not fire"
+        );
+        // Prose word without the quoted assignment shape must not fire.
+        let prose = "+++ b/docs/x.md\n@@\n+ the token is rotated quarterly per policy\n";
+        assert!(
+            security_triggers(prose, &[], &[]).is_empty(),
+            "prose 'token' must not fire"
+        );
+    }
+
+    #[test]
+    fn secret_patterns_cover_gh_aws_and_pem_shapes() {
+        let added = concat!(
+            "+++ b/secrets.go\n",
+            "@@\n",
+            "+const t = \"ghp_012345678901234567890123456789\"\n",
+            "+aws = AKIA0123456789ABCDEF\n",
+            "+-----BEGIN RSA PRIVATE KEY-----\n",
+        );
+        let hits = security_triggers(added, &[], &[]);
+        assert_eq!(
+            hits.len(),
+            3,
+            "all three shapes fire independently: {hits:?}"
+        );
+        // Too short to be a secret: {20,}/{16}/{8,} thresholds must hold.
+        let short = concat!(
+            "+++ b/secrets.go\n",
+            "@@\n",
+            "+const t = \"ghp_0123456789\"\n",
+            "+aws = AKIA0123\n",
+            "+api_key = \"short\"\n",
+        );
+        assert!(
+            security_triggers(short, &[], &[]).is_empty(),
+            "sub-threshold shapes must not fire"
+        );
+    }
+
+    #[test]
+    fn protected_path_uses_scope_drift_semantics() {
+        let hits = security_triggers(
+            "",
+            &s(&[".github/workflows/ci.yml"]),
+            &s(&[".github/workflows/**"]),
+        );
+        assert_eq!(
+            hits,
+            vec![SecurityTrigger::ProtectedPath(
+                ".github/workflows/ci.yml".into()
+            )]
+        );
+        let miss = security_triggers("", &s(&["src/lib.rs"]), &s(&[".github/workflows/**"]));
+        assert!(
+            miss.is_empty(),
+            "path outside protected patterns must not fire"
+        );
+    }
+
+    #[test]
+    fn auth_crypto_segment_match_is_case_insensitive_whole_segment() {
+        let hits = security_triggers("", &s(&["backend/src/auth/session.rs"]), &[]);
+        assert_eq!(
+            hits,
+            vec![SecurityTrigger::AuthCryptoPath(
+                "backend/src/auth/session.rs".into()
+            )]
+        );
+        let ci = security_triggers("", &s(&["Backend/SRC/Deploy/x.tf"]), &[]);
+        assert_eq!(ci.len(), 1, "segment match is case-insensitive: {ci:?}");
+        let near = security_triggers(
+            "",
+            &s(&["backend/src/sessions/manager.rs", "auth_notes.md"]),
+            &[],
+        );
+        assert!(near.is_empty(), "whole-segment match only: {near:?}");
+    }
+
+    #[test]
+    fn readiness_constructor_mirrors_the_truth_table() {
+        let all = readiness("abc".into(), true, true, true, 0, 0);
+        assert!(all.ready());
+        assert!(!readiness("abc".into(), false, true, true, 0, 0).ready());
+        assert!(!readiness("abc".into(), true, false, true, 0, 0).ready());
+        assert!(!readiness("abc".into(), true, true, false, 0, 0).ready());
+        assert!(!readiness("abc".into(), true, true, true, 1, 0).ready());
+        assert!(!readiness("abc".into(), true, true, true, 0, 1).ready());
     }
 }

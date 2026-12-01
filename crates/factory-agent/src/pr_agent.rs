@@ -1,0 +1,357 @@
+//! The PR-Agent advisory reviewer (M3 §10).
+//!
+//! One-shot container run of The-PR-Agent against an existing GitHub PR:
+//! `review` publishes the PR-reviewer-guide comment, `improve` posts the
+//! inline code suggestions. ADVISORY by policy: it never writes
+//! `review_verdicts`/`findings`, and a failure is an advisory line, never a
+//! state change (like token minting, 12A side-effect discipline).
+//!
+//! 11A deviation, documented in §10: PR-Agent takes its GitHub token and
+//! model key only via environment variables (no file-mount option), so this
+//! factory-owned container carries the token CONTENT in `env_assignments`
+//! (`GITHUB__USER_TOKEN`). Agent launches keep the file-mount rule; M4
+//! hardens. No worktree mount: PR-Agent fetches the diff via the API, so
+//! the vestigial worktree bind is `/` read-only. `GithubOnly` maps to the
+//! default bridge until the M4 firewall, which keeps the LAN LLM endpoint
+//! reachable (§10).
+
+use crate::RuntimeError;
+use factory_exec::{DockerSandbox, ExecError, ExecResult, NetworkPolicy, TaskSpec};
+use std::path::PathBuf;
+
+/// Default image when `FACTORY_PR_AGENT_IMAGE` is unset.
+pub const DEFAULT_IMAGE: &str = "pragent/pr-agent:latest";
+
+/// Launch knobs, all env-sourced (§10): the daemon enables the advisor with
+/// `FACTORY_PR_AGENT=true` and points it at the local OpenAI-completions
+/// endpoint; the model id arrives bare and gains the `openai/` provider
+/// prefix here, so `CONFIG__MODEL` is exactly one prefixed id either way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrAgentCfg {
+    pub image: String,
+    pub model: String,
+    pub api_base: String,
+}
+
+impl PrAgentCfg {
+    /// Off unless `FACTORY_PR_AGENT=true`; on, a missing LLM knob is a hard
+    /// `Launch` error (half-wired advisor = silent no-op, worse than loud).
+    pub fn from_env() -> Result<Option<PrAgentCfg>, RuntimeError> {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// Pure knob resolution over a getter (tests pass closures: no process
+    /// env mutation, parallel-safe).
+    fn from_lookup(
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<PrAgentCfg>, RuntimeError> {
+        let on = get("FACTORY_PR_AGENT").is_some_and(|v| v.trim() == "true");
+        if !on {
+            return Ok(None);
+        }
+        let knob = |name: &str| -> Result<String, RuntimeError> {
+            get(name)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    RuntimeError::Launch(format!("pr-agent enabled but {name} is unset"))
+                })
+        };
+        let api_base = knob("FACTORY_LLM_API_BASE")?;
+        let model = knob("FACTORY_LLM_MODEL")?;
+        // Provider prefix exactly once: a bare id gains `openai/`, an
+        // already-prefixed id passes through.
+        let model = if model.contains('/') {
+            model
+        } else {
+            format!("openai/{model}")
+        };
+        let image = get("FACTORY_PR_AGENT_IMAGE")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_IMAGE.to_string());
+        Ok(Some(PrAgentCfg {
+            image,
+            model,
+            api_base,
+        }))
+    }
+}
+
+/// Single-quote for the `sh -c` script body.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// The §10-pinned inner script: review then improve, URL shell-quoted.
+fn pr_agent_script(pr_url: &str) -> String {
+    let url = shell_quote(pr_url);
+    format!("pr-agent --pr_url {url} review && pr-agent --pr_url {url} improve")
+}
+
+/// Pure spec assembly (mirrors `build_spec`: the allowlist is exactly the
+/// assignment names, because landed `spec_violations` gates every
+/// assignment against it — §10's "`&[]` equivalent" predates that gate).
+/// `run_id` doubles as the container name (§10); `task_id` is recovered
+/// from the `factory-task<id>-…` convention like `build_spec` does.
+/// TaskSpec carries no sandbox timeout field (verified), so
+/// `runner_timeout_secs` is baked into the command as `timeout <secs> sh -c
+/// <script>` — `omp_argv` does the same with `--max-time`, the container is
+/// the session boundary here.
+pub fn pr_agent_spec(
+    cfg: &PrAgentCfg,
+    github_token: &str,
+    pr_url: &str,
+    runner_timeout_secs: u64,
+    run_id: &str,
+) -> TaskSpec {
+    let env_assignments = vec![
+        // Token CONTENT in env, never in argv (documented 11A deviation).
+        ("GITHUB__USER_TOKEN".to_string(), github_token.to_string()),
+        ("OPENAI__KEY".to_string(), "none".to_string()),
+        ("OPENAI__API_BASE".to_string(), cfg.api_base.clone()),
+        ("CONFIG__MODEL".to_string(), cfg.model.clone()),
+        (
+            "CONFIG__CUSTOM_MODEL_MAX_TOKENS".to_string(),
+            "250000".to_string(),
+        ),
+        ("CONFIG__FALLBACK_MODELS".to_string(), "[]".to_string()),
+        ("CONFIG__AI_TIMEOUT".to_string(), "300".to_string()),
+        (
+            "CONFIG__PUBLISH_OUTPUT_PROGRESS".to_string(),
+            "false".to_string(),
+        ),
+    ];
+    let env_allowlist = env_assignments.iter().map(|(k, _)| k.clone()).collect();
+    TaskSpec {
+        task_id: crate::task_id_from_container_name(run_id),
+        runner_image: cfg.image.clone(),
+        // Vestigial bind: PR-Agent needs no repo, `/` ro is the §10 pin.
+        worktree: PathBuf::from("/"),
+        network: NetworkPolicy::GithubOnly,
+        env_allowlist,
+        mounts: vec![],
+        cache_volumes: vec![],
+        container_name: run_id.to_string(),
+        worktree_readonly: true,
+        command: vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            format!(
+                "timeout {runner_timeout_secs} sh -c {}",
+                shell_quote(&pr_agent_script(pr_url))
+            ),
+        ],
+        env_assignments,
+        // The one identity carrying the token as env (11A deviation §10).
+        allow_credential_env: true,
+    }
+}
+
+/// Last non-empty lines of a finished run, stderr first, for error triage
+/// (same tail-quote voice as `parse_run_output`).
+fn failure_tail(exec: &ExecResult) -> String {
+    let lines: Vec<&str> = exec
+        .stderr
+        .lines()
+        .chain(exec.stdout.lines())
+        .filter(|l| !l.trim().is_empty())
+        .rev()
+        .take(8)
+        .collect();
+    if lines.is_empty() {
+        return "<no output>".to_string();
+    }
+    lines.into_iter().rev().collect::<Vec<_>>().join("\n")
+}
+
+/// One-shot advisory review of an existing PR: `review` + `improve`.
+/// Synchronous (hidden-in-TaskSpec pattern: the caller runs it in its own
+/// thread). Returns the captured stdout+stderr (same `capture_stdio` path
+/// `build_spec` runs use); a non-zero container exit is
+/// `Launch(summary tail)` — advisory: the caller logs and moves on, never
+/// an AgentRunFailed event or state change (§10).
+pub fn run_pr_agent_review(
+    cfg: &PrAgentCfg,
+    github_token: &str,
+    pr_url: &str,
+    runner_timeout_secs: u64,
+    run_id: &str,
+) -> Result<String, RuntimeError> {
+    let spec = pr_agent_spec(cfg, github_token, pr_url, runner_timeout_secs, run_id);
+    let exec = DockerSandbox::run(&spec, None).map_err(|e| match e {
+        ExecError::SpecViolations(v) => RuntimeError::Launch(format!("launch rejected: {v:?}")),
+        ExecError::Docker(d) => RuntimeError::Launch(d),
+    })?;
+    if exec.exit_code != 0 {
+        return Err(RuntimeError::Launch(format!(
+            "pr-agent exit {}: {}",
+            exec.exit_code,
+            failure_tail(&exec)
+        )));
+    }
+    Ok(format!("{}\n{}", exec.stdout, exec.stderr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |k: &str| map.get(k).cloned()
+    }
+
+    fn cfg() -> PrAgentCfg {
+        PrAgentCfg {
+            image: DEFAULT_IMAGE.to_string(),
+            model: "openai/Sushi".to_string(),
+            api_base: "http://192.168.0.126:12345/v1".to_string(),
+        }
+    }
+
+    #[test]
+    fn from_lookup_off_is_none() {
+        assert_eq!(
+            PrAgentCfg::from_lookup(env(&[])).unwrap(),
+            None,
+            "unset knob = off"
+        );
+        assert_eq!(
+            PrAgentCfg::from_lookup(env(&[
+                ("FACTORY_PR_AGENT", "false"),
+                ("FACTORY_LLM_MODEL", "x")
+            ]))
+            .unwrap(),
+            None,
+            "off ignores the rest of the env"
+        );
+    }
+
+    #[test]
+    fn from_lookup_on_requires_knobs() {
+        let missing_base = PrAgentCfg::from_lookup(env(&[
+            ("FACTORY_PR_AGENT", "true"),
+            ("FACTORY_LLM_MODEL", "Sushi"),
+        ]));
+        assert!(
+            matches!(missing_base, Err(RuntimeError::Launch(m)) if m.contains("FACTORY_LLM_API_BASE"))
+        );
+        let missing_model = PrAgentCfg::from_lookup(env(&[
+            ("FACTORY_PR_AGENT", "true"),
+            ("FACTORY_LLM_API_BASE", "http://h/v1"),
+        ]));
+        assert!(
+            matches!(missing_model, Err(RuntimeError::Launch(m)) if m.contains("FACTORY_LLM_MODEL"))
+        );
+        let empty_base = PrAgentCfg::from_lookup(env(&[
+            ("FACTORY_PR_AGENT", "true"),
+            ("FACTORY_LLM_API_BASE", "  "),
+            ("FACTORY_LLM_MODEL", "Sushi"),
+        ]));
+        assert!(
+            matches!(empty_base, Err(RuntimeError::Launch(_))),
+            "blank = missing"
+        );
+    }
+
+    #[test]
+    fn from_lookup_full_env_prefixes_bare_model_once() {
+        let c = PrAgentCfg::from_lookup(env(&[
+            ("FACTORY_PR_AGENT", "true"),
+            ("FACTORY_LLM_API_BASE", "http://192.168.0.126:12345/v1"),
+            (
+                "FACTORY_LLM_MODEL",
+                "Qwen3.8-Flash-Next-Abliterated-Sushi-3bpw",
+            ),
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(c.api_base, "http://192.168.0.126:12345/v1");
+        assert_eq!(c.model, "openai/Qwen3.8-Flash-Next-Abliterated-Sushi-3bpw");
+        assert_eq!(c.image, DEFAULT_IMAGE);
+        let prefixed = PrAgentCfg::from_lookup(env(&[
+            ("FACTORY_PR_AGENT", "true"),
+            ("FACTORY_LLM_API_BASE", "http://h/v1"),
+            ("FACTORY_LLM_MODEL", "openai/Sushi"),
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(prefixed.model, "openai/Sushi", "prefix added exactly once");
+        let custom = PrAgentCfg::from_lookup(env(&[
+            ("FACTORY_PR_AGENT", "true"),
+            ("FACTORY_LLM_API_BASE", "http://h/v1"),
+            ("FACTORY_LLM_MODEL", "Sushi"),
+            ("FACTORY_PR_AGENT_IMAGE", "registry.local/pragent:pinned"),
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(custom.image, "registry.local/pragent:pinned");
+    }
+
+    #[test]
+    fn spec_shape_token_in_env_never_in_argv() {
+        let spec = pr_agent_spec(
+            &cfg(),
+            "ghp_secretcontents",
+            "https://github.com/o/r/pull/16",
+            900,
+            "factory-task7-pragent-abc1234",
+        );
+        assert_eq!(spec.task_id, 7);
+        assert_eq!(spec.runner_image, DEFAULT_IMAGE);
+        assert_eq!(spec.worktree, PathBuf::from("/"));
+        assert!(spec.worktree_readonly);
+        assert!(spec.mounts.is_empty() && spec.cache_volumes.is_empty());
+        assert_eq!(spec.network, NetworkPolicy::GithubOnly);
+        assert_eq!(spec.container_name, "factory-task7-pragent-abc1234");
+        // §10 env recipe, exactly and in order.
+        let names: Vec<&str> = spec
+            .env_assignments
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "GITHUB__USER_TOKEN",
+                "OPENAI__KEY",
+                "OPENAI__API_BASE",
+                "CONFIG__MODEL",
+                "CONFIG__CUSTOM_MODEL_MAX_TOKENS",
+                "CONFIG__FALLBACK_MODELS",
+                "CONFIG__AI_TIMEOUT",
+                "CONFIG__PUBLISH_OUTPUT_PROGRESS",
+            ]
+        );
+        assert_eq!(spec.env_assignments[0].1, "ghp_secretcontents");
+        assert_eq!(spec.env_assignments[1].1, "none");
+        assert_eq!(spec.env_assignments[3].1, "openai/Sushi");
+        assert_eq!(spec.env_assignments[4].1, "250000");
+        assert_eq!(
+            spec.env_allowlist,
+            names.iter().map(|n| n.to_string()).collect::<Vec<_>>()
+        );
+        // Command: sh -c, timeout-baked, §10 script inside, token absent.
+        assert_eq!(spec.command[0], "sh");
+        assert_eq!(spec.command[1], "-c");
+        let body = &spec.command[2];
+        assert!(body.starts_with("timeout 900 sh -c 'pr-agent --pr_url '"));
+        assert!(
+            body.contains(
+                r"review && pr-agent --pr_url '\''https://github.com/o/r/pull/16'\'' improve"
+            ),
+            "outer shell_quote escapes the inner URL quotes: {body}"
+        );
+        let argv = spec.command.join(" ");
+        assert!(!argv.contains("ghp_secretcontents"), "token never in argv");
+    }
+
+    #[test]
+    fn shell_quote_escapes_single_quotes() {
+        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+    }
+}

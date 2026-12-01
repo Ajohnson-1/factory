@@ -33,7 +33,9 @@ use factory_core::state::{apply, Task, TaskState, TransitionError};
 
 mod sqlite;
 
-pub use sqlite::{PlanRow, RunRow, RunStatusName, Store, TaskRow};
+pub use sqlite::{
+    CheckObservation, CiRollup, FailedCheck, PlanRow, RunRow, RunStatusName, Store, TaskRow,
+};
 
 /// M1's event log: in-memory, same transactional surface the SQLite store
 /// will have in M2 (append + projection update in one step, dedup at insert).

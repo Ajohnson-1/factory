@@ -18,6 +18,7 @@ use factory_agent::{
 };
 use factory_core::budget::default_budgets;
 use factory_core::event::{EscalationReason, FailureKind, InterruptReason, TaskEvent};
+use factory_core::finding::{Finding, FindingClass};
 use factory_core::plan::{hash_body, scope_drift};
 use factory_core::repo::RepoConfig;
 use factory_core::state::{TaskState, TransitionError};
@@ -61,6 +62,13 @@ pub enum StepOutcome {
     /// Second red checks or a spent budget: `Escalated`/`BudgetExhausted`
     /// recorded with its summary row (docs/specs/12A §10).
     Escalated,
+    /// M3 watch drive (docs/specs/8A, contract §7): nothing completed — CI
+    /// pending, round open, or the head simply re-polled. Replay-idempotent;
+    /// the next tick continues where this one stopped.
+    Waiting,
+    /// The merge observer saw the PR merged (12A `Merged` row): the task
+    /// reached its terminal `Merged` state.
+    Merged,
 }
 
 /// What a finished planning half produced. The M2 planning run never opens
@@ -259,6 +267,30 @@ pub fn extend_plan_md(body: &str, extra_scope: &[String]) -> String {
     md
 }
 
+/// One finding as a fix-packet line: site, severity/class vocabulary, the
+/// reviewer's rationale, and its suggested fix when the reviewer dared one
+/// (contract §7: findings packets carry file:line, severity, class,
+/// rationale, suggested_fix — questions never reach this prompt).
+pub(crate) fn finding_line(f: &Finding) -> String {
+    let sev = serde_json::to_string(&f.severity)
+        .unwrap_or_default()
+        .trim_matches('"')
+        .to_string();
+    let class = serde_json::to_string(&f.class)
+        .unwrap_or_default()
+        .trim_matches('"')
+        .to_string();
+    let mut line = format!(
+        "- `{}:{}` [{sev}/{class}] (by {}): {}",
+        f.file, f.line, f.reviewer, f.rationale
+    );
+    if let Some(fix) = &f.suggested_fix {
+        line.push_str(&format!("\n  suggested fix: {fix}"));
+    }
+    line.push('\n');
+    line
+}
+
 /// Check-round verdict: any red check gets exactly one fixer batch; a second
 /// red round escalates instead of looping the model against CI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,7 +321,7 @@ pub fn tail_str(s: &str, max: usize) -> String {
     s[start..].to_string()
 }
 
-fn env_or(name: &str, default: &str) -> PathBuf {
+pub(crate) fn env_or(name: &str, default: &str) -> PathBuf {
     std::env::var(name)
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(default))
@@ -300,7 +332,7 @@ fn env_or(name: &str, default: &str) -> PathBuf {
 /// are the flow's additions, both inside the registry allowlist.
 /// `CARGO_TARGET_DIR=/tmp/omp-target` keeps `target/` out of the worktree so
 /// `commit_all` can never stage build artifacts.
-fn agent_env() -> Vec<(String, String)> {
+pub(crate) fn agent_env() -> Vec<(String, String)> {
     vec![
         ("CARGO_TARGET_DIR".into(), "/tmp/omp-target".into()),
         ("GIT_TERMINAL_PROMPT".into(), "0".into()),
@@ -319,7 +351,7 @@ fn agent_scratch_dir(traces_dir: &Path, task_id: u64) -> Result<PathBuf, FlowErr
     Ok(dir)
 }
 
-fn agent_mounts(traces_dir: &Path, task_id: u64) -> Result<Vec<Mount>, FlowError> {
+pub(crate) fn agent_mounts(traces_dir: &Path, task_id: u64) -> Result<Vec<Mount>, FlowError> {
     let scratch = agent_scratch_dir(traces_dir, task_id)?;
     Ok(vec![
         Mount {
@@ -468,7 +500,7 @@ fn implementer_launch(
     })
 }
 
-fn check_spec(
+pub(crate) fn check_spec(
     cfg: &RepoConfig,
     task_id: u64,
     worktree: &Path,
@@ -497,18 +529,19 @@ fn check_spec(
         // (live run 9: all checks died with 127).
         command: vec!["bash".into(), "-c".into(), command.to_string()],
         env_assignments: env,
+        allow_credential_env: false,
     }
 }
 
 /// Run every registered check; returns the indices that exited non-zero.
 /// Every check always runs (a full red picture beats a fail-fast peek at the
 /// cost of context — the fixer sees all of it in its batch prompt).
-fn run_checks(
+pub(crate) fn run_checks(
     cfg: &RepoConfig,
     task_id: u64,
     worktree: &Path,
     launched: &mut Vec<String>,
-    out: &mut impl Write,
+    out: &mut dyn Write,
 ) -> Result<Vec<(usize, String, String)>, FlowError> {
     let mut failed = Vec::new();
     for (i, cmd) in cfg.checks.iter().enumerate() {
@@ -589,7 +622,7 @@ pub fn run_task(
 pub fn drive_implementation(
     cfg: &RepoConfig,
     deps: &mut Deps,
-    out: &mut impl Write,
+    out: &mut dyn Write,
 ) -> Result<StepOutcome, FlowError> {
     let Deps {
         store,
@@ -640,10 +673,103 @@ pub fn drive_implementation(
         },
     )?;
 
+    // M3 §7: fix batches. With an open PR whose head CI is red or whose
+    // head carries open blocking findings, this attempt is a FIX BATCH: the
+    // prompt grows a packet (failing checks + local re-run tails +
+    // registered CI-repro tails + findings), and a CI batch spends one
+    // `ci_reruns` budget unit before the gate below reads the updated
+    // usage. HumanQuestion findings NEVER enter the packet (8A §2: those
+    // belong to the human, not the model). Exactly ONE implementer run per
+    // round — the existing second-red escalation below stays intact.
+    let recorded_head = store.latest_head(task_id)?;
+    let mut fix_packet = String::new();
+    if let Some((_, head)) = &recorded_head {
+        let rollup = store.ci_rollup(task_id, head, &cfg.required_checks)?;
+        let open: Vec<_> = store
+            .findings_for(task_id, head)?
+            .into_iter()
+            .filter(|f| f.class != FindingClass::HumanQuestion)
+            .collect();
+        let blocking = open.iter().filter(|f| f.blocks()).count();
+        if !rollup.failed.is_empty() || blocking > 0 {
+            fix_packet.push_str("\n\n## Fix batch — this head failed verification\n");
+            if !rollup.failed.is_empty() {
+                fix_packet.push_str(&format!("\n### GitHub CI red at `{head}`\n\n"));
+                for fc in &rollup.failed {
+                    fix_packet.push_str(&format!(
+                        "- `{}` concluded `{}`{}\n",
+                        fc.name,
+                        fc.conclusion.as_deref().unwrap_or("unknown"),
+                        fc.url
+                            .as_deref()
+                            .map(|u| format!(" — {u}"))
+                            .unwrap_or_default(),
+                    ));
+                }
+                // Local re-runs on the current tree: the same gates the
+                // pre-PR pass runs, failing tails straight into the packet.
+                for (i, cmd, tail) in run_checks(cfg, task_id, &worktree, &mut launched, out)? {
+                    fix_packet.push_str(&format!(
+                        "\n### Local re-run: check {i} `{cmd}`\n\n{tail}\n"
+                    ));
+                }
+                // Registered Actions reproductions for the failed checks —
+                // the CI-only gates, run in the same check containers.
+                for (k, repro) in cfg.ci_repro.iter().enumerate() {
+                    if !rollup.failed.iter().any(|f| f.name == repro.name) {
+                        continue;
+                    }
+                    // Indexed past the local checks so container names
+                    // (`factory-task<id>-check<idx>`) never collide.
+                    let idx = cfg.checks.len() + k;
+                    let spec = check_spec(cfg, task_id, &worktree, idx, &repro.command);
+                    launched.push(spec.container_name.clone());
+                    let exec = DockerSandbox::run(&spec, None)?;
+                    if exec.exit_code != 0 {
+                        writeln!(
+                            out,
+                            "task {task_id}: CI repro `{}` red (exit {})",
+                            repro.name, exec.exit_code
+                        )?;
+                        fix_packet.push_str(&format!(
+                            "\n### CI repro `{}` (`{}`) — red\n\n{}\n",
+                            repro.name,
+                            repro.command,
+                            tail_str(&exec.stderr, CHECK_TAIL_BYTES),
+                        ));
+                    } else {
+                        // Green here, red in Actions: the packet says so —
+                        // the environment difference IS the diagnosis.
+                        fix_packet.push_str(&format!(
+                            "\n### CI repro `{}` (`{}`): green in this container\n",
+                            repro.name, repro.command
+                        ));
+                    }
+                }
+                // The dispatch spends a CI re-run (12A §8 budget; the
+                // budget gate in `run_implementer_attempt` sees it).
+                store.add_ci_rerun(task_id)?;
+            }
+            if blocking > 0 {
+                fix_packet.push_str("\n### Reviewer findings on the current head\n\n");
+                for f in open.iter().filter(|f| f.blocks()) {
+                    fix_packet.push_str(&finding_line(f));
+                }
+                let suggestions: Vec<&_> = open.iter().filter(|f| !f.blocks()).collect();
+                if !suggestions.is_empty() {
+                    fix_packet.push_str("\nOptional suggestions (resolve or justify):\n\n");
+                    for f in suggestions {
+                        fix_packet.push_str(&finding_line(f));
+                    }
+                }
+            }
+        }
+    }
+
     // 2.-4. implementer attempt(s) behind the dispatch budget gate.
     let base_prompt = read_prompt_file(prompts_dir, "implementer.md")?;
     let impl_prompt = format!(
-        "{base_prompt}\n\n## Approved plan (hash `{}`)\n\n{}\n\n## Task\n\n{}\n",
+        "{base_prompt}\n\n## Approved plan (hash `{}`)\n\n{}\n\n## Task\n\n{}\n{fix_packet}",
         plan.hash, plan.body, prompt
     );
     let verdict = match run_implementer_attempt(
@@ -813,6 +939,37 @@ pub fn drive_implementation(
         &branch,
     )?;
     let title = format!("factory(task-{task_id}): {first_summary_line}");
+    // M3 §7: when the task ALREADY has a recorded head, this push is a
+    // fix-batch re-push, not a creation: `PrUpdated { sha }` (which re-enters
+    // the watch loop via its `apply` arm) replaces the `PrCreated` append —
+    // `PrCreated` stays first-push-only. A same-sha re-push (crash between
+    // push and append) falls through to the adopt-and-record path so the
+    // replayed append still lands under its canonical key.
+    let pushed_sha = factory_git::head_sha(&worktree)?;
+    if let Some((pr_number, recorded)) = &recorded_head {
+        if recorded != &pushed_sha {
+            rec.record_keyed(
+                &format!("m3:prupd:{task_id}:{pushed_sha}"),
+                TaskEvent::PrUpdated {
+                    head_sha: pushed_sha.clone(),
+                },
+            )?;
+            store.add_pr_update(task_id)?; // pushes count against the budget
+            store.set_pr_url(
+                task_id,
+                &format!(
+                    "https://github.com/{}/{}/pull/{pr_number}",
+                    cfg.github.owner, cfg.github.repo
+                ),
+            )?;
+            writeln!(
+                out,
+                "task {task_id}: pushed {pushed_sha} onto PR #{pr_number}"
+            )?;
+            cleanup_containers(&launched);
+            return Ok(StepOutcome::PrCreated);
+        }
+    }
     let pr = match gh.find_open_pr(&cfg.github.owner, &cfg.github.repo, &branch)? {
         Some(open) => {
             writeln!(
@@ -980,7 +1137,7 @@ fn run_implementer_attempt(
 /// The first exhausted budget for the task's tier, if any. Tier comes from
 /// the plan row's stored tier (contract: default tier 1 when unparseable —
 /// in practice the column is always `enc(RiskTier)`).
-fn budget_exhausted(
+pub(crate) fn budget_exhausted(
     store: &Store,
     task_id: u64,
     tier: RiskTier,
@@ -1002,7 +1159,7 @@ fn budget_exhausted(
 /// `AgentRunFailed` whose `BudgetExhaustion` kind decides escalate — the
 /// same move M1's planner loop cap made. `planned_run_id` names the launch
 /// the gate just refused.
-fn escalate_budget(
+pub(crate) fn escalate_budget(
     store: &Store,
     task_id: u64,
     name: &str,
@@ -1059,7 +1216,7 @@ fn budget_usage_note(usage: &factory_core::budget::Usage, name: &str) -> String 
 
 /// Stored plan tier back to `RiskTier`; anything unparseable defaults to
 /// the tightest cap (tier 1) rather than silently loosening enforcement.
-fn plan_tier(plan: &PlanRow) -> RiskTier {
+pub(crate) fn plan_tier(plan: &PlanRow) -> RiskTier {
     map_tier(&plan.tier).unwrap_or(RiskTier::Tier1)
 }
 
@@ -1092,7 +1249,7 @@ fn approved_first_summary_line(body: &str) -> String {
 
 /// The acceptance lines of an assembled/extended plan body, so a drift
 /// re-insert keeps the stored row's `acceptance_criteria` column honest.
-fn parse_acceptance_criteria(body: &str) -> Vec<String> {
+pub(crate) fn parse_acceptance_criteria(body: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut inside = false;
     for line in body.lines() {
@@ -1322,7 +1479,7 @@ fn plan_and_approve(
     }
 }
 
-fn read_prompt_file(prompts_dir: &Path, name: &str) -> Result<String, FlowError> {
+pub(crate) fn read_prompt_file(prompts_dir: &Path, name: &str) -> Result<String, FlowError> {
     let path = prompts_dir.join(name);
     std::fs::read_to_string(&path).map_err(|e| {
         FlowError::Io(std::io::Error::new(

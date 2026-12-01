@@ -23,6 +23,15 @@ protected_paths = [
   "scripts/check_floorplan.py",
 ]
 env_allowlist = ["PATH", "HOME", "CARGO_TARGET_DIR", "GIT_TERMINAL_PROMPT", "PI_CODING_AGENT_DIR"]
+required_checks = [
+  "floorplan matches the code (AGENT.MD §10)",
+  "PR details embed images (AGENT.MD §9)",
+  "fmt + clippy + test",
+]
+ci_repro = [
+  { name = "floorplan matches the code (AGENT.MD §10)", command = "python3 scripts/check_floorplan.py" },
+]
+reviewers = ["correctness", "security"]
 
 [repos.github]
 owner = "Ajohnson-1"

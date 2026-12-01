@@ -166,6 +166,14 @@ pub fn create_worktree(
     Ok(path)
 }
 
+/// Freeze a worktree at one exact commit: `git -C <wt> checkout --force
+/// --detach <sha>` (M3 review rounds: reviewers inspect exactly the frozen
+/// SHA and nothing else, 8A §1). `--force` discards whatever dirty state a
+/// prior attempt left; `--detach` moves no branch.
+pub fn checkout_detached(worktree: &Path, sha: &str) -> Result<(), GitError> {
+    git_workdir(worktree, &["checkout", "--force", "--detach", sha]).map(|_| ())
+}
+
 pub fn head_sha(worktree: &Path) -> Result<String, GitError> {
     Ok(git_workdir(worktree, &["rev-parse", "HEAD"])?
         .trim()

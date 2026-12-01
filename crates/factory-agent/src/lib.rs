@@ -13,10 +13,13 @@
 //! text. Spec assembly, argv, and the whole output-parse pipeline are pure
 //! functions so they are testable without docker, from captured streams.
 
+use factory_core::finding::{Finding, FindingClass, Severity};
 use factory_exec::{CacheVolume, DockerSandbox, ExecError, Mount, NetworkPolicy, TaskSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+
+pub mod pr_agent;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,6 +28,31 @@ pub enum AgentRole {
     Implementer,
     CorrectnessReviewer,
     SecurityReviewer,
+}
+
+impl AgentRole {
+    /// Wire names are registry values (`config/repos.toml` `reviewers`
+    /// list, 8A §6); unknown names resolve to `None` — the registry
+    /// loader rejects them there, not the runtime.
+    pub fn from_name(name: &str) -> Option<AgentRole> {
+        match name {
+            "planner" => Some(AgentRole::Planner),
+            "implementer" => Some(AgentRole::Implementer),
+            "correctness" => Some(AgentRole::CorrectnessReviewer),
+            "security" => Some(AgentRole::SecurityReviewer),
+            _ => None,
+        }
+    }
+
+    /// Role prompt file in `prompts/` (repo-owned, versioned artifacts).
+    pub fn prompt_file(self) -> &'static str {
+        match self {
+            AgentRole::Planner => "planner.md",
+            AgentRole::Implementer => "implementer.md",
+            AgentRole::CorrectnessReviewer => "correctness.md",
+            AgentRole::SecurityReviewer => "security.md",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +259,8 @@ pub fn build_spec(launch: &OmpLaunch, prompt: &str, timeout_secs: u64) -> TaskSp
         worktree_readonly: launch.worktree_readonly,
         command: omp_argv(prompt, timeout_secs),
         env_assignments,
+        // Agent launches keep the credential-file rule in full (§10).
+        allow_credential_env: false,
     }
 }
 
@@ -539,6 +569,122 @@ pub fn parse_implementer(text: &str) -> Result<ImplementerVerdict, RuntimeError>
     }
 }
 
+/// Parsed reviewer verdict (8A §1–2); unknown fields are allowed.
+/// `status` is `"approve"`, `"changes"`, or `"escalate"`; every finding
+/// vocabulary is validated by `parse_reviewer`, so downstream mapping to
+/// `factory_core::finding` enums cannot miss.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewerVerdict {
+    pub status: String,
+    #[serde(default)]
+    pub findings: Vec<FactoryFinding>,
+    pub summary: Option<String>,
+    /// Echo of the frozen head SHA the reviewer inspected; MUST equal the
+    /// round's SHA when present (8A §1.4).
+    pub head_sha: Option<String>,
+    /// Tier-raise request (8A §6): `"tier2"|"tier3"`, parsed leniently —
+    /// anything else is no raise, never a rejected verdict.
+    pub tier_raise: Option<String>,
+}
+
+/// One finding as the reviewer phrases it; `severity`/`class` carry the
+/// snake_case enum names (8A §2). `line == 0` means whole-file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactoryFinding {
+    pub file: String,
+    pub line: u32,
+    pub severity: String,
+    pub class: String,
+    pub rationale: String,
+    pub suggested_fix: Option<String>,
+}
+
+/// Snake-case `Severity` wire name → core enum; `None` on unknown value.
+fn parse_severity(s: &str) -> Option<Severity> {
+    match s {
+        "info" => Some(Severity::Info),
+        "minor" => Some(Severity::Minor),
+        "major" => Some(Severity::Major),
+        "blocking" => Some(Severity::Blocking),
+        "security" => Some(Severity::Security),
+        _ => None,
+    }
+}
+
+/// Snake-case `FindingClass` wire name → core enum; `None` on unknown
+/// value.
+fn parse_finding_class(s: &str) -> Option<FindingClass> {
+    match s {
+        "blocking_defect" => Some(FindingClass::BlockingDefect),
+        "non_blocking_suggestion" => Some(FindingClass::NonBlockingSuggestion),
+        "human_question" => Some(FindingClass::HumanQuestion),
+        "false_positive" => Some(FindingClass::FalsePositive),
+        _ => None,
+    }
+}
+
+pub fn parse_reviewer(
+    text: &str,
+    reviewer: &str,
+    head_sha: &str,
+) -> Result<ReviewerVerdict, RuntimeError> {
+    let value = extract_verdict_json(text)?;
+    let mut verdict: ReviewerVerdict = serde_json::from_value(value)
+        .map_err(|e| RuntimeError::Parse(format!("{reviewer} verdict: {e}")))?;
+    match verdict.status.as_str() {
+        "approve" | "changes" | "escalate" => {}
+        other => {
+            return Err(RuntimeError::Parse(format!(
+                "{reviewer} status {other:?} is not approve|changes|escalate"
+            )));
+        }
+    }
+    for f in &verdict.findings {
+        if parse_severity(&f.severity).is_none() {
+            return Err(RuntimeError::Parse(format!(
+                "{reviewer} finding severity {:?} is not info|minor|major|blocking|security",
+                f.severity
+            )));
+        }
+        if parse_finding_class(&f.class).is_none() {
+            return Err(RuntimeError::Parse(format!(
+                "{reviewer} finding class {:?} is not blocking_defect|non_blocking_suggestion|human_question|false_positive",
+                f.class
+            )));
+        }
+    }
+    if let Some(cited) = &verdict.head_sha {
+        if cited != head_sha {
+            return Err(RuntimeError::Parse(format!(
+                "{reviewer} verdict cites {cited} but the round is frozen at {head_sha} (8A §1.4)"
+            )));
+        }
+    }
+    // Lenient tier-raise parse: only known raise values survive.
+    verdict.tier_raise = verdict.tier_raise.filter(|t| t == "tier2" || t == "tier3");
+    Ok(verdict)
+}
+
+/// Bind parsed findings to reviewer + frozen SHA (8A §1.4: every finding
+/// names the reviewer and the SHA it was inspected against). The
+/// vocabularies were validated by `parse_reviewer`, so the enum mapping
+/// cannot miss.
+pub fn reviewer_findings(v: &ReviewerVerdict, reviewer: &str, head_sha: &str) -> Vec<Finding> {
+    v.findings
+        .iter()
+        .map(|f| Finding {
+            reviewer: reviewer.to_string(),
+            head_sha: head_sha.to_string(),
+            file: f.file.clone(),
+            line: f.line,
+            severity: parse_severity(&f.severity).expect("severity validated by parse_reviewer"),
+            class: parse_finding_class(&f.class).expect("class validated by parse_reviewer"),
+            rationale: f.rationale.clone(),
+            suggested_fix: f.suggested_fix.clone(),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -685,6 +831,179 @@ mod tests {
             parse_implementer("```json\n{\"status\":\"wip\"}\n```"),
             Err(RuntimeError::Parse(_))
         ));
+    }
+
+    const FROZEN_SHA: &str = "aa11bb22cc";
+
+    #[test]
+    fn parse_reviewer_approve_no_findings() {
+        let text = "Reviewed the frozen head.\n```json\n{\"status\":\"approve\",\
+            \"summary\":\"clean diff; applied docs/review-guide/rust.md\",\
+            \"head_sha\":\"aa11bb22cc\",\"findings\":[],\"tier_raise\":null}\n```";
+        let v = parse_reviewer(text, "correctness", FROZEN_SHA).unwrap();
+        assert_eq!(v.status, "approve");
+        assert!(v.findings.is_empty());
+        assert_eq!(v.head_sha.as_deref(), Some(FROZEN_SHA));
+        assert_eq!(v.tier_raise, None);
+        // findings defaults to empty when the key is absent
+        let bare = parse_reviewer(
+            "```json\n{\"status\":\"escalate\",\"head_sha\":\"aa11bb22cc\"}\n```",
+            "security",
+            FROZEN_SHA,
+        )
+        .unwrap();
+        assert!(bare.findings.is_empty());
+    }
+
+    #[test]
+    fn parse_reviewer_findings_shape() {
+        let text = "```json\n{\"status\":\"changes\",\"summary\":\"two items\",\
+            \"head_sha\":\"aa11bb22cc\",\"tier_raise\":\"tier3\",\
+            \"findings\":[\
+            {\"file\":\"src/main.rs\",\"line\":42,\"severity\":\"blocking\",\
+            \"class\":\"blocking_defect\",\"rationale\":\"panic on empty input\",\
+            \"suggested_fix\":\"guard the slice index\"},\
+            {\"file\":\"README.md\",\"line\":0,\"severity\":\"info\",\
+            \"class\":\"non_blocking_suggestion\",\"rationale\":\"stale flag table\"}],\
+            \"extra_model_field\":\"ignored\"}\n```";
+        let v = parse_reviewer(text, "correctness", FROZEN_SHA).unwrap();
+        assert_eq!(
+            v,
+            ReviewerVerdict {
+                status: "changes".into(),
+                summary: Some("two items".into()),
+                head_sha: Some(FROZEN_SHA.into()),
+                tier_raise: Some("tier3".into()),
+                findings: vec![
+                    FactoryFinding {
+                        file: "src/main.rs".into(),
+                        line: 42,
+                        severity: "blocking".into(),
+                        class: "blocking_defect".into(),
+                        rationale: "panic on empty input".into(),
+                        suggested_fix: Some("guard the slice index".into()),
+                    },
+                    FactoryFinding {
+                        file: "README.md".into(),
+                        line: 0,
+                        severity: "info".into(),
+                        class: "non_blocking_suggestion".into(),
+                        rationale: "stale flag table".into(),
+                        suggested_fix: None,
+                    },
+                ],
+            }
+        );
+        // lenient tier_raise: unknown values are no raise, not an error
+        let lenient = parse_reviewer(
+            "```json\n{\"status\":\"approve\",\"tier_raise\":\"tier9\"}\n```",
+            "correctness",
+            FROZEN_SHA,
+        )
+        .unwrap();
+        assert_eq!(lenient.tier_raise, None);
+    }
+
+    #[test]
+    fn parse_reviewer_bad_severity_or_class_rejected() {
+        let bad_sev = "```json\n{\"status\":\"changes\",\"findings\":[\
+            {\"file\":\"a.rs\",\"line\":1,\"severity\":\"critical\",\
+            \"class\":\"blocking_defect\",\"rationale\":\"r\"}]}\n```";
+        assert!(matches!(
+            parse_reviewer(bad_sev, "correctness", FROZEN_SHA),
+            Err(RuntimeError::Parse(_))
+        ));
+        let bad_class = "```json\n{\"status\":\"changes\",\"findings\":[\
+            {\"file\":\"a.rs\",\"line\":1,\"severity\":\"major\",\
+            \"class\":\"nit\",\"rationale\":\"r\"}]}\n```";
+        assert!(matches!(
+            parse_reviewer(bad_class, "correctness", FROZEN_SHA),
+            Err(RuntimeError::Parse(_))
+        ));
+        let bad_status = "```json\n{\"status\":\"shipit\"}\n```";
+        assert!(matches!(
+            parse_reviewer(bad_status, "correctness", FROZEN_SHA),
+            Err(RuntimeError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn parse_reviewer_sha_mismatch_rejected() {
+        // absent echo is allowed (lenient); a present one MUST match the
+        // frozen round SHA (8A §1.4)
+        let absent = "```json\n{\"status\":\"approve\"}\n```";
+        assert!(parse_reviewer(absent, "correctness", FROZEN_SHA).is_ok());
+        let mismatch = "```json\n{\"status\":\"approve\",\"head_sha\":\"deadbeef\"}\n```";
+        assert!(matches!(
+            parse_reviewer(mismatch, "correctness", FROZEN_SHA),
+            Err(RuntimeError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn parse_reviewer_no_fence_is_parse_error() {
+        assert!(matches!(
+            parse_reviewer("looks good to me, approve!", "correctness", FROZEN_SHA),
+            Err(RuntimeError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn reviewer_findings_bind_reviewer_and_sha() {
+        let v = parse_reviewer(
+            "```json\n{\"status\":\"changes\",\"head_sha\":\"aa11bb22cc\",\"findings\":[\
+            {\"file\":\"src/auth.rs\",\"line\":7,\"severity\":\"security\",\
+            \"class\":\"blocking_defect\",\"rationale\":\"token logged\",\
+            \"suggested_fix\":\"redact\"},\
+            {\"file\":\"docs/x.md\",\"line\":0,\"severity\":\"minor\",\
+            \"class\":\"human_question\",\"rationale\":\"intended?\"}]}\n```",
+            "security",
+            FROZEN_SHA,
+        )
+        .unwrap();
+        let rows = reviewer_findings(&v, "security", FROZEN_SHA);
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .all(|f| f.reviewer == "security" && f.head_sha == FROZEN_SHA));
+        assert_eq!(rows[0].severity, factory_core::finding::Severity::Security);
+        assert_eq!(
+            rows[0].class,
+            factory_core::finding::FindingClass::BlockingDefect
+        );
+        assert!(rows[0].blocks());
+        assert_eq!(
+            rows[1].class,
+            factory_core::finding::FindingClass::HumanQuestion
+        );
+        assert_eq!(rows[1].line, 0);
+        assert_eq!(rows[1].suggested_fix, None);
+        assert!(!rows[1].blocks());
+    }
+
+    #[test]
+    fn agent_role_wire_names_and_prompt_files() {
+        assert_eq!(AgentRole::from_name("planner"), Some(AgentRole::Planner));
+        assert_eq!(
+            AgentRole::from_name("implementer"),
+            Some(AgentRole::Implementer)
+        );
+        assert_eq!(
+            AgentRole::from_name("correctness"),
+            Some(AgentRole::CorrectnessReviewer)
+        );
+        assert_eq!(
+            AgentRole::from_name("security"),
+            Some(AgentRole::SecurityReviewer)
+        );
+        assert_eq!(AgentRole::from_name("qa"), None);
+        assert_eq!(AgentRole::Planner.prompt_file(), "planner.md");
+        assert_eq!(AgentRole::Implementer.prompt_file(), "implementer.md");
+        assert_eq!(
+            AgentRole::CorrectnessReviewer.prompt_file(),
+            "correctness.md"
+        );
+        assert_eq!(AgentRole::SecurityReviewer.prompt_file(), "security.md");
     }
 
     #[test]

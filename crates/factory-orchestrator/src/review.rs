@@ -1,0 +1,1426 @@
+//! The M3 watch loop (contract §7): CI poll → SHA-frozen review rounds →
+//! consolidation → merge-ready presentation → merge observation. The pure
+//! decision core (`plan_review_step`) is unit-tested over plain data; the
+//! IO drivers below do nothing a decision core could not replay — every
+//! step is dedup-keyed, so a crashed watcher converges on re-watch
+//! (12A §5/§6), and every event append precedes its side effect.
+//!
+//! Reviewer policy lives here, not in prompts: reviewers see ONE frozen
+//! SHA in a READ-ONLY worktree, their runs are budget-gated before launch,
+//! an interrupted reviewer is re-dispatched inside the SAME round against
+//! the SAME sha (interrupted ≠ failed, 12A §4), and `merge_ready` stays the
+//! 8A predicate over store verdicts — the pr-agent advisory pass (contract
+//! §10) posts on GitHub but never writes a verdict or a finding.
+
+use std::io::Write;
+use std::thread::JoinHandle;
+
+use factory_agent::pr_agent::{run_pr_agent_review, PrAgentCfg};
+use factory_agent::{
+    extract_run_usage, parse_reviewer, reviewer_findings, AgentRole, OmpAdapter, OmpLaunch,
+    RunStatus,
+};
+use factory_core::event::{EscalationReason, FailureKind, InterruptReason, TaskEvent};
+use factory_core::finding::Severity;
+use factory_core::plan::hash_body;
+use factory_core::repo::RepoConfig;
+use factory_core::state::TaskState;
+use factory_core::tier::RiskTier;
+use factory_exec::{DockerSandbox, Mount, NetworkPolicy};
+use factory_github::GitHub;
+use factory_store::{CheckObservation, PlanRow, RunStatusName, Store, StoreError};
+use factory_verify::{consolidate, readiness, security_triggers, SecurityTrigger};
+
+use crate::flow::{
+    agent_env, agent_mounts, budget_exhausted, env_or, escalate_budget, finding_line,
+    parse_acceptance_criteria, read_prompt_file, AGENT_TIMEOUT_SECS,
+};
+use crate::flow::{Deps, FlowError, StepOutcome};
+use crate::worker::escalation_summary;
+
+// ---------------------------------------------------------------- decision
+
+/// What CI is doing for the watched head, as the last poll saw it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CiFacts {
+    /// Nothing observed yet for this head (every required name is
+    /// therefore "pending" in the rollup, 8A §3).
+    Unknown,
+    /// Queued / in progress / never started — not green, not red.
+    Pending,
+    /// Every required check completed `success` (empty required set ⇒
+    /// green: nothing to wait for).
+    Green,
+    /// Some required check completed without success; payload: names.
+    Red { failed: Vec<String> },
+}
+
+/// The review round's relation to the watched head (replay scan of the log).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoundFacts {
+    /// No `ReviewStarted` for this head yet.
+    None,
+    /// A round is open for this head (verdict rows may be partial).
+    Open,
+    /// The round for this head closed (`FindingsConsolidated` recorded).
+    ClosedForHead,
+}
+
+/// Everything one watch decision reads — plain facts, no IO.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchFacts {
+    /// The task log carries a head (`latest_head` is `Some`).
+    pub head_known: bool,
+    /// The approval binding is intact (same rule as the M2 drive: a state
+    /// past `AwaitingPlanApproval` means the latest plan row is approved).
+    pub plan_approved: bool,
+    pub ci: CiFacts,
+    pub round: RoundFacts,
+    /// Unacked security escalations exist (8A §5): the watcher waits for
+    /// the human, it does not keep burning reviewers against a parked gate.
+    pub escalation_pending: bool,
+}
+
+/// The one next step of the watch loop for these facts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewStep {
+    /// Re-poll the check runs; nothing else can proceed.
+    PollCi,
+    /// CI is red: record the failure events and hand off — the fix batch
+    /// runs next tick as the `Implementing` drive (payload: failed names).
+    FixCi { failed: Vec<String> },
+    /// CI green with no round for this head: append `ReviewStarted` (the
+    /// round begins here and only here — dedup makes replays exact).
+    StartRound,
+    /// The driver-side sub-step: dispatch these reviewer roles against the
+    /// frozen head (the pure core never returns it — it lives inside
+    /// `StartRound`/`AwaitVerdicts` execution, run rows decide re-dispatch).
+    DispatchReviewers { roles: Vec<String> },
+    /// A round is open: make sure every required role has a verdict row
+    /// (re-dispatch of interrupted reviewers happens inside
+    /// `DispatchReviewers` by run-row state), then consolidate when whole.
+    AwaitVerdicts,
+    /// The round already closed: consolidate and present (crash between
+    /// the verdict rows and the consolidation replay lands here).
+    Consolidate,
+    /// Nothing to watch (no head, binding revoked, gate parked).
+    Done,
+}
+
+/// Decide exactly one step (contract §7): `(PrOpen, ci known)` polls (the
+/// driver records `CiStarted` first when runs exist, which is what moves
+/// `PrOpen → ChecksAndReview`); `(CAR, Green, round None)` starts the
+/// round; `(CAR, Green, round Open)` awaits verdicts; a closed round
+/// consolidates. Gates (no head, no approval, pending escalations) park.
+pub fn plan_review_step(state: TaskState, facts: &WatchFacts) -> ReviewStep {
+    if !facts.head_known || !facts.plan_approved || facts.escalation_pending {
+        return ReviewStep::Done;
+    }
+    match &facts.ci {
+        CiFacts::Red { failed } => ReviewStep::FixCi {
+            failed: failed.clone(),
+        },
+        CiFacts::Unknown | CiFacts::Pending => ReviewStep::PollCi,
+        CiFacts::Green => match (state, facts.round) {
+            (TaskState::ChecksAndReview, RoundFacts::None) => ReviewStep::StartRound,
+            (TaskState::ChecksAndReview, RoundFacts::Open) => ReviewStep::AwaitVerdicts,
+            (TaskState::ChecksAndReview, RoundFacts::ClosedForHead) => ReviewStep::Consolidate,
+            // `PrOpen` with green CI: `CiStarted` (recorded by the driver on
+            // the same poll) is what moves the watch forward.
+            _ => ReviewStep::PollCi,
+        },
+    }
+}
+
+// -------------------------------------------------------------------- io
+
+/// One reviewer thread's ending, already written to `agent_runs` (+ verdict/
+/// finding rows where one was produced); `tick` maps these to events.
+enum RoleEnd {
+    /// Died without a verdict (launch fault, kill, timeout): the row closed
+    /// as `Interrupted`; the next tick re-dispatches the SAME role against
+    /// the SAME sha inside the SAME round (no new `ReviewStarted`, no round
+    /// cost — contract §7 step 4).
+    Interrupted(String),
+    /// Exited but produced no usable verdict (or the run itself failed):
+    /// the row closed as `Failed`; retried in place via
+    /// `AgentRunFailed { kind: Agent }`.
+    Failed(String),
+    /// Verdict parsed, findings + verdict row recorded.
+    Verdict {
+        run_id: String,
+        role: String,
+        escalate: bool,
+        tier_raise: Option<RiskTier>,
+    },
+}
+
+/// What one dispatch pass ended in.
+enum Dispatched {
+    /// The pre-dispatch budget gate spent the task (event + summary
+    /// recorded, nothing launched — mirrors `run_implementer_attempt`).
+    Escalated,
+    /// Every required role has a verdict row for this head: consolidate.
+    Complete { escalate_roles: Vec<String> },
+    /// Some required role is still without a verdict row: waiting.
+    Incomplete,
+}
+
+/// One pass of the review loop for the watched head (contract §7 steps
+/// 1-6). Every append is anomaly-tolerant: a rejected transition prints,
+/// it never aborts the watch (12A §2).
+pub fn drive_review_cycle(
+    cfg: &RepoConfig,
+    deps: &mut Deps,
+    pr_agent: Option<(&PrAgentCfg, &str)>,
+    out: &mut dyn Write,
+) -> Result<StepOutcome, FlowError> {
+    let Deps {
+        store,
+        task_id,
+        omp: _,
+        gh,
+        ssh_key,
+        known_hosts,
+        prompts_dir,
+        traces_dir,
+    } = deps;
+    let task_id = *task_id;
+
+    // 1. The head is the log's, not memory's (contract §0): latest
+    // `PrCreated`/`PrUpdated`. No PR yet is not a failure — just unwatchable.
+    let Some((pr_number, sha)) = store.latest_head(task_id)? else {
+        return Ok(StepOutcome::Waiting);
+    };
+    let plan = store
+        .latest_plan_version(task_id)?
+        .ok_or_else(|| FlowError::Plan(format!("task {task_id}: no plan version stored")))?;
+    let tier = crate::flow::plan_tier(&plan);
+    let mut state = store.project(task_id)?.state;
+    // Same approval-binding rule as the M2 drive: a task past
+    // `AwaitingPlanApproval` has its latest plan row approved.
+    let plan_approved = state != TaskState::AwaitingPlanApproval;
+
+    // 2. Poll the check runs and UPSERT the observations (latest wins,
+    // 8A §3). Any observation on a `PrOpen` head is the fact that the
+    // checks started — canonical key, so the replay never double-counts.
+    let runs = gh.list_check_runs(&cfg.github.owner, &cfg.github.repo, &sha)?;
+    let obs: Vec<CheckObservation> = runs
+        .iter()
+        .map(|r| CheckObservation {
+            name: r.name.clone(),
+            status: r.status.clone(),
+            conclusion: r.conclusion.clone(),
+            details_url: r.details_url.clone(),
+        })
+        .collect();
+    store.record_check_states(task_id, &sha, &obs)?;
+    if state == TaskState::PrOpen && !runs.is_empty() {
+        watch_append(
+            store,
+            task_id,
+            &TaskEvent::CiStarted {
+                head_sha: sha.clone(),
+            },
+            &format!("m3:ci_started:{task_id}:{sha}"),
+            out,
+        )?;
+        state = store.project(task_id)?.state;
+    }
+
+    // 3. Roll up the required checks (empty required set ⇒ green) and
+    // fingerprint the observation set so a re-poll with identical facts
+    // appends nothing new.
+    let rollup = store.ci_rollup(task_id, &sha, &cfg.required_checks)?;
+    let fp = ci_fingerprint(&runs);
+    let ci = if !rollup.failed.is_empty() {
+        CiFacts::Red {
+            failed: rollup.failed.iter().map(|f| f.name.clone()).collect(),
+        }
+    } else if rollup.green {
+        CiFacts::Green
+    } else if runs.is_empty() {
+        CiFacts::Unknown
+    } else {
+        CiFacts::Pending
+    };
+    let facts = WatchFacts {
+        head_known: true,
+        plan_approved,
+        ci: ci.clone(),
+        round: round_facts(store, task_id, &sha)?,
+        escalation_pending: store.pending_security_escalations(task_id)? > 0,
+    };
+    match plan_review_step(state, &facts) {
+        ReviewStep::Done | ReviewStep::PollCi => Ok(StepOutcome::Waiting),
+        ReviewStep::FixCi { failed } => {
+            watch_append(
+                store,
+                task_id,
+                &TaskEvent::CiCompleted {
+                    head_sha: sha.clone(),
+                    green: false,
+                },
+                &format!("m3:ci_done:{task_id}:{sha}:{fp}"),
+                out,
+            )?;
+            // Red CI is the taxonomy's `Ci` failure: `apply` routes
+            // `ChecksAndReview → Implementing` for the fix batch (§7).
+            watch_append(
+                store,
+                task_id,
+                &TaskEvent::AgentRunFailed {
+                    run_id: "ci".into(),
+                    kind: FailureKind::Ci,
+                },
+                &format!("m3:ci_fail:{task_id}:{sha}:{fp}"),
+                out,
+            )?;
+            writeln!(
+                out,
+                "task {task_id}: CI red at {sha} ({} failing check(s)) — fix batch next",
+                failed.len()
+            )?;
+            Ok(StepOutcome::Waiting)
+        }
+        step @ (ReviewStep::StartRound | ReviewStep::AwaitVerdicts | ReviewStep::Consolidate) => {
+            watch_append(
+                store,
+                task_id,
+                &TaskEvent::CiCompleted {
+                    head_sha: sha.clone(),
+                    green: true,
+                },
+                &format!("m3:ci_done:{task_id}:{sha}:{fp}"),
+                out,
+            )?;
+            let worktree = prepare_worktree(cfg, ssh_key, known_hosts, task_id, &sha)?;
+            let dispatched = if facts.round == RoundFacts::ClosedForHead {
+                Dispatched::Complete {
+                    escalate_roles: Vec::new(),
+                }
+            } else {
+                let fresh = step == ReviewStep::StartRound;
+                if fresh {
+                    // 4. One round per head, forever (`m3:review` dedup):
+                    // this append is what increments `review_round`, and a
+                    // replay lands on the same key so it never double-counts.
+                    watch_append(
+                        store,
+                        task_id,
+                        &TaskEvent::ReviewStarted {
+                            head_sha: sha.clone(),
+                        },
+                        &format!("m3:review:{task_id}:{sha}"),
+                        out,
+                    )?;
+                }
+                dispatch_round(
+                    cfg,
+                    store,
+                    prompts_dir,
+                    traces_dir,
+                    task_id,
+                    pr_number,
+                    &sha,
+                    tier,
+                    &plan,
+                    &worktree,
+                    pr_agent,
+                    fresh,
+                    out,
+                )?
+            };
+            match dispatched {
+                Dispatched::Escalated => Ok(StepOutcome::Escalated),
+                Dispatched::Incomplete => Ok(StepOutcome::Waiting),
+                Dispatched::Complete { escalate_roles } => {
+                    // 5. Consolidation + security gate + comments.
+                    consolidate_round(
+                        cfg,
+                        store,
+                        gh,
+                        task_id,
+                        pr_number,
+                        &sha,
+                        &worktree,
+                        &escalate_roles,
+                        out,
+                    )?;
+                    // 6. Ready presentation, whatever closed the round.
+                    let ci_green = store.ci_rollup(task_id, &sha, &cfg.required_checks)?.green;
+                    present_ready(cfg, store, gh, task_id, pr_number, &sha, ci_green, out)?;
+                    Ok(StepOutcome::Waiting)
+                }
+            }
+        }
+        ReviewStep::DispatchReviewers { roles } => {
+            // The pure core never returns this; the driver executes it
+            // inside `StartRound`/`AwaitVerdicts`. Reaching it means the
+            // roles were computed elsewhere — poll instead of guessing.
+            let _ = roles;
+            Ok(StepOutcome::Waiting)
+        }
+    }
+}
+
+/// The merge observer (contract §7 `observe_merge`): for `AwaitingMerge` —
+/// and for stale `PrOpen`/`ChecksAndReview` rows whose PR got merged —
+/// reconcile the head, then close out. A merged PR whose log still watches
+/// appends the observed facts in order under their CANONICAL keys so the
+/// replay stays exact (12A §9 human merge; the exit-run closeout of tasks
+/// 1 and 3).
+pub fn observe_merge(
+    cfg: &RepoConfig,
+    deps: &mut Deps,
+    out: &mut dyn Write,
+) -> Result<StepOutcome, FlowError> {
+    let Deps {
+        store, task_id, gh, ..
+    } = deps;
+    let task_id = *task_id;
+    let branch = factory_git::branch_name(task_id);
+    let Some(pr) = gh.pr_for_branch(&cfg.github.owner, &cfg.github.repo, &branch)? else {
+        return Ok(StepOutcome::Waiting); // no PR on GitHub: nothing to observe
+    };
+    if !pr.merged {
+        // Open PR: reconcile the head — the human may have pushed (12A §9).
+        if let Some((_, recorded)) = &store.latest_head(task_id)? {
+            if &pr.head_sha != recorded {
+                watch_append(
+                    store,
+                    task_id,
+                    &TaskEvent::PrUpdated {
+                        head_sha: pr.head_sha.clone(),
+                    },
+                    &format!("m3:prupd:{task_id}:{}", pr.head_sha),
+                    out,
+                )?;
+                writeln!(
+                    out,
+                    "task {task_id}: head reconciled {} -> {} (human push)",
+                    recorded, pr.head_sha
+                )?;
+            }
+        }
+        return Ok(StepOutcome::Waiting);
+    }
+    let sha = pr.merge_sha.clone().unwrap_or_else(|| pr.head_sha.clone());
+    let state = store.project(task_id)?.state;
+    // Stale-row closeout: append exactly what the watch would have seen,
+    // under the same keys the watch would have used.
+    if state == TaskState::PrOpen {
+        watch_append(
+            store,
+            task_id,
+            &TaskEvent::CiStarted {
+                head_sha: sha.clone(),
+            },
+            &format!("m3:ci_started:{task_id}:{sha}"),
+            out,
+        )?;
+    }
+    if matches!(state, TaskState::PrOpen | TaskState::ChecksAndReview) {
+        watch_append(
+            store,
+            task_id,
+            &TaskEvent::ReviewStarted {
+                head_sha: sha.clone(),
+            },
+            &format!("m3:review:{task_id}:{sha}"),
+            out,
+        )?;
+        watch_append(
+            store,
+            task_id,
+            &TaskEvent::FindingsConsolidated {
+                head_sha: sha.clone(),
+                blocking: 0,
+            },
+            &format!("m3:consolidated:{task_id}:{sha}"),
+            out,
+        )?;
+    }
+    watch_append(
+        store,
+        task_id,
+        &TaskEvent::Merged { sha: sha.clone() },
+        &format!("m3:merged:{task_id}:{sha}"),
+        out,
+    )?;
+    if store.project(task_id)?.state == TaskState::Merged {
+        writeln!(out, "task {task_id}: PR merged at {sha} — task closed")?;
+        return Ok(StepOutcome::Merged);
+    }
+    Ok(StepOutcome::Waiting)
+}
+
+// ------------------------------------------------------------- internals
+
+/// Append one watch event; an illegal transition is an anomaly print (the
+/// human or a parallel closeout already moved the task), never an abort —
+/// `Recorder::record_keyed` semantics with 12A §2 tolerance. Returns
+/// whether THIS call appended (fresh appends are the posting trigger for
+/// the findings digest).
+fn watch_append(
+    store: &Store,
+    task_id: u64,
+    event: &TaskEvent,
+    key: &str,
+    out: &mut dyn Write,
+) -> Result<bool, FlowError> {
+    match store.record(task_id, event, key) {
+        Ok(appended) => Ok(appended),
+        Err(StoreError::Transition(t)) => {
+            writeln!(out, "task {task_id}: anomaly, event {key} rejected — {t}")?;
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Short fingerprint of the poll: sorted `name=status:conclusion` lines,
+/// hashed, 16 hex chars. Two polls with the same facts produce the same
+/// fp, so the `CiCompleted` dedup key makes the second poll append-free.
+fn ci_fingerprint(runs: &[factory_github::CheckRun]) -> String {
+    let mut lines: Vec<String> = runs
+        .iter()
+        .map(|r| {
+            format!(
+                "{}={}:{}",
+                r.name,
+                r.status,
+                r.conclusion.as_deref().unwrap_or("-")
+            )
+        })
+        .collect();
+    lines.sort();
+    hash_body(&lines.join("\n"))[..16].to_string()
+}
+
+/// The round's relation to this head, from the log (the events are the
+/// source of truth, 12A §1).
+fn round_facts(store: &Store, task_id: u64, sha: &str) -> Result<RoundFacts, FlowError> {
+    let mut opened = false;
+    let mut closed = false;
+    for rec in store.replay(task_id)? {
+        match &rec.event {
+            TaskEvent::ReviewStarted { head_sha } if head_sha == sha => opened = true,
+            TaskEvent::FindingsConsolidated { head_sha, .. } if head_sha == sha => closed = true,
+            _ => {}
+        }
+    }
+    Ok(if closed {
+        RoundFacts::ClosedForHead
+    } else if opened {
+        RoundFacts::Open
+    } else {
+        RoundFacts::None
+    })
+}
+
+/// The task worktree, ready for inspection at exactly `sha`: fetch (the
+/// head may be newer than anything local), idempotent worktree creation
+/// (a crashed watcher may have lost nothing, or everything pre-push),
+/// then the detached freeze (contract §7 step 4).
+fn prepare_worktree(
+    cfg: &RepoConfig,
+    ssh_key: &std::path::Path,
+    known_hosts: &std::path::Path,
+    task_id: u64,
+    sha: &str,
+) -> Result<std::path::PathBuf, FlowError> {
+    let planned =
+        factory_git::worktree_path(&cfg.worktrees_root.to_string_lossy(), &cfg.name, task_id);
+    if !planned.exists() {
+        factory_git::create_worktree(
+            &cfg.checkout,
+            &cfg.worktrees_root,
+            &cfg.name,
+            task_id,
+            &cfg.base_branch,
+        )?;
+    }
+    factory_git::fetch_ssh(&cfg.checkout, &cfg.github.ssh_url(), ssh_key, known_hosts)?;
+    factory_git::checkout_detached(&planned, sha)?;
+    Ok(planned)
+}
+
+/// Required reviewer roles for the tier: the registry list mapped through
+/// `AgentRole::from_name` (unknown names are a registry bug, skipped with a
+/// line), tier 1 truncated to the first (8A §6 gates).
+fn required_roles(
+    cfg: &RepoConfig,
+    tier: RiskTier,
+    out: &mut dyn Write,
+) -> Result<Vec<(String, AgentRole)>, FlowError> {
+    let mut roles: Vec<(String, AgentRole)> = Vec::new();
+    for name in &cfg.reviewers {
+        match AgentRole::from_name(name) {
+            Some(role) => roles.push((name.clone(), role)),
+            None => writeln!(
+                out,
+                "task registry: reviewer {name:?} is not a known role; skipped"
+            )?,
+        }
+    }
+    if tier == RiskTier::Tier1 {
+        roles.truncate(1);
+    }
+    Ok(roles)
+}
+
+/// Whether `reviewer` has a verdict row for `sha`. Approvals are the strong
+/// signal; a `changes`/`escalate` verdict is identified through the findings
+/// it filed. (8A §2: reviewers classify, not complain — a non-approval that
+/// filed nothing gets re-dispatched, which is a wasted read-only run, never
+/// a wrong gate.)
+fn role_verdict_recorded(
+    store: &Store,
+    task_id: u64,
+    sha: &str,
+    reviewer: &str,
+) -> Result<bool, StoreError> {
+    if store.reviewers_approved(task_id, sha, &[reviewer.to_string()])? {
+        return Ok(true);
+    }
+    Ok(store
+        .findings_for(task_id, sha)?
+        .iter()
+        .any(|f| f.reviewer == reviewer))
+}
+
+/// Dispatch the roles still without verdict rows (one std::thread each,
+/// joined here — consolidation NEVER runs on a half-joined round), plus the
+/// concurrent pr-agent advisory pass when this drive opened the round
+/// (contract §10). Run rows bookend every launch (12A §4).
+#[allow(clippy::too_many_arguments)]
+fn dispatch_round(
+    cfg: &RepoConfig,
+    store: &Store,
+    prompts_dir: &std::path::Path,
+    traces_dir: &std::path::Path,
+    task_id: u64,
+    pr_number: u64,
+    sha: &str,
+    tier: RiskTier,
+    plan: &PlanRow,
+    worktree: &std::path::Path,
+    pr_agent: Option<(&PrAgentCfg, &str)>,
+    fresh_round: bool,
+    out: &mut dyn Write,
+) -> Result<Dispatched, FlowError> {
+    let roles = required_roles(cfg, tier, out)?;
+    let pending: Vec<(String, AgentRole)> = roles
+        .iter()
+        .filter(|(name, _)| !role_verdict_recorded(store, task_id, sha, name).unwrap_or(false))
+        .cloned()
+        .collect();
+    if pending.is_empty() {
+        return Ok(Dispatched::Complete {
+            escalate_roles: Vec::new(),
+        });
+    }
+
+    // Budget gate BEFORE dispatch (12A §10), mirroring the implementer:
+    // a spent budget launches nothing.
+    let first_run_id = format!(
+        "factory-task{task_id}-{}-{}",
+        pending[0].0,
+        store.next_attempt(task_id, &pending[0].0)?
+    );
+    if let Some(name) = budget_exhausted(store, task_id, tier)? {
+        escalate_budget(store, task_id, name, &first_run_id)?;
+        writeln!(
+            out,
+            "task {task_id}: budget `{name}` exhausted before reviewer dispatch"
+        )?;
+        return Ok(Dispatched::Escalated);
+    }
+
+    let interrupt_detail = serde_json::to_string(&InterruptReason::ProcessExit { code: None })?;
+    let failure_detail = serde_json::to_string(&FailureKind::Agent)?;
+    let mut handles: Vec<JoinHandle<Result<RoleEnd, StoreError>>> = Vec::new();
+    let step = ReviewStep::DispatchReviewers {
+        roles: pending.iter().map(|(n, _)| n.clone()).collect(),
+    };
+    writeln!(out, "task {task_id}: {step:?}")?;
+    for (name, role) in pending {
+        let attempt = store.next_attempt(task_id, &name)?;
+        let run_id = format!("factory-task{task_id}-{name}-{attempt}");
+        store.start_run(task_id, &run_id, attempt, &name)?;
+        let launch = reviewer_launch(cfg, traces_dir, task_id, worktree, &name, attempt)?;
+        let prompt = reviewer_prompt(cfg, prompts_dir, role, plan, sha, tier)?;
+        let store = store.clone();
+        let traces = traces_dir.to_path_buf();
+        let sha = sha.to_string();
+        let interrupt_detail = interrupt_detail.clone();
+        let failure_detail = failure_detail.clone();
+        handles.push(std::thread::spawn(move || {
+            reviewer_run(
+                &store,
+                &traces,
+                task_id,
+                &name,
+                &run_id,
+                &launch,
+                &prompt,
+                &sha,
+                &interrupt_detail,
+                &failure_detail,
+            )
+        }));
+    }
+
+    // §10: the advisory pr-agent pass rides the fresh round, concurrent,
+    // advisory bookkeeping only — NEVER an event, NEVER a state change.
+    let mut agent_handle: Option<JoinHandle<Result<Option<String>, StoreError>>> = None;
+    if fresh_round {
+        if let Some((pa, token)) = pr_agent {
+            let run_id = format!("factory-task{task_id}-pragent-{}", &sha[..7.min(sha.len())]);
+            if store.run_exists(&run_id)? {
+                writeln!(
+                    out,
+                    "task {task_id}: pr-agent pass for {run_id} already exists"
+                )?;
+            } else {
+                store.start_run(task_id, &run_id, 1, "pr-agent")?;
+                let pa = pa.clone();
+                let token = token.to_string();
+                let pr_url = format!(
+                    "https://github.com/{}/{}/pull/{pr_number}",
+                    cfg.github.owner, cfg.github.repo
+                );
+                let store = store.clone();
+                agent_handle = Some(std::thread::spawn(move || {
+                    let res =
+                        run_pr_agent_review(&pa, &token, &pr_url, AGENT_TIMEOUT_SECS, &run_id);
+                    match res {
+                        Ok(text) => {
+                            let usage = extract_run_usage(&text);
+                            store.finish_run(
+                                &run_id,
+                                RunStatusName::Completed,
+                                None,
+                                None,
+                                Some(usage.tokens as i64),
+                                Some(usage.tool_calls as i64),
+                            )?;
+                            Ok(None)
+                        }
+                        Err(e) => {
+                            store.finish_run(
+                                &run_id,
+                                RunStatusName::Failed,
+                                Some(&e.to_string()),
+                                None,
+                                None,
+                                None,
+                            )?;
+                            Ok(Some(format!("pr-agent advisory pass failed: {e}")))
+                        }
+                    }
+                }));
+            }
+        }
+    }
+
+    // Join everything before interpreting anything (the consolidation
+    // below reads the verdict rows these threads wrote).
+    let mut ends = Vec::new();
+    for h in handles {
+        ends.push(
+            h.join()
+                .map_err(|_| FlowError::Plan("reviewer thread panicked".into()))??,
+        );
+    }
+    let advisory = if let Some(h) = agent_handle {
+        h.join()
+            .map_err(|_| FlowError::Plan("pr-agent thread panicked".into()))??
+    } else {
+        None
+    };
+    if let Some(line) = advisory {
+        writeln!(
+            out,
+            "task {task_id}: {line} (advisory — no event, no state change)"
+        )?;
+    }
+
+    let mut escalate_roles = Vec::new();
+    let mut raise: Option<RiskTier> = None;
+    for end in ends {
+        match end {
+            RoleEnd::Interrupted(run_id) => {
+                watch_append(
+                    store,
+                    task_id,
+                    &TaskEvent::AgentRunInterrupted {
+                        run_id: run_id.clone(),
+                        reason: InterruptReason::ProcessExit { code: None },
+                    },
+                    &format!("interrupt:{run_id}"),
+                    out,
+                )?;
+                writeln!(
+                    out,
+                    "task {task_id}: reviewer run {run_id} interrupted (not failed)"
+                )?;
+            }
+            RoleEnd::Failed(run_id) => {
+                // Bad verdict on an exited run: genuinely failed, retried
+                // in place (12A §4/§5) — no verdict row, so the round stays
+                // open and the next tick re-dispatches.
+                watch_append(
+                    store,
+                    task_id,
+                    &TaskEvent::AgentRunFailed {
+                        run_id: run_id.clone(),
+                        kind: FailureKind::Agent,
+                    },
+                    &format!("failed:{run_id}"),
+                    out,
+                )?;
+                writeln!(
+                    out,
+                    "task {task_id}: reviewer run {run_id} failed (bad verdict)"
+                )?;
+            }
+            RoleEnd::Verdict {
+                run_id,
+                role,
+                escalate,
+                tier_raise,
+            } => {
+                writeln!(
+                    out,
+                    "task {task_id}: reviewer run {run_id} verdict recorded"
+                )?;
+                if escalate {
+                    // The ROLE names an escalation trigger, not the run:
+                    // re-dispatching an `escalate` reviewer must not mint a
+                    // second row under a new attempt number.
+                    escalate_roles.push(role);
+                }
+                if let Some(t) = tier_raise {
+                    raise = Some(match raise {
+                        Some(cur) if cur >= t => cur,
+                        _ => t,
+                    });
+                }
+            }
+        }
+    }
+
+    // Tier raises only ever raise (8A §6: only a human lowers).
+    if let Some(t) = raise {
+        if t > tier {
+            store.set_tier(task_id, t)?;
+            writeln!(out, "task {task_id}: reviewer raised the tier to {t:?}")?;
+        }
+    }
+
+    let whole = {
+        let mut all = true;
+        for (name, _) in &roles {
+            if !role_verdict_recorded(store, task_id, sha, name)? {
+                all = false;
+            }
+        }
+        all
+    };
+    Ok(if whole {
+        Dispatched::Complete { escalate_roles }
+    } else {
+        Dispatched::Incomplete
+    })
+}
+
+/// One reviewer run, executed on its thread: launch, close the run row with
+/// its accounting, parse the verdict, bind findings + verdict rows. Store
+/// errors travel back through the join; nothing here touches the event log
+/// (`tick` maps events — 12A §5's error mapping stays single-owner).
+#[allow(clippy::too_many_arguments)]
+fn reviewer_run(
+    store: &Store,
+    traces_dir: &std::path::Path,
+    task_id: u64,
+    name: &str,
+    run_id: &str,
+    launch: &OmpLaunch,
+    prompt: &str,
+    sha: &str,
+    interrupt_detail: &str,
+    failure_detail: &str,
+) -> Result<RoleEnd, StoreError> {
+    let omp = OmpAdapter::new(DockerSandbox, traces_dir.to_path_buf());
+    let result = match omp.run_role(launch, prompt, AGENT_TIMEOUT_SECS) {
+        Ok(r) => r,
+        // Launch died before any verdict: interrupted, not failed — the row
+        // closes and the next tick re-dispatches the same role+sha+round.
+        Err(_) => {
+            store.finish_run(
+                run_id,
+                RunStatusName::Interrupted,
+                Some(interrupt_detail),
+                None,
+                None,
+                None,
+            )?;
+            return Ok(RoleEnd::Interrupted(run_id.to_string()));
+        }
+    };
+    let tokens = result.usage.tokens as i64;
+    let tool_calls = result.usage.tool_calls as i64;
+    let trace = result.tool_trace_path.as_str();
+    match result.status {
+        RunStatus::Completed => {
+            store.finish_run(
+                run_id,
+                RunStatusName::Completed,
+                None,
+                Some(trace),
+                Some(tokens),
+                Some(tool_calls),
+            )?;
+            match parse_reviewer(&result.output, name, sha) {
+                Ok(verdict) => {
+                    for f in reviewer_findings(&verdict, name, sha) {
+                        // UNIQUE (task, head, file, line, class): three
+                        // reviewers, one work item (8A §2).
+                        store.insert_finding(task_id, run_id, &f)?;
+                    }
+                    let approved = verdict.status == "approve";
+                    // UNIQUE run_id: replaying a crashed round re-records
+                    // the verdict safely.
+                    store.record_verdict(task_id, run_id, name, sha, approved)?;
+                    let tier_raise = match verdict.tier_raise.as_deref() {
+                        Some("tier2") => Some(RiskTier::Tier2),
+                        Some("tier3") => Some(RiskTier::Tier3),
+                        _ => None,
+                    };
+                    Ok(RoleEnd::Verdict {
+                        run_id: run_id.to_string(),
+                        role: name.to_string(),
+                        escalate: verdict.status == "escalate",
+                        tier_raise,
+                    })
+                }
+                Err(_) => {
+                    // Exited 0 with an unusable verdict: genuinely failed
+                    // (12A §4), row closes WITH its accounting.
+                    store.finish_run(
+                        run_id,
+                        RunStatusName::Failed,
+                        Some(failure_detail),
+                        Some(trace),
+                        Some(tokens),
+                        Some(tool_calls),
+                    )?;
+                    Ok(RoleEnd::Failed(run_id.to_string()))
+                }
+            }
+        }
+        RunStatus::Failed => {
+            store.finish_run(
+                run_id,
+                RunStatusName::Failed,
+                Some(failure_detail),
+                Some(trace),
+                Some(tokens),
+                Some(tool_calls),
+            )?;
+            Ok(RoleEnd::Failed(run_id.to_string()))
+        }
+        RunStatus::Interrupted => {
+            store.finish_run(
+                run_id,
+                RunStatusName::Interrupted,
+                Some(interrupt_detail),
+                Some(trace),
+                Some(tokens),
+                Some(tool_calls),
+            )?;
+            Ok(RoleEnd::Interrupted(run_id.to_string()))
+        }
+    }
+}
+
+/// Reviewer launch: the worktree READ-ONLY at `/work` (reviewers inspect,
+/// change nothing), the primary checkout mounted read-only AT ITS HOST PATH
+/// — the same gitdir-identity invariant as `implementer_launch`'s comment
+/// records (live run 11: without it the agent invents a private store) —
+/// the review guide read-only at `/review-guide`, GitHub egress, and NO
+/// cache volumes (nothing compiles).
+fn reviewer_launch(
+    cfg: &RepoConfig,
+    traces_dir: &std::path::Path,
+    task_id: u64,
+    worktree: &std::path::Path,
+    role_name: &str,
+    attempt: u64,
+) -> Result<OmpLaunch, FlowError> {
+    let mut mounts = agent_mounts(traces_dir, task_id)?;
+    mounts.push(Mount {
+        host: cfg.checkout.clone(),
+        container: cfg.checkout.clone(),
+        read_only: true,
+        repo_store: true,
+    });
+    mounts.push(Mount {
+        host: env_or(
+            "FACTORY_REVIEW_GUIDE_DIR",
+            "/home/factory/factory/review-guide",
+        ),
+        container: "/review-guide".into(),
+        read_only: true,
+        repo_store: false,
+    });
+    Ok(OmpLaunch {
+        runner_image: cfg.runner_image.clone(),
+        worktree: worktree.to_path_buf(),
+        worktree_readonly: true,
+        mounts,
+        env_assignments: agent_env(),
+        cache_volumes: Vec::new(),
+        network: NetworkPolicy::GithubOnly,
+        container_name: format!("factory-task{task_id}-{role_name}-{attempt}"),
+    })
+}
+
+/// Role prompt + the orchestrator-owned constraint block: frozen sha,
+/// base branch, diff instruction, plan body/hash + acceptance criteria,
+/// tier, and the review-guide mount (contract §7 step 4). Constraints are
+/// handed over; authority never is.
+fn reviewer_prompt(
+    cfg: &RepoConfig,
+    prompts_dir: &std::path::Path,
+    role: AgentRole,
+    plan: &PlanRow,
+    sha: &str,
+    tier: RiskTier,
+) -> Result<String, FlowError> {
+    let base = read_prompt_file(prompts_dir, role.prompt_file())?;
+    let mut s = String::from("\n\n## Round constraints (orchestrator-owned)\n");
+    s.push_str(&format!(
+        "- frozen head SHA: `{sha}` — `/work` is checked out at exactly this commit.\n"
+    ));
+    s.push_str(&format!(
+        "- judge `git diff {}...{sha}` plus full-file reads of every touched file.\n",
+        cfg.base_branch
+    ));
+    s.push_str(&format!(
+        "- the verdict MUST echo `head_sha` = `{sha}`; a verdict citing anything else is discarded (8A §1.4).\n"
+    ));
+    s.push_str("- `/work` is READ-ONLY: review changes nothing, commits nothing.\n");
+    s.push_str("- the review guide is mounted read-only at `/review-guide`; apply its README path map and name the docs applied, or write `no area doc matched` in the summary.\n");
+    s.push_str(&format!("- tier: `{tier:?}`.\n"));
+    s.push_str(&format!(
+        "\n## Approved plan (hash `{}`)\n\n{}\n",
+        plan.hash, plan.body
+    ));
+    let criteria = parse_acceptance_criteria(&plan.body);
+    if !criteria.is_empty() {
+        s.push_str("\n## Acceptance criteria\n\n");
+        for c in &criteria {
+            s.push_str(&format!("- {c}\n"));
+        }
+    }
+    Ok(format!("{base}{s}"))
+}
+
+/// Consolidation (contract §7 step 5): dedupe + route, the round-closing
+/// event FIRST, then the security gate, the human-question park, the
+/// escalation packet, and the findings digest comment. `Escalated` is
+/// appended only from states whose `apply` arm accepts it.
+#[allow(clippy::too_many_arguments)]
+fn consolidate_round(
+    cfg: &RepoConfig,
+    store: &Store,
+    gh: &mut GitHub,
+    task_id: u64,
+    pr_number: u64,
+    sha: &str,
+    worktree: &std::path::Path,
+    escalate_roles: &[String],
+    out: &mut dyn Write,
+) -> Result<(), FlowError> {
+    let findings = store.findings_for(task_id, sha)?;
+    let cons = consolidate(&findings);
+    let fresh = watch_append(
+        store,
+        task_id,
+        &TaskEvent::FindingsConsolidated {
+            head_sha: sha.to_string(),
+            blocking: cons.blocking,
+        },
+        &format!("m3:consolidated:{task_id}:{sha}"),
+        out,
+    )?;
+
+    // Deterministic security triggers (8A §5 enforced subset): added diff
+    // lines, protected-path touches, auth-class path segments — plus every
+    // blocking/security finding and every `escalate`-status reviewer (rows
+    // dedup on (task, head, trigger), so re-polls never spam the gate).
+    let diff =
+        factory_git::git_workdir(worktree, &["diff", &format!("{}...{sha}", cfg.base_branch)])
+            .unwrap_or_default();
+    let touched = factory_git::touched_paths(worktree, &cfg.base_branch).unwrap_or_default();
+    let mut triggers: Vec<String> = security_triggers(&diff, &touched, &cfg.protected_paths)
+        .iter()
+        .map(trigger_key)
+        .collect();
+    for f in findings
+        .iter()
+        .filter(|f| matches!(f.severity, Severity::Blocking | Severity::Security))
+    {
+        triggers.push(format!("finding:{}:{}", f.file, f.line));
+    }
+    for run_id in escalate_roles {
+        triggers.push(format!("escalate:{run_id}"));
+    }
+    let mut raised = 0usize;
+    for t in &triggers {
+        // `findings_for` does not expose row ids; the trigger string names
+        // the finding site, the gate itself needs no pointer.
+        if store.raise_security_escalation(task_id, sha, t, None)? {
+            raised += 1;
+        }
+    }
+    if raised > 0 {
+        writeln!(
+            out,
+            "task {task_id}: {raised} security escalation(s) raised at {sha}"
+        )?;
+    }
+
+    let mut escalated_reason: Option<EscalationReason> = None;
+    let state = store.project(task_id)?.state;
+    let securable = store.pending_security_escalations(task_id)? > 0
+        && matches!(state, TaskState::Implementing | TaskState::ChecksAndReview);
+    if securable
+        && watch_append(
+            store,
+            task_id,
+            &TaskEvent::Escalated {
+                reason: EscalationReason::SecurityFinding,
+            },
+            &format!("m3:sec:{task_id}:{sha}"),
+            out,
+        )?
+    {
+        escalated_reason = Some(EscalationReason::SecurityFinding);
+    }
+
+    // HumanQuestion findings park the task for the human (8A §2) — from
+    // states whose `apply` arm accepts `AskPending`; from `AwaitingMerge`
+    // the questions ride the findings comment below (no arm there).
+    if let Some(q) = cons.questions.first() {
+        let state = store.project(task_id)?.state;
+        if matches!(
+            state,
+            TaskState::Implementing | TaskState::ChecksAndReview | TaskState::PrOpen
+        ) {
+            watch_append(
+                store,
+                task_id,
+                &TaskEvent::AskPending {
+                    run_id: format!("factory-task{task_id}-{}", q.reviewer),
+                },
+                &format!("m3:ask:{task_id}:{sha}"),
+                out,
+            )?;
+        }
+    }
+
+    // Escalation packet (12A §10 + §7): written whenever THIS drive appended
+    // an `Escalated`; posted at most once per escalation row (marker column).
+    if let Some(reason) = escalated_reason {
+        let failing: Vec<String> = std::iter::once(format!(
+            "security escalations pending for head `{sha}`: {}",
+            triggers.join(", ")
+        ))
+        .collect();
+        let events = store.replay(task_id)?;
+        let packet = escalation_summary(reason, &failing, &events);
+        store.write_escalation(task_id, "security_finding", &packet)?;
+        let latest = store.latest_escalation_id(task_id)?;
+        if latest.is_some() && latest != store.escalation_commented_id(task_id)? {
+            gh.post_comment(&cfg.github.owner, &cfg.github.repo, pr_number, &packet)?;
+            if let Some(id) = latest {
+                store.set_escalation_commented(task_id, id)?;
+            }
+            writeln!(
+                out,
+                "task {task_id}: escalation packet posted on PR #{pr_number}"
+            )?;
+        }
+    }
+
+    // Findings digest comment: only on the FRESH consolidation append, so
+    // each (task, sha) round posts exactly once (the event append dedupes).
+    if fresh && !cons.unique.is_empty() {
+        let mut body = format!(
+            "## Review round at `{sha}`\n\n{} finding(s), {} blocking:\n\n",
+            cons.unique.len(),
+            cons.blocking
+        );
+        for f in &cons.unique {
+            body.push_str(&finding_line(f));
+        }
+        if !cons.questions.is_empty() {
+            body.push_str(
+                "\nQuestions for the human (`factory status` parks this task until answered):\n\n",
+            );
+            for q in &cons.questions {
+                body.push_str(&finding_line(q));
+            }
+        }
+        gh.post_comment(&cfg.github.owner, &cfg.github.repo, pr_number, &body)?;
+        writeln!(
+            out,
+            "task {task_id}: findings digest posted on PR #{pr_number}"
+        )?;
+    }
+    Ok(())
+}
+
+/// Merge-ready presentation (contract §7 step 6): one construction point
+/// (`factory_verify::readiness`) over store queries, the comment posted at
+/// most once per head via the `ready_posted_sha` marker.
+#[allow(clippy::too_many_arguments)]
+fn present_ready(
+    cfg: &RepoConfig,
+    store: &Store,
+    gh: &mut GitHub,
+    task_id: u64,
+    pr_number: u64,
+    sha: &str,
+    ci_green: bool,
+    out: &mut dyn Write,
+) -> Result<(), FlowError> {
+    if store.project(task_id)?.state != TaskState::AwaitingMerge {
+        return Ok(());
+    }
+    let r = readiness(
+        sha.to_string(),
+        // Same binding rule as the drives: past `AwaitingPlanApproval`
+        // means the latest plan row carries the approval for this head.
+        true,
+        ci_green,
+        store.reviewers_approved(task_id, sha, &cfg.reviewers)?,
+        store.open_blocking_count(task_id, sha)?,
+        store.pending_security_escalations(task_id)?,
+    );
+    if !r.ready() {
+        // The failing field names are the CLI's job (`factory status`
+        // prints the same predicate via `readiness`, contract §8).
+        return Ok(());
+    }
+    if store.ready_posted_sha(task_id)?.as_deref() == Some(sha) {
+        return Ok(()); // marker: posted for this head already
+    }
+    let body = format!(
+        "merge-ready: head `{sha}` — CI green ({}), reviewers approved ({}), no open blocking findings, no pending security escalations. Awaiting human merge.",
+        cfg.required_checks.join(", "),
+        cfg.reviewers.join(", "),
+    );
+    gh.post_comment(&cfg.github.owner, &cfg.github.repo, pr_number, &body)?;
+    store.set_ready_posted(task_id, sha)?;
+    writeln!(out, "task {task_id}: merge-ready comment posted for {sha}")?;
+    Ok(())
+}
+
+/// Stable dedup key for a security trigger (the `security_escalations`
+/// UNIQUE constraint makes re-polls no-ops).
+fn trigger_key(t: &SecurityTrigger) -> String {
+    match t {
+        SecurityTrigger::SecretInDiff(m) => format!("secret_in_diff:{m}"),
+        SecurityTrigger::ProtectedPath(p) => format!("protected_path:{p}"),
+        SecurityTrigger::AuthCryptoPath(p) => format!("auth_crypto_path:{p}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts(ci: CiFacts, round: RoundFacts) -> WatchFacts {
+        WatchFacts {
+            head_known: true,
+            plan_approved: true,
+            ci,
+            round,
+            escalation_pending: false,
+        }
+    }
+
+    #[test]
+    fn no_head_or_no_approval_or_pending_escalation_parks_the_watch() {
+        // Gate matrix: nothing burns a reviewer behind any of these.
+        let mut f = facts(CiFacts::Green, RoundFacts::None);
+        f.head_known = false;
+        assert_eq!(
+            plan_review_step(TaskState::ChecksAndReview, &f),
+            ReviewStep::Done
+        );
+        let mut f = facts(CiFacts::Green, RoundFacts::None);
+        f.plan_approved = false;
+        assert_eq!(
+            plan_review_step(TaskState::ChecksAndReview, &f),
+            ReviewStep::Done
+        );
+        let mut f = facts(CiFacts::Green, RoundFacts::None);
+        f.escalation_pending = true;
+        assert_eq!(
+            plan_review_step(TaskState::ChecksAndReview, &f),
+            ReviewStep::Done
+        );
+        // The gate holds whatever else is ready: even a closed round waits
+        // for the human while an escalation is unacked.
+        let mut f = facts(CiFacts::Green, RoundFacts::ClosedForHead);
+        f.escalation_pending = true;
+        assert_eq!(
+            plan_review_step(TaskState::ChecksAndReview, &f),
+            ReviewStep::Done
+        );
+    }
+
+    #[test]
+    fn pr_open_polls_whether_or_not_checks_were_observed() {
+        // `PrOpen` WITHOUT observed checks: pending-until-seen (8A §3 —
+        // a check that never started is not green).
+        assert_eq!(
+            plan_review_step(
+                TaskState::PrOpen,
+                &facts(CiFacts::Unknown, RoundFacts::None)
+            ),
+            ReviewStep::PollCi
+        );
+        // `PrOpen` WITH observed checks (still queued): poll again; the
+        // driver's `CiStarted` append (its own step, keyed per sha) is what
+        // moves the state to `ChecksAndReview`.
+        assert_eq!(
+            plan_review_step(
+                TaskState::PrOpen,
+                &facts(CiFacts::Pending, RoundFacts::None)
+            ),
+            ReviewStep::PollCi
+        );
+        // `PrOpen` with green CI: same — `CiStarted` first, then the round
+        // opens from `ChecksAndReview` on the next facts.
+        assert_eq!(
+            plan_review_step(TaskState::PrOpen, &facts(CiFacts::Green, RoundFacts::None)),
+            ReviewStep::PollCi
+        );
+    }
+
+    #[test]
+    fn pending_ci_polls_red_ci_delegates_to_the_fix_batch() {
+        assert_eq!(
+            plan_review_step(
+                TaskState::ChecksAndReview,
+                &facts(CiFacts::Pending, RoundFacts::None)
+            ),
+            ReviewStep::PollCi
+        );
+        assert_eq!(
+            plan_review_step(
+                TaskState::ChecksAndReview,
+                &facts(
+                    CiFacts::Red {
+                        failed: vec!["fmt + clippy + test".into()]
+                    },
+                    RoundFacts::None,
+                )
+            ),
+            ReviewStep::FixCi {
+                failed: vec!["fmt + clippy + test".into()]
+            }
+        );
+        // Red outrounds an open review too: CI first, findings second.
+        assert_eq!(
+            plan_review_step(
+                TaskState::ChecksAndReview,
+                &facts(
+                    CiFacts::Red {
+                        failed: vec!["a".into()]
+                    },
+                    RoundFacts::Open
+                )
+            ),
+            ReviewStep::FixCi {
+                failed: vec!["a".into()]
+            }
+        );
+        // Red even straight from `PrOpen` (a human pushed, CI reddened).
+        assert_eq!(
+            plan_review_step(
+                TaskState::PrOpen,
+                &facts(
+                    CiFacts::Red {
+                        failed: vec!["x".into()]
+                    },
+                    RoundFacts::None
+                )
+            ),
+            ReviewStep::FixCi {
+                failed: vec!["x".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn green_ci_opens_awaits_and_closes_the_round_in_order() {
+        // The review matrix over the frozen head, exactly the contract's
+        // three example cells.
+        assert_eq!(
+            plan_review_step(
+                TaskState::ChecksAndReview,
+                &facts(CiFacts::Green, RoundFacts::None)
+            ),
+            ReviewStep::StartRound
+        );
+        assert_eq!(
+            plan_review_step(
+                TaskState::ChecksAndReview,
+                &facts(CiFacts::Green, RoundFacts::Open)
+            ),
+            ReviewStep::AwaitVerdicts
+        );
+        assert_eq!(
+            plan_review_step(
+                TaskState::ChecksAndReview,
+                &facts(CiFacts::Green, RoundFacts::ClosedForHead)
+            ),
+            ReviewStep::Consolidate
+        );
+    }
+
+    #[test]
+    fn the_pure_core_never_returns_the_driver_substep() {
+        // `DispatchReviewers` is what the IO driver EXECUTES inside
+        // `StartRound`/`AwaitVerdicts` (roles from the registry, tier, and
+        // run rows); the facts-only core never hands it back.
+        for state in [TaskState::PrOpen, TaskState::ChecksAndReview] {
+            for ci in [
+                CiFacts::Unknown,
+                CiFacts::Pending,
+                CiFacts::Green,
+                CiFacts::Red { failed: vec![] },
+            ] {
+                for round in [
+                    RoundFacts::None,
+                    RoundFacts::Open,
+                    RoundFacts::ClosedForHead,
+                ] {
+                    let step = plan_review_step(state, &facts(ci.clone(), round));
+                    assert!(
+                        !matches!(step, ReviewStep::DispatchReviewers { .. }),
+                        "{state:?} {ci:?} {round:?} -> {step:?}"
+                    );
+                }
+            }
+        }
+    }
+}

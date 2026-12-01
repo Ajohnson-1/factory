@@ -9,13 +9,15 @@ use chrono::Utc;
 use clap::{Parser, Subcommand};
 use factory_agent::OmpAdapter;
 use factory_core::event::TaskEvent;
+use factory_core::finding::FindingClass;
 use factory_core::repo::{find, parse_registry, RepoConfig};
 use factory_core::state::TaskState;
 use factory_exec::DockerSandbox;
 use factory_github::GitHub;
 use factory_orchestrator::flow::{run_task, Deps};
 use factory_orchestrator::worker::Worker;
-use factory_store::Store;
+use factory_store::{Store, StoreError, TaskRow};
+use factory_verify::readiness;
 
 #[derive(Parser)]
 #[command(
@@ -76,6 +78,16 @@ enum Command {
         #[arg(long)]
         abandon: bool,
     },
+    /// Ack all pending security escalations on a task; an Escalated task
+    /// resumes from the state it parked in.
+    Ack { task: u64 },
+    /// Human override on a review finding (8A §2 false-positive call).
+    Finding {
+        /// Findings row id (the number the review digest prints).
+        id: i64,
+        #[command(subcommand)]
+        verdict: FindingVerdict,
+    },
     /// Tasks, states, and what is waiting on the human.
     Status,
     /// Stop all runs and park all tasks; --force signals runs immediately.
@@ -87,6 +99,15 @@ enum Command {
     Takeover { task: u64 },
     /// Run the orchestrator worker loop (what the daemon container runs).
     Daemon,
+}
+
+/// The human verdict a `finding` override records; `false-positive` is the
+/// only override that removes a finding from the gate (8A §2).
+#[derive(Subcommand)]
+enum FindingVerdict {
+    /// Reclassify as false positive: stops blocking and leaves the fix
+    /// batch; the row stays for reviewer-accuracy scoring.
+    FalsePositive,
 }
 
 /// Resolve a path knob: explicit flag, then env var, then each candidate in
@@ -319,6 +340,60 @@ fn cmd_escalate(db: Option<PathBuf>, task: u64, abandon: bool) {
     }
 }
 
+fn cmd_ack(db: Option<PathBuf>, task: u64) {
+    let store = open_store(db);
+    let acked = match store.ack_security_escalations(task, "human") {
+        Ok(n) => n,
+        Err(e) => die(format!("task {task}: {e}")),
+    };
+    println!("task {task}: acked {acked} security escalation(s)");
+    if acked == 0 {
+        return;
+    }
+    // The ack unblocks the park only where a park happened: resume an
+    // Escalated task from the state it parked in (contract §8).
+    let state = match store.project(task) {
+        Ok(t) => t.state,
+        Err(e) => die(format!("task {task}: {e}")),
+    };
+    if state != TaskState::Escalated {
+        return;
+    }
+    let resumes = match store.replay(task) {
+        Ok(log) => log
+            .iter()
+            .filter(|r| matches!(r.event, TaskEvent::EscalationResume))
+            .count(),
+        Err(e) => die(format!("task {task}: {e}")),
+    };
+    let dedup = format!("m3:resume:{task}:{}", resumes + 1);
+    match store.record(task, &TaskEvent::EscalationResume, &dedup) {
+        Ok(true) => {
+            println!("task {task}: escalation resumed — daemon resumes from the state it parked in")
+        }
+        Ok(false) => println!("task {task}: this resume is already recorded ({dedup})"),
+        // A rejected transition is the projection disagreeing with us, not a
+        // CLI fault — print the anomaly, the ack already committed.
+        Err(StoreError::Transition(e)) => {
+            println!("task {task}: ANOMALY(resume rejected: {e})")
+        }
+        Err(e) => die(format!("task {task}: {e}")),
+    }
+}
+
+fn cmd_finding(db: Option<PathBuf>, id: i64) {
+    let store = open_store(db);
+    let done = match store.reclassify_finding(id, FindingClass::FalsePositive, "human") {
+        Ok(d) => d,
+        Err(e) => die(format!("finding {id}: {e}")),
+    };
+    if done {
+        println!("finding {id}: reclassified as false positive — gate inputs updated");
+    } else {
+        println!("no such finding: {id}");
+    }
+}
+
 fn cmd_status(db: Option<PathBuf>) {
     let store = open_store(db);
     let rows = match store.all_tasks() {
@@ -329,6 +404,9 @@ fn cmd_status(db: Option<PathBuf>) {
         println!("no tasks");
         return;
     }
+    // The gate block needs each repo's required checks + reviewer roster;
+    // loaded once, and an unregistered repo just skips those lines.
+    let repos = load_registry(None);
     println!(
         "{:<4} {:<20} {:<20} {:<5} {:<24} {:<25} pr",
         "id", "repo", "state", "tier", "lease", "expires"
@@ -361,6 +439,120 @@ fn cmd_status(db: Option<PathBuf>) {
                 println!("    | {line}");
             }
         }
+        let head = match store.latest_head(row.id) {
+            Ok(h) => h,
+            Err(e) => die(format!("task {}: {e}", row.id)),
+        };
+        if let Some((_pr, sha)) = head {
+            print_gate(&store, &repos, &row, &sha);
+        }
+    }
+}
+
+/// The M3 gate block for a task that has a PR head: CI rollup, reviewer
+/// approvals, blocking findings, security acks, and the one-line verdict
+/// from the same predicate the orchestrator gates on (8A §3).
+fn print_gate(store: &Store, repos: &[RepoConfig], row: &TaskRow, sha: &str) {
+    println!("    head {}", &sha[..sha.len().min(12)]);
+    let cfg = find(repos, &row.repo);
+    // Repo not in the registry: the required-check/reviewer sets are unknow-
+    // able, so the gate lines (and the verdict that consumes them) skip.
+    let rollup = cfg.map(|c| match store.ci_rollup(row.id, sha, &c.required_checks) {
+        Ok(r) => r,
+        Err(e) => die(format!("task {}: {e}", row.id)),
+    });
+    if let Some(r) = &rollup {
+        if r.failed.is_empty() && !r.pending && r.missing.is_empty() {
+            println!("    ci: green");
+        } else if !r.failed.is_empty() {
+            let names = r
+                .failed
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("    ci: red({} failed): {names}", r.failed.len());
+        } else {
+            println!("    ci: pending");
+        }
+    }
+    // Tier 1 runs only the first required role (8A §6); the stored tier is
+    // the serde name of RiskTier.
+    let tier1 = row
+        .tier
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("tier1"));
+    let mut reviewers_ok = false;
+    if let Some(c) = cfg {
+        let roles: &[String] = match (tier1, c.reviewers.split_first()) {
+            (true, Some((first, _))) => std::slice::from_ref(first),
+            (true, None) => &[],
+            (false, _) => &c.reviewers,
+        };
+        // Empty roster = nothing required = vacuously approved, same rule as
+        // an empty required-check set.
+        reviewers_ok = roles.is_empty();
+        let mut parts = Vec::new();
+        for role in roles {
+            let ok = match store.reviewers_approved(row.id, sha, std::slice::from_ref(role)) {
+                Ok(a) => a,
+                Err(e) => die(format!("task {}: {e}", row.id)),
+            };
+            reviewers_ok &= ok;
+            parts.push(format!("{role}={}", if ok { "yes" } else { "pending" }));
+        }
+        if !parts.is_empty() {
+            println!("    review: {}", parts.join(" "));
+        }
+    }
+    let blocking = match store.open_blocking_count(row.id, sha) {
+        Ok(n) => n,
+        Err(e) => die(format!("task {}: {e}", row.id)),
+    };
+    println!("    blocking findings: {blocking}");
+    let acks = match store.pending_security_escalations(row.id) {
+        Ok(n) => n,
+        Err(e) => die(format!("task {}: {e}", row.id)),
+    };
+    println!("    pending security acks: {acks}");
+    let Some(r) = &rollup else { return };
+    // Approval binding is intact once Approved and drift cannot restore it:
+    // drift moves the state back to AwaitingPlanApproval (contract §7 step
+    // 6), so "not pre-approval" IS "approved for the current plan".
+    let plan_ok = !matches!(
+        row.state,
+        TaskState::Received | TaskState::Planning | TaskState::AwaitingPlanApproval
+    );
+    let ci_green = r.green && !r.pending && r.failed.is_empty() && r.missing.is_empty();
+    let verdict = readiness(
+        sha.to_string(),
+        plan_ok,
+        ci_green,
+        reviewers_ok,
+        blocking,
+        acks,
+    );
+    if verdict.ready() {
+        println!("    merge_ready");
+    } else {
+        // Failing MergeReadiness fields, named as the struct names them.
+        let mut waiting = Vec::new();
+        if !verdict.plan_approved_for_head {
+            waiting.push("plan_approved_for_head");
+        }
+        if !verdict.ci_green_for_head {
+            waiting.push("ci_green_for_head");
+        }
+        if !verdict.reviewers_approved_head {
+            waiting.push("reviewers_approved_head");
+        }
+        if verdict.open_blocking_findings != 0 {
+            waiting.push("open_blocking_findings");
+        }
+        if verdict.pending_security_escalations != 0 {
+            waiting.push("pending_security_escalations");
+        }
+        println!("    waiting: {}", waiting.join(" "));
     }
 }
 
@@ -442,6 +634,11 @@ fn main() {
         Command::Approve { task } => cmd_approve(cli.db, task),
         Command::Answer { task, text } => cmd_answer(cli.db, task, text),
         Command::Escalate { task, abandon } => cmd_escalate(cli.db, task, abandon),
+        Command::Ack { task } => cmd_ack(cli.db, task),
+        Command::Finding { id, verdict } => {
+            let FindingVerdict::FalsePositive = verdict;
+            cmd_finding(cli.db, id)
+        }
         Command::Status => cmd_status(cli.db),
         Command::Stop { force } => cmd_stop(cli.db, force),
         Command::Takeover { task } => cmd_takeover(task),

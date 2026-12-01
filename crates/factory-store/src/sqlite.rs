@@ -11,20 +11,23 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use chrono::{DateTime, TimeDelta, Utc};
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use factory_core::budget::Usage;
 use factory_core::event::{Recorded, TaskEvent};
+use factory_core::finding::{Finding, FindingClass};
 use factory_core::state::{apply, Task, TaskState};
 use factory_core::tier::RiskTier;
 
 use crate::StoreError;
 use crate::DDL_TASK_EVENTS;
 
-/// Task projection + lease row. `pr_updates` backs the budget counter
-/// (`add_pr_update`); `tier` is set at `PlanGenerated` (a reviewer raise or a
-/// human `set_tier` overwrite it later). The `task_events` DDL is stored
-/// verbatim — `DDL_TASK_EVENTS` is the append-only contract.
+/// Task projection + lease row. `pr_updates` / `ci_reruns` back the budget
+/// counters (`add_pr_update` / `add_ci_rerun`); `ready_posted_sha` and
+/// `escalation_commented_id` are the M3 PR-comment dedup markers; `tier` is
+/// set at `PlanGenerated` (a reviewer raise or a human `set_tier` overwrite
+/// it later). The `task_events` DDL is stored verbatim —
+/// `DDL_TASK_EVENTS` is the append-only contract.
 const DDL_TASKS: &str = "
 CREATE TABLE IF NOT EXISTS tasks (
     id               INTEGER PRIMARY KEY,
@@ -41,6 +44,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     pr_number        INTEGER,
     pr_url           TEXT,
     pr_updates       INTEGER NOT NULL DEFAULT 0,
+    ci_reruns        INTEGER NOT NULL DEFAULT 0,
+    ready_posted_sha TEXT,
+    escalation_commented_id INTEGER,
     created_at       TEXT    NOT NULL
 );";
 
@@ -93,6 +99,62 @@ CREATE TABLE IF NOT EXISTS daemon_control (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );";
+
+/// Latest observed state of every GitHub check-run, keyed per head: the
+/// poller overwrites, so the table always reflects the newest observation
+/// for the head the task's PR is on (8A §3).
+const DDL_CHECK_STATES: &str = "
+CREATE TABLE IF NOT EXISTS check_states (
+    task_id INTEGER NOT NULL, head_sha TEXT NOT NULL, name TEXT NOT NULL,
+    status TEXT NOT NULL, conclusion TEXT, details_url TEXT, observed_at TEXT NOT NULL,
+    PRIMARY KEY (task_id, head_sha, name));";
+
+/// Reviewer findings, SHA-bound and deduplicated by site: three reviewers
+/// filing the same defect at the same file+line+class on the same head
+/// collapse to one row (8A §2). `severity`/`class` carry the serde
+/// snake_case names; `reclassified_by` marks a human overwrite.
+const DDL_FINDINGS: &str = "
+CREATE TABLE IF NOT EXISTS findings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL, run_id TEXT NOT NULL,
+    reviewer TEXT NOT NULL, head_sha TEXT NOT NULL, file TEXT NOT NULL, line INTEGER NOT NULL,
+    severity TEXT NOT NULL, class TEXT NOT NULL, rationale TEXT NOT NULL, suggested_fix TEXT,
+    reclassified_by TEXT, created_at TEXT NOT NULL,
+    UNIQUE (task_id, head_sha, file, line, class));";
+
+/// Reviewer verdicts, one row per run: `run_id` UNIQUE makes the append
+/// replay-safe, `reviewers_approved` reads only rows bound to THIS head.
+const DDL_REVIEW_VERDICTS: &str = "
+CREATE TABLE IF NOT EXISTS review_verdicts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL, run_id TEXT NOT NULL UNIQUE,
+    reviewer TEXT NOT NULL, head_sha TEXT NOT NULL, approved INTEGER NOT NULL, created_at TEXT NOT NULL);";
+
+/// Security escalations needing a human (8A §5): UNIQUE per
+/// (task, head, trigger) so a re-poll never spams the gate; acked rows
+/// unblock the task.
+const DDL_SECURITY_ESCALATIONS: &str = "
+CREATE TABLE IF NOT EXISTS security_escalations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL, head_sha TEXT NOT NULL,
+    trigger TEXT NOT NULL, finding_id INTEGER, acked_by TEXT, acked_at TEXT, created_at TEXT NOT NULL,
+    UNIQUE (task_id, head_sha, trigger));";
+
+/// M3 columns added to the M2 `tasks` shape. Fresh DBs get them from
+/// `DDL_TASKS`; production DBs (created before this change) get them via
+/// idempotent `ALTER TABLE` in `Store::open` (12A: a restart must never
+/// strand an existing task over a schema bump).
+const TASK_ADDED_COLUMNS: [(&str, &str); 3] = [
+    (
+        "ci_reruns",
+        "ALTER TABLE tasks ADD COLUMN ci_reruns INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "ready_posted_sha",
+        "ALTER TABLE tasks ADD COLUMN ready_posted_sha TEXT",
+    ),
+    (
+        "escalation_commented_id",
+        "ALTER TABLE tasks ADD COLUMN escalation_commented_id INTEGER",
+    ),
+];
 
 /// Terminal projection states (`TaskState::is_terminal`): excluded from
 /// `open_tasks`.
@@ -158,6 +220,39 @@ pub struct RunRow {
     pub finished_at: Option<String>,
 }
 
+/// One GitHub check-run observation for the current head, as the poller
+/// saw it (`status`/`conclusion` are the raw GitHub names; `conclusion` is
+/// only meaningful once `status == "completed"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckObservation {
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub details_url: Option<String>,
+}
+
+/// A required check that completed without success; `url` is the
+/// details-URL to click (CI-fix packet content, 8A §3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedCheck {
+    pub name: String,
+    pub conclusion: Option<String>,
+    pub url: Option<String>,
+}
+
+/// Rollup of the required checks for one head (8A §3): `green` = every
+/// required name observed `completed` + `success`; `failed` = completed
+/// without success; `pending` = some required name still queued/in_progress
+/// OR not observed yet (missing counts as pending — a check that never
+/// started is not green).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CiRollup {
+    pub green: bool,
+    pub pending: bool,
+    pub failed: Vec<FailedCheck>,
+    pub missing: Vec<String>,
+}
+
 /// Durable store over one SQLite connection. `Clone` shares the same DB:
 /// the connection lives behind `Arc<Mutex<..>>` because rusqlite
 /// `Connection` is `!Sync` (heartbeat threads and the daemon clone this
@@ -176,7 +271,9 @@ impl fmt::Debug for Store {
 
 impl Store {
     /// Open (create if missing), enable WAL, and apply the schema
-    /// idempotently (`CREATE TABLE IF NOT EXISTS` everywhere).
+    /// idempotently (`CREATE TABLE IF NOT EXISTS` everywhere), then migrate
+    /// an existing M2 `tasks` table to the M3 shape (ADD COLUMN for whatever
+    /// `PRAGMA table_info` says is missing).
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let conn = Connection::open(path)?;
         conn.execute_batch(
@@ -185,8 +282,9 @@ impl Store {
              PRAGMA busy_timeout=5000;",
         )?;
         conn.execute_batch(&format!(
-            "{DDL_TASKS}{DDL_TASK_EVENTS}{DDL_PLAN_VERSIONS}{DDL_APPROVALS}{DDL_AGENT_RUNS}{DDL_ESCALATIONS}{DDL_DAEMON_CONTROL}"
+            "{DDL_TASKS}{DDL_TASK_EVENTS}{DDL_PLAN_VERSIONS}{DDL_APPROVALS}{DDL_AGENT_RUNS}{DDL_ESCALATIONS}{DDL_DAEMON_CONTROL}{DDL_CHECK_STATES}{DDL_FINDINGS}{DDL_REVIEW_VERDICTS}{DDL_SECURITY_ESCALATIONS}"
         ))?;
+        migrate_tasks(&conn)?;
         Ok(Store {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -548,6 +646,19 @@ impl Store {
         Ok(rows)
     }
 
+    /// Does a run row exist for this id, whatever its status — the
+    /// check-exists-before-create probe for advisory one-shot passes
+    /// (M3 §10: a finished pr-agent pass is never re-run).
+    pub fn run_exists(&self, run_id: &str) -> Result<bool, StoreError> {
+        let conn = self.conn()?;
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM agent_runs WHERE run_id = ?1",
+            params![run_id],
+            |row| row.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
     /// `count(*)+1` over this task+role: attempts are identity across a
     /// restart — the Nth attempt runs as `factory-task{id}-{role}-{N}`.
     pub fn next_attempt(&self, task_id: u64, role: &str) -> Result<u64, StoreError> {
@@ -560,8 +671,8 @@ impl Store {
         Ok(n.max(0) as u64 + 1)
     }
 
-    /// Budget ledger: run sums + task counters (`ci_reruns`/`dollars_cents`
-    /// are M3 concerns, not persisted in M2).
+    /// Budget ledger: run sums + task counters (`dollars_cents` is not
+    /// persisted; `ci_reruns`/`pr_updates`/`review_round` are real columns).
     pub fn usage(&self, task_id: u64) -> Result<Usage, StoreError> {
         let conn = self.conn()?;
         let (tokens, tool_calls): (i64, i64) = conn.query_row(
@@ -575,11 +686,11 @@ impl Store {
             params![task_id as i64],
             |row| row.get(0),
         )?;
-        let (pr_updates, review_round, created_at): (i64, i64, String) = conn
+        let (pr_updates, ci_reruns, review_round, created_at): (i64, i64, i64, String) = conn
             .query_row(
-                "SELECT pr_updates, review_round, created_at FROM tasks WHERE id = ?1",
+                "SELECT pr_updates, ci_reruns, review_round, created_at FROM tasks WHERE id = ?1",
                 params![task_id as i64],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?
             .ok_or_else(|| StoreError::Sql(format!("no such task: {task_id}")))?;
@@ -590,7 +701,7 @@ impl Store {
             wall_clock_secs: wall,
             agent_invocations: invocations.max(0) as u64,
             tool_calls: tool_calls.max(0) as u64,
-            ci_reruns: 0,
+            ci_reruns: ci_reruns.max(0) as u64,
             pr_updates: pr_updates.max(0) as u64,
             review_rounds: review_round.max(0) as u32,
             dollars_cents: 0,
@@ -602,6 +713,17 @@ impl Store {
         let conn = self.conn()?;
         conn.execute(
             "UPDATE tasks SET pr_updates = pr_updates + 1 WHERE id = ?1",
+            params![task_id as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Count one CI re-run (push-for-CI-fix, budget 12A §8) against the
+    /// budget; same shape as `add_pr_update`.
+    pub fn add_ci_rerun(&self, task_id: u64) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE tasks SET ci_reruns = ci_reruns + 1 WHERE id = ?1",
             params![task_id as i64],
         )?;
         Ok(())
@@ -632,6 +754,419 @@ impl Store {
             )
             .optional()?;
         Ok(summary)
+    }
+
+    // ---- M3: CI check states (8A §3) ----
+
+    /// Record this poll's check observations for one head: UPSERT keyed
+    /// (task, head, name), latest wins — a re-poll replaces stale status,
+    /// never duplicates it.
+    pub fn record_check_states(
+        &self,
+        task_id: u64,
+        head_sha: &str,
+        obs: &[CheckObservation],
+    ) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        let now = Utc::now().to_rfc3339();
+        for ob in obs {
+            conn.execute(
+                "INSERT INTO check_states \
+                 (task_id, head_sha, name, status, conclusion, details_url, observed_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                 ON CONFLICT(task_id, head_sha, name) DO UPDATE SET \
+                 status = excluded.status, conclusion = excluded.conclusion, \
+                 details_url = excluded.details_url, observed_at = excluded.observed_at",
+                params![
+                    task_id as i64,
+                    head_sha,
+                    ob.name,
+                    ob.status,
+                    ob.conclusion,
+                    ob.details_url,
+                    now,
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Roll up the required checks for one head against the last recorded
+    /// observations (8A §3). `green` iff every required name completed with
+    /// `success`; anything else is `failed` (completed + not success) or
+    /// `pending` (unfinished or never observed).
+    pub fn ci_rollup(
+        &self,
+        task_id: u64,
+        head_sha: &str,
+        required: &[String],
+    ) -> Result<CiRollup, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT name, status, conclusion, details_url FROM check_states \
+             WHERE task_id = ?1 AND head_sha = ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![task_id as i64, head_sha], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let mut rollup = CiRollup::default();
+        for name in required {
+            match rows.iter().find(|(n, ..)| n == name) {
+                // unobserved = pending, not green (8A §3: gate on facts)
+                None => {
+                    rollup.pending = true;
+                    rollup.missing.push(name.clone());
+                }
+                Some((_, status, conclusion, url)) => {
+                    if status != "completed" {
+                        rollup.pending = true; // queued / in_progress
+                    } else if conclusion.as_deref() != Some("success") {
+                        rollup.failed.push(FailedCheck {
+                            name: name.clone(),
+                            conclusion: conclusion.clone(),
+                            url: url.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        rollup.green = rollup.failed.is_empty() && !rollup.pending;
+        Ok(rollup)
+    }
+
+    // ---- M3: reviewer findings (8A §2) ----
+
+    /// Store one finding of a consolidated round; `false` = UNIQUE
+    /// (task, head, file, line, class) collision — the dedup that makes
+    /// three reviewers reporting one defect produce one work item.
+    pub fn insert_finding(
+        &self,
+        task_id: u64,
+        run_id: &str,
+        f: &Finding,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn()?;
+        match conn.execute(
+            "INSERT INTO findings \
+             (task_id, run_id, reviewer, head_sha, file, line, severity, class, \
+              rationale, suggested_fix, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                task_id as i64,
+                run_id,
+                f.reviewer,
+                f.head_sha,
+                f.file,
+                i64::from(f.line),
+                enc(&f.severity)?,
+                enc(&f.class)?,
+                f.rationale,
+                f.suggested_fix,
+                Utc::now().to_rfc3339(),
+            ],
+        ) {
+            Ok(1) => Ok(true),
+            Ok(_) => Ok(false), // single-row insert: unreachable
+            Err(e) if is_unique_collision(&e) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Live findings for one head, oldest first. Rows a human reclassified
+    /// to `false_positive` are excluded (the reviewer-accuracy record stays;
+    /// the work item goes). Severity/class travel as their serde snake_case
+    /// names and are decoded back here, never re-implemented in SQL.
+    pub fn findings_for(&self, task_id: u64, head_sha: &str) -> Result<Vec<Finding>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT reviewer, head_sha, file, line, severity, class, rationale, suggested_fix \
+             FROM findings \
+             WHERE task_id = ?1 AND head_sha = ?2 \
+               AND NOT (class = 'false_positive' AND reclassified_by IS NOT NULL) \
+             ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map(params![task_id as i64, head_sha], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(
+                |(reviewer, head, file, line, severity, class, rationale, suggested_fix)| {
+                    Ok(Finding {
+                        reviewer,
+                        head_sha: head,
+                        file,
+                        line: line.max(0) as u32,
+                        severity: dec(&severity)?,
+                        class: dec(&class)?,
+                        rationale,
+                        suggested_fix,
+                    })
+                },
+            )
+            .collect()
+    }
+
+    /// Findings still holding the round open for this head: `Finding::blocks`
+    /// runs in Rust over `findings_for` — the blocking predicate lives ONLY
+    /// in factory-core (single source of truth, never duplicated in SQL).
+    pub fn open_blocking_count(&self, task_id: u64, head_sha: &str) -> Result<usize, StoreError> {
+        Ok(self
+            .findings_for(task_id, head_sha)?
+            .iter()
+            .filter(|f| f.blocks())
+            .count())
+    }
+
+    /// Human reclassification of one finding (e.g. to `false_positive`,
+    /// 8A §2): rewrites `class` and stamps `reclassified_by`; `false` = no
+    /// such id.
+    pub fn reclassify_finding(
+        &self,
+        finding_id: i64,
+        class: FindingClass,
+        actor: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn()?;
+        let changed = conn.execute(
+            "UPDATE findings SET class = ?2, reclassified_by = ?3 WHERE id = ?1",
+            params![finding_id, enc(&class)?, actor],
+        )?;
+        Ok(changed == 1)
+    }
+
+    // ---- M3: verdicts + security gate (8A §3/§5) ----
+
+    /// Bind one reviewer verdict to its run; `false` = run_id already
+    /// recorded (UNIQUE) — replaying a crashed round re-records safely.
+    pub fn record_verdict(
+        &self,
+        task_id: u64,
+        run_id: &str,
+        reviewer: &str,
+        head_sha: &str,
+        approved: bool,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn()?;
+        match conn.execute(
+            "INSERT INTO review_verdicts \
+             (task_id, run_id, reviewer, head_sha, approved, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                task_id as i64,
+                run_id,
+                reviewer,
+                head_sha,
+                i64::from(approved),
+                Utc::now().to_rfc3339(),
+            ],
+        ) {
+            Ok(1) => Ok(true),
+            Ok(_) => Ok(false), // single-row insert: unreachable
+            Err(e) if is_unique_collision(&e) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Every required reviewer's LATEST verdict on THIS head is an approval:
+    /// a missing verdict is not an approval (8A §3 — the gate never advances
+    /// on silence), an approval for an older head does not carry over, and a
+    /// later `changes` verdict from the same reviewer clears its earlier
+    /// approval for the same head (the reviewer's last word is its word).
+    pub fn reviewers_approved(
+        &self,
+        task_id: u64,
+        head_sha: &str,
+        reviewers: &[String],
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn()?;
+        for name in reviewers {
+            let approved: Option<i64> = conn
+                .query_row(
+                    "SELECT approved FROM review_verdicts \
+                     WHERE task_id = ?1 AND head_sha = ?2 AND reviewer = ?3 \
+                     ORDER BY id DESC LIMIT 1",
+                    params![task_id as i64, head_sha, name],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if approved != Some(1) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Raise a security escalation awaiting a human (8A §5); `false` =
+    /// duplicate (task, head, trigger) — re-polls never spam the gate.
+    pub fn raise_security_escalation(
+        &self,
+        task_id: u64,
+        head_sha: &str,
+        trigger: &str,
+        finding_id: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn()?;
+        match conn.execute(
+            "INSERT INTO security_escalations \
+             (task_id, head_sha, trigger, finding_id, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                task_id as i64,
+                head_sha,
+                trigger,
+                finding_id,
+                Utc::now().to_rfc3339()
+            ],
+        ) {
+            Ok(1) => Ok(true),
+            Ok(_) => Ok(false), // single-row insert: unreachable
+            Err(e) if is_unique_collision(&e) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Security escalations still unacked for this task (any head): the
+    /// merge gate counts these first (8A §5).
+    pub fn pending_security_escalations(&self, task_id: u64) -> Result<usize, StoreError> {
+        let conn = self.conn()?;
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM security_escalations WHERE task_id = ?1 AND acked_by IS NULL",
+            params![task_id as i64],
+            |row| row.get(0),
+        )?;
+        Ok(n.max(0) as usize)
+    }
+
+    /// Human ack (`factory ack <task>`, §8): close every unacked security
+    /// escalation of THIS task, stamping the acker and time; returns how
+    /// many rows were unblocked.
+    pub fn ack_security_escalations(&self, task_id: u64, actor: &str) -> Result<usize, StoreError> {
+        let conn = self.conn()?;
+        let changed = conn.execute(
+            "UPDATE security_escalations SET acked_by = ?1, acked_at = ?2 \
+             WHERE task_id = ?3 AND acked_by IS NULL",
+            params![actor, Utc::now().to_rfc3339(), task_id as i64],
+        )?;
+        Ok(changed)
+    }
+
+    // ---- M3: head reconciliation + side-effect markers ----
+
+    /// Current PR head: `tasks.pr_number` + the LAST `PrCreated`/`PrUpdated`
+    /// in the task log (the log is the head's source of truth, contract §0).
+    /// `None` pre-PR.
+    pub fn latest_head(&self, task_id: u64) -> Result<Option<(u64, String)>, StoreError> {
+        let conn = self.conn()?;
+        let pr_number: Option<i64> = conn
+            .query_row(
+                "SELECT pr_number FROM tasks WHERE id = ?1",
+                params![task_id as i64],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(pr_number) = pr_number else {
+            return Ok(None); // no PR yet => no head to watch
+        };
+        let mut stmt =
+            conn.prepare("SELECT event FROM task_events WHERE task_id = ?1 ORDER BY seq DESC")?;
+        let raws = stmt
+            .query_map(params![task_id as i64], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for raw in raws {
+            match serde_json::from_str::<TaskEvent>(&raw)? {
+                TaskEvent::PrCreated { head_sha, .. } | TaskEvent::PrUpdated { head_sha } => {
+                    return Ok(Some((pr_number.max(0) as u64, head_sha)));
+                }
+                _ => continue,
+            }
+        }
+        Ok(None)
+    }
+
+    /// Mark the merge-ready PR comment posted for this head (check-exists
+    /// before create: a crash after posting must not re-post on restart).
+    pub fn set_ready_posted(&self, task_id: u64, head_sha: &str) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE tasks SET ready_posted_sha = ?2 WHERE id = ?1",
+            params![task_id as i64, head_sha],
+        )?;
+        Ok(())
+    }
+
+    /// The head the merge-ready comment was last posted for (`None` = never).
+    pub fn ready_posted_sha(&self, task_id: u64) -> Result<Option<String>, StoreError> {
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT ready_posted_sha FROM tasks WHERE id = ?1",
+            params![task_id as i64],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::Sql(format!("no such task: {task_id}")))
+    }
+
+    /// Newest `escalations` row id for this task (`None` = never escalated).
+    pub fn latest_escalation_id(&self, task_id: u64) -> Result<Option<i64>, StoreError> {
+        let conn = self.conn()?;
+        let id: Option<i64> = conn
+            .query_row(
+                "SELECT MAX(id) FROM escalations WHERE task_id = ?1",
+                params![task_id as i64],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(id)
+    }
+
+    /// The escalation whose packet was already posted as a PR comment
+    /// (`None` = nothing posted — post the newest instead).
+    pub fn escalation_commented_id(&self, task_id: u64) -> Result<Option<i64>, StoreError> {
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT escalation_commented_id FROM tasks WHERE id = ?1",
+            params![task_id as i64],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::Sql(format!("no such task: {task_id}")))
+    }
+
+    /// Mark an escalation's packet posted (dedup memory for the comment
+    /// side effect).
+    pub fn set_escalation_commented(
+        &self,
+        task_id: u64,
+        escalation_id: i64,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE tasks SET escalation_commented_id = ?2 WHERE id = ?1",
+            params![task_id as i64, escalation_id],
+        )?;
+        Ok(())
     }
 
     /// Stop IPC: CLI writes, daemon consumes (12A §9).
@@ -728,10 +1263,7 @@ fn record_in(
         ],
     );
     if let Err(e) = inserted {
-        if matches!(
-            &e,
-            rusqlite::Error::SqliteFailure(fe, _) if fe.code == ErrorCode::ConstraintViolation
-        ) {
+        if is_unique_collision(&e) {
             return Ok(false); // UNIQUE(dedup_key) collision, nothing stored
         }
         return Err(e.into());
@@ -808,6 +1340,33 @@ fn latest_plan(
         tier,
         scope_paths: serde_json::from_str(&scope_json)?,
     }))
+}
+
+/// UNIQUE (or any PRIMARY KEY) insert collision, the shape dedup keys and
+/// dedup constraints all take.
+fn is_unique_collision(e: &rusqlite::Error) -> bool {
+    matches!(&e,
+        rusqlite::Error::SqliteFailure(fe, _) if fe.code == ErrorCode::ConstraintViolation
+    )
+}
+
+/// Bring an M2-shaped `tasks` table up to the M3 columns, idempotently:
+/// `PRAGMA table_info(tasks)` says what exists, everything in
+/// `TASK_ADDED_COLUMNS` that is missing gets its `ALTER TABLE`. Fresh DBs
+/// match the DDL and migrate zero columns; the production DB keeps every
+/// existing row (`ALTER TABLE ADD COLUMN` backfills the declared default).
+fn migrate_tasks(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
+    let have: Vec<String> = stmt
+        .query_map([], |row| row.get(1))?
+        .collect::<Result<_, _>>()?;
+    drop(stmt);
+    for (name, ddl) in TASK_ADDED_COLUMNS {
+        if !have.iter().any(|c| c == name) {
+            conn.execute(ddl, [])?;
+        }
+    }
+    Ok(())
 }
 
 /// Serde name of a unit enum variant (stored without JSON quotes).
@@ -1432,5 +1991,563 @@ mod tests {
             store.latest_escalation(id).unwrap().unwrap(),
             "## tokens\nspent"
         );
+    }
+
+    // ---- M3: CI states, findings, verdicts, escalations, head ----
+
+    use factory_core::finding::Severity;
+
+    /// Scripted Approved → PrOpen with a PR at `head` (same legal sequence
+    /// the replay test scripts).
+    fn open_pr(store: &Store, id: u64, head: &str) {
+        let steps: Vec<TaskEvent> = vec![
+            PlanningStarted {
+                run_id: "p1".into(),
+            },
+            PlanGenerated {
+                plan_version_id: 1,
+                hash: "h1".into(),
+                tier: RiskTier::Tier2,
+            },
+            PlanApproved {
+                plan_version_id: 1,
+                actor: "human".into(),
+            },
+            WorktreeCreated { path: "/w".into() },
+            ImplementationStarted {
+                run_id: "i1".into(),
+            },
+            PrCreated {
+                pr_number: 7,
+                head_sha: head.into(),
+            },
+        ];
+        for (i, ev) in steps.iter().enumerate() {
+            assert!(
+                store.record(id, ev, &format!("pr-step-{i}")).unwrap(),
+                "step {i}"
+            );
+        }
+        assert_eq!(store.project(id).unwrap().state, TaskState::PrOpen);
+    }
+
+    fn obs(name: &str, status: &str, conclusion: Option<&str>) -> CheckObservation {
+        CheckObservation {
+            name: name.into(),
+            status: status.into(),
+            conclusion: conclusion.map(str::to_string),
+            details_url: None,
+        }
+    }
+
+    fn req(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn finding_at(file: &str, line: u32, severity: Severity, class: FindingClass) -> Finding {
+        Finding {
+            reviewer: "correctness".into(),
+            head_sha: "sha1".into(),
+            file: file.into(),
+            line,
+            severity,
+            class,
+            rationale: "rationale".into(),
+            suggested_fix: None,
+        }
+    }
+
+    #[test]
+    fn check_states_upsert_latest_wins() {
+        let db = TempDb::new("check-upsert");
+        let store = db.open();
+        let id = store.create_task("p", "r").unwrap();
+        store
+            .record_check_states(
+                id,
+                "sha1",
+                &[obs("fmt", "queued", None), obs("test", "in_progress", None)],
+            )
+            .unwrap();
+        // Re-poll: same names, newer states — replaced, never duplicated.
+        store
+            .record_check_states(
+                id,
+                "sha1",
+                &[
+                    obs("fmt", "completed", Some("success")),
+                    obs("test", "completed", Some("success")),
+                ],
+            )
+            .unwrap();
+        let rows: i64 = {
+            let conn = store.conn().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM check_states WHERE task_id = ?1 AND head_sha = 'sha1'",
+                rusqlite::params![id as i64],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(rows, 2, "UPSERT on (task, head, name), latest wins");
+        let rollup = store.ci_rollup(id, "sha1", &req(&["fmt", "test"])).unwrap();
+        assert!(rollup.green, "the newer observations replaced the old ones");
+    }
+
+    #[test]
+    fn ci_rollup_green_pending_red_missing() {
+        let db = TempDb::new("rollup");
+        let store = db.open();
+        let id = store.create_task("p", "r").unwrap();
+        let required = req(&["a", "b", "c"]);
+        // Never observed => all missing, pending, not green.
+        let r = store.ci_rollup(id, "sha1", &required).unwrap();
+        assert!(!r.green && r.pending);
+        assert_eq!(r.missing, required);
+        assert!(r.failed.is_empty());
+        // All green.
+        store
+            .record_check_states(
+                id,
+                "sha1",
+                &[
+                    obs("a", "completed", Some("success")),
+                    obs("b", "completed", Some("success")),
+                    obs("c", "completed", Some("success")),
+                ],
+            )
+            .unwrap();
+        let r = store.ci_rollup(id, "sha1", &required).unwrap();
+        assert!(r.green && !r.pending && r.failed.is_empty(), "{r:?}");
+        // One unfinished => pending, not green, not failed.
+        store
+            .record_check_states(id, "sha1", &[obs("b", "in_progress", None)])
+            .unwrap();
+        let r = store.ci_rollup(id, "sha1", &required).unwrap();
+        assert!(!r.green && r.pending && r.failed.is_empty(), "{r:?}");
+        // Completed without success => red.
+        store
+            .record_check_states(id, "sha1", &[obs("b", "completed", Some("cancelled"))])
+            .unwrap();
+        let r = store.ci_rollup(id, "sha1", &required).unwrap();
+        assert!(!r.green && !r.pending && r.missing.is_empty(), "{r:?}");
+        assert_eq!(r.failed.len(), 1);
+        assert_eq!(r.failed[0].name, "b");
+        assert_eq!(r.failed[0].conclusion.as_deref(), Some("cancelled"));
+        // States recorded for a NEW head do not bless the old one (sha-keyed).
+        store
+            .record_check_states(id, "sha2", &[obs("a", "completed", Some("success"))])
+            .unwrap();
+        let r = store.ci_rollup(id, "sha1", &required).unwrap();
+        assert!(!r.green, "rollup is per head");
+    }
+
+    #[test]
+    fn findings_dedupe_by_site_and_sha() {
+        let db = TempDb::new("finding-dedupe");
+        let store = db.open();
+        let id = store.create_task("p", "r").unwrap();
+        let f = finding_at(
+            "src/a.rs",
+            10,
+            Severity::Blocking,
+            FindingClass::BlockingDefect,
+        );
+        assert!(
+            store.insert_finding(id, "run-1", &f).unwrap(),
+            "first filing"
+        );
+        assert!(
+            !store.insert_finding(id, "run-2", &f).unwrap(),
+            "second reviewer, same site+class+sha = dupe"
+        );
+        // Same site, different class => a distinct work item.
+        let other = finding_at(
+            "src/a.rs",
+            10,
+            Severity::Minor,
+            FindingClass::NonBlockingSuggestion,
+        );
+        assert!(
+            store.insert_finding(id, "run-2", &other).unwrap(),
+            "class is part of the key"
+        );
+        // Same site+class on a different head => new row (SHA-bound).
+        let mut new_head = f.clone();
+        new_head.head_sha = "sha2".into();
+        assert!(
+            store.insert_finding(id, "run-3", &new_head).unwrap(),
+            "head is part of the key"
+        );
+        assert_eq!(store.findings_for(id, "sha1").unwrap().len(), 2);
+        assert_eq!(store.findings_for(id, "sha2").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn open_blocking_count_uses_finding_blocks() {
+        let db = TempDb::new("blocking-count");
+        let store = db.open();
+        let id = store.create_task("p", "r").unwrap();
+        assert_eq!(store.open_blocking_count(id, "sha1").unwrap(), 0);
+        store
+            .insert_finding(
+                id,
+                "run-1",
+                &finding_at("src/a.rs", 1, Severity::Major, FindingClass::BlockingDefect),
+            )
+            .unwrap();
+        store
+            .insert_finding(
+                id,
+                "run-1",
+                &finding_at(
+                    "src/b.rs",
+                    2,
+                    Severity::Info,
+                    FindingClass::NonBlockingSuggestion,
+                ),
+            )
+            .unwrap();
+        // Suggestion class but severity blocking => blocks via severity.
+        store
+            .insert_finding(
+                id,
+                "run-1",
+                &finding_at(
+                    "src/c.rs",
+                    3,
+                    Severity::Blocking,
+                    FindingClass::NonBlockingSuggestion,
+                ),
+            )
+            .unwrap();
+        // Security severity blocks even in suggestion class (8A: security is mechanical).
+        store
+            .insert_finding(
+                id,
+                "run-2",
+                &finding_at(
+                    "src/d.rs",
+                    4,
+                    Severity::Security,
+                    FindingClass::NonBlockingSuggestion,
+                ),
+            )
+            .unwrap();
+        // HumanQuestion and false_positive never hold the round open.
+        store
+            .insert_finding(
+                id,
+                "run-2",
+                &finding_at("src/e.rs", 5, Severity::Major, FindingClass::HumanQuestion),
+            )
+            .unwrap();
+        store
+            .insert_finding(
+                id,
+                "run-2",
+                &finding_at("src/f.rs", 6, Severity::Info, FindingClass::FalsePositive),
+            )
+            .unwrap();
+        assert_eq!(
+            store.open_blocking_count(id, "sha1").unwrap(),
+            3,
+            "class BlockingDefect + severity blocking/security, via Finding::blocks"
+        );
+        // findings_for round-trips severity/class through the serde names.
+        let found = store.findings_for(id, "sha1").unwrap();
+        assert!(found
+            .iter()
+            .any(|f| f.severity == Severity::Security && f.file == "src/d.rs"));
+        assert_eq!(found.len(), 6, "live rows, oldest first");
+    }
+
+    #[test]
+    fn reclassify_finding_routes_out_of_the_round() {
+        let db = TempDb::new("reclassify");
+        let store = db.open();
+        let id = store.create_task("p", "r").unwrap();
+        store
+            .insert_finding(
+                id,
+                "run-1",
+                &finding_at(
+                    "src/a.rs",
+                    1,
+                    Severity::Blocking,
+                    FindingClass::BlockingDefect,
+                ),
+            )
+            .unwrap();
+        assert_eq!(store.open_blocking_count(id, "sha1").unwrap(), 1);
+        let fid: i64 = {
+            let conn = store.conn().unwrap();
+            conn.query_row(
+                "SELECT id FROM findings WHERE task_id = ?1",
+                params![id as i64],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        // Route a false positive to the human record (8A §2): excluded from
+        // findings_for, so the round can close.
+        assert!(store
+            .reclassify_finding(fid, FindingClass::FalsePositive, "human")
+            .unwrap());
+        assert_eq!(
+            store.findings_for(id, "sha1").unwrap().len(),
+            0,
+            "reclassified-to-FP drops out"
+        );
+        assert_eq!(store.open_blocking_count(id, "sha1").unwrap(), 0);
+        // Reclassify to another class stays live with the new class.
+        assert!(store
+            .reclassify_finding(fid, FindingClass::HumanQuestion, "human")
+            .unwrap());
+        let found = store.findings_for(id, "sha1").unwrap();
+        assert_eq!(found.len(), 1, "only reclassified-to-FP rows are excluded");
+        assert_eq!(found[0].class, FindingClass::HumanQuestion);
+        // No such id => false.
+        assert!(!store
+            .reclassify_finding(fid + 999, FindingClass::FalsePositive, "human")
+            .unwrap());
+    }
+
+    #[test]
+    fn verdicts_replay_safe_and_sha_bound() {
+        let db = TempDb::new("verdicts");
+        let store = db.open();
+        let id = store.create_task("p", "r").unwrap();
+        let reviewers = req(&["correctness", "security"]);
+        assert!(
+            !store.reviewers_approved(id, "sha1", &reviewers).unwrap(),
+            "no verdicts yet"
+        );
+        assert!(store
+            .record_verdict(id, "run-c1", "correctness", "sha1", true)
+            .unwrap());
+        assert!(
+            !store
+                .record_verdict(id, "run-c1", "correctness", "sha1", true)
+                .unwrap(),
+            "UNIQUE run_id: replayed round records false"
+        );
+        assert!(
+            !store.reviewers_approved(id, "sha1", &reviewers).unwrap(),
+            "missing verdict != approved"
+        );
+        // Security approves a DIFFERENT head: approvals never carry over.
+        assert!(store
+            .record_verdict(id, "run-s1", "security", "sha2", true)
+            .unwrap());
+        assert!(
+            !store.reviewers_approved(id, "sha1", &reviewers).unwrap(),
+            "wrong head"
+        );
+        assert!(store
+            .record_verdict(id, "run-s2", "security", "sha1", true)
+            .unwrap());
+        assert!(store.reviewers_approved(id, "sha1", &reviewers).unwrap());
+        // A changes-requested verdict for the same reviewer clears approval.
+        assert!(store
+            .record_verdict(id, "run-c2", "correctness", "sha1", false)
+            .unwrap());
+        assert!(!store.reviewers_approved(id, "sha1", &reviewers).unwrap());
+    }
+
+    #[test]
+    fn security_escalation_raise_pending_ack() {
+        let db = TempDb::new("sec-esc");
+        let store = db.open();
+        let id = store.create_task("p", "r").unwrap();
+        let other = store.create_task("q", "r").unwrap();
+        assert_eq!(store.pending_security_escalations(id).unwrap(), 0);
+        assert!(store
+            .raise_security_escalation(id, "sha1", "secret_in_diff", Some(1))
+            .unwrap());
+        assert!(
+            !store
+                .raise_security_escalation(id, "sha1", "secret_in_diff", Some(1))
+                .unwrap(),
+            "same (task, head, trigger) is a dupe"
+        );
+        assert!(store
+            .raise_security_escalation(id, "sha1", "protected_path", None)
+            .unwrap());
+        assert!(
+            store
+                .raise_security_escalation(id, "sha2", "secret_in_diff", None)
+                .unwrap(),
+            "new head is new news"
+        );
+        assert!(store
+            .raise_security_escalation(other, "sha9", "auth_crypto_path", None)
+            .unwrap());
+        assert_eq!(
+            store.pending_security_escalations(id).unwrap(),
+            3,
+            "any head"
+        );
+        assert_eq!(store.pending_security_escalations(other).unwrap(), 1);
+        // `factory ack <task>` (§8): only THIS task's rows unblock.
+        assert_eq!(store.ack_security_escalations(id, "human").unwrap(), 3);
+        assert_eq!(store.pending_security_escalations(id).unwrap(), 0);
+        assert_eq!(
+            store.pending_security_escalations(other).unwrap(),
+            1,
+            "other task untouched"
+        );
+        assert_eq!(
+            store.ack_security_escalations(id, "human").unwrap(),
+            0,
+            "already acked"
+        );
+        assert_eq!(store.ack_security_escalations(other, "human").unwrap(), 1);
+        assert_eq!(store.pending_security_escalations(other).unwrap(), 0);
+    }
+
+    #[test]
+    fn latest_head_follows_pr_updated() {
+        let db = TempDb::new("head");
+        let store = db.open();
+        let id = store.create_task("p", "r").unwrap();
+        assert_eq!(store.latest_head(id).unwrap(), None, "no PR yet");
+        open_pr(&store, id, "aaa");
+        assert_eq!(store.latest_head(id).unwrap().unwrap(), (7, "aaa".into()));
+        // A fix push moves the head; the log is the source of truth.
+        store
+            .record(
+                id,
+                &PrUpdated {
+                    head_sha: "bbb".into(),
+                },
+                "pr-updated-1",
+            )
+            .unwrap();
+        assert_eq!(store.latest_head(id).unwrap().unwrap(), (7, "bbb".into()));
+    }
+
+    #[test]
+    fn ready_posted_and_escalation_comment_markers() {
+        let db = TempDb::new("markers");
+        let store = db.open();
+        let id = store.create_task("p", "r").unwrap();
+        assert_eq!(store.ready_posted_sha(id).unwrap(), None, "never posted");
+        store.set_ready_posted(id, "aaa").unwrap();
+        assert_eq!(store.ready_posted_sha(id).unwrap().as_deref(), Some("aaa"));
+        store.set_ready_posted(id, "bbb").unwrap();
+        assert_eq!(
+            store.ready_posted_sha(id).unwrap().as_deref(),
+            Some("bbb"),
+            "head moves => post again"
+        );
+        // A head the marker does not carry means the comment must be (re)posted.
+        assert_eq!(store.escalation_commented_id(id).unwrap(), None);
+        assert_eq!(
+            store.latest_escalation_id(id).unwrap(),
+            None,
+            "never escalated"
+        );
+        store.write_escalation(id, "loop_cap", "first").unwrap();
+        let first = store.latest_escalation_id(id).unwrap().unwrap();
+        store.write_escalation(id, "budget", "second").unwrap();
+        let second = store.latest_escalation_id(id).unwrap().unwrap();
+        assert!(second > first);
+        store.set_escalation_commented(id, first).unwrap();
+        assert_eq!(store.escalation_commented_id(id).unwrap(), Some(first));
+        // Markers die with the row lookup: unknown task is an error.
+        assert!(store.ready_posted_sha(first as u64 + 10_000).is_err());
+    }
+
+    #[test]
+    fn add_ci_rerun_reflected_in_usage() {
+        let db = TempDb::new("ci-reruns");
+        let store = db.open();
+        let id = store.create_task("p", "r").unwrap();
+        assert_eq!(store.usage(id).unwrap().ci_reruns, 0);
+        store.add_ci_rerun(id).unwrap();
+        store.add_ci_rerun(id).unwrap();
+        let u = store.usage(id).unwrap();
+        assert_eq!(
+            u.ci_reruns, 2,
+            "budget counts CI re-runs, not a hardcoded 0"
+        );
+        assert_eq!(u.pr_updates, 0, "separate counter");
+        store.add_pr_update(id).unwrap();
+        let u = store.usage(id).unwrap();
+        assert_eq!((u.ci_reruns, u.pr_updates), (2, 1));
+    }
+
+    #[test]
+    fn open_migrates_the_m2_task_shape() {
+        // The production DB exists: a `tasks` table in the exact M2 shape
+        // (no ci_reruns / ready_posted_sha / escalation_commented_id) with
+        // a live row must survive Store::open and gain the new columns.
+        const OLD_TASKS: &str = "
+CREATE TABLE IF NOT EXISTS tasks (
+    id               INTEGER PRIMARY KEY,
+    prompt           TEXT    NOT NULL,
+    repo             TEXT    NOT NULL,
+    state            TEXT    NOT NULL,
+    asked_from       TEXT,
+    pre_escalation   TEXT,
+    pre_takeover     TEXT,
+    review_round     INTEGER NOT NULL DEFAULT 0,
+    tier             TEXT,
+    lease_owner      TEXT,
+    lease_expires_at TEXT,
+    pr_number        INTEGER,
+    pr_url           TEXT,
+    pr_updates       INTEGER NOT NULL DEFAULT 0,
+    created_at       TEXT    NOT NULL
+);";
+        let db = TempDb::new("migrate");
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = Connection::open(&db.0).unwrap();
+            conn.execute_batch(OLD_TASKS).unwrap();
+            conn.execute(
+                "INSERT INTO tasks (id, prompt, repo, state, review_round, pr_updates, created_at) \
+                 VALUES (1, 'in flight', 'discordmod', 'Received', 0, 3, ?1)",
+                params![now],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db.0).expect("open migrates the old shape");
+        // Columns exist after migration, with the declared default backfilled.
+        let cols: Vec<String> = {
+            let conn = store.conn().unwrap();
+            let mut stmt = conn.prepare("PRAGMA table_info(tasks)").unwrap();
+            stmt.query_map([], |r| r.get(1))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        for wanted in ["ci_reruns", "ready_posted_sha", "escalation_commented_id"] {
+            assert!(cols.iter().any(|c| c == wanted), "{wanted} migrated");
+        }
+        // The old row still projects and budgets.
+        assert_eq!(store.project(1).unwrap().state, TaskState::Received);
+        let u = store.usage(1).unwrap();
+        assert_eq!((u.pr_updates, u.ci_reruns), (3, 0), "default 0 backfilled");
+        store.add_ci_rerun(1).unwrap();
+        assert_eq!(store.usage(1).unwrap().ci_reruns, 1);
+        store.set_ready_posted(1, "aaa").unwrap();
+        assert_eq!(store.ready_posted_sha(1).unwrap().as_deref(), Some("aaa"));
+        // New tasks on the migrated DB work like on a fresh one.
+        let fresh = store.create_task("p", "r").unwrap();
+        assert!(store
+            .record(
+                fresh,
+                &PlanningStarted {
+                    run_id: "p1".into()
+                },
+                "m1:plan"
+            )
+            .unwrap());
+        // Re-opening the migrated DB migrates zero columns (idempotent).
+        drop(store);
+        let again = Store::open(&db.0).expect("second open stays clean");
+        assert_eq!(again.usage(1).unwrap().ci_reruns, 1, "migrated data intact");
     }
 }

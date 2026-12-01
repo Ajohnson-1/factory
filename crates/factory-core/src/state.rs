@@ -169,10 +169,17 @@ pub fn apply(task: &Task, event: &TaskEvent) -> Result<Task, TransitionError> {
             t.state = TaskState::AwaitingPlanApproval
         }
         (TaskState::Implementing, PrCreated { .. }) => t.state = TaskState::PrOpen,
+        // A fix/CI batch push re-enters the watch loop (12A PrUpdated row:
+        // from `Implementing` the pushed head is watched again).
+        (TaskState::Implementing, PrUpdated { .. }) => t.state = TaskState::PrOpen,
 
         (TaskState::PrOpen, CiStarted { .. }) | (TaskState::PrOpen, ReviewStarted { .. }) => {
             t.state = TaskState::ChecksAndReview
         }
+        // A human/reconcile push onto an already-watched head: state
+        // unchanged (the head moved; SHA-bound verdict staleness is decided
+        // by the binding, not the state — 8A §1).
+        (TaskState::PrOpen, PrUpdated { .. }) => {}
         (TaskState::ChecksAndReview, CiCompleted { .. })
         | (TaskState::ChecksAndReview, PrUpdated { .. }) => {}
         (TaskState::ChecksAndReview, ReviewStarted { .. }) => t.review_round += 1,
@@ -192,6 +199,11 @@ pub fn apply(task: &Task, event: &TaskEvent) -> Result<Task, TransitionError> {
             t.pre_escalation = Some(s);
             t.state = TaskState::Escalated;
         }
+        // 8A §1.7: `FindingsConsolidated` already parked the task; a
+        // follow-up `Escalated { reason }` append records the reason
+        // after the fact — state stays `Escalated`, `pre_escalation`
+        // untouched (12A Escalated row).
+        (TaskState::Escalated, Escalated { .. }) => {}
         (TaskState::Escalated, EscalationResume) => {
             t.state = t
                 .pre_escalation
@@ -539,6 +551,146 @@ mod tests {
         assert_eq!(t.state, TaskState::Cancelled);
         let err = apply(&t, &PlanningStarted { run_id: "x".into() }).unwrap_err();
         assert_eq!(err, TransitionError::Terminal(TaskState::Cancelled));
+    }
+
+    #[test]
+    fn fix_batch_push_reenters_the_watch_loop() {
+        // M3 (contract §6.1): a round with blocking findings parks the task
+        // in Implementing; the fix-batch push (PrUpdated) must re-enter the
+        // watch loop as PrOpen, not stay parked.
+        let t = through(
+            to_pr_open(),
+            &[
+                CiStarted {
+                    head_sha: "sha1".into(),
+                },
+                ReviewStarted {
+                    head_sha: "sha1".into(),
+                },
+                FindingsConsolidated {
+                    head_sha: "sha1".into(),
+                    blocking: 1,
+                },
+            ],
+        );
+        assert_eq!(t.state, TaskState::Implementing);
+        let t = ev(
+            &t,
+            &PrUpdated {
+                head_sha: "sha2".into(),
+            },
+        );
+        assert_eq!(t.state, TaskState::PrOpen);
+        // The watch then proceeds on the NEW head exactly like the first.
+        let t = ev(
+            &t,
+            &CiStarted {
+                head_sha: "sha2".into(),
+            },
+        );
+        assert_eq!(t.state, TaskState::ChecksAndReview);
+    }
+
+    #[test]
+    fn push_onto_a_watched_head_is_a_state_identity() {
+        // M3 (contract §6.2): the `PrUpdated` row always promised this arm;
+        // a human/reconcile push while the head is watched changes nothing.
+        let t = ev(
+            &to_pr_open(),
+            &PrUpdated {
+                head_sha: "sha9".into(),
+            },
+        );
+        assert_eq!(t.state, TaskState::PrOpen);
+        let t = through(
+            t,
+            &[
+                CiStarted {
+                    head_sha: "sha9".into(),
+                },
+                PrUpdated {
+                    head_sha: "sha10".into(),
+                },
+            ],
+        );
+        assert_eq!(t.state, TaskState::ChecksAndReview);
+    }
+
+    #[test]
+    fn escalated_after_the_fact_records_the_reason_and_parks() {
+        // M3 (contract §6.3, 8A §1.7): `FindingsConsolidated` parked the
+        // task at the loop cap; the `Escalated { LoopCap }` label lands as
+        // an identity — state stays Escalated, `pre_escalation` untouched.
+        let mut t = through(
+            to_pr_open(),
+            &[
+                CiStarted {
+                    head_sha: "sha1".into(),
+                },
+                ReviewStarted {
+                    head_sha: "sha1".into(),
+                },
+                FindingsConsolidated {
+                    head_sha: "sha1".into(),
+                    blocking: 1,
+                },
+                ImplementationStarted {
+                    run_id: "fix1".into(),
+                },
+                PrCreated {
+                    pr_number: 7,
+                    head_sha: "sha2".into(),
+                },
+                CiStarted {
+                    head_sha: "sha2".into(),
+                },
+                ReviewStarted {
+                    head_sha: "sha2".into(),
+                },
+                FindingsConsolidated {
+                    head_sha: "sha2".into(),
+                    blocking: 1,
+                },
+            ],
+        );
+        // Two rounds done; drive to the third cap: round 2 already
+        // incremented to 2, cap fires on the next consolidation only when
+        // review_round >= 3 — construct it explicitly.
+        t = through(
+            t,
+            &[
+                ImplementationStarted {
+                    run_id: "fix2".into(),
+                },
+                PrCreated {
+                    pr_number: 7,
+                    head_sha: "sha3".into(),
+                },
+                CiStarted {
+                    head_sha: "sha3".into(),
+                },
+                ReviewStarted {
+                    head_sha: "sha3".into(),
+                },
+                FindingsConsolidated {
+                    head_sha: "sha3".into(),
+                    blocking: 1,
+                },
+            ],
+        );
+        assert_eq!(t.state, TaskState::Escalated);
+        assert_eq!(t.pre_escalation, Some(TaskState::ChecksAndReview));
+        let t = ev(
+            &t,
+            &Escalated {
+                reason: EscalationReason::LoopCap,
+            },
+        );
+        assert_eq!(t.state, TaskState::Escalated);
+        assert_eq!(t.pre_escalation, Some(TaskState::ChecksAndReview));
+        // Resume still works: the identity append consumed nothing.
+        let t = ev(&t, &EscalationResume);
+        assert_eq!(t.state, TaskState::ChecksAndReview);
     }
 
     #[test]

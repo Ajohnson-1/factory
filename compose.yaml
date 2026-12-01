@@ -13,6 +13,12 @@ services:
     environment:
       FACTORY_DB: /var/lib/factory/factory.sqlite3
       FACTORY_TRACES_DIR: /home/factory/factory-traces
+      # PR-Agent advisory reviewer (M3 §10): posts review + inline
+      # suggestions on every factory PR via the local LLM endpoint;
+      # never feeds merge_ready.
+      FACTORY_PR_AGENT: "true"
+      FACTORY_LLM_API_BASE: http://192.168.0.126:12345/v1
+      FACTORY_LLM_MODEL: Qwen3.8-Flash-Next-Abliterated-Sushi-3bpw
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - factory-home:/var/lib/factory

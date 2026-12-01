@@ -23,6 +23,28 @@ pub struct PrHead {
     pub head_sha: String,
 }
 
+/// One GitHub Actions check run on a commit (8A §3 CI gate input). `status`
+/// is the raw GitHub state (`queued`/`in_progress`/`completed`); `conclusion`
+/// only carries meaning once completed (`success`/`failure`/...).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRun {
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub details_url: Option<String>,
+}
+
+/// PR state as the merge observer and head reconciler need it (12A):
+/// the PR number, the head the review verdicts bind to, whether GitHub
+/// reports it merged, and the merge commit sha when it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrState {
+    pub number: u64,
+    pub head_sha: String,
+    pub merged: bool,
+    pub merge_sha: Option<String>,
+}
+
 #[derive(Debug, Error)]
 pub enum GhError {
     #[error("github api: {0}")]
@@ -133,6 +155,131 @@ impl GitHub {
             .map_err(|e| GhError::Api(e.to_string()))?;
         first_pr_head(&resp)
     }
+
+    /// Every check run GitHub reports for `sha` (8A §3 CI gate input).
+    /// `GET /repos/{owner}/{repo}/commits/{sha}/check-runs`, 100 per page;
+    /// GitHub's list response carries `more_total` (runs beyond this page),
+    /// so keep paging with `page=2..` until a page runs dry.
+    pub fn list_check_runs(
+        &self,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+    ) -> Result<Vec<CheckRun>, GhError> {
+        let runtime = tokio::runtime::Runtime::new()
+            .map_err(|e| GhError::Api(format!("tokio runtime: {e}")))?;
+        runtime.block_on(self.list_check_runs_async(owner, repo, sha))
+    }
+
+    async fn list_check_runs_async(
+        &self,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+    ) -> Result<Vec<CheckRun>, GhError> {
+        let octo = octocrab::Octocrab::builder()
+            .personal_token(self.token.clone())
+            .build()
+            .map_err(|e| GhError::Api(e.to_string()))?;
+        let mut runs = Vec::new();
+        let mut page: u64 = 1;
+        loop {
+            let query = serde_json::json!({ "per_page": 100, "page": page });
+            let resp: serde_json::Value = octo
+                .get(
+                    format!("/repos/{owner}/{repo}/commits/{sha}/check-runs"),
+                    Some(&query),
+                )
+                .await
+                .map_err(|e| GhError::Api(e.to_string()))?;
+            let batch = map_check_runs(&resp)?;
+            // Exhausted when `more_total` is absent or zero, or the page
+            // came back empty despite what `more_total` promised.
+            let more = resp.get("more_total").and_then(|v| v.as_u64());
+            let empty = batch.is_empty();
+            runs.extend(batch);
+            if empty || more.is_none_or(|m| m == 0) {
+                return Ok(runs);
+            }
+            page += 1;
+        }
+    }
+
+    /// The PR for `head_branch` in any state (`state=all`; M3 must see
+    /// merged PRs, [`GitHub::find_open_pr`]'s open-only filter hides them).
+    /// Merge observer + head reconciliation: merged => `merge_sha` is the
+    /// merge commit, unmerged => watch `head_sha` (12A Merged row). First
+    /// entry or `None` (branch has no PR yet).
+    pub fn pr_for_branch(
+        &self,
+        owner: &str,
+        repo: &str,
+        head_branch: &str,
+    ) -> Result<Option<PrState>, GhError> {
+        let runtime = tokio::runtime::Runtime::new()
+            .map_err(|e| GhError::Api(format!("tokio runtime: {e}")))?;
+        runtime.block_on(self.pr_for_branch_async(owner, repo, head_branch))
+    }
+
+    async fn pr_for_branch_async(
+        &self,
+        owner: &str,
+        repo: &str,
+        head_branch: &str,
+    ) -> Result<Option<PrState>, GhError> {
+        let octo = octocrab::Octocrab::builder()
+            .personal_token(self.token.clone())
+            .build()
+            .map_err(|e| GhError::Api(e.to_string()))?;
+        let query = serde_json::json!({
+            "state": "all",
+            "head": format!("{owner}:{head_branch}"),
+        });
+        let resp: serde_json::Value = octo
+            .get(format!("/repos/{owner}/{repo}/pulls"), Some(&query))
+            .await
+            .map_err(|e| GhError::Api(e.to_string()))?;
+        map_pr_state(&resp)
+    }
+
+    /// Issue comment on the PR (escalation packets, merge-ready
+    /// presentation — 8A §1.7/§5). Replies thread under the same issue
+    /// number the PR was opened with.
+    pub fn post_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        body: &str,
+    ) -> Result<(), GhError> {
+        let runtime = tokio::runtime::Runtime::new()
+            .map_err(|e| GhError::Api(format!("tokio runtime: {e}")))?;
+        runtime.block_on(self.post_comment_async(owner, repo, pr_number, body))
+    }
+
+    async fn post_comment_async(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        body: &str,
+    ) -> Result<(), GhError> {
+        let octo = octocrab::Octocrab::builder()
+            .personal_token(self.token.clone())
+            .build()
+            .map_err(|e| GhError::Api(e.to_string()))?;
+        let payload = serde_json::json!({ "body": body });
+        // Only the HTTP outcome matters; the reply body (the created
+        // comment) is read as a value and dropped.
+        let _: serde_json::Value = octo
+            .post(
+                format!("/repos/{owner}/{repo}/issues/{pr_number}/comments"),
+                Some(&payload),
+            )
+            .await
+            .map_err(|e| GhError::Api(e.to_string()))?;
+        Ok(())
+    }
 }
 
 /// The shared pull-object mapping: number + head sha, both mandatory (a
@@ -159,6 +306,77 @@ fn first_pr_head(resp: &serde_json::Value) -> Result<Option<PrHead>, GhError> {
         .as_array()
         .ok_or_else(|| GhError::Api("pulls list response is not an array".to_string()))?;
     list.first().map(map_pr_head).transpose()
+}
+
+/// The check-runs list response of `GET .../commits/{sha}/check-runs`:
+/// every entry mapped, name + status both mandatory (a response missing
+/// either is an API failure, never a default — a check the CI gate cannot
+/// name is a check it cannot require). `conclusion`/`details_url` are
+/// genuinely optional (absent while queued) => `None`. A missing or
+/// non-array `check_runs` is an API failure.
+fn map_check_runs(resp: &serde_json::Value) -> Result<Vec<CheckRun>, GhError> {
+    let list = resp
+        .get("check_runs")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| GhError::Api("check-runs response has no check_runs array".to_string()))?;
+    list.iter().map(map_check_run).collect()
+}
+
+fn map_check_run(entry: &serde_json::Value) -> Result<CheckRun, GhError> {
+    let name = entry
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| GhError::Api("check run missing name".to_string()))?;
+    let status = entry
+        .get("status")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| GhError::Api(format!("check run {name} missing status")))?;
+    Ok(CheckRun {
+        name,
+        status,
+        conclusion: entry
+            .get("conclusion")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        details_url: entry
+            .get("details_url")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+    })
+}
+
+/// The list response of `GET .../pulls?state=all&head=...`: the first entry
+/// if any, mapped through [`map_pr_entry`]; an empty array is `None` (no PR
+/// for the branch). A non-array body is an API failure — same shape rule as
+/// [`first_pr_head`].
+fn map_pr_state(resp: &serde_json::Value) -> Result<Option<PrState>, GhError> {
+    let list = resp
+        .as_array()
+        .ok_or_else(|| GhError::Api("pulls list response is not an array".to_string()))?;
+    list.first().map(map_pr_entry).transpose()
+}
+
+/// One pull object: number + head sha as in [`map_pr_head`], plus `merged`
+/// (mandatory — the merge observer must not guess) and `merge_commit_sha`,
+/// optional even when merged (GitHub omits it until the merge commit exists;
+/// never defaulted, the caller treats `None` as "merged, sha unknown").
+fn map_pr_entry(entry: &serde_json::Value) -> Result<PrState, GhError> {
+    let PrHead { number, head_sha } = map_pr_head(entry)?;
+    let merged = entry
+        .get("merged")
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| GhError::Api(format!("pull {number} response missing merged")))?;
+    Ok(PrState {
+        number,
+        head_sha,
+        merged,
+        merge_sha: entry
+            .get("merge_commit_sha")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+    })
 }
 
 /// The PR body: plan, evidence, the plan hash the implementer was bound to,
@@ -260,5 +478,128 @@ mod tests {
             first_pr_head(&serde_json::json!({"message": "Not Found"})),
             Err(GhError::Api(_))
         ));
+    }
+
+    #[test]
+    fn map_check_runs_maps_valid_two_entry_payload() {
+        let resp = serde_json::json!({
+            "total_count": 2,
+            "check_runs": [
+                {"name": "fmt + clippy + test", "status": "completed",
+                 "conclusion": "success",
+                 "details_url": "https://github.com/o/r/actions/runs/1"},
+                {"name": "floorplan matches the code (AGENT.MD §10)",
+                 "status": "queued"},
+            ],
+        });
+        assert_eq!(
+            map_check_runs(&resp).unwrap(),
+            vec![
+                CheckRun {
+                    name: "fmt + clippy + test".into(),
+                    status: "completed".into(),
+                    conclusion: Some("success".into()),
+                    details_url: Some("https://github.com/o/r/actions/runs/1".into()),
+                },
+                CheckRun {
+                    name: "floorplan matches the code (AGENT.MD §10)".into(),
+                    status: "queued".into(),
+                    conclusion: None,
+                    details_url: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn map_check_runs_non_array_check_runs_is_api_error() {
+        // missing key, and a key that is not an array, both fail — never an empty vec
+        for bad in [
+            serde_json::json!({"total_count": 0}),
+            serde_json::json!({"check_runs": {"message": "Not Found"}}),
+        ] {
+            assert!(
+                matches!(map_check_runs(&bad), Err(GhError::Api(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_check_runs_missing_name_is_api_error() {
+        let resp = serde_json::json!({
+            "check_runs": [{"status": "completed", "conclusion": "success"}],
+        });
+        assert!(matches!(map_check_runs(&resp), Err(GhError::Api(_))));
+        // status is mandatory too
+        let resp = serde_json::json!({
+            "check_runs": [{"name": "fmt + clippy + test"}],
+        });
+        assert!(matches!(map_check_runs(&resp), Err(GhError::Api(_))));
+    }
+
+    #[test]
+    fn map_pr_state_merged_with_merge_sha() {
+        let resp = serde_json::json!([
+            {"number": 7, "merged": true, "merge_commit_sha": "m456",
+             "head": {"sha": "abc123"}},
+        ]);
+        assert_eq!(
+            map_pr_state(&resp).unwrap(),
+            Some(PrState {
+                number: 7,
+                head_sha: "abc123".into(),
+                merged: true,
+                merge_sha: Some("m456".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn map_pr_state_merged_without_merge_sha_is_none_sha() {
+        let resp = serde_json::json!([
+            {"number": 7, "merged": true, "merge_commit_sha": null,
+             "head": {"sha": "abc123"}},
+        ]);
+        let s = map_pr_state(&resp).unwrap().unwrap();
+        assert!(s.merged);
+        assert_eq!(s.merge_sha, None);
+    }
+
+    #[test]
+    fn map_pr_state_unmerged_reports_head() {
+        let resp = serde_json::json!([
+            {"number": 9, "merged": false, "merge_commit_sha": null,
+             "head": {"sha": "head9"}},
+            {"number": 8, "merged": true, "merge_commit_sha": "old",
+             "head": {"sha": "stale"}},
+        ]);
+        assert_eq!(
+            map_pr_state(&resp).unwrap(),
+            Some(PrState {
+                number: 9,
+                head_sha: "head9".into(),
+                merged: false,
+                merge_sha: None,
+            })
+        );
+    }
+
+    #[test]
+    fn map_pr_state_empty_array_is_none() {
+        assert_eq!(map_pr_state(&serde_json::json!([])).unwrap(), None);
+    }
+
+    #[test]
+    fn map_pr_state_shape_errors_are_api_errors() {
+        // non-array body, and missing mandatory fields: never defaults
+        for bad in [
+            serde_json::json!({"message": "Not Found"}),
+            serde_json::json!([{"merged": false, "head": {"sha": "a"}}]),
+            serde_json::json!([{"number": 1, "merged": false, "head": {}}]),
+            serde_json::json!([{"number": 1, "head": {"sha": "a"}}]),
+        ] {
+            assert!(matches!(map_pr_state(&bad), Err(GhError::Api(_))), "{bad}");
+        }
     }
 }

@@ -20,19 +20,21 @@ says something different, this document wins.
 | --- | --- | --- |
 | Plan | [planner.md](planner.md) | active (M1) |
 | Implement | [implementer.md](implementer.md) | active (M1) |
-| Review | [reviewer.md](reviewer.md) | M3 — still worded for the legacy pipeline |
-| Security (Review sub-pass) | [security-reviewer.md](security-reviewer.md) | M3 — legacy wording |
-| Test/QA | [qa.md](qa.md) | M3 — legacy wording |
+| Correctness review | [correctness.md](correctness.md) | active (M3) |
+| Security review | [security.md](security.md) | active (M3) |
+| Test/QA | [qa.md](qa.md) | legacy-unused (board-era; no M3 role) |
 
-The planner and implementer prompts speak the M1 contract: inputs are
-the spawn message plus the repo mounted at `/work`, and the final
-message ends with exactly one fenced ` ```json ` verdict block; the
-schema lives in `crates/factory-agent` (`PlannerVerdict`,
-`ImplementerVerdict`, `parse_planner`, `parse_implementer`) and their
-tests pin the parsing. The security checklist itself stays owned by
-[docs/security-review.md](../security-review.md);
-`security-reviewer.md` owns the role procedure and points at the
-checklist.
+All active prompts speak the same contract: inputs are the spawn message
+plus the repo mounted at `/work` (reviewers: read-only, checked out at
+the round's frozen head SHA), and the final message ends with exactly
+one fenced ` ```json ` verdict block. The schemas live in
+`crates/factory-agent` (`PlannerVerdict`, `ImplementerVerdict`,
+`ReviewerVerdict`, `parse_planner`, `parse_implementer`,
+`parse_reviewer`) and their tests pin the parsing. Reviewer findings
+bind to `factory_core::finding::Finding` (`reviewer_findings`) and the
+severity/class vocabularies are the 8A §2 enum wire names; the security
+checklist is `docs/specs/8A-verification-contracts.md` §5, embedded in
+`security.md` as the role procedure.
 
 ## Ownership split (single sources of truth)
 

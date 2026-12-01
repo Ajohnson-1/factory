@@ -54,7 +54,7 @@ One line of operational semantics each; the state effect is exactly what `apply`
 | `ImplementationStarted { run_id }` | Implementer run dispatched against the approved plan version; `Approved → Implementing`; in `Implementing` it records a new attempt (fix batch, CI-fix, or interrupted-run re-dispatch) without re-approval. |
 | `ScopeDriftDetected { paths }` | `plan::scope_drift` found touched paths outside `scope_paths` (8A §4); `Implementing → AwaitingPlanApproval` — approval binding revoked for the delta. |
 | `PrCreated { pr_number, head_sha }` | PR opened for the task branch; `Implementing → PrOpen`. |
-| `PrUpdated { head_sha }` | New head SHA pushed (fix batch, CI fix, or human push); state unchanged; supersedes every verdict recorded for older SHAs (8A §1). |
+| `PrUpdated { head_sha }` | New head SHA pushed; from `Implementing` (fix batch, CI fix): back to `PrOpen` so the head is watched again; otherwise state unchanged; supersedes every verdict recorded for older SHAs (8A §1). |
 | `CiStarted { head_sha }` | Required checks observed running for that SHA; `PrOpen → ChecksAndReview`. |
 | `CiCompleted { head_sha, green }` | Check outcome recorded for that exact SHA; state unchanged (the `MergeReadiness` projection absorbs it; 8A §3). |
 | `ReviewStarted { head_sha }` | A review round began against the frozen SHA; `PrOpen → ChecksAndReview`, or from `ChecksAndReview` increments `review_round` (cap `MAX_REVIEW_ROUNDS`). |
@@ -63,7 +63,7 @@ One line of operational semantics each; the state effect is exactly what `apply`
 | `LeaseExpired { previous_owner }` | Lease lapsed without heartbeat. State **unchanged**; resumable, never failure (§3). |
 | `AgentRunFailed { run_id, kind }` | A run genuinely failed with `FailureKind` (§5): `Agent`/`Infrastructure` → state unchanged (retried in place); `Ci`/`Test` → `Implementing` (fix loop, budget-counted); `ReviewerDisagreement`/`SecurityEscalation`/`HumanRejection`/`BudgetExhaustion` → `Escalated` with `pre_escalation` saved. |
 | `BudgetExhausted { budget }` | `Usage::first_exhausted` named a budget (`tokens`/`wall_clock_secs`/`agent_invocations`/`tool_calls`/`ci_reruns`/`pr_updates`/`review_rounds`/`dollars_cents`); from `Implementing`/`ChecksAndReview` → `Escalated`; the reserve then funds reporting (§10). |
-| `Escalated { reason }` | Parked for the human (`EscalationReason`: `LoopCap`, `BudgetCap`, `SecurityFinding`, `ScopeDriftUnresolved`, `ReviewerDisagreement`); origin saved in `pre_escalation`; escalation summary written (§10). |
+| `Escalated { reason }` | Parked for the human (`EscalationReason`: `LoopCap`, `BudgetCap`, `SecurityFinding`, `ScopeDriftUnresolved`, `ReviewerDisagreement`); origin saved in `pre_escalation`; escalation summary written (§10). On `Escalated`: state unchanged, reason recorded (8A §1.7 labels an apply-parked escalation after the fact). |
 | `EscalationResume` | Human resolves the escalation by continuing: `Escalated → pre_escalation`. |
 | `EscalationAbandon` | Human resolves the escalation by abandoning: `Escalated → Rejected`. |
 | `HumanTakeover` | First-class takeover (8A §7, §9 below); legal from `Planning`/`AwaitingAnswer`/`Implementing`/`ChecksAndReview`/`AwaitingMerge`; origin saved in `pre_takeover`. |

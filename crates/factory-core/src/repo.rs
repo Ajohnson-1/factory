@@ -32,6 +32,15 @@ impl GitHubRepo {
     }
 }
 
+/// GitHub Actions reproduction command for a check the local `checks`
+/// cannot run (the CI-fix packet tells the implementer how to reproduce
+/// the red check without leaving the container, 8A §3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRepro {
+    pub name: String,
+    pub command: String,
+}
+
 /// Everything the factory knows about one repo. Field names are the TOML
 /// wire format of `config/repos.toml`; renaming one is a config migration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +62,18 @@ pub struct RepoConfig {
     pub env_allowlist: Vec<String>,
     /// Parent dir for per-task git worktrees.
     pub worktrees_root: PathBuf,
+    /// GitHub check-run names that must be green for the head (8A §3).
+    pub required_checks: Vec<String>,
+    /// GitHub Actions reproduction commands for checks the local `checks`
+    /// cannot run (CI-fix packet content). Empty vec allowed:
+    /// `#[serde(default)]` IS permitted here because absence removes
+    /// capability, not enforcement.
+    #[serde(default)]
+    pub ci_repro: Vec<CheckRepro>,
+    /// Required reviewer roles, in tier priority order: names
+    /// "correctness" | "security". Tier 1 runs only the first; tier 2/3
+    /// run all (8A §6 gates).
+    pub reviewers: Vec<String>,
 }
 
 /// The document shape: `{ repos = [ ... ] }`, written as `[[repos]]` table
@@ -103,6 +124,15 @@ checks = ["cargo fmt --all -- --check", "cargo clippy --workspace --all-targets 
 protected_paths = [".github/workflows/**", "Dockerfile", "Makefile", "deploy/**", "providers/**", "AGENT.MD", "scripts/check_floorplan.py"]
 env_allowlist = ["PATH", "HOME", "CARGO_TARGET_DIR", "GIT_TERMINAL_PROMPT"]
 worktrees_root = "/worktrees"
+required_checks = [
+  "floorplan matches the code (AGENT.MD §10)",
+  "PR details embed images (AGENT.MD §9)",
+  "fmt + clippy + test",
+]
+ci_repro = [
+  { name = "floorplan matches the code (AGENT.MD §10)", command = "python3 scripts/check_floorplan.py" },
+]
+reviewers = ["correctness", "security"]
 "#;
 
     fn example() -> RepoConfig {
@@ -140,6 +170,19 @@ worktrees_root = "/worktrees"
                 .map(|s| s.to_string())
                 .collect(),
             worktrees_root: "/worktrees".into(),
+            required_checks: [
+                "floorplan matches the code (AGENT.MD §10)",
+                "PR details embed images (AGENT.MD §9)",
+                "fmt + clippy + test",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            ci_repro: vec![CheckRepro {
+                name: "floorplan matches the code (AGENT.MD §10)".into(),
+                command: "python3 scripts/check_floorplan.py".into(),
+            }],
+            reviewers: ["correctness".to_string(), "security".to_string()].to_vec(),
         }
     }
 
@@ -190,6 +233,15 @@ protected_paths = [
   "scripts/check_floorplan.py",
 ]
 env_allowlist = ["PATH", "HOME", "CARGO_TARGET_DIR", "GIT_TERMINAL_PROMPT", "PI_CODING_AGENT_DIR"]
+required_checks = [
+  "floorplan matches the code (AGENT.MD §10)",
+  "PR details embed images (AGENT.MD §9)",
+  "fmt + clippy + test",
+]
+ci_repro = [
+  { name = "floorplan matches the code (AGENT.MD §10)", command = "python3 scripts/check_floorplan.py" },
+]
+reviewers = ["correctness", "security"]
 
 [repos.github]
 owner = "Ajohnson-1"
@@ -201,6 +253,15 @@ repo = "DiscordMod"
         assert_eq!(cfg.github.repo, "DiscordMod");
         assert_eq!(cfg.checks.len(), 3);
         assert_eq!(cfg.protected_paths.len(), 7);
+        assert_eq!(cfg.required_checks.len(), 3);
+        assert_eq!(
+            cfg.ci_repro,
+            vec![CheckRepro {
+                name: "floorplan matches the code (AGENT.MD §10)".into(),
+                command: "python3 scripts/check_floorplan.py".into(),
+            }]
+        );
+        assert_eq!(cfg.reviewers, vec!["correctness", "security"]);
         assert_eq!(
             cfg.worktrees_root,
             PathBuf::from("/home/factory/factory-worktrees")
@@ -217,6 +278,37 @@ repo = "DiscordMod"
         );
         let err = parse_registry(&text).expect_err("typo must fail");
         assert!(err.to_string().contains("worktreez_root"), "{err}");
+    }
+
+    #[test]
+    fn missing_required_checks_or_reviewers_fails_parse() {
+        // 8A §6: every repo must declare its CI gate and its reviewer set;
+        // a registry that omits either is a hard startup failure, never a
+        // silently empty list that would make every rollup trivially green.
+        let no_checks = EXAMPLE.replace(
+            "required_checks = [\n  \"floorplan matches the code (AGENT.MD §10)\",\n  \"PR details embed images (AGENT.MD §9)\",\n  \"fmt + clippy + test\",\n]\n",
+            "",
+        );
+        assert_ne!(no_checks, EXAMPLE, "fixture replacement applied");
+        let err = parse_registry(&no_checks).expect_err("missing required_checks must fail");
+        assert!(err.to_string().contains("required_checks"), "{err}");
+        let no_reviewers = EXAMPLE.replace("reviewers = [\"correctness\", \"security\"]\n", "");
+        assert_ne!(no_reviewers, EXAMPLE, "fixture replacement applied");
+        let err = parse_registry(&no_reviewers).expect_err("missing reviewers must fail");
+        assert!(err.to_string().contains("reviewers"), "{err}");
+    }
+
+    #[test]
+    fn ci_repro_may_be_omitted() {
+        // Absence removes capability (CI-fix packet detail), not
+        // enforcement: the field defaults to empty, the others do not.
+        let text = EXAMPLE.replace(
+            "ci_repro = [\n  { name = \"floorplan matches the code (AGENT.MD §10)\", command = \"python3 scripts/check_floorplan.py\" },\n]\n",
+            "",
+        );
+        assert_ne!(text, EXAMPLE, "fixture replacement applied");
+        let repos = parse_registry(&text).expect("omitted ci_repro parses");
+        assert!(repos[0].ci_repro.is_empty());
     }
 
     #[test]

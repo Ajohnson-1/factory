@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 
+use factory_agent::pr_agent::PrAgentCfg;
 use factory_agent::{OmpAdapter, RuntimeError};
 use factory_core::event::{EscalationReason, FailureKind, InterruptReason, Recorded, TaskEvent};
 use factory_core::repo::{find, RepoConfig};
@@ -34,6 +35,7 @@ use factory_github::GitHub;
 use factory_store::{RunRow, RunStatusName, Store, StoreError};
 
 use crate::flow::{drive_implementation, Deps, FlowError, StepOutcome};
+use crate::review::{drive_review_cycle, observe_merge};
 
 /// Lease heartbeat cadence while a drive is in flight (12A §4).
 const HEARTBEAT_SECS: u64 = 15;
@@ -55,6 +57,8 @@ pub enum WorkerError {
     Exec(#[from] factory_exec::ExecError),
     #[error("json codec: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("pr-agent config: {0}")]
+    PrAgent(#[from] RuntimeError),
 }
 
 /// What one `tick` did, for logging and tests.
@@ -74,6 +78,11 @@ pub struct TickReport {
     pub failed: usize,
     /// Tasks left to a human or another lease holder.
     pub skipped: usize,
+    /// Watch drives that found nothing to complete (CI pending, round open,
+    /// head re-polled) — the steady state of the M3 loop between events.
+    pub waiting: usize,
+    /// Tasks whose PR the merge observer saw merged (`Merged` recorded, 12A).
+    pub merged: usize,
     /// A stop request consumed mid-tick (Some(force)); the tick stopped
     /// early and `run_forever` exits after handling it.
     pub stop_requested: Option<bool>,
@@ -87,6 +96,11 @@ pub enum TaskAction {
     Skip(&'static str),
     /// Dispatch `drive_implementation` as-is.
     Drive,
+    /// Run the M3 watch step (contract §7): `drive_review_cycle` for
+    /// `PrOpen`/`ChecksAndReview`, `observe_merge` for `AwaitingMerge`.
+    /// Watch steps are replay-idempotent, so a crashed watcher converges
+    /// on re-watch with no events owed.
+    Watch,
     /// Claim replaced evidence of a previous attempt: append the recovery
     /// events (`LeaseExpired` when `previous_owner` is set, one
     /// `AgentRunInterrupted` per orphan run) BEFORE driving (12A §5).
@@ -94,15 +108,24 @@ pub enum TaskAction {
         previous_owner: Option<String>,
         orphans: Vec<String>,
     },
+    /// Same recovery bookkeeping, then the watch step — a crashed watcher
+    /// leaves orphaned reviewer runs, and its recovery appends apply just
+    /// like the implementation drive's (12A §5).
+    RecoverThenWatch {
+        previous_owner: Option<String>,
+        orphans: Vec<String>,
+    },
 }
 
-/// Pure decision core of `tick`: drivable states are exactly the daemon's
-/// (everything else waits on a human or on M3's PR watch); a successful
-/// claim over a FOREIGN lease is crash evidence; unfinished run rows are
-/// orphans whether or not a lease changed hands — and both are recovery,
-/// never failure. `previous_owner` is `None` when the lease carried no
-/// foreign holder (a crashed same-owner is the same recovery, minus the
-/// `LeaseExpired` append, whose dedup key needs a previous owner).
+/// Pure decision core of `tick`: drivable states are the daemon's — the
+/// implementation half (`Approved`/`Implementing`) plus M3's PR watch
+/// (`PrOpen`/`ChecksAndReview`/`AwaitingMerge`, contract §7); everything
+/// else waits on a human. A successful claim over a FOREIGN lease is crash
+/// evidence; unfinished run rows are orphans whether or not a lease changed
+/// hands — and both are recovery, never failure. `previous_owner` is `None`
+/// when the lease carried no foreign holder (a crashed same-owner is the
+/// same recovery, minus the `LeaseExpired` append, whose dedup key needs a
+/// previous owner).
 fn plan_for_task(
     state: TaskState,
     claimed: bool,
@@ -110,7 +133,18 @@ fn plan_for_task(
     owner: &str,
     unfinished: &[String],
 ) -> TaskAction {
-    if !matches!(state, TaskState::Approved | TaskState::Implementing) {
+    let watch = matches!(
+        state,
+        TaskState::PrOpen | TaskState::ChecksAndReview | TaskState::AwaitingMerge
+    );
+    if !matches!(
+        state,
+        TaskState::Approved
+            | TaskState::Implementing
+            | TaskState::PrOpen
+            | TaskState::ChecksAndReview
+            | TaskState::AwaitingMerge
+    ) {
         return TaskAction::Skip("awaiting a human or a later milestone");
     }
     if !claimed {
@@ -118,12 +152,24 @@ fn plan_for_task(
     }
     let foreign = lease_owner.filter(|o| *o != owner);
     if foreign.is_some() || !unfinished.is_empty() {
-        return TaskAction::RecoverThenDrive {
-            previous_owner: foreign.map(str::to_string),
-            orphans: unfinished.to_vec(),
+        let (previous_owner, orphans) = (foreign.map(str::to_string), unfinished.to_vec());
+        return if watch {
+            TaskAction::RecoverThenWatch {
+                previous_owner,
+                orphans,
+            }
+        } else {
+            TaskAction::RecoverThenDrive {
+                previous_owner,
+                orphans,
+            }
         };
     }
-    TaskAction::Drive
+    if watch {
+        TaskAction::Watch
+    } else {
+        TaskAction::Drive
+    }
 }
 
 /// Which unfinished runs the stop must interrupt and account for: graceful
@@ -439,6 +485,12 @@ pub struct Worker {
     known_hosts: PathBuf,
     prompts_dir: PathBuf,
     traces_dir: PathBuf,
+    /// The PR-Agent advisory reviewer (contract §10): `Some` only when
+    /// `FACTORY_PR_AGENT=true`; its container takes the token as env, so
+    /// the CONTENT comes along too (resolved from the same ladder
+    /// `resolve_gh` reads).
+    pr_agent: Option<PrAgentCfg>,
+    gh_token: String,
     owner: String,
     poll_secs: u64,
     lease_ttl_secs: i64,
@@ -466,6 +518,17 @@ impl Worker {
             &["/opt/factory/prompts", "prompts"],
             false,
         )?;
+        // §10: the advisory reviewer exists only when the daemon opts in.
+        // Its token is the file CONTENT from the same ladder `resolve_gh`
+        // reads (the CLI's `--token-file`/env knob surface); an unreadable
+        // ladder leaves the token empty and the pass skipped at dispatch —
+        // advisory, like token minting, never a startup failure.
+        let pr_agent = PrAgentCfg::from_env()?;
+        let gh_token = if pr_agent.is_some() {
+            resolve_token_content()
+        } else {
+            String::new()
+        };
         Ok(Worker {
             repos,
             store,
@@ -474,6 +537,8 @@ impl Worker {
             known_hosts,
             prompts_dir,
             traces_dir,
+            pr_agent,
+            gh_token,
             owner: daemon_owner(),
             poll_secs: env_num("FACTORY_POLL_SECS", DEFAULT_POLL_SECS),
             lease_ttl_secs: env_num("FACTORY_LEASE_TTL_SECS", DEFAULT_LEASE_TTL_SECS),
@@ -558,6 +623,10 @@ impl Worker {
             if let TaskAction::RecoverThenDrive {
                 previous_owner,
                 orphans,
+            }
+            | TaskAction::RecoverThenWatch {
+                previous_owner,
+                orphans,
             } = &action
             {
                 // Stop the orphaned sibling containers first (11A §3: one
@@ -595,7 +664,25 @@ impl Worker {
                 traces_dir: self.traces_dir.clone(),
             };
             let drive_start = Instant::now();
-            let (outcome, watch) = self.drive_with_heartbeat(cfg, id, drive_start, &mut deps, out);
+            let pa = self.pr_agent.as_ref().map(|c| (c, self.gh_token.as_str()));
+            let (outcome, watch) = match row.state {
+                // M3 watch drives (contract §7): the PR watch loop and the
+                // merge observer, both under the same lease heartbeat +
+                // in-drive stop watching as the implementation drive.
+                TaskState::PrOpen | TaskState::ChecksAndReview => {
+                    self.drive_with_heartbeat(id, drive_start, &mut deps, out, &mut |d, o| {
+                        drive_review_cycle(cfg, d, pa, o)
+                    })
+                }
+                TaskState::AwaitingMerge => {
+                    self.drive_with_heartbeat(id, drive_start, &mut deps, out, &mut |d, o| {
+                        observe_merge(cfg, d, o)
+                    })
+                }
+                _ => self.drive_with_heartbeat(id, drive_start, &mut deps, out, &mut |d, o| {
+                    drive_implementation(cfg, d, o)
+                }),
+            };
             self.return_gh(deps.gh);
 
             // Stop after the drive, in two shapes: consumed IN the drive by
@@ -653,6 +740,12 @@ impl Worker {
             Ok(StepOutcome::Escalated) => {
                 report.escalated += 1;
             }
+            Ok(StepOutcome::Waiting) => {
+                report.waiting += 1;
+            }
+            Ok(StepOutcome::Merged) => {
+                report.merged += 1;
+            }
             Err(err) => {
                 report.failed += 1;
                 self.record_drive_error(task_id, err, out)?;
@@ -671,14 +764,17 @@ impl Worker {
     /// SAME `interrupt:{run_id}` dedup keys the post-drive error mapping
     /// uses, so the drive's abort append lands as a no-op. Whatever the
     /// thread consumed comes back in the `DriveWatch`: `take_stop` deleted
-    /// the row, so only this report can honor the request.
+    /// the row, so only this report can honor the request. The drive itself
+    /// is a closure, so M3's watch steps (reviewer runs included, contract
+    /// §7) get the same heartbeat and in-drive stop as the implementation
+    /// chain.
     fn drive_with_heartbeat(
         &self,
-        cfg: &RepoConfig,
         task_id: u64,
         drive_started: Instant,
         deps: &mut Deps,
         out: &mut impl Write,
+        drive: &mut dyn FnMut(&mut Deps, &mut dyn Write) -> Result<StepOutcome, FlowError>,
     ) -> (Result<StepOutcome, FlowError>, DriveWatch) {
         let stop = Arc::new(AtomicBool::new(false));
         let store = self.store.clone();
@@ -722,7 +818,7 @@ impl Worker {
                 thread::sleep(Duration::from_secs(HEARTBEAT_SECS));
             }
         });
-        let result = drive_implementation(cfg, deps, out);
+        let result = drive(deps, out);
         stop.store(true, Ordering::Relaxed);
         let _ = heartbeat.join();
         let watched = *shared(&watch);
@@ -926,6 +1022,20 @@ fn append_event(
     }
 }
 
+/// The GitHub token CONTENT for the pr-agent container (contract §10): the
+/// `FACTORY_TOKEN_FILE` knob, then `/run/secrets/github_token`, then the
+/// `GITHUB_TOKEN` env — the same ladder `factory-cli`'s `resolve_gh` reads,
+/// with an empty string instead of `die()` because the consumer is advisory.
+fn resolve_token_content() -> String {
+    let path = std::env::var("FACTORY_TOKEN_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/run/secrets/github_token"));
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        return text.trim().to_string();
+    }
+    std::env::var("GITHUB_TOKEN").unwrap_or_default()
+}
+
 /// `daemon-{hostname}-{boot-nonce}`: distinct per process, so a restarted
 /// daemon is always a "previous owner" to its own crashed incarnation.
 fn daemon_owner() -> String {
@@ -1055,9 +1165,6 @@ mod tests {
             TaskState::AwaitingAnswer,
             TaskState::AwaitingPlanApproval,
             TaskState::Escalated,
-            TaskState::PrOpen,
-            TaskState::ChecksAndReview,
-            TaskState::AwaitingMerge,
             TaskState::HumanTakeover,
         ]
     }
@@ -1078,6 +1185,43 @@ mod tests {
         assert_eq!(
             plan_for_task(TaskState::Implementing, true, None, "me", &[]),
             TaskAction::Drive
+        );
+    }
+
+    #[test]
+    fn plan_for_task_watches_the_pr_states() {
+        // M3 (contract §7): the daemon owns the PR watch loop.
+        for st in [
+            TaskState::PrOpen,
+            TaskState::ChecksAndReview,
+            TaskState::AwaitingMerge,
+        ] {
+            assert_eq!(
+                plan_for_task(st, true, None, "me", &[]),
+                TaskAction::Watch,
+                "{st:?} must be watched"
+            );
+        }
+        // Recovery applies to watchers too: a crashed watcher leaves orphan
+        // reviewer runs and gets the same interrupted bookkeeping before
+        // re-watch (12A §5 — watch steps are replay-idempotent).
+        assert_eq!(
+            plan_for_task(
+                TaskState::ChecksAndReview,
+                true,
+                Some("daemon-old"),
+                "me",
+                &["factory-task7-correctness-1".into()],
+            ),
+            TaskAction::RecoverThenWatch {
+                previous_owner: Some("daemon-old".into()),
+                orphans: s(&["factory-task7-correctness-1"]),
+            }
+        );
+        // A live foreign lease still parks a watcher behind the lease.
+        assert_eq!(
+            plan_for_task(TaskState::PrOpen, false, Some("other"), "me", &[]),
+            TaskAction::Skip("lease held elsewhere")
         );
     }
 
