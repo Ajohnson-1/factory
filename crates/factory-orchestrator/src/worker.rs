@@ -744,15 +744,24 @@ impl Worker {
         // one-shot sweeps too.
         let expired = self.store.purge_expired_traces(Utc::now())?;
         let mut files_gone = 0usize;
+        // Only rows whose file is actually GONE get their trace_path
+        // cleared (M4-review nit 20): clearing on a failed delete would
+        // orphan the file on disk with no row left to retry it. A
+        // still-selected failure re-presents on the next tick.
+        let mut cleared_ids: Vec<&str> = Vec::new();
         for (run_id, path) in &expired {
             match std::fs::remove_file(path) {
-                Ok(()) => files_gone += 1,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(()) => {
+                    files_gone += 1;
+                    cleared_ids.push(run_id.as_str());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    cleared_ids.push(run_id.as_str());
+                }
                 Err(e) => writeln!(out, "tick purge: trace {path} ({run_id}): {e}")?,
             }
         }
-        let run_ids: Vec<&str> = expired.iter().map(|(run_id, _)| run_id.as_str()).collect();
-        let cleared = self.store.clear_trace_paths(&run_ids)?;
+        let cleared = self.store.clear_trace_paths(&cleared_ids)?;
         if !expired.is_empty() {
             writeln!(
                 out,
@@ -1295,13 +1304,14 @@ impl Worker {
             }
         }
         // 11A §5, stop half: this daemon parks every open task and no
-        // container survives the stop, so no live mint may either — each
-        // parked task's un-revoked credential dies (file + row stamp);
-        // whichever daemon re-claims later mints fresh.
-        let mut revoked = 0usize;
-        for id in self.store.open_tasks()? {
-            revoked += revoke_task_tokens(&self.store, id);
-        }
+        // container survives the stop, so no live mint may either — the
+        // sweep is ROW-driven like the boot half (M4-review finding 10):
+        // a crash between the terminal append and its revoke leaves a
+        // credential on a row that no open-task walk would ever visit,
+        // and "nothing survives a daemon bounce" must not depend on which
+        // side of a two-write window the crash landed. Every un-revoked
+        // mint dies here — file + row stamp — whichever task it belongs to.
+        let revoked = revoke_all_open_tokens(&self.store);
         writeln!(
             out,
             "stop ({}): {} run(s) signaled, {} lease(s) released, {revoked} task token(s) revoked, tasks parked",

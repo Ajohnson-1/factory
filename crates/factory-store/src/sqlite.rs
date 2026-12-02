@@ -1358,7 +1358,12 @@ impl Store {
     }
 
     /// Live (un-revoked) mints for a task, launch order: what the recovery
-    /// pass revokes before re-dispatch, and what the TTL sweeper expires.
+    /// pass revokes before re-dispatch, and what a drive-error sweep kills
+    /// (`revoke_leaked_mints`). There is deliberately no time-based
+    /// sweeper: a mint's liveness is a fact about its task and containers,
+    /// judged exactly (11A §5; M4-review finding 10), and the one expiry
+    /// that is time-based — the GitHub App installation token itself — is
+    /// enforced at mint time and by GitHub.
     pub fn open_token_mints(&self, task_id: u64) -> Result<Vec<TokenMintRow>, StoreError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(

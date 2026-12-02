@@ -10,7 +10,7 @@
 //! whole body instead of first-hit per added diff line).
 
 use chrono::{DateTime, TimeDelta, Utc};
-use rusqlite::{params, params_from_iter};
+use rusqlite::params_from_iter;
 
 use factory_core::state::TaskState;
 
@@ -35,18 +35,25 @@ pub const TRACE_RETENTION_DAYS: i64 = 30;
 ///    replaced first, so a secret containing another is never split by the
 ///    shorter replacement.
 /// 2. inventory-name key/value lines: every case-insensitive occurrence of
-///    a NAME followed by optional spaces, `:` or `=`, optional spaces, an
-///    optional quote, and a token run (the maximal run of non-whitespace)
-///    has the TOKEN RUN replaced with `[redacted:<name>]` — the NAME
-///    survives (it is the config surface, not the secret), an empty value
-///    is skipped. Catches values written inline that are absent from, or
-///    too short for, pass 1.
+///    a NAME followed by optional spaces, an optional quote (the JSONL
+///    trace shape `"NAME":"value"`; finding 8), optional spaces, `:` or
+///    `=`, optional spaces, an optional quote, and a token run (the
+///    maximal run of non-whitespace) has the TOKEN RUN replaced with
+///    `[redacted:<name>]` — the NAME survives (it is the config surface,
+///    not the secret), an empty value is skipped. Catches values written
+///    inline that are absent from, or too short for, pass 1.
 /// 3. the four 8A §5 secret patterns (adapted from factory-verify's
 ///    matchers: `gh[pousr]_<20+ alnum>`, `AKIA<16 upper/digit>`,
 ///    `-----BEGIN [A-Z ]*PRIVATE KEY-----`, `(api[_-]?key|secret|token|
 ///    password)` + `:`/`=` + quoted 8+ run, case-insensitive key): every
 ///    match span is replaced with `[redacted:pattern]` — a pattern hit has
-///    no inventory name to credit.
+///    no inventory name to credit. The PEM matcher runs TEXT-level:
+///    complete `-----BEGIN … PRIVATE KEY-----`…`-----END … PRIVATE
+///    KEY-----` blocks collapse BEGIN..END inclusive (the body is the key
+///    material; header-only redaction left every body byte in the corpus,
+///    finding 9); a block truncated before its END line redacts the header
+///    only, per the line-local matcher — the extent of a truncated key is
+///    unknowable.
 pub fn redact(text: &str, values: &[(&str, &str)]) -> String {
     let out = exact_values(text, values);
     let out = named_kv(&out, values);
@@ -99,6 +106,19 @@ fn named_line(line: &str, name: &str) -> String {
     while let Some(hit) = find_from(h, n, at) {
         let after_name = hit + n.len();
         let j = skip_gaps(h, after_name);
+        // One optional quote may sit between the NAME and the delimiter
+        // (M4-review finding 8): the trace JSONL writes
+        // `"NAME":"value"` and `"NAME" : "value"`, where the name's
+        // closing quote used to fail the delimiter test outright — a
+        // quoted JSONL key escaped pass 2 entirely whenever its value was
+        // absent from the inventory (pass 1's exact replace). Gaps stay
+        // spaces/tabs only; a SECOND quote is a different token and still
+        // fails the delimiter test.
+        let j = if j < h.len() && (h[j] == b'\'' || h[j] == b'"') {
+            skip_gaps(h, j + 1)
+        } else {
+            j
+        };
         if j < h.len() && (h[j] == b':' || h[j] == b'=') {
             let j = skip_gaps(h, j + 1);
             // optional quote: consumed, not honored as a closer
@@ -140,11 +160,77 @@ fn skip_gaps(b: &[u8], mut j: usize) -> usize {
     j
 }
 
-/// Pass 3, whole text: the 8A §5 pattern matchers are line-local (same
+/// Pass 3, whole text: the gh/AWS/kv matchers are line-local (same
 /// per-line semantics as factory-verify's `secret_on_added_line`), so scan
-/// line by line.
+/// line by line — EXCEPT PEM, which is text-level (finding 9): a private
+/// key's base64 body spans lines, and line-local redaction replaced only
+/// the `-----BEGIN … PRIVATE KEY-----` header while `redact()` promises
+/// the KEY MATERIAL is gone. Complete BEGIN..END blocks are collapsed
+/// first (BEGIN..END INCLUSIVE → one `[redacted:pattern]`; the newline
+/// after the END marker survives); the line-local header matcher then
+/// still runs over what is left, which is exactly what covers a stream
+/// truncated before its END line — the header redacts, and the remaining
+/// body lines stay, because the extent of a truncated key is unknowable
+/// and inventing one would eat corpus prose.
 fn pattern_secrets(text: &str) -> String {
-    text.split_inclusive('\n').map(pattern_line).collect()
+    let collapsed = collapse_pem_blocks(text);
+    collapsed.split_inclusive('\n').map(pattern_line).collect()
+}
+
+/// Complete PEM private-key blocks in `text`, as `(start, end)` byte
+/// spans covering `-----BEGIN [A-Z ]*PRIVATE KEY-----` through the
+/// matching `-----END [A-Z ]*PRIVATE KEY-----` inclusive. The label
+/// guards (uppercase/space only) are the line-local header matcher's,
+/// applied to both markers.
+fn pem_block_spans(text: &str) -> Vec<(usize, usize)> {
+    const BEGIN: &str = "-----BEGIN ";
+    const END: &str = "-----END ";
+    const KEY_TAIL: &str = "PRIVATE KEY-----";
+    let label_ok = |s: &str| s.bytes().all(|c| c.is_ascii_uppercase() || c == b' ');
+    let mut spans = Vec::new();
+    let mut at = 0;
+    while let Some(hit) = text[at..].find(BEGIN) {
+        let i = at + hit;
+        let rest = &text[i + BEGIN.len()..];
+        if let Some(j) = rest.find(KEY_TAIL) {
+            if label_ok(&rest[..j]) {
+                let header_end = i + BEGIN.len() + j + KEY_TAIL.len();
+                let after = &text[header_end..];
+                if let Some(k) = after.find(END) {
+                    let tail = &after[k + END.len()..];
+                    if let Some(m) = tail.find(KEY_TAIL) {
+                        if label_ok(&tail[..m]) {
+                            let end = header_end + k + END.len() + m + KEY_TAIL.len();
+                            spans.push((i, end));
+                            at = end;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        at = i + 1;
+    }
+    spans
+}
+
+fn collapse_pem_blocks(text: &str) -> String {
+    let spans = pem_block_spans(text);
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut last = 0usize;
+    for (start, end) in spans {
+        if start < last {
+            continue; // overlapped (nested BEGIN before any END)
+        }
+        out.push_str(&text[last..start]);
+        out.push_str("[redacted:pattern]");
+        last = end;
+    }
+    out.push_str(&text[last..]);
+    out
 }
 
 /// Every pattern hit on one line replaced with `[redacted:pattern]`.
@@ -227,9 +313,12 @@ fn aws_key_spans(line: &str) -> Vec<(usize, usize)> {
 }
 
 /// `-----BEGIN [A-Z ]*PRIVATE KEY-----`, all hits: adapted from
-/// factory-verify's `match_private_key` (8A §5). The base64 body lines a
-/// PEM export continues with carry no pattern and are corpus prose; the
-/// header is what identifies the material (8A §5 escalation trigger).
+/// factory-verify's `match_private_key` (8A §5). Since finding 9 complete
+/// blocks are collapsed TEXT-level by [`collapse_pem_blocks`] before this
+/// line-local pass ever sees them; what survives to here is a header whose
+/// END line never arrived (a truncated trace stream), and the header is
+/// the only provably-key byte range of that remnant (8A §5 escalation
+/// trigger).
 fn private_key_spans(line: &str) -> Vec<(usize, usize)> {
     const HEAD: &str = "-----BEGIN ";
     const TAIL: &str = "PRIVATE KEY-----";
@@ -291,12 +380,26 @@ fn secret_kv_spans(line: &str) -> Vec<(usize, usize)> {
     spans
 }
 
-/// `\s*[:=]\s*['"][^'"]{8,}` after a keyword; returns the index just past
-/// the quoted run, or None if the tail does not match. Verbatim from
-/// factory-verify's `quoted_secret_tail` (8A §5).
+/// `\s*["']?\s*[:=]\s*['"][^'"]{8,}` after a keyword; returns the index
+/// just past the quoted run, or None if the tail does not match. Adapted
+/// from factory-verify's `quoted_secret_tail` (8A §5) with ONE intentional
+/// deviation (M4-review finding 8): an optional quote may sit between the
+/// keyword and the delimiter, because the JSONL trace shape writes
+/// `"token":"value"` — the verify twin judges single diff LINES from
+/// unquoted configs; this one judges trace JSONL, where requiring the
+/// delimiter immediately after the key leaks `"token":"gh…"` bodies past
+/// pass 3 as well as pass 2. The CI judge keeps the twin's stricter shape
+/// on purpose (a PR body is human prose, not a JSON stream).
 fn quoted_secret_tail(b: &[u8], mut j: usize) -> Option<usize> {
     while j < b.len() && b[j].is_ascii_whitespace() {
         j += 1;
+    }
+    // Optional key-side quote (JSONL `"KEY":"value"`), then gaps again.
+    if j < b.len() && (b[j] == b'\'' || b[j] == b'"') {
+        j += 1;
+        while j < b.len() && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
     }
     if j >= b.len() || (b[j] != b':' && b[j] != b'=') {
         return None;
@@ -362,19 +465,30 @@ impl Store {
             .iter()
             .map(serde_name)
             .collect::<Result<_, _>>()?;
+        // Placeholder count is DERIVED from the exemption list (M4-review
+        // nit 21): a hard-coded `?2, ?3, ?4` silently re-opens a corpus
+        // state's purge the moment `PURGE_EXEMPT_STATES` grows — the query
+        // would bind three params where four are needed.
+        let exempt_holes = exempt
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("?{}", i + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
         let sql = format!(
             "SELECT r.run_id, r.trace_path FROM agent_runs r \
              JOIN tasks t ON t.id = r.task_id \
              WHERE r.trace_path IS NOT NULL AND ({}) \
-               AND (t.state = ?1 OR (r.status = '{}' AND t.state NOT IN (?2, ?3, ?4))) \
+               AND (t.state = ?1 OR (r.status = '{}' AND t.state NOT IN ({exempt_holes}))) \
              ORDER BY r.finished_at, r.run_id",
             purge_selection(now),
             RunStatusName::Interrupted.as_str(),
         );
         let conn = self.conn()?;
         let mut stmt = conn.prepare(&sql)?;
+        let binds = std::iter::once(cancelled.as_str()).chain(exempt.iter().map(String::as_str));
         let rows = stmt
-            .query_map(params![cancelled, exempt[0], exempt[1], exempt[2]], |row| {
+            .query_map(params_from_iter(binds), |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -402,6 +516,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::params;
 
     /// Throwaway db with a unique name; no state shared between tests.
     struct TempDb(std::path::PathBuf);
@@ -583,6 +698,87 @@ mod tests {
         assert_eq!(
             super::redact(two, &[]),
             "[redacted:pattern] [redacted:pattern]\n"
+        );
+    }
+
+    // ---- redact: JSONL quote shapes (M4-review finding 8) ----
+
+    #[test]
+    fn kv_name_matches_jsonl_quoted_key() {
+        // The trace corpus is JSONL: `"NAME":"value"` — name-side quote
+        // adjacent to the delimiter. Short value pins the exact bytes
+        // (pass 3 cannot re-match this name); the long-value shape pins
+        // the invariant through the known pass-3 swallow (as the
+        // single-quote test above documents): the value CANNOT survive.
+        let values = [("MY_DB_PWD", "")];
+        assert_eq!(
+            super::redact("\"MY_DB_PWD\":\"abc\"\n", &values),
+            "\"MY_DB_PWD\":\"[redacted:MY_DB_PWD]\n"
+        );
+        // gaps around the quote and delimiter stay legal:
+        assert_eq!(
+            super::redact("\"MY_DB_PWD\" : \"abc\"\n", &values),
+            "\"MY_DB_PWD\" : \"[redacted:MY_DB_PWD]\n"
+        );
+        let values = [("API_SECRET", "")];
+        let out = super::redact("\"API_SECRET\":\"supersecretvalue\"\n", &values);
+        assert!(!out.contains("supersecretvalue"), "{out}");
+        assert!(out.contains("[redacted"), "{out}");
+        // and a second quote is still a different token, not a delimiter:
+        let untouched = "\"MY_DB_PWD\"\"x\":1\n";
+        assert_eq!(super::redact(untouched, &values), untouched);
+    }
+
+    #[test]
+    fn pattern_secret_kv_matches_jsonl_quoted_key() {
+        // pass 3 deviation from the verify twin: `api_key":"value"` —
+        // the key's closing quote sits against the delimiter.
+        assert_eq!(
+            super::redact("\"api_key\":\"abcdefgh12345678\"\n", &[]),
+            "\"[redacted:pattern]\"\n",
+            "span covers key..value (verify's shape): value gone, closing quote survives"
+        );
+        // 7-char run still under the {8,} floor:
+        assert_eq!(
+            super::redact("\"api_key\":\"abcdefg\"\n", &[]),
+            "\"api_key\":\"abcdefg\"\n"
+        );
+    }
+
+    // ---- redact: PEM blocks, whole key not just header (finding 9) ----
+
+    #[test]
+    fn pattern_pem_block_collapse_removes_the_body() {
+        // redact() promises the key material is gone; before finding 9
+        // every base64 body line of this block survived the corpus pass
+        // untouched — the header was replaced, the private bytes were not.
+        let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtz\nAAAAL3NzaC1yc2EAAAADAQABAAABgQC7bodyB7bodyB7bodyB7bodyB7bodyB7bodyB7==\n-----END OPENSSH PRIVATE KEY-----\n";
+        assert_eq!(
+            super::redact(key, &[]),
+            "[redacted:pattern]\n",
+            "BEGIN..END inclusive collapses to ONE tag, newline after END kept"
+        );
+        // block embedded in surrounding lines: context survives, body gone
+        let wrapped = format!("before\n{key}after\n");
+        let out = super::redact(&wrapped, &[]);
+        assert_eq!(out, "before\n[redacted:pattern]\nafter\n");
+        // two blocks, one tag each; the newline after each END survives
+        let two = format!("{key}{key}");
+        assert_eq!(
+            super::redact(&two, &[]),
+            "[redacted:pattern]\n[redacted:pattern]\n"
+        );
+    }
+
+    #[test]
+    fn pattern_pem_truncated_block_redacts_header_only() {
+        // No END line (stream cut mid-key): the extent of the key is
+        // unknowable, so ONLY the header redacts — the documented,
+        // deterministic fallback to the line-local matcher.
+        let t = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEA\n";
+        assert_eq!(
+            super::redact(t, &[]),
+            "[redacted:pattern]\nb3BlbnNzaC1rZXktdjEA\n"
         );
     }
 

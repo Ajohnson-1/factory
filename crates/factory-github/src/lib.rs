@@ -11,7 +11,6 @@
 //! octocrab call rather than forcing every caller (and the CLI) to become
 //! async for one HTTP request.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -338,6 +337,35 @@ pub struct TokenMint {
     pub expires_at: DateTime<Utc>,
 }
 
+/// Create `<launch>.token` mode 0400 AT CREATION (M4-review finding 11):
+/// `std::fs::write` followed by `set_permissions` left the secret
+/// group- and world-readable for the window between the two syscalls, and
+/// `factory-exec`'s launch gate refuses a spec whose token file is not
+/// exactly 0400 — so the window was both an exposure and a race against
+/// its own enforcement. `O_CREAT` with `mode(0o400)` applies the bits in
+/// the create itself (umask can only remove bits, never add);
+/// `create_new` is required because truncating an EXISTING file never
+/// changes its mode. A pre-existing name (an un-revoked leftover from a
+/// crash between delete and re-mint) is removed and the create retried
+/// once; a second collision is a hostile/odd filesystem, reported loudly.
+fn write_token_file(file: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let attempt = |file: &Path| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true).mode(0o400);
+        let mut f = opts.open(file)?;
+        f.write_all(format!("{content}\n").as_bytes())
+    };
+    match attempt(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(file)?;
+            attempt(file)
+        }
+        other => other,
+    }
+}
+
 /// Mint the per-launch credential file (11A §5): `tokens_dir/<launch>.token`,
 /// created with mode 0400 (owner read only — the runner user can read the
 /// mount, nobody else on the host), content written trimmed plus the
@@ -366,9 +394,7 @@ pub fn mint_token(
     std::fs::create_dir_all(tokens_dir)
         .map_err(|e| GhError::Io(format!("{}: {e}", tokens_dir.display())))?;
     let file = tokens_dir.join(format!("{launch}.token"));
-    std::fs::write(&file, format!("{content}\n"))
-        .map_err(|e| GhError::Io(format!("{}: {e}", file.display())))?;
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400))
+    write_token_file(&file, content)
         .map_err(|e| GhError::Io(format!("{}: {e}", file.display())))?;
     let ttl = TimeDelta::try_seconds(
         i64::try_from(ttl_secs)
@@ -693,14 +719,51 @@ mod tests {
             "ghp_secretvalue123\n",
             "trimmed content plus one trailing newline"
         );
+        use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(&mint.file).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o400, "owner read only, no writes");
+        assert_eq!(
+            mode & 0o7777,
+            0o400,
+            "owner read only, no writes, no set bits"
+        );
         assert_eq!(
             (mint.expires_at - mint.minted_at).num_seconds(),
             3600,
             "expires_at is minted_at + ttl"
         );
         assert!(mint.minted_at <= Utc::now(), "minted_at is a real UTC now");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mint_replaces_a_stale_leftover_at_mode_owner_only() {
+        // M4-review finding 11, collision branch: a crash between revoke
+        // and re-mint leaves `<launch>.token` behind; truncating it would
+        // KEEP its old (loose) mode, which the exec launch gate refuses.
+        // The mint must replace it and end at exactly 0400.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = mint_dir("stale");
+        std::fs::create_dir_all(&dir).unwrap();
+        let stale = dir.join("factory-task7-implementer-1.token");
+        std::fs::write(&stale, "ghp_oldleakedvalue\n").unwrap();
+        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let mint = mint_token(
+            &dir,
+            7,
+            "factory-task7-implementer-1",
+            600,
+            "ghp_fresh123456",
+        )
+        .expect("mint over stale leftover");
+        assert_eq!(
+            std::fs::read_to_string(&mint.file).unwrap(),
+            "ghp_fresh123456\n"
+        );
+        assert_eq!(
+            std::fs::metadata(&mint.file).unwrap().permissions().mode() & 0o7777,
+            0o400,
+            "leftover mode replaced at creation, not truncated through"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
