@@ -1653,6 +1653,9 @@ pub fn drive_implementation(
                     }
                     declared
                 },
+                // The pre-merge checklist is THIS repo's gate list
+                // (round-2 item 10), never another repo's prose.
+                &cfg.pr_checklist(),
             ),
         )?,
     };
@@ -2600,7 +2603,7 @@ mod tests {
         // The delta's decls (paths ∪ patterns) are what step 6 unions into
         // the PR body; the judge then finds every matched pattern.
         let delta_decls: Vec<String> = undeclared.iter().chain(patterns.iter()).cloned().collect();
-        let pr = pr_body(&delta, "EVIDENCE", "h", &delta_decls);
+        let pr = pr_body(&delta, "EVIDENCE", "h", &delta_decls, &["g".to_string()]);
         let seg = pr
             .split(factory_verify::PROTECTED_DECL_MARKER)
             .nth(1)
@@ -2613,7 +2616,7 @@ mod tests {
         }
         // And the old path-only language genuinely FAILED those rules:
         // `deploy/**` is not a substring of `deploy/docker-compose.yml`.
-        let old_style = pr_body("P", "E", "h", &undeclared);
+        let old_style = pr_body("P", "E", "h", &undeclared, &["g".to_string()]);
         let seg = old_style
             .split(factory_verify::PROTECTED_DECL_MARKER)
             .nth(1)

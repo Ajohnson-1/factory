@@ -597,25 +597,31 @@ fn map_pr_entry(entry: &serde_json::Value) -> Result<PrState, GhError> {
 /// required, `raw.githubusercontent.com` a hard fail — private repo, the
 /// proxy fetches without auth). The real committed-PNG pipeline lands with
 /// M3; until then this is the placeholder reference.
+/// `checklist` is the repo's own gate list — `RepoConfig::pr_checklist()`
+/// (round-2 item 10): DiscordMod's floorplan rules used to be hardcoded
+/// here and rode every factory PR as fiction.
 pub fn pr_body(
     plan_summary_md: &str,
     evidence_md: &str,
     plan_hash: &str,
     protected_path_decls: &[String],
+    checklist: &[String],
 ) -> String {
     let decls = if protected_path_decls.is_empty() {
         "none".to_string()
     } else {
         protected_path_decls.join(", ")
     };
+    let items = checklist
+        .iter()
+        .map(|gate| format!("- [ ] {gate}"))
+        .collect::<Vec<_>>()
+        .join("\n");
     format!(
         "## Plan\n\n{plan_summary_md}\n\n## Evidence\n\n{evidence_md}\n\n\
          plan-hash: {plan_hash}\n\n\
          Protected paths: {decls}\n\n\
-         ### Pre-merge checklist\n\n\
-         - [ ] floorplan matches the code (AGENT.MD §10)\n\
-         - [ ] PR details embed images (AGENT.MD §9)\n\
-         - [ ] fmt + clippy + test\n\n\
+         ### Pre-merge checklist\n\n{items}\n\n\
          ![factory-task](https://github.com/Ajohnson-1/factory/raw/master/images/pr-placeholder.svg)\n"
     )
 }
@@ -626,7 +632,17 @@ mod tests {
 
     #[test]
     fn pr_body_carries_all_gate_artifacts() {
-        let body = pr_body("PLAN SUMMARY", "EVIDENCE MD", "abc123", &[]);
+        // The checklist is the caller's repo list (round-2 item 10): here
+        // the DiscordMod gates, passed in — the body no longer knows them.
+        let gates: Vec<String> = [
+            "floorplan matches the code (AGENT.MD §10)",
+            "PR details embed images (AGENT.MD §9)",
+            "fmt + clippy + test",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let body = pr_body("PLAN SUMMARY", "EVIDENCE MD", "abc123", &[], &gates);
         // §3 check names, verbatim.
         assert!(body.contains("floorplan matches the code (AGENT.MD §10)"));
         assert!(body.contains("PR details embed images (AGENT.MD §9)"));
@@ -637,6 +653,21 @@ mod tests {
         assert!(body.contains("!["));
         // ...and no raw.githubusercontent link (hard fail on the private repo).
         assert!(!body.contains("raw.githubusercontent.com"));
+    }
+
+    #[test]
+    fn pr_body_checklist_is_the_repos_own_gates() {
+        // A factory PR carries factory gates and none of DiscordMod's.
+        let body = pr_body(
+            "P",
+            "E",
+            "h",
+            &[],
+            &["policy-recheck".to_string()],
+        );
+        assert!(body.contains("- [ ] policy-recheck"), "{body}");
+        assert!(!body.contains("floorplan"), "{body}");
+        assert!(!body.contains("embed images"), "{body}");
     }
 
     #[test]
@@ -651,10 +682,11 @@ mod tests {
             "E",
             "h",
             &["crates/factory-orchestrator/**".to_string()],
+            &["g".to_string()],
         );
         let seg = declared.split("Protected paths:").nth(1).expect("marker");
         assert!(seg.contains("crates/factory-orchestrator/**"), "{declared}");
-        let none = pr_body("P", "E", "h", &[]);
+        let none = pr_body("P", "E", "h", &[], &["g".to_string()]);
         let seg = none.split("Protected paths:").nth(1).expect("marker");
         assert!(seg.trim_start().starts_with("none"), "{none}");
         // The marker sits before the checklist so both humans and the
@@ -666,7 +698,7 @@ mod tests {
 
     #[test]
     fn pr_body_sections_in_order() {
-        let body = pr_body("S", "E", "h", &[]);
+        let body = pr_body("S", "E", "h", &[], &["g".to_string()]);
         let at = |s: &str| body.find(s).expect("section missing");
         assert!(at("## Plan") < at("## Evidence"));
         assert!(at("## Evidence") < at("plan-hash:"));
