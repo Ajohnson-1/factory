@@ -64,6 +64,24 @@
 //! Impurity (docker/iptables spawns) lives behind the [`CommandRunner`]
 //! seam: the real one spawns processes; the unit tests script argv-for-argv
 //! protocol assertions and every failure path with a fake, no daemon needed.
+//!
+//! Concurrency (M4-review round 2 item 3): every launch in the daemon
+//! process calls this sync before `docker run`, and reviewer/pr-agent
+//! threads launch concurrently. Two mechanisms make the read-modify-write
+//! race-free: a process-wide mutex makes (enumerate → classify → rebuild →
+//! flip) one critical section, and a short-lived **pending-launch registry**
+//! bridges the gap between "sync committed my rules" and "`docker ps`
+//! reports my container" — a concurrent sync whose `docker ps` snapshot
+//! predates the just-launched container treats its name as alive and carries
+//! its tagged rules, instead of classifying them dead-owner and silently
+//! dropping them for the container's whole life. Pending entries expire when
+//! `docker ps` itself observes them, or after a bounded age if the launch
+//! never started (a launch that died must not hold rules open forever). If
+//! no subnet jump is live at all, the sync scans BOTH generations plus the
+//! retired-predecessor [`LEGACY_EGRESS_CHAIN`] for running-owned rules
+//! rather than carrying nothing (a built-but-never-jumped generation still
+//! holds live launches' openings); the legacy chain and its DOCKER-USER
+//! jump are themselves retired once in convergence.
 
 use std::collections::HashSet;
 use std::net::ToSocketAddrs;
@@ -78,6 +96,14 @@ use crate::{ExecError, TaskSpec, BASELINE_EGRESS, TASK_NETWORK, TASK_NETWORK_SUB
 /// then the jump flips. Neither name is privileged: the live one is
 /// whatever DOCKER-USER points at (crash-tolerant discovery).
 pub const EGRESS_CHAINS: [&str; 2] = ["FACTORY-Egress-A", "FACTORY-Egress-B"];
+
+/// The round-1 single-generation chain name. Hosts upgraded from it still
+/// carry the chain and/or its `DOCKER-USER` subnet jump; the parsers do not
+/// treat it as live (only A/B are), but every sync looks for it: its
+/// running-owned rules are carried (same reconciliation) and its jump and
+/// chain are retired once in convergence — nothing outside the generation
+/// pair may keep judging task traffic (round-2 item 3).
+pub const LEGACY_EGRESS_CHAIN: &str = "FACTORY-Egress";
 
 /// Prefix of every task container name (`factory-task<id>-<role>-<seq>`):
 /// the live-launch reconciliation enumerates `docker ps` with it, and only
@@ -351,16 +377,17 @@ pub fn parse_live_chain(docker_user: &str) -> Option<String> {
     None
 }
 
-/// Every EGRESS_CHAINS jump target in a rendered `-S DOCKER-USER`, in
-/// rule order, duplicates included (a crashed flip leaves the old jump
-/// behind; each instance is deleted individually).
+/// Every factory jump target in a rendered `-S DOCKER-USER` — generation
+/// chains AND the legacy chain (whose jump the delete loop must clear, not
+/// preserve) — in rule order, duplicates included (a crashed flip leaves
+/// the old jump behind; each instance is deleted individually).
 pub fn parse_subnet_jumps(docker_user: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in docker_user.lines() {
         if let Some(rest) = line.strip_prefix("-A DOCKER-USER ") {
             if has_subnet_match(rest) {
                 if let Some(chain) = jump_target(rest) {
-                    if EGRESS_CHAINS.contains(&chain.as_str()) {
+                    if EGRESS_CHAINS.contains(&chain.as_str()) || chain == LEGACY_EGRESS_CHAIN {
                         out.push(chain);
                     }
                 }
@@ -494,14 +521,127 @@ pub fn egress_restore_body(
     body
 }
 
+// ------------------------------------------------- concurrency (round-2 item 3)
+
+/// How long a pending launch keeps its rules "alive" for the carry filter
+/// after its sync committed, if `docker ps` never starts reporting the
+/// container (launch failed, `docker run` errored post-sync). Bound chosen
+/// so it outlives a slow-but-successful start (image already pulled, the
+/// gap is containerd spawn) yet a dead launch stops holding rules open on
+/// the next sync after a short life.
+pub const PENDING_LAUNCH_MAX_AGE_SECS: u64 = 300;
+
+/// Launch names whose sync has committed rules but which `docker ps` may
+/// not report yet. Purely-modelled (no threads, no time source inside) so
+/// the expiry semantics are pinned by direct tests; the live instance lives
+/// inside [`SyncCoordinator`].
+#[derive(Debug, Default)]
+pub struct PendingRegistry {
+    entries: Vec<(String, std::time::Instant)>,
+}
+
+impl PendingRegistry {
+    /// The launching sync records its own name when its flip commits: from
+    /// that instant, any later sync must treat these rules as owned by a
+    /// live container until `docker ps` proves the container (observed =
+    /// expiry, it joins the running set for real) or the bound passes
+    /// (the launch died; rules stop being held open).
+    pub fn note(&mut self, name: &str, now: std::time::Instant) {
+        self.entries.retain(|(n, _)| n != name);
+        self.entries.push((name.to_string(), now));
+    }
+
+    /// Drop expired entries and entries `docker ps` has started reporting,
+    /// returning the survivors — the names the carry filter must treat as
+    /// alive alongside the running set.
+    pub fn take_alive(
+        &mut self,
+        running: &HashSet<String>,
+        now: std::time::Instant,
+    ) -> HashSet<String> {
+        let bound = std::time::Duration::from_secs(PENDING_LAUNCH_MAX_AGE_SECS);
+        let mut alive = HashSet::new();
+        self.entries.retain(|(name, since)| {
+            let observed = running.contains(name);
+            let expired = now.saturating_duration_since(*since) > bound;
+            if !observed && !expired {
+                alive.insert(name.clone());
+                true
+            } else {
+                false
+            }
+        });
+        alive
+    }
+}
+
+/// The process-wide state that makes concurrent syncs safe: `lock` makes
+/// the whole read-modify-write (enumerate → classify → rebuild → flip) ONE
+/// critical section, `pending` bridges the window between a sync committing
+/// a launch's rules and `docker ps` starting to report that container.
+/// Poison on either lock is tolerated and proceeded: a holder panicking
+/// mid-sync leaves iptables in a crash-tolerable shape (that is the whole
+/// point of the generation design) and neither lock guards an in-memory
+/// invariant a panic could have broken — the chain is the state, and a
+/// stale pending entry expires on its own.
+#[derive(Default)]
+pub struct SyncCoordinator {
+    lock: std::sync::Mutex<()>,
+    pending: std::sync::Mutex<PendingRegistry>,
+}
+
+impl SyncCoordinator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// One launch's full sync under this coordinator: locked end to end;
+    /// pending survivors are computed from the same `docker ps` snapshot
+    /// the sync reconciles against; on success the launch is recorded
+    /// pending, so the NEXT sync — whose `docker ps` may still not report
+    /// this container — carries its rules instead of dropping them.
+    pub fn sync(
+        &self,
+        runner: &mut dyn CommandRunner,
+        targets: &[ResolvedTarget],
+        launch: &str,
+    ) -> Result<(), ExecError> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let running = running_task_containers(runner)?;
+        let pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_alive(&running, std::time::Instant::now());
+        let out = sync_core(runner, targets, launch, &running, &pending);
+        if out.is_ok() {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .note(launch, std::time::Instant::now());
+        }
+        out
+    }
+}
+
+/// The daemon's single coordinator: one daemon process, one firewall.
+static DEFAULT_SYNC: SyncCoordinator = SyncCoordinator {
+    lock: std::sync::Mutex::new(()),
+    pending: std::sync::Mutex::new(PendingRegistry {
+        entries: Vec::new(),
+    }),
+};
+
 // ------------------------------------------------------------------ sync
 
 /// Install the deny-by-default chain for `targets` on behalf of launch
-/// `launch` (the container name owning this launch's rules). Thin wrapper
-/// over [`sync_egress_firewall_with`] with the real process runner.
+/// `launch` (the container name owning this launch's rules). THE production
+/// entry: runs on the process-wide [`DEFAULT_SYNC`] coordinator — serialized
+/// against every other launch in the daemon process, and its rules are
+/// pinned pending until `docker ps` reports the container (round-2 item 3).
 pub fn sync_egress_firewall(targets: &[ResolvedTarget], launch: &str) -> Result<(), ExecError> {
     let mut runner = ProcessRunner;
-    sync_egress_firewall_with(&mut runner, targets, launch)
+    DEFAULT_SYNC.sync(&mut runner, targets, launch)
 }
 
 /// The protocol, testable against any [`CommandRunner`]. Fail-closed at
@@ -509,7 +649,10 @@ pub fn sync_egress_firewall(targets: &[ResolvedTarget], launch: &str) -> Result<
 /// invisible (the jump still judges traffic by the live chain), and no
 /// error path ever removes the live jump — the caller must not launch on
 /// `Err`, and a task container must never exist on a subnet that is not
-/// policed. Steps:
+/// policed. Isolated entry: reads `docker ps` once, carries with an EMPTY
+/// pending set (no cross-call state). Steps 2–6 are [`sync_core`]; the
+/// process-wide coordinator that adds the lock and the pending registry is
+/// [`SyncCoordinator`]. Steps:
 ///
 /// 1. Enumerate live task containers (`docker ps`) — the reconciliation
 ///    source. Unreadable = fail closed: carrying rules we cannot validate
@@ -534,15 +677,74 @@ pub fn sync_egress_firewall_with(
     launch: &str,
 ) -> Result<(), ExecError> {
     let running = running_task_containers(runner)?;
+    sync_core(runner, targets, launch, &running, &HashSet::new())
+}
+
+/// Steps 2–6 of the protocol, given the already-enumerated `running` set
+/// and the `pending` launches to treat as alive. `running` ∪ `pending` is
+/// the carry filter's alive set (round-2 item 3): `pending` names are those
+/// a recent sync committed but `docker ps` may not yet report; without them
+/// a concurrent sync classifies a just-launched container's rules dead-owner
+/// and silently drops them for the container's whole life.
+fn sync_core(
+    runner: &mut dyn CommandRunner,
+    targets: &[ResolvedTarget],
+    launch: &str,
+    running: &HashSet<String>,
+    pending: &HashSet<String>,
+) -> Result<(), ExecError> {
+    let alive: HashSet<String> = running.union(pending).cloned().collect();
     let docker_user = render_chain(runner, "DOCKER-USER")?;
     let live = parse_live_chain(&docker_user);
+    // The legacy chain matters exactly when it can still affect enforcement:
+    // its subnet jump is present (rules reachable, must carry + retire), or
+    // there is NO live generation jump at all (clean-host rebuild, scan
+    // everything). A live generation jump with no legacy jump means the
+    // legacy chain is already a non-enforcing husk from an earlier sync.
+    let legacy_live = parse_subnet_jumps(&docker_user)
+        .iter()
+        .any(|t| t == LEGACY_EGRESS_CHAIN);
     let foreign = match &live {
         Some(chain) => {
             let listing = render_chain(runner, chain)?;
-            parse_foreign_rules(&listing, &running)
+            parse_foreign_rules(&listing, &alive)
         }
-        None => Vec::new(),
+        // No subnet jump is live (clean host, or a crash before the jump
+        // insert left a BUILT-but-never-jumped generation): scan BOTH
+        // generations instead of carrying nothing — a built chain still
+        // holds live launches' openings, and losing them silently here is
+        // the same defect as dropping them in the live case (round-2 item 3).
+        // An absent chain is an iptables error here and simply skipped.
+        None => {
+            let mut carried = Vec::new();
+            for chain in EGRESS_CHAINS {
+                if let Ok(listing) = render_chain(runner, chain) {
+                    for rule in parse_foreign_rules(&listing, &alive) {
+                        if !carried.contains(&rule) {
+                            carried.push(rule);
+                        }
+                    }
+                }
+            }
+            carried
+        }
     };
+    // Legacy generation: carry its running-owned rules (same reconciliation)
+    // when it can still enforce; retire it (jump via the delete loop below,
+    // chain husk here) once convergence has seen it.
+    let legacy_listing = if legacy_live || live.is_none() {
+        render_chain(runner, LEGACY_EGRESS_CHAIN).ok()
+    } else {
+        None
+    };
+    let mut foreign = foreign;
+    if let Some(listing) = &legacy_listing {
+        for rule in parse_foreign_rules(listing, &alive) {
+            if !foreign.contains(&rule) {
+                foreign.push(rule);
+            }
+        }
+    }
     let spare = spare_chain(live.as_deref());
     let body = egress_restore_body(spare, &foreign, targets, launch);
     let restore = runner.run("iptables-restore", &["--noflush"], Some(&body))?;
@@ -605,6 +807,30 @@ pub fn sync_egress_firewall_with(
         if !(flush.success() && retire.success()) {
             eprintln!(
                 "factory-exec: egress: could not retire chain {old}: {} / {}",
+                flush.stderr, retire.stderr
+            );
+        }
+    }
+    // Retire the legacy chain once convergence has seen it (round-2 item 3):
+    // its subnet jump — if it still existed — was superseded by the insert
+    // above and cleared by the delete loop (`parse_subnet_jumps` includes
+    // it); what remains is the empty husk. Best-effort like the generation
+    // retire: the jump no longer references it, so a failure leaks a chain
+    // object, not enforcement.
+    if legacy_listing.is_some() {
+        let flush = runner.run(
+            "iptables",
+            &["-t", "filter", "-F", LEGACY_EGRESS_CHAIN],
+            None,
+        )?;
+        let retire = runner.run(
+            "iptables",
+            &["-t", "filter", "-X", LEGACY_EGRESS_CHAIN],
+            None,
+        )?;
+        if !(flush.success() && retire.success()) {
+            eprintln!(
+                "factory-exec: egress: could not retire legacy chain {LEGACY_EGRESS_CHAIN}: {} / {}",
                 flush.stderr, retire.stderr
             );
         }
@@ -1144,6 +1370,17 @@ COMMIT
                 _ => "-A FACTORY-Egress-B -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n-A FACTORY-Egress-B -j DROP\n".to_string(),
             };
             f.on(&["iptables", "-t", "filter", "-S", chain], ok(&listing));
+        } else {
+            // No subnet jump: the sync scans BOTH generations and the
+            // legacy chain for running-owned rules (round-2 item 3); on a
+            // truly clean host every render fails with "chain does not
+            // exist" and the scan skips each.
+            for chain in EGRESS_CHAINS.iter().chain([LEGACY_EGRESS_CHAIN].iter()) {
+                f.on(
+                    &["iptables", "-t", "filter", "-S", chain],
+                    fail(&format!("iptables: chain `{chain}` does not exist")),
+                );
+            }
         }
     }
 
@@ -1522,6 +1759,367 @@ COMMIT
         );
         sync_egress_firewall_with(&mut f, &[], "factory-task1-planner-1")
             .expect("leak is not failure");
+    }
+
+    #[test]
+    fn pending_registry_expires_when_observed_or_after_bound() {
+        use std::time::{Duration, Instant};
+        let base = Instant::now();
+        let mut reg = PendingRegistry::default();
+        reg.note("factory-task1-implementer-1", base);
+        let alive = reg.take_alive(&HashSet::new(), base + Duration::from_secs(5));
+        assert_eq!(
+            alive,
+            ["factory-task1-implementer-1".to_string()]
+                .into_iter()
+                .collect(),
+            "unobserved, inside the bound: alive"
+        );
+        // `docker ps` reporting it ends the pending life — permanently.
+        let seen: HashSet<String> = ["factory-task1-implementer-1".to_string()]
+            .into_iter()
+            .collect();
+        let alive = reg.take_alive(&seen, base + Duration::from_secs(6));
+        assert!(alive.is_empty(), "observed → pruned");
+        assert!(
+            reg.take_alive(&HashSet::new(), base + Duration::from_secs(7))
+                .is_empty(),
+            "a pruned entry does not resurrect when a later snapshot misses it"
+        );
+        // never observed → bounded life; a dead launch stops holding rules.
+        reg.note("factory-task2-check0", base);
+        let alive = reg.take_alive(
+            &HashSet::new(),
+            base + Duration::from_secs(PENDING_LAUNCH_MAX_AGE_SECS - 1),
+        );
+        assert_eq!(alive.len(), 1, "still inside the bound");
+        let alive = reg.take_alive(
+            &HashSet::new(),
+            base + Duration::from_secs(PENDING_LAUNCH_MAX_AGE_SECS + 1),
+        );
+        assert!(alive.is_empty(), "bound passed → the launch died; drop it");
+        // re-note refreshes (relaunch under the same name after prune).
+        reg.note("x", base);
+        reg.note("x", base + Duration::from_secs(100));
+        let alive = reg.take_alive(&HashSet::new(), base + Duration::from_secs(101));
+        assert!(alive.contains("x"));
+    }
+
+    #[test]
+    fn coordinator_sync_carries_a_just_launched_pending_containers_rules() {
+        // The interleaving (round-2 item 3): task7's sync committed its
+        // rules, its `docker run` has not started yet, and task9's sync
+        // now reads a `docker ps` that CANNOT report task7. Without the
+        // pending registry task7's tagged opening is classified dead-owner
+        // and dropped for the whole life of the container being started.
+        let coord = SyncCoordinator::new();
+        {
+            let mut reg = coord.pending.lock().expect("pending");
+            reg.note("factory-task7-reviewer-1", std::time::Instant::now());
+        }
+        // Live chain now also holds task7's opening (committed by task7's
+        // sync) — the rule that must survive this rebuild. Registered
+        // FIRST: FakeRunner answers the first matching prefix, and
+        // script_clean_host also registers a bare `-S FACTORY-Egress-A`.
+        let listing = format!(
+            "-A FACTORY-Egress-A -p tcp -d 203.0.113.7 --dport 443 -m comment --comment factory-launch:factory-task7-reviewer-1 -j ACCEPT\n{LIVE_A}"
+        );
+        let mut f = FakeRunner::new();
+        f.on(
+            &["iptables", "-t", "filter", "-S", "FACTORY-Egress-A"],
+            ok(&listing),
+        );
+        script_clean_host(
+            &mut f,
+            Some("FACTORY-Egress-A"),
+            "factory-task2-check0\nfactory-task9-implementer-2\n",
+        );
+        f.on(&["iptables-restore", "--noflush"], ok(""));
+        f.on(
+            &["iptables", "-t", "filter", "-I", "DOCKER-USER", "1"],
+            ok(""),
+        );
+        f.on(
+            &[
+                "iptables",
+                "-t",
+                "filter",
+                "-D",
+                "DOCKER-USER",
+                "-s",
+                "172.30.0.0/16",
+                "-j",
+                "FACTORY-Egress-A",
+            ],
+            ok(""),
+        );
+        f.on(
+            &["iptables", "-t", "filter", "-F", "FACTORY-Egress-A"],
+            ok(""),
+        );
+        f.on(
+            &["iptables", "-t", "filter", "-X", "FACTORY-Egress-A"],
+            ok(""),
+        );
+        coord
+            .sync(
+                &mut f,
+                &[("140.82.112.9".into(), 443)],
+                "factory-task9-implementer-2",
+            )
+            .expect("sync");
+        let body = f
+            .calls
+            .iter()
+            .find(|c| c.program == "iptables-restore")
+            .expect("restore")
+            .stdin
+            .clone()
+            .expect("stdin");
+        assert!(
+            body.contains("factory-launch:factory-task7-reviewer-1"),
+            "pending container's opening carried: {body}"
+        );
+        assert!(
+            body.contains("factory-launch:factory-task9-implementer-2"),
+            "own openings: {body}"
+        );
+        // Control: the isolated entry (empty pending) drops exactly that
+        // rule under the same scripted snapshot — proving the carry is the
+        // pending registry, not `docker ps`.
+        let mut g = FakeRunner::new();
+        g.on(
+            &["iptables", "-t", "filter", "-S", "FACTORY-Egress-A"],
+            ok(&listing),
+        );
+        script_clean_host(
+            &mut g,
+            Some("FACTORY-Egress-A"),
+            "factory-task2-check0\nfactory-task9-implementer-2\n",
+        );
+        g.on(&["iptables-restore", "--noflush"], ok(""));
+        g.on(
+            &["iptables", "-t", "filter", "-I", "DOCKER-USER", "1"],
+            ok(""),
+        );
+        g.on(
+            &[
+                "iptables",
+                "-t",
+                "filter",
+                "-D",
+                "DOCKER-USER",
+                "-s",
+                "172.30.0.0/16",
+                "-j",
+                "FACTORY-Egress-A",
+            ],
+            ok(""),
+        );
+        g.on(
+            &["iptables", "-t", "filter", "-F", "FACTORY-Egress-A"],
+            ok(""),
+        );
+        g.on(
+            &["iptables", "-t", "filter", "-X", "FACTORY-Egress-A"],
+            ok(""),
+        );
+        sync_egress_firewall_with(
+            &mut g,
+            &[("140.82.112.9".into(), 443)],
+            "factory-task9-implementer-2",
+        )
+        .expect("isolated sync");
+        let iso_body = g
+            .calls
+            .iter()
+            .find(|c| c.program == "iptables-restore")
+            .expect("restore")
+            .stdin
+            .clone()
+            .expect("stdin");
+        assert!(
+            !iso_body.contains("factory-launch:factory-task7-reviewer-1"),
+            "without pending state the same snapshot drops the rule: {iso_body}"
+        );
+        // The coordinator also noted THIS launch on success (task7's note
+        // legitimately survives — it is unobserved and inside the bound).
+        let left = coord.pending.lock().expect("pending");
+        assert!(left
+            .entries
+            .iter()
+            .any(|(n, _)| n == "factory-task9-implementer-2"));
+    }
+
+    #[test]
+    fn no_live_jump_scans_both_generations_for_running_owned_rules() {
+        // live=None is NOT "nothing to carry": a generation built by a
+        // sync that crashed before its insert still holds live launches'
+        // openings. Here generation B exists (jump absent) with task2's
+        // running-owned rule; the rebuild must carry it.
+        let mut f = FakeRunner::new();
+        f.on(&["docker", "ps"], ok("factory-task2-check0\n"));
+        f.on(
+            &["iptables", "-t", "filter", "-S", "DOCKER-USER"],
+            ok(RETURN),
+        );
+        f.on(
+            &["iptables", "-t", "filter", "-S", "FACTORY-Egress-A"],
+            fail("iptables: chain `FACTORY-Egress-A' does not exist"),
+        );
+        f.on(
+            &["iptables", "-t", "filter", "-S", "FACTORY-Egress-B"],
+            ok("-A FACTORY-Egress-B -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n-A FACTORY-Egress-B -p tcp -d 151.101.1.183 --dport 443 -m comment --comment factory-launch:factory-task2-check0 -j ACCEPT\n-A FACTORY-Egress-B -j DROP\n"),
+        );
+        f.on(
+            &["iptables", "-t", "filter", "-S", "FACTORY-Egress"],
+            fail("iptables: chain `FACTORY-Egress' does not exist"),
+        );
+        f.on(&["iptables-restore", "--noflush"], ok(""));
+        f.on(
+            &["iptables", "-t", "filter", "-I", "DOCKER-USER", "1"],
+            ok(""),
+        );
+        sync_egress_firewall_with(
+            &mut f,
+            &[("140.82.112.9".into(), 443)],
+            "factory-task1-planner-1",
+        )
+        .expect("sync");
+        // spare for live=None is generation 0 (A): the body rebuilds A and
+        // carries B's running-owned opening into it.
+        let body = f
+            .calls
+            .iter()
+            .find(|c| c.program == "iptables-restore")
+            .expect("restore")
+            .stdin
+            .clone()
+            .expect("stdin");
+        assert!(
+            body.starts_with("*filter\n:FACTORY-Egress-A "),
+            "spare is A: {body}"
+        );
+        assert!(
+            body.contains("factory-launch:factory-task2-check0"),
+            "unjumped generation's running-owned rule carried: {body}"
+        );
+        // No subnet jump existed → nothing stale to delete, nothing to retire.
+        let has_delete = f
+            .calls()
+            .iter()
+            .any(|(_, a)| a.get(2).map(String::as_str) == Some("-D"));
+        assert!(!has_delete, "{:?}", f.calls());
+        let has_retire = f
+            .calls()
+            .iter()
+            .any(|(_, a)| a.get(2).map(String::as_str) == Some("-X"));
+        assert!(
+            !has_retire,
+            "legacy absent: nothing retired: {:?}",
+            f.calls()
+        );
+    }
+
+    #[test]
+    fn legacy_chain_rules_carry_and_its_husk_retires_once() {
+        // Round-1 host mid-upgrade: the legacy `FACTORY-Egress` chain still
+        // carries its subnet jump and a running launch's rule. The sync
+        // must (a) carry the running-owned rule into the new generation,
+        // (b) delete the legacy subnet jump, (c) flush + delete the husk —
+        // and never treat legacy as a live generation (spare stays A).
+        let mut f = FakeRunner::new();
+        f.on(&["docker", "ps"], ok("factory-task4-implementer-1\n"));
+        f.on(
+            &["iptables", "-t", "filter", "-S", "DOCKER-USER"],
+            ok("-A DOCKER-USER -s 172.30.0.0/16 -j FACTORY-Egress\n-A DOCKER-USER -j RETURN\n"),
+        );
+        // live=None (legacy is not a generation) → both generations scanned.
+        f.on(
+            &["iptables", "-t", "filter", "-S", "FACTORY-Egress-A"],
+            fail("iptables: chain `FACTORY-Egress-A' does not exist"),
+        );
+        f.on(
+            &["iptables", "-t", "filter", "-S", "FACTORY-Egress-B"],
+            fail("iptables: chain `FACTORY-Egress-B' does not exist"),
+        );
+        f.on(
+            &["iptables", "-t", "filter", "-S", "FACTORY-Egress"],
+            ok("-A FACTORY-Egress -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n-A FACTORY-Egress -p tcp -d 198.51.100.9 --dport 443 -m comment --comment factory-launch:factory-task4-implementer-1 -j ACCEPT\n-A FACTORY-Egress -j DROP\n"),
+        );
+        f.on(&["iptables-restore", "--noflush"], ok(""));
+        f.on(
+            &["iptables", "-t", "filter", "-I", "DOCKER-USER", "1"],
+            ok(""),
+        );
+        f.on(
+            &[
+                "iptables",
+                "-t",
+                "filter",
+                "-D",
+                "DOCKER-USER",
+                "-s",
+                "172.30.0.0/16",
+                "-j",
+                "FACTORY-Egress",
+            ],
+            ok(""),
+        );
+        f.on(
+            &["iptables", "-t", "filter", "-F", "FACTORY-Egress"],
+            ok(""),
+        );
+        f.on(
+            &["iptables", "-t", "filter", "-X", "FACTORY-Egress"],
+            ok(""),
+        );
+        sync_egress_firewall_with(
+            &mut f,
+            &[("140.82.112.9".into(), 443)],
+            "factory-task5-implementer-1",
+        )
+        .expect("sync");
+        let body = f
+            .calls
+            .iter()
+            .find(|c| c.program == "iptables-restore")
+            .expect("restore")
+            .stdin
+            .clone()
+            .expect("stdin");
+        assert!(
+            body.contains("198.51.100.9"),
+            "legacy running-owned opening carried into the new generation: {body}"
+        );
+        assert!(
+            body.contains("factory-launch:factory-task4-implementer-1"),
+            "{body}"
+        );
+        let calls = f.calls();
+        assert!(
+            calls.iter().any(|(_, a)| a
+                .windows(3)
+                .any(|w| w[0] == *"-D" && w[1] == *"DOCKER-USER" && w[2] == *"-s")
+                && a.last().map(String::as_str) == Some("FACTORY-Egress")),
+            "legacy subnet jump deleted: {calls:?}"
+        );
+        let retires: Vec<Vec<String>> = calls
+            .iter()
+            .filter(|(_, a)| {
+                a.get(2).map(String::as_str) == Some("-F")
+                    || a.get(2).map(String::as_str) == Some("-X")
+            })
+            .map(|(_, a)| a.clone())
+            .collect();
+        assert_eq!(
+            retires.len(),
+            2,
+            "legacy husk flush + delete, and nothing else (no generation retire): {retires:?}"
+        );
+        assert!(retires
+            .iter()
+            .all(|a| a.last().map(String::as_str) == Some("FACTORY-Egress")));
     }
 
     #[test]

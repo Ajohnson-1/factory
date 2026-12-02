@@ -73,7 +73,19 @@ any agent's or reviewer's verdict, and `factory-verify` rejects a policy-violati
   before deleting the old one (no traffic window is un-judged; a crash mid-flip converges on the next sync), and
   each launch's declared destinations ride `factory-launch:<container>` comment tags so the next reconciliation —
   run before EVERY launch, not just on target-set change — carries only rules whose owning `factory-task*` container
-  is still running; untagged/foreign rules are carried verbatim, never dropped. An existing `factory-task` network
+  is still running. Chain content is **daemon-owned**: an untagged or foreign rule inside a `FACTORY-Egress*`
+  generation is NOT carried — it is dropped, because the generation is rebuilt from the running launches' declared
+  specs, not edited in place (external state that must survive belongs in `DOCKER-USER`, which the daemon only
+  ever prepends its own jump to). Reconciliation is concurrency-safe (round-2 item 3): the whole
+  enumerate/rebuild/flip sequence runs under a process-wide sync lock, and every successful sync pins its launch
+  name in a bounded pending registry — `docker ps` does not report a container that `docker run` has not started
+  yet, so without the pin a concurrent sync would classify the just-committed rules dead-owner and drop them for
+  the new container's whole life; pinned names expire once `docker ps` observes them or after a fixed age. When no
+  subnet jump exists the sync additionally scans both generations and the round-1 legacy chain (`FACTORY-Egress`)
+  for running-owned rules before rebuilding — "no jump" is not "nothing to carry" (a generation built by a sync
+  that crashed before its insert still holds live launches' openings) — and a host mid-upgrade from the legacy
+  single chain has its running rules carried into the new generation while its jump and husk are retired once.
+  An existing `factory-task` network
   whose `IPAM` subnet is not exactly 172.30.0.0/16 is refused at `ensure_task_network` (the egress hook and the
   DNS pin both assume it; a stale network must be deleted deliberately, not silently repinned).
 
