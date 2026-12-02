@@ -1431,6 +1431,11 @@ impl Store {
     /// Production code NEVER calls this; tests use it to exercise the
     /// drift shapes where the stored row and the replay disagree (the
     /// board bug under repair) without driving a full lifecycle.
+    /// `#[doc(hidden)]` (round-2 item 13): this is an apply-bypassing
+    /// UPDATE on a protected crate — public only so sibling-crate tests
+    /// can reach it; it is deliberately absent from the documented API
+    /// surface a new caller would discover.
+    #[doc(hidden)]
     pub fn forge_task_state(&self, id: u64, state: &TaskState) -> Result<(), StoreError> {
         let conn = self.conn()?;
         let n = conn.execute(
