@@ -150,6 +150,10 @@ pub enum EscalationReason {
     SecurityFinding,
     ScopeDriftUnresolved,
     ReviewerDisagreement,
+    /// The infrastructure-fault bound (M4-review defect 8): persistent
+    /// launch/egress/git faults retried in place forever is a silent spin —
+    /// this parks the task with a packet when the streak crosses the bound.
+    InfraFault,
 }
 
 /// The stored form of an event. `dedup_key` carries a UNIQUE index so

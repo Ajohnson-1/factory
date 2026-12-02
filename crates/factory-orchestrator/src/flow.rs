@@ -525,6 +525,34 @@ pub fn revoke_task_tokens(store: &Store, task_id: u64) -> usize {
     revoked
 }
 
+/// Boot/stop sweep across EVERY un-revoked mint (`token_mints WHERE
+/// revoked_at IS NULL`, all tasks including terminal rows — M4-review
+/// defect 7: an `open_tasks` sweep walks past a mint whose task crashed
+/// between the `Merged` append and its revoke, leaking the credential
+/// forever). Same file+row pair-delete as [`revoke_task_tokens`], once per
+/// open row; returns how many died. Hygiene never fails the caller.
+pub fn revoke_all_open_tokens(store: &Store) -> usize {
+    let Ok(open) = store.all_open_token_mints() else {
+        return 0;
+    };
+    let now = Utc::now();
+    let mut revoked = 0;
+    for (_, row) in open {
+        let mint = factory_github::TokenMint {
+            launch: row.launch.clone(),
+            file: PathBuf::from(&row.file),
+            minted_at: now,
+            expires_at: row.expires_at,
+        };
+        if factory_github::revoke(&mint).is_ok()
+            && store.revoke_token_mint(&row.launch, now).is_ok()
+        {
+            revoked += 1;
+        }
+    }
+    revoked
+}
+
 /// End of any flow pass, whatever the outcome: containers out, then every
 /// live mint revoked (11A §5 — the credential never outlives the launch it
 /// authorized; the planning half mints nothing, so the revoke is a counted
@@ -602,13 +630,21 @@ fn mint_task_token(
     }
     .wall_clock_secs;
     let mint = factory_github::mint_token(tokens_dir, task_id, launch, ttl_secs, gh_credential)?;
-    store.insert_token_mint(
+    // The pair (file, row) must be all-or-nothing: a row insert fault
+    // (SQLite lock — a C2 fault class) after the 0400 file exists would
+    // leak the credential forever, because EVERY revoke path is row-driven
+    // (`token_mints WHERE revoked_at IS NULL`). Undo the file, then
+    // propagate (M4-review defect 7).
+    if let Err(e) = store.insert_token_mint(
         &mint.launch,
         task_id,
         &mint.file.to_string_lossy(),
         mint.minted_at,
         mint.expires_at,
-    )?;
+    ) {
+        let _ = factory_github::revoke(&mint);
+        return Err(e.into());
+    }
     Ok((
         Some(token_mount(mint.file.clone())),
         Some(gh_credential.to_string()),

@@ -1385,6 +1385,59 @@ impl Store {
             .collect()
     }
 
+    /// EVERY live (un-revoked) mint, across all tasks INCLUDING terminal
+    /// rows, mint order. The boot/stop revoke must be row-driven, not
+    /// open-task-driven: a crash between `Merged`-append and revoke (or
+    /// any orphaned write) leaves a credential whose task row is terminal,
+    /// and an iteration over open tasks walks right past it — the PAT file
+    /// would survive every future bounce (M4-review defect 7).
+    pub fn all_open_token_mints(&self) -> Result<Vec<(u64, TokenMintRow)>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT task_id, launch, file, expires_at FROM token_mints \
+             WHERE revoked_at IS NULL ORDER BY task_id, launch",
+        )?;
+        let rows = stmt
+            .query_map(params![], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        rows.into_iter()
+            .map(|(task_id, launch, file, expires)| {
+                Ok((
+                    task_id.max(0) as u64,
+                    TokenMintRow {
+                        launch,
+                        file,
+                        expires_at: parse_ts(&expires)?,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// Test support: overwrite the stored projection `state` directly.
+    /// Production code NEVER calls this; tests use it to exercise the
+    /// drift shapes where the stored row and the replay disagree (the
+    /// board bug under repair) without driving a full lifecycle.
+    pub fn forge_task_state(&self, id: u64, state: &TaskState) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        let n = conn.execute(
+            "UPDATE tasks SET state = ?1 WHERE id = ?2",
+            params![enc(state)?, id as i64],
+        )?;
+        if n == 0 {
+            return Err(StoreError::Sql(format!("no task #{id}")));
+        }
+        Ok(())
+    }
+
     /// Stop IPC: CLI writes, daemon consumes (12A §9).
     pub fn request_stop(&self, force: bool) -> Result<(), StoreError> {
         let conn = self.conn()?;

@@ -34,7 +34,9 @@ use factory_exec::DockerSandbox;
 use factory_github::GitHub;
 use factory_store::{RunRow, RunStatusName, Store, StoreError};
 
-use crate::flow::{drive_implementation, revoke_task_tokens, Deps, FlowError, StepOutcome};
+use crate::flow::{
+    drive_implementation, revoke_all_open_tokens, revoke_task_tokens, Deps, FlowError, StepOutcome,
+};
 use crate::review::{drive_review_cycle, observe_merge};
 
 /// Lease heartbeat cadence while a drive is in flight (12A §4).
@@ -382,6 +384,80 @@ fn revoke_leaked_mints(store: &Store, task_id: u64) -> Result<usize, WorkerError
     Ok(revoked)
 }
 
+/// The trailing streak of `AgentRunFailed { kind: Infrastructure }` events
+/// in the replay log (M4-review defect 8): any other event — progress, a
+/// different failure kind, a human touch — resets the count. Pure over the
+/// replay so the bound is derived state, never a mutable counter that can
+/// drift from the log.
+pub fn infra_fail_streak(events: &[Recorded]) -> usize {
+    events
+        .iter()
+        .rev()
+        .take_while(|rec| {
+            matches!(
+                &rec.event,
+                TaskEvent::AgentRunFailed {
+                    kind: FailureKind::Infrastructure,
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
+/// How many consecutive Infrastructure faults a task may retry in place
+/// before the daemon stops treating it as transient and parks the task with
+/// an `InfraFault` escalation packet. Below the bound a DNS blip or a
+/// GitHub hiccup costs only the tick (the dedup-keyed event makes retries
+/// quiet); at the bound the fault is structural and must surface.
+pub const INFRA_FAULT_BOUND: usize = 5;
+
+/// The bound check, after an Infrastructure failure was recorded: at/above
+/// the streak bound, and only from a retry-in-place state (`Implementing` /
+/// `ChecksAndReview` — the states whose `apply` arm treats Infrastructure
+/// failures as in-place retries, so only they can spin), append
+/// `Escalated { reason: InfraFault }` and write the decision packet. The
+/// dedup key carries the streak, so a resumed task that faults again gets a
+/// fresh packet (streak grows) and nothing else duplicates.
+pub fn enforce_infra_bound(
+    store: &Store,
+    task_id: u64,
+    out: &mut impl Write,
+) -> Result<(), WorkerError> {
+    let events = store.replay(task_id)?;
+    let streak = infra_fail_streak(&events);
+    if streak < INFRA_FAULT_BOUND {
+        return Ok(());
+    }
+    if !matches!(
+        store.project(task_id)?.state,
+        TaskState::Implementing | TaskState::ChecksAndReview
+    ) {
+        return Ok(());
+    }
+    let reason = EscalationReason::InfraFault;
+    append_event(
+        store,
+        task_id,
+        TaskEvent::Escalated { reason },
+        &format!("infra_bound:{task_id}:{streak}"),
+        out,
+    )?;
+    let summary = escalation_summary(
+        reason,
+        &[format!(
+            "persistent infrastructure fault: {streak} consecutive AgentRunFailed(Infrastructure) events"
+        )],
+        &events,
+    );
+    store.write_escalation(task_id, "infra_fault", &summary)?;
+    writeln!(
+        out,
+        "task {task_id}: infra-fault streak {streak} >= bound {INFRA_FAULT_BOUND} — parked Escalated (infra_fault)"
+    )?;
+    Ok(())
+}
+
 /// The escalation decision packet (12A §10), exactly three sections,
 /// derived entirely from the event log: what is still failing (the caller's
 /// trigger lines), what was tried, and exactly one recommendation with the
@@ -491,6 +567,9 @@ pub fn escalation_summary(
         | EscalationReason::SecurityFinding
         | EscalationReason::ReviewerDisagreement => {
             format!("take over (`factory takeover`, HumanTakeover) — reason: {reason_name}")
+        }
+        EscalationReason::InfraFault => {
+            format!("heal the environment (dns/docker/github/git), then `factory resume` with EscalationResume — reason: {reason_name}")
         }
     };
     s.push_str(&format!("- {recommendation}\n"));
@@ -641,15 +720,16 @@ impl Worker {
         )?;
         // Once per daemon boot (docs/specs/11A §5): "nothing survives a
         // daemon bounce" — a `docker rm -f` crash bypasses `handle_stop`,
-        // so the boot half revokes every un-revoked mint of an open task.
-        // The old containers are gone (siblings died or get orphan-stopped
-        // at recovery); their credential files die here, and every future
+        // so the boot half revokes every un-revoked mint, driven by the
+        // `token_mints` rows themselves, NOT by `open_tasks` (M4-review
+        // defect 7: a crash between the `Merged` append and the revoke in
+        // `observe_merge` leaves a mint whose task row is terminal — an
+        // open-task sweep walks past it every boot, forever). The old
+        // containers are gone (siblings died or get orphan-stopped at
+        // recovery); their credential files die here, and every future
         // launch mints fresh. Files may already be deleted — that is the
         // expected shape; the row stamp is the audit record.
-        let mut revoked = 0usize;
-        for id in self.store.open_tasks()? {
-            revoked += revoke_task_tokens(&self.store, id);
-        }
+        let revoked = revoke_all_open_tokens(&self.store);
         writeln!(
             out,
             "boot revoke: {revoked} stale task token(s) from a previous daemon"
@@ -1113,7 +1193,14 @@ impl Worker {
 
     /// git/github/store faults: `AgentRunFailed { Infrastructure }` under a
     /// task-stable key so a persistent fault retries without re-appending
-    /// the same event every tick.
+    /// the same event every tick. Then the BOUND (M4-review defect 8): the
+    /// retry is in-place forever by design, but a persistent fault (dead
+    /// docker socket, DNS down, GitHub refusing the credential) spins the
+    /// daemon silently across ticks with nothing surfacing. Once the
+    /// trailing streak of Infrastructure failures reaches
+    /// [`INFRA_FAULT_BOUND`], the task parks `Escalated { InfraFault }`
+    /// with the decision packet — the algedonic signal that says "stop
+    /// retrying, a human must look at the environment".
     fn infra_failure(&self, task_id: u64, out: &mut impl Write) -> Result<(), WorkerError> {
         let attempts = self
             .store
@@ -1133,7 +1220,8 @@ impl Worker {
             },
             &format!("infra_failed:{task_id}:{run_id}"),
             out,
-        )
+        )?;
+        enforce_infra_bound(&self.store, task_id, out)
     }
 
     /// `factory stop` handling (12A §9): graceful finishes what it runs and
@@ -2094,6 +2182,111 @@ is_factory = true
     }
 
     #[test]
+    fn infra_bound_parks_with_packet() {
+        // Below the bound: silent retry. At it: `Escalated { InfraFault }`,
+        // state `Escalated`, packet written.
+        let (store, db_path) = temp_store("infra-bound");
+        let id = implementing_task(&store);
+        let mut out = Vec::new();
+        for i in 1..INFRA_FAULT_BOUND {
+            store
+                .record(
+                    id,
+                    &TaskEvent::AgentRunFailed {
+                        run_id: format!("r{i}"),
+                        kind: FailureKind::Infrastructure,
+                    },
+                    &format!("infra:{i}"),
+                )
+                .expect("record infra fault");
+            enforce_infra_bound(&store, id, &mut out).expect("bound");
+            assert_eq!(
+                store.project(id).unwrap().state,
+                TaskState::Implementing,
+                "below the bound the task retries in place"
+            );
+        }
+        store
+            .record(
+                id,
+                &TaskEvent::AgentRunFailed {
+                    run_id: format!("r{INFRA_FAULT_BOUND}"),
+                    kind: FailureKind::Infrastructure,
+                },
+                "infra:bound",
+            )
+            .expect("record the bounded fault");
+        enforce_infra_bound(&store, id, &mut out).expect("bound");
+        assert_eq!(
+            store.project(id).unwrap().state,
+            TaskState::Escalated,
+            "at the bound the task parks"
+        );
+        let packet = store
+            .latest_escalation(id)
+            .unwrap()
+            .expect("packet written");
+        assert!(
+            packet.contains(&format!(
+                "{INFRA_FAULT_BOUND} consecutive AgentRunFailed(Infrastructure)"
+            )),
+            "{packet}"
+        );
+        assert!(packet.contains("infra_fault"), "{packet}");
+        let log = String::from_utf8(out).expect("utf8");
+        assert!(log.contains("parked Escalated (infra_fault)"), "{log}");
+        // Resume leg (real events, no forge): `EscalationResume` returns
+        // the row to Implementing and cuts the fault tail — the bound
+        // stays silent, the fresh fault is the first of a new streak.
+        store
+            .record(id, &TaskEvent::EscalationResume, "resume:1")
+            .expect("resume");
+        assert_eq!(
+            store.project(id).unwrap().state,
+            TaskState::Implementing,
+            "resume returns the row to its pre-escalation state"
+        );
+        let replay = store.replay(id).unwrap();
+        assert_eq!(
+            infra_fail_streak(&replay),
+            0,
+            "the resume event cuts the tail"
+        );
+        store
+            .record(
+                id,
+                &TaskEvent::AgentRunFailed {
+                    run_id: "r-resume-1".into(),
+                    kind: FailureKind::Infrastructure,
+                },
+                "infra:resume:1",
+            )
+            .expect("first fault of the new streak");
+        enforce_infra_bound(&store, id, &mut std::io::sink()).expect("below bound");
+        assert_eq!(
+            store.project(id).unwrap().state,
+            TaskState::Implementing,
+            "streak 1 < bound: retry in place"
+        );
+        // Non-retry guard: the bound's park belongs to the retry states.
+        // A forged `AwaitingMerge` projection (drift/daemon-shape test;
+        // production never forges) with a live streak behind it must NOT
+        // park — the watch loop never spins on infra retries.
+        store
+            .forge_task_state(id, &TaskState::AwaitingMerge)
+            .expect("forge");
+        let replay = store.replay(id).unwrap();
+        assert_eq!(infra_fail_streak(&replay), 1);
+        enforce_infra_bound(&store, id, &mut std::io::sink()).expect("guard silent");
+        assert_eq!(
+            store.project(id).unwrap().state,
+            TaskState::AwaitingMerge,
+            "AwaitingMerge is not a retry-in-place state; the bound does not park it"
+        );
+        clean(&db_path);
+    }
+
+    #[test]
     fn drive_error_path_revokes_leaked_mints() {
         // M4-review defect 6: a drive that returns `Err` never runs its
         // `finish_drive` pair; the mint made before the fault would stay
@@ -2139,5 +2332,119 @@ is_factory = true
         );
         let _ = std::fs::remove_file(&file);
         clean(&db_path);
+    }
+
+    #[test]
+    fn boot_revoke_revokes_terminal_task_mints() {
+        // M4-review defect 7: the boot sweep is driven by `token_mints`
+        // rows, not by `open_tasks`. A crash between the `Merged` append
+        // and the revoke in `observe_merge` leaves a mint whose task is
+        // terminal — the old open-task loop walked past it every boot.
+        let (store, db_path) = temp_store("boot-revoke");
+        let id = implementing_task(&store);
+        // Walk the task terminal (Implementing → PrOpen → … → Merged).
+        for (ev, key) in [
+            (
+                TaskEvent::PrCreated {
+                    pr_number: 7,
+                    head_sha: "sha1".into(),
+                },
+                "pr:7",
+            ),
+            (
+                TaskEvent::CiStarted {
+                    head_sha: "sha1".into(),
+                },
+                "ci",
+            ),
+            (
+                TaskEvent::ReviewStarted {
+                    head_sha: "sha1".into(),
+                },
+                "rev",
+            ),
+            (
+                TaskEvent::FindingsConsolidated {
+                    head_sha: "sha1".into(),
+                    blocking: 0,
+                },
+                "cons",
+            ),
+            (TaskEvent::Merged { sha: "sha1".into() }, "merged"),
+        ] {
+            store.record(id, &ev, key).expect("walk");
+        }
+        assert_eq!(store.project(id).unwrap().state, TaskState::Merged);
+        assert!(!store.open_tasks().unwrap().contains(&id));
+        let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
+        let file = std::env::temp_dir().join(format!(
+            "factory-worker-test-{}-{n}-orphan.token",
+            std::process::id(),
+        ));
+        std::fs::write(&file, "ghp_orphan_orphan\n").unwrap();
+        store
+            .insert_token_mint(
+                &format!("factory-task{id}-implementer-1"),
+                id,
+                &file.to_string_lossy(),
+                Utc::now(),
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(
+            revoke_all_open_tokens(&store),
+            1,
+            "the orphaned terminal mint dies at boot"
+        );
+        assert!(!file.exists(), "the credential file is deleted");
+        assert!(store.all_open_token_mints().unwrap().is_empty());
+        assert_eq!(revoke_all_open_tokens(&store), 0, "idempotent");
+        let _ = std::fs::remove_file(&file);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn infra_streak_counts_and_resets() {
+        // M4-review defect 8: the bound is derived from the replay tail —
+        // any other event resets it.
+        let f = |kind: FailureKind| TaskEvent::AgentRunFailed {
+            run_id: "r".into(),
+            kind,
+        };
+        let infra = f(FailureKind::Infrastructure);
+        let rec = |e: TaskEvent| Recorded {
+            seq: 0,
+            task_id: 1,
+            dedup_key: String::new(),
+            at: Utc::now(),
+            event: e,
+        };
+        let events = Vec::new();
+        assert_eq!(infra_fail_streak(&events), 0);
+        let events = vec![rec(infra.clone()), rec(infra.clone())];
+        assert_eq!(infra_fail_streak(&events), 2);
+        // Trailing run interrupted, not infra-failed: streak zero.
+        let events = vec![
+            rec(infra.clone()),
+            rec(infra.clone()),
+            rec(TaskEvent::AgentRunInterrupted {
+                run_id: "r2".into(),
+                reason: InterruptReason::ProcessExit { code: None },
+            }),
+        ];
+        assert_eq!(infra_fail_streak(&events), 0);
+        // A progress event mid-log cuts the streak; only the tail counts.
+        let events = vec![
+            rec(infra.clone()),
+            rec(TaskEvent::ImplementationStarted {
+                run_id: "impl-2".into(),
+            }),
+            rec(infra.clone()),
+            rec(infra.clone()),
+        ];
+        assert_eq!(infra_fail_streak(&events), 2);
+        // A different failure kind resets too.
+        let events = vec![rec(infra), rec(f(FailureKind::Agent))];
+        assert_eq!(infra_fail_streak(&events), 0);
     }
 }
