@@ -37,11 +37,14 @@ pub const TRACE_RETENTION_DAYS: i64 = 30;
 /// 2. inventory-name key/value lines: every case-insensitive occurrence of
 ///    a NAME followed by optional spaces, an optional quote (the JSONL
 ///    trace shape `"NAME":"value"`; finding 8), optional spaces, `:` or
-///    `=`, optional spaces, an optional quote, and a token run (the
-///    maximal run of non-whitespace) has the TOKEN RUN replaced with
-///    `[redacted:<name>]` — the NAME survives (it is the config surface,
-///    not the secret), an empty value is skipped. Catches values written
-///    inline that are absent from, or too short for, pass 1.
+///    `=`, optional spaces, an optional quote, and a value run — the
+///    maximal non-whitespace run, STOPPED at the matching quote when an
+///    opening quote started the value (round-2 item 6: compact JSONL lines
+///    must keep every field after the secret) — has the VALUE RUN replaced
+///    with `[redacted:<name>]` — the NAME survives (it is the config
+///    surface, not the secret), the surrounding quotes survive, an empty
+///    value is skipped. Catches values written inline that are absent
+///    from, or too short for, pass 1.
 /// 3. the four 8A §5 secret patterns (adapted from factory-verify's
 ///    matchers: `gh[pousr]_<20+ alnum>`, `AKIA<16 upper/digit>`,
 ///    `-----BEGIN [A-Z ]*PRIVATE KEY-----`, `(api[_-]?key|secret|token|
@@ -121,15 +124,21 @@ fn named_line(line: &str, name: &str) -> String {
         };
         if j < h.len() && (h[j] == b':' || h[j] == b'=') {
             let j = skip_gaps(h, j + 1);
-            // optional quote: consumed, not honored as a closer
-            let j = if j < h.len() && (h[j] == b'\'' || h[j] == b'"') {
-                j + 1
+            // An opening quote is HONORED as a closer (round-2 item 6): the
+            // trace corpus is JSONL, and the old maximal non-whitespace run
+            // past `"NAME":"` swallowed the closing quote and every field
+            // after it on a compact line — `"NAME":"abc","model":"opus"`
+            // lost `,"model":"opus"}` to the redaction tag. A quoted value
+            // ends at its matching quote; an unquoted value still ends
+            // only at whitespace (prose `NAME=value tail` is unchanged).
+            let quote = if j < h.len() && (h[j] == b'\'' || h[j] == b'"') {
+                Some(h[j])
             } else {
-                j
+                None
             };
-            let start = j;
-            let mut j = j;
-            while j < h.len() && !h[j].is_ascii_whitespace() {
+            let start = j + usize::from(quote.is_some());
+            let mut j = start;
+            while j < h.len() && !h[j].is_ascii_whitespace() && Some(h[j]) != quote {
                 j += 1;
             }
             if j > start {
@@ -137,7 +146,7 @@ fn named_line(line: &str, name: &str) -> String {
                 out.push_str(&format!("[redacted:{name}]"));
                 done = j;
             }
-            at = j; // progress: j >= after_name > hit
+            at = j; // progress: j >= start > after_name > hit
         } else {
             at = hit + 1;
         }
@@ -177,11 +186,23 @@ fn pattern_secrets(text: &str) -> String {
     collapsed.split_inclusive('\n').map(pattern_line).collect()
 }
 
-/// Complete PEM private-key blocks in `text`, as `(start, end)` byte
-/// spans covering `-----BEGIN [A-Z ]*PRIVATE KEY-----` through the
-/// matching `-----END [A-Z ]*PRIVATE KEY-----` inclusive. The label
-/// guards (uppercase/space only) are the line-local header matcher's,
-/// applied to both markers.
+/// Complete PEM private-key blocks in `text`, as `(start, end)` byte spans
+/// covering `-----BEGIN [A-Z ]*PRIVATE KEY-----` through the matching
+/// `-----END [A-Z ]*PRIVATE KEY-----` inclusive. The label guards
+/// (uppercase/space only) are the line-local header matcher's, applied to
+/// both markers. Round-2 item 7, two hardenings:
+///
+/// - the END label must EQUAL the BEGIN label (key material is
+///   label-specific — an RSA body cannot end with an EC marker), and a
+///   non-matching `-----END …-----` is SCANNED PAST, not treated as the
+///   block's end: the old single-shot look took the first structurally
+///   valid END, so an interleaved foreign END marker inside the body made
+///   the pair "mismatched", the block was abandoned, and the key body
+///   leaked redaction-free;
+/// - a BEGIN whose matching END sits more than [`PEM_MAX_BLOCK_LINES`]
+///   lines away is NOT a block: unbounded forward scanning could weld a
+///   BEGIN in prose to an END kilobytes later and redact everything
+///   between, eating the corpus around the key.
 fn pem_block_spans(text: &str) -> Vec<(usize, usize)> {
     const BEGIN: &str = "-----BEGIN ";
     const END: &str = "-----END ";
@@ -192,27 +213,51 @@ fn pem_block_spans(text: &str) -> Vec<(usize, usize)> {
     while let Some(hit) = text[at..].find(BEGIN) {
         let i = at + hit;
         let rest = &text[i + BEGIN.len()..];
-        if let Some(j) = rest.find(KEY_TAIL) {
-            if label_ok(&rest[..j]) {
+        let header_end = match rest.find(KEY_TAIL) {
+            Some(j) if label_ok(&rest[..j]) => {
                 let header_end = i + BEGIN.len() + j + KEY_TAIL.len();
-                let after = &text[header_end..];
-                if let Some(k) = after.find(END) {
-                    let tail = &after[k + END.len()..];
-                    if let Some(m) = tail.find(KEY_TAIL) {
-                        if label_ok(&tail[..m]) {
-                            let end = header_end + k + END.len() + m + KEY_TAIL.len();
-                            spans.push((i, end));
-                            at = end;
-                            continue;
-                        }
-                    }
+                (header_end, &text[i + BEGIN.len()..i + BEGIN.len() + j])
+            }
+            _ => {
+                at = i + 1;
+                continue;
+            }
+        };
+        let (header_end, begin_label) = header_end;
+        // Forward scan for the END whose label equals the BEGIN's; stray
+        // or foreign END markers are skipped, not fatal.
+        let mut end = None;
+        let mut search = header_end;
+        while let Some(k) = text[search..].find(END) {
+            let e = search + k;
+            let tail = &text[e + END.len()..];
+            if let Some(m) = tail.find(KEY_TAIL) {
+                let label = &tail[..m];
+                if label_ok(label) && label == begin_label {
+                    end = Some(e + END.len() + m + KEY_TAIL.len());
+                    break;
                 }
             }
+            search = e + END.len();
         }
-        at = i + 1;
+        match end {
+            Some(end) if text[i..end].lines().count() <= PEM_MAX_BLOCK_LINES => {
+                spans.push((i, end));
+                at = end;
+            }
+            // no matching END (truncated stream: the line-local header
+            // matcher still covers the header) or a block too distant to
+            // be key material (prose eaten risk): not a block.
+            _ => at = i + 1,
+        }
     }
     spans
 }
+
+/// Distance bound for a PEM block, in lines (round-2 item 7): the largest
+/// real private key body (RSA-8192) is ~50 lines; 128 keeps a comfortable
+/// margin while refusing the pathological BEGIN…far-END weld.
+const PEM_MAX_BLOCK_LINES: usize = 128;
 
 fn collapse_pem_blocks(text: &str) -> String {
     let spans = pem_block_spans(text);
@@ -669,6 +714,72 @@ mod tests {
     }
 
     #[test]
+    fn pem_interleaved_foreign_end_does_not_abandon_the_block() {
+        // Round-2 item 7: an `-----END EC …-----` marker sitting inside an
+        // RSA body used to make the first-END pair label-mismatched, the
+        // block abandoned, and the whole base64 body leaked. The scan now
+        // runs past non-matching ENDs to the END that matches the BEGIN.
+        let body = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVoxMjM0NTY3ODk=\n";
+        let text = format!(
+            "key dump:\n-----BEGIN RSA PRIVATE KEY-----\n{body}-----END EC PRIVATE KEY-----\n{body}-----END RSA PRIVATE KEY-----\nafter\n"
+        );
+        let out = super::redact(&text, &[]);
+        assert!(
+            !out.contains("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVoxMjM0NTY3ODk="),
+            "body must not leak around a stray END: {out}"
+        );
+        assert!(out.contains("key dump:"), "prose before stays: {out}");
+        assert!(out.contains("after"), "prose after stays: {out}");
+        assert_eq!(out.matches("[redacted:pattern]").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn pem_only_foreign_end_stays_truncated_shape() {
+        // No END with the BEGIN's label ever arrives: no block span (the
+        // key's extent is unknowable), and the line-local header matcher
+        // still blacks the BEGIN — the only provably-key byte range of a
+        // truncated stream. The stray END and the body lines stay (8A §5
+        // truncation rule, unchanged from finding 9).
+        let text = "-----BEGIN RSA PRIVATE KEY-----\nQUJDREVGR0hJSk==\n-----END EC PRIVATE KEY-----\n";
+        let out = super::redact(text, &[]);
+        assert!(
+            !out.contains("-----BEGIN RSA"),
+            "header must not survive: {out}"
+        );
+        assert_eq!(
+            out,
+            "[redacted:pattern]\nQUJDREVGR0hJSk==\n-----END EC PRIVATE KEY-----\n"
+        );
+    }
+
+    #[test]
+    fn pem_far_matching_end_is_not_welded_into_a_block() {
+        // Round-2 item 7 bound: BEGIN + > PEM_MAX_BLOCK_LINES lines of
+        // ordinary trace prose + a matching END must NOT collapse — an
+        // unbounded forward scan would eat the corpus between the markers.
+        let prose = "ordinary trace corpus line\n".repeat(PEM_MAX_BLOCK_LINES + 2);
+        let text = format!(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n{prose}-----END OPENSSH PRIVATE KEY-----\n"
+        );
+        let out = super::redact(&text, &[]);
+        assert!(
+            out.contains("ordinary trace corpus line"),
+            "prose beyond the bound survives"
+        );
+        // the BEGIN marker is still redacted line-locally (END markers are
+        // not the line matcher's shape — truncation rule, finding 9):
+        assert!(!out.contains("-----BEGIN OPENSSH"), "{out}");
+        // and inside the bound the same shape DOES collapse (the bound is
+        // a guard, not a shrink of normal coverage):
+        let prose = "ordinary trace corpus line\n".repeat(4);
+        let near = format!(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n{prose}-----END OPENSSH PRIVATE KEY-----\n"
+        );
+        let out = super::redact(&near, &[]);
+        assert_eq!(out, "[redacted:pattern]\n", "{out}");
+    }
+
+    #[test]
     fn pattern_secret_kv_quoted_min_length_case_insensitive() {
         assert_eq!(
             super::redact("api_key = \"abcdefgh12345678\"\n", &[]),
@@ -711,14 +822,16 @@ mod tests {
         // the invariant through the known pass-3 swallow (as the
         // single-quote test above documents): the value CANNOT survive.
         let values = [("MY_DB_PWD", "")];
+        // Round-2 item 6: the closing quote now survives — the value run
+        // stops at it instead of eating the rest of the line.
         assert_eq!(
             super::redact("\"MY_DB_PWD\":\"abc\"\n", &values),
-            "\"MY_DB_PWD\":\"[redacted:MY_DB_PWD]\n"
+            "\"MY_DB_PWD\":\"[redacted:MY_DB_PWD]\"\n"
         );
         // gaps around the quote and delimiter stay legal:
         assert_eq!(
             super::redact("\"MY_DB_PWD\" : \"abc\"\n", &values),
-            "\"MY_DB_PWD\" : \"[redacted:MY_DB_PWD]\n"
+            "\"MY_DB_PWD\" : \"[redacted:MY_DB_PWD]\"\n"
         );
         let values = [("API_SECRET", "")];
         let out = super::redact("\"API_SECRET\":\"supersecretvalue\"\n", &values);
@@ -727,6 +840,35 @@ mod tests {
         // and a second quote is still a different token, not a delimiter:
         let untouched = "\"MY_DB_PWD\"\"x\":1\n";
         assert_eq!(super::redact(untouched, &values), untouched);
+    }
+
+    #[test]
+    fn kv_name_quoted_value_stops_at_its_quote_so_jsonl_fields_survive() {
+        // Round-2 item 6, the compact-JSONL pin: one secret field must not
+        // black out every field written behind it on the same line.
+        let values = [("MY_DB_PWD", "")];
+        assert_eq!(
+            super::redact("{\"MY_DB_PWD\":\"abc123\",\"model\":\"opus\"}\n", &values),
+            "{\"MY_DB_PWD\":\"[redacted:MY_DB_PWD]\",\"model\":\"opus\"}\n"
+        );
+        // single quotes close on their own kind; a double inside is prose.
+        assert_eq!(
+            super::redact("MY_DB_PWD='abc123' tail\n", &values),
+            "MY_DB_PWD='[redacted:MY_DB_PWD]' tail\n"
+        );
+        // unquoted values still run to whitespace (prose form unchanged):
+        assert_eq!(
+            super::redact("MY_DB_PWD=abc123 tail\n", &values),
+            "MY_DB_PWD=[redacted:MY_DB_PWD] tail\n"
+        );
+        // multiple secrets on one compact line: each stops at its own quote.
+        assert_eq!(
+            super::redact(
+                "{\"MY_DB_PWD\":\"abc123\",\"MY_DB_PWD\":\"xyz789\"}\n",
+                &values
+            ),
+            "{\"MY_DB_PWD\":\"[redacted:MY_DB_PWD]\",\"MY_DB_PWD\":\"[redacted:MY_DB_PWD]\"}\n"
+        );
     }
 
     #[test]
