@@ -34,6 +34,13 @@ entry adds beyond an ordinary repo:
   without the field. `ssh_url()` always names `github.com`; the *key* is
   the identity (`IdentitiesOnly=yes`), so no ssh aliases reach the
   container.
+- Credentials are asymmetric by design (round-2 item 12): git transport
+  authenticates per-repo with the deploy key above, but GitHub *API*
+  traffic (PR create/comment, check-run observation) authenticates with
+  the daemon's single PAT (`FACTORY_TOKEN_FILE` → `/run/secrets/github_token`
+  → `GITHUB_TOKEN`). Ops requirement: that PAT must carry access to every
+  registered repo — including `Ajohnson-1/factory` — or the factory's PR
+  API path fails mechanically into an `InfraFault` park, not silently.
 - `required_checks = ["policy-recheck"]`: the CI judge of §2 is a required
   check for the factory's own PRs — the algedonic route defect 9 asked
   for: factory CI failures now flow through `CiStarted`/`CiCompleted`
@@ -107,8 +114,10 @@ gate refuses factory tasks while the flag is down.
 
 `make fmt` / `make clippy -- -D warnings` / `make test` run as the entry's
 `checks` in the task container (pre-PR, all must pass), and CI re-runs the
-floorplan subset (`cargo test -p factory-exec -p factory-verify -p
-factory-core`) in `recheck.yml`. A behavior change to `factory-core`
+repro subset (`cargo test -p factory-exec -p factory-verify -p factory-core
+-p factory-orchestrator -p factory-cli`) in `recheck.yml` — the crates the
+recheck job pins (round-2 item 11: the spec still listed the three from
+before the job grew). A behavior change to `factory-core`
 without a failing-then-green test does not exist (AGENTS.md #5); the CI
 gate mechanically catches a PR whose tests do not run.
 
