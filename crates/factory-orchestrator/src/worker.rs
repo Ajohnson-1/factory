@@ -388,11 +388,16 @@ fn revoke_leaked_mints(store: &Store, task_id: u64) -> Result<usize, WorkerError
     Ok(revoked)
 }
 
-/// The trailing streak of `AgentRunFailed { kind: Infrastructure }` events
-/// in the replay log (M4-review defect 8): any other event — progress, a
-/// different failure kind, a human touch — resets the count. Pure over the
-/// replay so the bound is derived state, never a mutable counter that can
-/// drift from the log.
+/// The trailing streak of infrastructure faults in the replay log
+/// (M4-review defect 8; round-2 item 4): `AgentRunFailed { kind:
+/// Infrastructure }` AND `AgentRunInterrupted { reason: ProcessExit }` —
+/// the launch-crash shape (docker killing the container, or the daemon's
+/// exec dying with an open run row) is the same structural fault the bound
+/// exists to stop; counting only the failed-event shape let a task
+/// crash-loop forever with the streak resetting every tick. Any other
+/// event — progress, an agent failure, a stop (`Signaled`), a run timeout,
+/// a human touch — resets the count. Pure over the replay so the bound is
+/// derived state, never a mutable counter that can drift from the log.
 pub fn infra_fail_streak(events: &[Recorded]) -> usize {
     events
         .iter()
@@ -403,6 +408,9 @@ pub fn infra_fail_streak(events: &[Recorded]) -> usize {
                 TaskEvent::AgentRunFailed {
                     kind: FailureKind::Infrastructure,
                     ..
+                } | TaskEvent::AgentRunInterrupted {
+                    reason: InterruptReason::ProcessExit { .. },
+                    ..
                 }
             )
         })
@@ -412,17 +420,30 @@ pub fn infra_fail_streak(events: &[Recorded]) -> usize {
 /// How many consecutive Infrastructure faults a task may retry in place
 /// before the daemon stops treating it as transient and parks the task with
 /// an `InfraFault` escalation packet. Below the bound a DNS blip or a
-/// GitHub hiccup costs only the tick (the dedup-keyed event makes retries
-/// quiet); at the bound the fault is structural and must surface.
+/// GitHub hiccup costs only the tick; at the bound the fault is structural
+/// and must surface.
 pub const INFRA_FAULT_BOUND: usize = 5;
+
+/// The last replay seq (0 on an empty log) — the monotonic tail every
+/// fault/park dedup key rides (round-2 item 4): a fault that repeats across
+/// ticks must produce a NEW event each time (otherwise the streak can never
+/// grow past the first), while a genuine duplicate replay of the same tick
+/// collides and stays quiet.
+fn replay_tail_seq(events: &[Recorded]) -> i64 {
+    events.last().map(|r| r.seq).unwrap_or(0)
+}
 
 /// The bound check, after an Infrastructure failure was recorded: at/above
 /// the streak bound, and only from a retry-in-place state (`Implementing` /
 /// `ChecksAndReview` — the states whose `apply` arm treats Infrastructure
 /// failures as in-place retries, so only they can spin), append
 /// `Escalated { reason: InfraFault }` and write the decision packet. The
-/// dedup key carries the streak, so a resumed task that faults again gets a
-/// fresh packet (streak grows) and nothing else duplicates.
+/// park key carries the streak AND the replay tail seq (round-2 item 4):
+/// the previous cycle's spent `infra_bound:{id}:{streak}` key used to
+/// collide after a resume, so cycle two appended nothing yet still wrote a
+/// packet and printed "parked" over an UNPARKED row. Keyed on the tail,
+/// every park cycle parks exactly at the bound; the packet and the log line
+/// fire only when `record` actually appended (round-2 item 4).
 pub fn enforce_infra_bound(
     store: &Store,
     task_id: u64,
@@ -440,17 +461,23 @@ pub fn enforce_infra_bound(
         return Ok(());
     }
     let reason = EscalationReason::InfraFault;
-    append_event(
+    let appended = append_event(
         store,
         task_id,
         TaskEvent::Escalated { reason },
-        &format!("infra_bound:{task_id}:{streak}"),
+        &format!(
+            "infra_bound:{task_id}:{streak}:{}",
+            replay_tail_seq(&events)
+        ),
         out,
     )?;
+    if !appended {
+        return Ok(());
+    }
     let summary = escalation_summary(
         reason,
         &[format!(
-            "persistent infrastructure fault: {streak} consecutive AgentRunFailed(Infrastructure) events"
+            "persistent infrastructure fault: {streak} consecutive faults (AgentRunFailed(Infrastructure) or launch-crash interrupts)"
         )],
         &events,
     );
@@ -460,6 +487,41 @@ pub fn enforce_infra_bound(
         "task {task_id}: infra-fault streak {streak} >= bound {INFRA_FAULT_BOUND} — parked Escalated (infra_fault)"
     )?;
     Ok(())
+}
+
+/// One infrastructure fault of one tick: the `AgentRunFailed {
+/// Infrastructure }` event plus the bound check. The dedup key rides the
+/// replay tail seq (round-2 item 4): the pre-launch shape (fault before any
+/// run row exists — `attempts == 0`, run_id `prelaunch`) used to pin ONE
+/// event forever under `infra_failed:{task}:prelaunch`, so every later tick
+/// collided, the streak never grew past 1, and the task spun in place
+/// indefinitely — the exact failure the bound exists to stop. With the
+/// tail in the key each fault across ticks is a new event, the streak
+/// grows, and the bound fires. (Re-running one crashed tick verbatim before
+/// any append still can't happen: the fault itself advances the tail.)
+fn record_infra_fault(
+    store: &Store,
+    task_id: u64,
+    out: &mut impl Write,
+) -> Result<(), WorkerError> {
+    let attempts = store.next_attempt(task_id, "implementer")?.saturating_sub(1);
+    let run_id = if attempts == 0 {
+        "prelaunch".to_string()
+    } else {
+        format!("factory-task{task_id}-implementer-{attempts}")
+    };
+    let tail = replay_tail_seq(&store.replay(task_id)?);
+    append_event(
+        store,
+        task_id,
+        TaskEvent::AgentRunFailed {
+            run_id: run_id.clone(),
+            kind: FailureKind::Infrastructure,
+        },
+        &format!("infra_failed:{task_id}:{run_id}:{tail}"),
+        out,
+    )?;
+    enforce_infra_bound(store, task_id, out)
 }
 
 /// The escalation decision packet (12A §10), exactly three sections,
@@ -1235,36 +1297,16 @@ impl Worker {
     }
 
     /// git/github/store faults: `AgentRunFailed { Infrastructure }` under a
-    /// task-stable key so a persistent fault retries without re-appending
-    /// the same event every tick. Then the BOUND (M4-review defect 8): the
-    /// retry is in-place forever by design, but a persistent fault (dead
-    /// docker socket, DNS down, GitHub refusing the credential) spins the
-    /// daemon silently across ticks with nothing surfacing. Once the
-    /// trailing streak of Infrastructure failures reaches
-    /// [`INFRA_FAULT_BOUND`], the task parks `Escalated { InfraFault }`
-    /// with the decision packet — the algedonic signal that says "stop
-    /// retrying, a human must look at the environment".
+    /// tick-monotonic key (see [`record_infra_fault`]). Then the BOUND
+    /// (M4-review defect 8): the retry is in-place forever by design, but a
+    /// persistent fault (dead docker socket, DNS down, GitHub refusing the
+    /// credential) spins the daemon silently across ticks with nothing
+    /// surfacing. Once the trailing streak of Infrastructure failures reaches
+    /// [`INFRA_FAULT_BOUND`], the task parks `Escalated { InfraFault }` with
+    /// the decision packet — the algedonic signal that says "stop retrying,
+    /// a human must look at the environment".
     fn infra_failure(&self, task_id: u64, out: &mut impl Write) -> Result<(), WorkerError> {
-        let attempts = self
-            .store
-            .next_attempt(task_id, "implementer")?
-            .saturating_sub(1);
-        let run_id = if attempts == 0 {
-            "prelaunch".to_string()
-        } else {
-            format!("factory-task{task_id}-implementer-{attempts}")
-        };
-        append_event(
-            &self.store,
-            task_id,
-            TaskEvent::AgentRunFailed {
-                run_id: run_id.clone(),
-                kind: FailureKind::Infrastructure,
-            },
-            &format!("infra_failed:{task_id}:{run_id}"),
-            out,
-        )?;
-        enforce_infra_bound(&self.store, task_id, out)
+        record_infra_fault(&self.store, task_id, out)
     }
 
     /// `factory stop` handling (12A §9): graceful finishes what it runs and
@@ -1335,21 +1377,24 @@ impl Worker {
 
 /// Append one worker event; an illegal transition is an anomaly print (the
 /// human or another worker already moved the task), never a tick abort.
+/// `Ok(true)` = the event was appended; `Ok(false)` = deduped or rejected,
+/// nothing changed (round-2 item 4: consequences like packets and log
+/// verdicts must fire on the append, never on a collided no-op).
 fn append_event(
     store: &Store,
     task_id: u64,
     event: TaskEvent,
     dedup_key: &str,
     out: &mut impl Write,
-) -> Result<(), WorkerError> {
+) -> Result<bool, WorkerError> {
     match store.record(task_id, &event, dedup_key) {
-        Ok(_) => Ok(()),
+        Ok(appended) => Ok(appended),
         Err(StoreError::Transition(t)) => {
             writeln!(
                 out,
                 "task {task_id}: anomaly, event {dedup_key} rejected — {t}"
             )?;
-            Ok(())
+            Ok(false)
         }
         Err(e) => Err(WorkerError::Store(e)),
     }
@@ -2272,7 +2317,7 @@ is_factory = true
             .expect("packet written");
         assert!(
             packet.contains(&format!(
-                "{INFRA_FAULT_BOUND} consecutive AgentRunFailed(Infrastructure)"
+                "{INFRA_FAULT_BOUND} consecutive faults (AgentRunFailed(Infrastructure) or launch-crash interrupts)"
             )),
             "{packet}"
         );
@@ -2326,6 +2371,104 @@ is_factory = true
             store.project(id).unwrap().state,
             TaskState::AwaitingMerge,
             "AwaitingMerge is not a retry-in-place state; the bound does not park it"
+        );
+        clean(&db_path);
+    }
+
+    #[test]
+    fn prelaunch_infra_spin_crosses_bound_and_parks() {
+        // Round-2 item 4, spin leg: with no run row (attempts == 0) the old
+        // key `infra_failed:{task}:prelaunch` pinned ONE event forever —
+        // every tick collided, the streak stayed 1, and the task retried
+        // in place indefinitely. Ticking `record_infra_fault` the way the
+        // worker's drive-error path does must now GROW the streak and park
+        // at the bound.
+        let (store, db_path) = temp_store("prelaunch-spin");
+        let id = implementing_task(&store);
+        let mut out = Vec::new();
+        for tick in 1..INFRA_FAULT_BOUND {
+            record_infra_fault(&store, id, &mut out).expect("fault tick");
+            assert_eq!(
+                store.project(id).unwrap().state,
+                TaskState::Implementing,
+                "tick {tick} below the bound: quiet retry"
+            );
+        }
+        let replay = store.replay(id).unwrap();
+        assert_eq!(
+            infra_fail_streak(&replay),
+            INFRA_FAULT_BOUND - 1,
+            "every tick appended its own event: {:?}",
+            replay.iter().map(|r| r.dedup_key.as_str()).collect::<Vec<_>>()
+        );
+        assert!(
+            String::from_utf8(out.clone())
+                .expect("utf8")
+                .is_empty(),
+            "below the bound nothing is printed"
+        );
+        record_infra_fault(&store, id, &mut out).expect("bounded tick");
+        assert_eq!(
+            store.project(id).unwrap().state,
+            TaskState::Escalated,
+            "the prelaunch spin crosses the bound and parks"
+        );
+        let log = String::from_utf8(out).expect("utf8");
+        assert_eq!(
+            log.matches("parked Escalated (infra_fault)").count(),
+            1,
+            "{log}"
+        );
+        clean(&db_path);
+    }
+
+    #[test]
+    fn resume_cycle_parks_again_at_the_exact_bound() {
+        // Round-2 item 4, creep leg: after a park+resume the second cycle's
+        // park used to collide on the spent `infra_bound:{id}:{streak}` key
+        // — no event appended (row UNPARKED) yet the packet and the
+        // "parked" log fired anyway; the park itself crept to streak
+        // bound+1. Second cycle must retry quietly below the bound, park
+        // exactly at it, and never packet without appending.
+        let (store, db_path) = temp_store("resume-bound-cycle");
+        let id = implementing_task(&store);
+        let mut out = Vec::new();
+        for _ in 0..INFRA_FAULT_BOUND {
+            record_infra_fault(&store, id, &mut out).expect("cycle-1 fault");
+        }
+        assert_eq!(store.project(id).unwrap().state, TaskState::Escalated);
+        store
+            .record(id, &TaskEvent::EscalationResume, "resume:1")
+            .expect("resume");
+        assert_eq!(store.project(id).unwrap().state, TaskState::Implementing);
+        for tick in 1..INFRA_FAULT_BOUND {
+            record_infra_fault(&store, id, &mut out).expect("cycle-2 fault");
+            assert_eq!(
+                store.project(id).unwrap().state,
+                TaskState::Implementing,
+                "cycle 2 tick {tick} retries in place"
+            );
+        }
+        record_infra_fault(&store, id, &mut out).expect("cycle-2 bounded");
+        assert_eq!(
+            store.project(id).unwrap().state,
+            TaskState::Escalated,
+            "cycle 2 parks at the exact bound, no creep"
+        );
+        let log = String::from_utf8(out.clone()).expect("utf8");
+        assert_eq!(
+            log.matches("parked Escalated (infra_fault)").count(),
+            2,
+            "one park verdict per real park: {log}"
+        );
+        // A replayed bound check with no new fault dedups: no third verdict
+        // over an already-parked row, and no packet rewrite.
+        enforce_infra_bound(&store, id, &mut out).expect("idempotent");
+        let log = String::from_utf8(out).expect("utf8");
+        assert_eq!(
+            log.matches("parked Escalated (infra_fault)").count(),
+            2,
+            "a collided append fires no consequences: {log}"
         );
         clean(&db_path);
     }
@@ -2467,13 +2610,24 @@ is_factory = true
         assert_eq!(infra_fail_streak(&events), 0);
         let events = vec![rec(infra.clone()), rec(infra.clone())];
         assert_eq!(infra_fail_streak(&events), 2);
-        // Trailing run interrupted, not infra-failed: streak zero.
+        // Round-2 item 4: the launch-crash interrupt shape COUNTS — a run
+        // row left interrupted with no exit code is the same docker/exec
+        // fault, and treating it as a reset let crash-loops spin forever.
         let events = vec![
             rec(infra.clone()),
             rec(infra.clone()),
             rec(TaskEvent::AgentRunInterrupted {
                 run_id: "r2".into(),
                 reason: InterruptReason::ProcessExit { code: None },
+            }),
+        ];
+        assert_eq!(infra_fail_streak(&events), 3);
+        // A stop signal is a human touch, not an infra fault: reset.
+        let events = vec![
+            rec(infra.clone()),
+            rec(TaskEvent::AgentRunInterrupted {
+                run_id: "r2".into(),
+                reason: InterruptReason::Signaled { signal: "TERM".into() },
             }),
         ];
         assert_eq!(infra_fail_streak(&events), 0);
