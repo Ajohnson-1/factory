@@ -67,5 +67,6 @@ jobs:
           # its sibling base registry (/tmp/base_repos.toml) automatically.
           python3 /tmp/judge_base.py
       - name: cargo fmt + clippy + test — CI reproduces locally
-        run: docker run --rm -v "$PWD":/work -w /work rust:1-slim-bookworm \
-          bash -lc "cargo test -p factory-exec -p factory-verify -p factory-core -p factory-orchestrator -p factory-cli"
+        run: |
+          docker run --rm -v "$PWD":/work -w /work rust:1-slim-bookworm \
+            bash -lc "cargo test -p factory-exec -p factory-verify -p factory-core -p factory-orchestrator -p factory-cli"
