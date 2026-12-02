@@ -131,12 +131,21 @@ Two self-modification-specific surfaces:
   out of scheduling (`TickReport::anomalous`) instead of driving a corrupt
   row. Self-modification bug classes (a bad `apply` arm shipped by a
   self-mod PR) land here, visibly, not silently.
-- **Merge guard (defect 9, owner policy)**: the factory entry is
-  observe-only for merges. `observe_merge` never applies `Merged` to a
-  factory task: a human who merged the PR on GitHub gets an
-  `Escalated { ReviewerDisagreement }` row with a `factory_merge_guard`
-  packet — `factory resume` applies the closeout, abandon leaves the row.
-  Factory master moves only by human hands.
+- **Merge guard (defect 9, owner policy; round-2 fix)**: the factory
+  entry is observe-only for merges. A human who merged the PR on GitHub
+  parks the still-watching row: `Escalated { ReviewerDisagreement }`
+  under `m3:factory_merge_guard:<task>:<pr>` — legal from the watch
+  states `PrOpen`/`AwaitingMerge` (12A: `Escalated` is the human-park
+  event; the guard fires exactly there), with the packet written ONCE,
+  on the append that created the park. Every later observe reads the
+  replay, never the state column: no resume event after the guard event
+  → wait quietly (the packet is not rewritten per tick); an
+  `EscalationResume` AFTER the guard event → the next observe applies
+  `merged_closeout` (row → `Merged`, tokens revoked, the real PR number
+  in the row) — `factory resume` means "the owner says apply this merge";
+  `EscalationAbandon` leaves the row (`Rejected`). Factory master moves
+  only by human hands; the daemon transcribes a merge into the ledger
+  only when the human resumes.
 
 ## 6. What a self-modification task CAN change
 
