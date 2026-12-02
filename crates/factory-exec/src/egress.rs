@@ -1141,9 +1141,7 @@ COMMIT
         if let Some(chain) = live {
             let listing = match chain {
                 "FACTORY-Egress-A" => LIVE_A.to_string(),
-                _ => format!(
-                    "-A FACTORY-Egress-B -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n-A FACTORY-Egress-B -j DROP\n"
-                ),
+                _ => "-A FACTORY-Egress-B -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n-A FACTORY-Egress-B -j DROP\n".to_string(),
             };
             f.on(&["iptables", "-t", "filter", "-S", chain], ok(&listing));
         }

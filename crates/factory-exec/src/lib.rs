@@ -1274,12 +1274,9 @@ mod tests {
         // calls or the docker spawn — no daemon here), never as a
         // `SpecViolations` gate refusal.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).expect("chmod");
-        match DockerSandbox::run(&s, None) {
-            Err(ExecError::SpecViolations(v)) => {
-                panic!("0400 must pass the mode gate, got {v:?}")
-            }
-            _ => {} // Docker(spawn/wait) or ExecResult: the gate let it through
-        }
+        if let Err(ExecError::SpecViolations(v)) = DockerSandbox::run(&s, None) {
+            panic!("0400 must pass the mode gate, got {v:?}");
+        } // Docker(spawn/wait) or ExecResult: the gate let it through
         let _ = std::fs::remove_file(&path);
     }
 
