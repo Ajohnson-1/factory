@@ -22,7 +22,9 @@
 //! handle for containers a caller is still waiting on.
 
 use serde::Serialize;
+use std::ffi::OsStr;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -173,8 +175,11 @@ pub struct TaskSpec {
     /// time, never agent-set; `None` means the launch carries no credential
     /// at all (planner/reviewer/check identities — the token is minted only
     /// for the implementer). When `Some`, the very same mount must appear in
-    /// `mounts` (the field and the mount list agree), it is read-only by
-    /// rule, and `docker_args` emits it after the ordinary mounts.
+    /// `mounts` (the field and the mount list agree) and it is read-only by
+    /// rule; `docker_args` binds it through the ordinary mount mapping,
+    /// exactly once (7fc70b3: the agreement rule is what makes the single
+    /// emission complete — a second dedicated emission would duplicate the
+    /// bind in argv).
     pub token_file: Option<Mount>,
 }
 
@@ -212,6 +217,28 @@ fn credential_shaped(name: &str) -> bool {
         || name.contains("TOKEN")
         || name.contains("KEY")
         || name.contains("PASSWORD")
+}
+
+/// Is the launch-time egress firewall ON? `FACTORY_EXEC_NO_FIREWALL`
+/// disables it for the unit tests only (11A §2; the daemon never sets it,
+/// compose.yaml), and only when the value is TRUTHY: `1`, `true`, `yes`
+/// (case-insensitive, trimmed). An unset name, an empty value, or `0`
+/// leaves the firewall enforced — the old `.is_none()` test let a shell
+/// that merely exported the knob (`NAME=`/`NAME=0`) silently drop the
+/// firewall on real launches (M4-review finding 13). Pure over the raw
+/// value: the test pins the parse without mutating process env.
+pub fn no_firewall_flag(value: Option<&OsStr>) -> bool {
+    let Some(value) = value else { return false };
+    let value = value.to_string_lossy();
+    let value = value.trim();
+    !value.is_empty()
+        && (value.eq_ignore_ascii_case("1")
+            || value.eq_ignore_ascii_case("true")
+            || value.eq_ignore_ascii_case("yes"))
+}
+
+fn firewall_enabled() -> bool {
+    !no_firewall_flag(std::env::var_os("FACTORY_EXEC_NO_FIREWALL").as_deref())
 }
 
 /// Why `destination` is not a bare `host` / `host:port` literal, or `None`
@@ -430,8 +457,8 @@ pub fn spec_violations(spec: &TaskSpec) -> Vec<String> {
 /// Pure argv mapping for `docker`; the caller must gate on `spec_violations`
 /// first. Foreground (no `-d`) with `--rm`. M4: `None` gets the network
 /// literally removed; every networked policy lands on [`TASK_NETWORK`], the
-/// deny-by-default firewall network (`egress::firewall_rules` scopes its
-/// chain to that subnet — the flag and the chain must agree). The worktree
+/// deny-by-default firewall network (`egress` scopes its chain family to
+/// that subnet — the flag and the chain must agree). The worktree
 /// is always mounted at /work, rw unless `worktree_readonly`.
 pub fn docker_args(spec: &TaskSpec) -> Vec<String> {
     let mut args = vec![
@@ -544,10 +571,25 @@ impl DockerSandbox {
         // never a race to tolerate: fail closed, the container must not
         // start (exit run (a) live-caught exactly this: a container-$HOME
         // default resolved the dir to a path only the daemon could see).
+        // The MODE is pinned too (11A §5 "mounted 0400 read-only";
+        // M4-review finding 11): 0644 lets every host user read the PAT out
+        // of the bind source, so a loose mode is the same leak in a
+        // different place — refuse the launch, not just warn.
         if let Some(t) = &spec.token_file {
             if !t.host.is_file() {
                 return Err(ExecError::SpecViolations(vec![format!(
                     "token_file host path {} is not a regular file; docker would fabricate a directory over the mint",
+                    t.host.display()
+                )]));
+            }
+            let mode = std::fs::metadata(&t.host)
+                .map(|m| m.permissions().mode() & 0o7777)
+                .map_err(|e| {
+                    ExecError::Docker(format!("stat token_file {}: {e}", t.host.display()))
+                })?;
+            if mode != 0o400 {
+                return Err(ExecError::SpecViolations(vec![format!(
+                    "token_file {} has mode {mode:04o}; 11A §5 pins 0400 (owner-read-only)",
                     t.host.display()
                 )]));
             }
@@ -558,16 +600,17 @@ impl DockerSandbox {
         // until the rules land, and the whole point of the chain is that
         // egress is the exception, never the default (11A §2 Network row).
         // `None` skips all three steps: `--network none` has no egress to
-        // police. `FACTORY_EXEC_NO_FIREWALL=1` skips them in unit tests
+        // police. `FACTORY_EXEC_NO_FIREWALL` skips them in unit tests
         // (cargo test runs without NET_ADMIN or a docker daemon; the run-
         // gating tests below prove the spec gate runs before ANY spawn, so
         // they never reach here); the daemon never sets it (compose.yaml).
-        if spec.network != NetworkPolicy::None
-            && std::env::var_os("FACTORY_EXEC_NO_FIREWALL").is_none()
-        {
+        // Only a truthy value skips: an empty or `0` knob — a shell that
+        // exported the name without meaning "on" — must NOT silently drop
+        // the firewall (M4-review finding 13).
+        if spec.network != NetworkPolicy::None && firewall_enabled() {
             egress::ensure_task_network()?;
             let targets = egress::resolve_egress(spec)?;
-            egress::sync_egress_firewall(&targets)?;
+            egress::sync_egress_firewall(&targets, &spec.container_name)?;
         }
         let mut args = docker_args(spec);
         if stdin.is_some() {
@@ -1171,6 +1214,73 @@ mod tests {
             }
             other => panic!("expected SpecViolations, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn no_firewall_flag_is_truthy_only() {
+        // Finding 13 regression: the old `.is_none()` test turned an
+        // exported-but-meaningless knob (`NAME=`, `NAME=0`) into a silently
+        // disabled firewall on REAL launches. Only a truthy value disables;
+        // unset/empty/zero keeps deny-by-default enforced.
+        use std::ffi::OsString;
+        assert!(!no_firewall_flag(None), "unset = enforced");
+        for off in ["", "0", "false", "no", "off"] {
+            assert!(
+                !no_firewall_flag(Some(OsStr::new(off))),
+                "{off:?} must NOT disable the firewall"
+            );
+        }
+        for on in ["1", "true", "TRUE", "Yes", " 1 "] {
+            assert!(
+                no_firewall_flag(Some(OsStr::new(on))),
+                "{on:?} disables (test knob)"
+            );
+        }
+        // OsStr passthrough shape (what var_os actually hands back).
+        assert!(!no_firewall_flag(Some(&OsString::from("0"))));
+    }
+
+    #[test]
+    fn run_gates_world_readable_token_file_before_docker() {
+        // Finding 11 regression: 11A §5 pins the credential bind 0400;
+        // a 0644 mint is world-readable on the host, so the launch is
+        // refused — proof of non-start: the error is `SpecViolations`,
+        // raised before any spawn (and docker is not even reached here).
+        let mut path = std::env::temp_dir();
+        path.push(format!("factory-exec-mode-test-{}", std::process::id()));
+        std::fs::write(&path, "ghp_secret\n").expect("write token file");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let mut s = spec(vec![m("/work")], vec!["PATH".into()]);
+        let mount = Mount {
+            host: path.clone(),
+            container: PathBuf::from(TOKEN_CONTAINER_PATH),
+            read_only: true,
+            repo_store: false,
+        };
+        s.token_file = Some(mount.clone());
+        s.mounts.push(mount);
+        match DockerSandbox::run(&s, None) {
+            Err(ExecError::SpecViolations(v)) => {
+                assert!(
+                    v.iter()
+                        .any(|x| x.contains("mode 0644") && x.contains("0400")),
+                    "{v:?}"
+                )
+            }
+            other => panic!("expected SpecViolations, got {other:?}"),
+        }
+        // The pinned mode passes the gate: the launch proceeds past it.
+        // Whatever fails next fails as `Docker` (the firewall's docker
+        // calls or the docker spawn — no daemon here), never as a
+        // `SpecViolations` gate refusal.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).expect("chmod");
+        match DockerSandbox::run(&s, None) {
+            Err(ExecError::SpecViolations(v)) => {
+                panic!("0400 must pass the mode gate, got {v:?}")
+            }
+            _ => {} // Docker(spawn/wait) or ExecResult: the gate let it through
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Regression for live runs 4-6: with inherited stdout/stderr,
