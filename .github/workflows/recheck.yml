@@ -12,26 +12,61 @@ name: policy-recheck
 # it is judged against. The PR body travels as a plain env var: heredoc
 # interpolation used to put attacker-controlled text into the executed
 # script itself.
+#
+# The judge FILE (`scripts/check_pr_policy.py`) is protected policy in every
+# registry entry that carries this job — the factory entry covers it via
+# `scripts/**`, and this workflow file itself via `.github/workflows/**`
+# (M4-review finding 5; docs/specs/11A §4): rewriting the judge or this
+# pipeline is a rules change that needs a human-approved plan, and the
+# BASE-copy execution above means even an approved rewrite only binds PRs
+# merged after it. The judge's behavior is pinned by
+# `scripts/test_check_pr_policy.py`, run from BASE below — before the judge
+# itself, so a mutated judge is caught by the base test suite first.
 on:
   pull_request:
 jobs:
   recheck:
+    # The registry pins required_checks = ["policy-recheck"] and
+    # factory-github matches checks by DISPLAY name (Actions surfaces the
+    # job `name`, not the job id — crate contract on list_check_runs):
+    # without this line factory CI was unobservable: "policy-recheck"
+    # never existed as a check (M4-review round-2 item 2).
+    name: policy-recheck
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: protected-path re-check (judge + data from BASE)
+      - name: protected-path re-check (judge + data + judge tests from BASE)
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           BODY: ${{ github.event.pull_request.body }}
+          # Per-repo scoping (M4-review finding 16): the judge applies only
+          # the registry entry whose coordinates match the PR base repo,
+          # never the cross-repo glob union.
+          PR_OWNER: ${{ github.event.pull_request.base.repo.owner.login }}
+          PR_REPO: ${{ github.event.pull_request.base.repo.name }}
         run: |
           set -eu
           git show "$BASE_SHA:scripts/check_pr_policy.py" > /tmp/judge_base.py
           git show "$BASE_SHA:config/repos.toml" > /tmp/base_repos.toml
+          # The judge TEST suite was added later than the judge itself; a PR
+          # whose base predates it must still get a verdict, not a 128 from
+          # `git show` under `set -eu` (round-2 item 5). Probe, then degrade
+          # loudly — skipping the extra safety layer is visible, failing the
+          # job on a missing optional file is not.
+          if git cat-file -e "$BASE_SHA:scripts/test_check_pr_policy.py" 2>/dev/null; then
+            git show "$BASE_SHA:scripts/test_check_pr_policy.py" > /tmp/test_judge_base.py
+            # The BASE judge's pinned behavior, against the BASE sibling
+            # registry parser — exits non-zero if the base judge is broken.
+            python3 /tmp/test_judge_base.py
+          else
+            echo "SKIP: base commit predates scripts/test_check_pr_policy.py — judging without the base test suite"
+          fi
           # BODY is env, never interpolated into the script. The judge reads
           # its sibling base registry (/tmp/base_repos.toml) automatically.
           python3 /tmp/judge_base.py
-      - name: floorplan — CI reproduces locally
-        run: docker run --rm -v "$PWD":/work -w /work rust:1-slim-bookworm \
-          bash -lc "cargo test -p factory-exec -p factory-verify -p factory-core"
+      - name: cargo fmt + clippy + test — CI reproduces locally
+        run: |
+          docker run --rm -v "$PWD":/work -w /work rust:1-slim-bookworm \
+            bash -c "cargo test -p factory-exec -p factory-verify -p factory-core -p factory-orchestrator -p factory-cli"

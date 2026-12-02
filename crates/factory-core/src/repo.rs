@@ -121,6 +121,22 @@ impl RepoConfig {
     pub fn deploy_key_or<'a>(&'a self, default_key: &'a Path) -> &'a Path {
         self.deploy_key.as_deref().unwrap_or(default_key)
     }
+
+    /// The PR-body pre-merge checklist (round-2 item 10): the repo's own
+    /// gate names, never a hardcoded list from another repo. The
+    /// `required_checks` display names are the gates GitHub actually
+    /// blocks a merge on (8A §3); a repo that pins none falls back to its
+    /// local `checks` command strings, which are the gates the daemon
+    /// actually ran. DiscordMod's checklist was baked into `pr_body` as
+    /// prose; on factory PRs it promised floorplan checks that do not
+    /// exist here (factory AGENTS.md has no §9/§10).
+    pub fn pr_checklist(&self) -> Vec<String> {
+        if self.required_checks.is_empty() {
+            self.checks.clone()
+        } else {
+            self.required_checks.clone()
+        }
+    }
 }
 
 /// Daemon-wide gates, the optional top-level `[settings]` table of
@@ -474,6 +490,23 @@ repo = "DiscordMod"
         );
         assert_eq!(cfg.required_checks, vec!["policy-recheck".to_string()]);
         assert_eq!(cfg.reviewers, vec!["correctness", "security"]);
+        // Round-2 item 9: the factory protects the file that DEFINES the
+        // gate commands and the image the sandbox is built from, and the
+        // self-modification targets stay deliberately unprotected.
+        assert!(
+            cfg.protected_paths.contains(&"Makefile".to_string()),
+            "the gate-commands file is protected (round-2 item 9)"
+        );
+        assert!(
+            cfg.protected_paths.contains(&"Dockerfile".to_string()),
+            "the sandbox-image file is protected (round-2 item 9)"
+        );
+        for self_edit in ["AGENTS.md", "review-guide"] {
+            assert!(
+                !cfg.protected_paths.iter().any(|p| p.contains(self_edit)),
+                "{self_edit} is a self-modification target, left unprotected per 13A §6"
+            );
+        }
         assert_eq!(
             cfg.deploy_key,
             Some(PathBuf::from("/run/secrets/github_deploy_key_factory")),
@@ -501,6 +534,17 @@ repo = "DiscordMod"
         };
         assert!(schedulable(&closed, cfg).is_err());
         assert!(schedulable(&closed, dm).is_ok());
+        // Round-2 item 10: the PR pre-merge checklist is sourced from THIS
+        // entry — required display names when pinned, local check commands
+        // as the fallback — never a hardcoded list from another repo.
+        assert_eq!(cfg.pr_checklist(), vec!["policy-recheck".to_string()]);
+        let mut fallback = cfg.clone();
+        fallback.required_checks.clear();
+        assert_eq!(
+            fallback.pr_checklist(),
+            cfg.checks,
+            "a repo pinning no required_checks lists the gates the daemon ran"
+        );
     }
 
     #[test]

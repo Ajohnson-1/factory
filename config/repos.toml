@@ -88,6 +88,8 @@ protected_paths = [
   "scripts/**",
   ".github/workflows/**",
   "compose.yaml",
+  "Makefile",
+  "Dockerfile",
   "RewritePlan.md",
   "docs/specs/**",
   "crates/factory-core/**",

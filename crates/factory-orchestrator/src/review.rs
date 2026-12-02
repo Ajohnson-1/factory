@@ -20,20 +20,21 @@ use factory_agent::{
     extract_run_usage, parse_reviewer, reviewer_findings, AgentRole, OmpAdapter, OmpLaunch,
     RunStatus,
 };
-use factory_core::event::{EscalationReason, FailureKind, InterruptReason, TaskEvent};
+use factory_core::event::{EscalationReason, FailureKind, InterruptReason, Recorded, TaskEvent};
 use factory_core::finding::Severity;
 use factory_core::plan::hash_body;
 use factory_core::repo::RepoConfig;
 use factory_core::state::TaskState;
 use factory_core::tier::RiskTier;
-use factory_exec::{DockerSandbox, EgressDest, EgressSource, Mount, NetworkPolicy};
+use factory_exec::{DockerSandbox, NetworkPolicy};
 use factory_github::GitHub;
 use factory_store::{CheckObservation, PlanRow, RunStatusName, Store, StoreError};
 use factory_verify::{consolidate, readiness, security_triggers, SecurityTrigger};
 
 use crate::flow::{
-    agent_env, agent_mounts, budget_exhausted, env_or, escalate_budget, finding_line,
-    parse_acceptance_criteria, read_prompt_file, AGENT_TIMEOUT_SECS,
+    agent_env, agent_mounts, budget_exhausted, checkout_store_mount, escalate_budget, finding_line,
+    llm_egress, parse_acceptance_criteria, read_prompt_file, review_guide_mount,
+    AGENT_TIMEOUT_SECS,
 };
 use crate::flow::{Deps, FlowError, StepOutcome};
 use crate::worker::escalation_summary;
@@ -432,38 +433,59 @@ pub fn observe_merge(
     // policy 2026-12-02): a human merged a factory PR on GitHub — do NOT
     // walk the row terminal. The task parks `Escalated { reason:
     // ReviewerDisagreement }` with a packet saying a merge happened that
-    // the daemon is not authorized to apply; `factory resume` (EscalationResume)
-    // lets the next observe close it, `EscalationAbandon`/takeover leaves
-    // the row for the human. The mechanical rule lives here, not in a
-    // reviewer verdict (AGENTS.md: the code enforces).
+    // the daemon is not authorized to apply; `factory resume`
+    // (EscalationResume) makes the next observe APPLY the closeout (the
+    // resume itself returned the row to its watch state; the following
+    // observe appends the merged sequence — round-2 item 1),
+    // `EscalationAbandon`/takeover leaves the row for the human. The
+    // mechanical rule lives here, not in a reviewer verdict (AGENTS.md:
+    // the code enforces).
     if cfg.is_factory {
-        let state = store.project(task_id)?.state;
-        if state != TaskState::Escalated {
-            watch_append(
-                store,
-                task_id,
-                &TaskEvent::Escalated {
-                    reason: factory_core::event::EscalationReason::ReviewerDisagreement,
-                },
-                &format!("m3:factory_merge_guard:{task_id}:{}", pr.number),
-                out,
-            )?;
+        let replay = store.replay(task_id)?;
+        match merge_guard_phase(&replay, task_id, pr.number) {
+            GuardPhase::Resumed => {
+                writeln!(
+                    out,
+                    "task {task_id}: factory merge guard resumed for PR #{} — applying the merged closeout",
+                    pr.number
+                )?;
+                // fall through to the generic merged closeout below
+            }
+            phase => {
+                if phase == GuardPhase::Fresh {
+                    // The park append IS the packet gate: `record`'s bool
+                    // says whether this tick created the park. The packet
+                    // is written exactly there — a parked row used to
+                    // rewrite it every tick (round-2 item 1).
+                    let appended = watch_append(
+                        store,
+                        task_id,
+                        &TaskEvent::Escalated {
+                            reason: factory_core::event::EscalationReason::ReviewerDisagreement,
+                        },
+                        &format!("m3:factory_merge_guard:{task_id}:{}", pr.number),
+                        out,
+                    )?;
+                    if appended {
+                        let summary = crate::worker::escalation_summary(
+                            factory_core::event::EscalationReason::ReviewerDisagreement,
+                            &[format!(
+                                "PR #{n} merged at {sha} on the factory's own repo; the daemon applies merges on other repos but factory master is owner-gated — resume applies this closeout, abandon leaves the row",
+                                n = pr.number
+                            )],
+                            &replay,
+                        );
+                        store.write_escalation(task_id, "factory_merge_guard", &summary)?;
+                        writeln!(
+                            out,
+                            "task {task_id}: factory PR #{} merged at {sha} — merge NOT auto-applied (factory master is owner-gated); packet written; resume to apply, abandon to leave the row",
+                            pr.number
+                        )?;
+                    }
+                }
+                return Ok(StepOutcome::Escalated);
+            }
         }
-        let summary = crate::worker::escalation_summary(
-            factory_core::event::EscalationReason::ReviewerDisagreement,
-            &[format!(
-                "PR #{n} merged at {sha} on the factory's own repo; the daemon applies merges on other repos but factory master is owner-gated — resume to apply, abandon to leave the row",
-                n = pr.number
-            )],
-            &store.replay(task_id)?,
-        );
-        store.write_escalation(task_id, "factory_merge_guard", &summary)?;
-        writeln!(
-            out,
-            "task {task_id}: factory PR #{} merged at {sha} — merge NOT auto-applied (factory master is owner-gated); resume or abandon the escalation",
-            pr.number
-        )?;
-        return Ok(StepOutcome::Escalated);
     }
     let state = store.project(task_id)?.state;
     // Stale-row closeout: append exactly the watch events this head would
@@ -471,7 +493,7 @@ pub fn observe_merge(
     // `merged_closeout` is the single source of that sequence — tested to
     // project to `Merged` from every non-terminal PR state, so a merged PR
     // closes cleanly instead of parking (never budget-escalated).
-    for (event, key) in merged_closeout(state, task_id, &sha) {
+    for (event, key) in merged_closeout(state, task_id, pr.number, &sha) {
         watch_append(store, task_id, &event, &key, out)?;
     }
     if store.project(task_id)?.state == TaskState::Merged {
@@ -490,6 +512,40 @@ pub fn observe_merge(
     Ok(StepOutcome::Waiting)
 }
 
+/// The merge-guard phase, read PURELY from the replay (round-2 item 1).
+/// The replay — not the state column — is the source of truth: the human's
+/// `EscalationResume` event IS the owner decision to apply the merge, and
+/// a state read cannot distinguish "parked, waiting" from "resumed, still
+/// merged". Three honest answers, no anomalies swallowed:
+/// `Fresh` park on this tick (append + packet, exactly once); `Parked`
+/// wait quietly (no packet rewrite per tick); `Resumed` fall through to
+/// the merged closeout. A resume recorded BEFORE the guard event (an
+/// older, unrelated escalation resumed) is still `Parked`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuardPhase {
+    Fresh,
+    Parked,
+    Resumed,
+}
+
+fn merge_guard_phase(replay: &[Recorded], task_id: u64, pr_number: u64) -> GuardPhase {
+    let key = format!("m3:factory_merge_guard:{task_id}:{pr_number}");
+    let guard_seq = replay.iter().find(|r| r.dedup_key == key).map(|r| r.seq);
+    match guard_seq {
+        None => GuardPhase::Fresh,
+        Some(seq) => {
+            let resumed_after = replay
+                .iter()
+                .any(|r| r.seq > seq && matches!(r.event, TaskEvent::EscalationResume));
+            if resumed_after {
+                GuardPhase::Resumed
+            } else {
+                GuardPhase::Parked
+            }
+        }
+    }
+}
+
 /// The closeout event sequence a merged PR's row needs from `state`: exactly
 /// the watch events this head would have produced, under the watch's own
 /// dedup keys, ending in `Merged` (12A §9 human merge / stale-row closeout).
@@ -497,21 +553,33 @@ pub fn observe_merge(
 /// non-terminal PR state (verified in the tests), which is what lets a
 /// `PrOpen`/`ChecksAndReview` row whose PR got merged close cleanly instead of
 /// budget-parking on the review dispatch.
-fn merged_closeout(state: TaskState, task_id: u64, sha: &str) -> Vec<(TaskEvent, String)> {
+///
+/// `pr_number` is the REAL number the observer read from GitHub (M4-review
+/// finding 7): the synthetic `PrCreated` used to carry 0 under a key the
+/// real event never used, and `Store::record` writes `tasks.pr_number`
+/// unconditionally on `PrCreated` — so a stale-row closeout (task 9)
+/// recorded PR #0 in the very row a human merged at #25. The event now
+/// carries the observed number and lives under the flow's canonical key
+/// `pr:{task_id}:{number}`, so if the real event is in the log this one is
+/// the deduped no-op the doc always claimed, and if it is NOT (the crash
+/// window this path exists for) the row keeps the true number anyway.
+fn merged_closeout(
+    state: TaskState,
+    task_id: u64,
+    pr_number: u64,
+    sha: &str,
+) -> Vec<(TaskEvent, String)> {
     let mut seq = Vec::new();
     // A row parked BEFORE the PR watch ran (`Implementing`: escalation
     // origin after a fix-batch round, or a crash between push and watch):
     // replay `PrCreated` first — the only legal edge out of `Implementing`.
-    // In production the row may already be `PrOpen` (the real event is
-    // there, with its own dedup key); appending this synthetic one is a
-    // deduped no-op then, and the state walk below is what matters.
     if state == TaskState::Implementing {
         seq.push((
             TaskEvent::PrCreated {
-                pr_number: 0,
+                pr_number,
                 head_sha: sha.to_string(),
             },
-            format!("m3:prcreated:{task_id}:{sha}"),
+            format!("pr:{task_id}:{pr_number}"),
         ));
     }
     if matches!(state, TaskState::PrOpen | TaskState::Implementing) {
@@ -803,9 +871,18 @@ fn dispatch_round(
                     cfg.github.owner, cfg.github.repo
                 );
                 let store = store.clone();
+                // Narrowed advisory bind (finding 17): the checkout under
+                // review, ro — never the host root.
+                let checkout = cfg.checkout.clone();
                 agent_handle = Some(std::thread::spawn(move || {
-                    let res =
-                        run_pr_agent_review(&pa, &token, &pr_url, AGENT_TIMEOUT_SECS, &run_id);
+                    let res = run_pr_agent_review(
+                        &pa,
+                        &token,
+                        &pr_url,
+                        AGENT_TIMEOUT_SECS,
+                        &run_id,
+                        &checkout,
+                    );
                     match res {
                         Ok(text) => {
                             let usage = extract_run_usage(&text);
@@ -1077,21 +1154,11 @@ fn reviewer_launch(
     llm_endpoint: Option<&str>,
 ) -> Result<OmpLaunch, FlowError> {
     let mut mounts = agent_mounts(traces_dir, task_id)?;
-    mounts.push(Mount {
-        host: cfg.checkout.clone(),
-        container: cfg.checkout.clone(),
-        read_only: true,
-        repo_store: true,
-    });
-    mounts.push(Mount {
-        host: env_or(
-            "FACTORY_REVIEW_GUIDE_DIR",
-            "/home/factory/factory/review-guide",
-        ),
-        container: "/review-guide".into(),
-        read_only: true,
-        repo_store: false,
-    });
+    // Shared helpers, not re-inlined literals (M4-review nit 23): the
+    // status preview of this identity builds the exact same mounts from
+    // the exact same functions.
+    mounts.push(checkout_store_mount(cfg, true));
+    mounts.push(review_guide_mount());
     Ok(OmpLaunch {
         runner_image: cfg.runner_image.clone(),
         worktree: worktree.to_path_buf(),
@@ -1104,14 +1171,9 @@ fn reviewer_launch(
         // extra is the daemon's model endpoint (11A §2: exactly one
         // `runtime_llm` host). `None` endpoint = unset knob = baseline
         // only, which fails the launch loudly at the model call, never
-        // silently opens a hole.
-        egress: llm_endpoint
-            .map(|endpoint| EgressDest {
-                destination: endpoint.to_string(),
-                source: EgressSource::RuntimeLlm,
-            })
-            .into_iter()
-            .collect(),
+        // silently opens a hole. Same builder the flow uses everywhere
+        // (M4-review nit 23), never a re-inlined EgressDest.
+        egress: llm_egress(llm_endpoint).into_iter().collect(),
         // No credential crosses into a reviewer container: read-only
         // identity, the mint is implementer-only (11A §5).
         token_file: None,
@@ -1628,8 +1690,9 @@ mod tests {
                 t = apply(&t, ev).unwrap_or_else(|e| panic!("walk to {target:?}: {ev:?} -> {e}"));
             }
             assert_eq!(t.state, target, "walk landed in {:?}", t.state);
-            // Replay the closeout the merge observer would append.
-            for (ev, _key) in merged_closeout(target, 1, &sha) {
+            // Replay the closeout the merge observer would append (the
+            // same #1 the walk's PrCreated carried = the observed number).
+            for (ev, _key) in merged_closeout(target, 1, 1, &sha) {
                 t = apply(&t, &ev).unwrap_or_else(|e| panic!("{target:?} closeout: {ev:?} -> {e}"));
             }
             assert_eq!(
@@ -1638,5 +1701,302 @@ mod tests {
                 "{target:?} must close to Merged"
             );
         }
+    }
+
+    #[test]
+    fn merged_closeout_records_the_real_pr_number_in_the_row() {
+        // Finding 7, driven through `Store::record` — the walk-above test
+        // walks `apply()` only and cannot see the `tasks.pr_number` column
+        // write that `record_in` runs on every `PrCreated`. Task 9's merged
+        // row recorded PR #0 because the synthetic event carried 0 under a
+        // key the real event never used. The closeout now threads the
+        // observed number and lives under the canonical `pr:{id}:{number}`
+        // key: the row a human merged at #25 records #25.
+        let path = std::env::temp_dir().join(format!(
+            "factory-review-closeout-{}-{}.sqlite3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).expect("open");
+        let id = store.create_task("closeout", "r").expect("create");
+        let sha = "a".repeat(40);
+        // Walk exactly the live task-9 shape: `Implementing`, PR never
+        // recorded (crash between the push and the watch).
+        store
+            .record(
+                id,
+                &TaskEvent::PlanningStarted {
+                    run_id: "r1".into(),
+                },
+                "planning:1",
+            )
+            .expect("planning");
+        store
+            .record(
+                id,
+                &TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h".into(),
+                    tier: RiskTier::Tier2,
+                },
+                "plan_generated:1:1",
+            )
+            .expect("plan");
+        store
+            .record(
+                id,
+                &TaskEvent::PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+                "plan_approved:1:1",
+            )
+            .expect("approve");
+        store
+            .record(
+                id,
+                &TaskEvent::ImplementationStarted {
+                    run_id: "factory-task1-implementer-1".into(),
+                },
+                "impl:factory-task1-implementer-1",
+            )
+            .expect("impl");
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::Implementing
+        );
+        // The observer's stale-row closeout with the REAL number (pr.number
+        // is what observe_merge holds).
+        let seq = merged_closeout(TaskState::Implementing, id, 25, &sha);
+        assert!(matches!(
+            seq[0].0,
+            TaskEvent::PrCreated { pr_number: 25, .. }
+        ));
+        assert_eq!(seq[0].1, "pr:1:25", "canonical key shared with the flow");
+        for (ev, key) in &seq {
+            store.record(id, ev, key).expect("closeout append");
+        }
+        assert_eq!(store.project(id).expect("project").state, TaskState::Merged);
+        // The COLUMN — the exact fact task 9 got wrong (latest_head reads
+        // tasks.pr_number, not the event log).
+        let (pr_number, head) = store.latest_head(id).expect("read").expect("head present");
+        assert_eq!(pr_number, 25, "the merged row records the real PR number");
+        assert_eq!(head, sha);
+        // Replay idempotence: the same closeout re-appends nothing.
+        for (ev, key) in &seq {
+            assert!(
+                !store.record(id, ev, key).expect("replay"),
+                "{ev:?} must dedup under {key}"
+            );
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    // ---- factory merge guard (round-2 item 1) ----
+
+    fn rec(seq: i64, key: &str, event: TaskEvent) -> Recorded {
+        Recorded {
+            seq,
+            task_id: 1,
+            dedup_key: key.to_string(),
+            at: chrono::Utc::now(),
+            event,
+        }
+    }
+
+    #[test]
+    fn merge_guard_phase_reads_replay_exactly() {
+        let g = |n: u64| format!("m3:factory_merge_guard:1:{n}");
+        let esc = || TaskEvent::Escalated {
+            reason: EscalationReason::ReviewerDisagreement,
+        };
+        assert_eq!(merge_guard_phase(&[], 1, 9), GuardPhase::Fresh);
+        // a guard key for a DIFFERENT pr does not park this merge
+        assert_eq!(
+            merge_guard_phase(&[rec(1, &g(8), esc())], 1, 9),
+            GuardPhase::Fresh
+        );
+        let parked = vec![rec(1, &g(9), esc())];
+        assert_eq!(merge_guard_phase(&parked, 1, 9), GuardPhase::Parked);
+        // resume BEFORE the guard (an older, unrelated escalation resumed)
+        // is not this merge's owner decision
+        let before = vec![
+            rec(1, "resume:1", TaskEvent::EscalationResume),
+            rec(2, &g(9), esc()),
+        ];
+        assert_eq!(merge_guard_phase(&before, 1, 9), GuardPhase::Parked);
+        // resume AFTER the guard is exactly the apply signal
+        let after = vec![
+            rec(1, &g(9), esc()),
+            rec(2, "resume:1", TaskEvent::EscalationResume),
+        ];
+        assert_eq!(merge_guard_phase(&after, 1, 9), GuardPhase::Resumed);
+        // abandon is NOT a resume: still waiting on the human
+        let abandoned = vec![
+            rec(1, &g(9), esc()),
+            rec(2, "ab:1", TaskEvent::EscalationAbandon),
+        ];
+        assert_eq!(merge_guard_phase(&abandoned, 1, 9), GuardPhase::Parked);
+    }
+
+    #[test]
+    fn guard_park_resume_closeout_through_the_store() {
+        // The full owner cycle, end-to-end through `Store::record` and the
+        // phase predicate (round-2 item 1's four pinned behaviors):
+        // park legal from `AwaitingMerge`, packet gate = the append's bool,
+        // resume returns the row AND flips the phase to apply, the
+        // closeout then lands `Merged` with the real PR number; abandon
+        // leaves the row and never applies.
+        let mk = |tag: &str| {
+            let path = std::env::temp_dir().join(format!(
+                "factory-review-guard-{}-{}.sqlite3",
+                std::process::id(),
+                tag
+            ));
+            let _ = std::fs::remove_file(&path);
+            (Store::open(&path).expect("open"), path)
+        };
+        let clean = |path: &std::path::Path| {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+            }
+        };
+        let walk_to_awaiting = |store: &Store, id: u64| {
+            let sha = "d".repeat(40);
+            let evs: Vec<(TaskEvent, String)> = vec![
+                (
+                    TaskEvent::PlanningStarted {
+                        run_id: "r1".into(),
+                    },
+                    "planning:1".into(),
+                ),
+                (
+                    TaskEvent::PlanGenerated {
+                        plan_version_id: 1,
+                        hash: "h".into(),
+                        tier: RiskTier::Tier2,
+                    },
+                    "plan_generated:1:1".into(),
+                ),
+                (
+                    TaskEvent::PlanApproved {
+                        plan_version_id: 1,
+                        actor: "human".into(),
+                    },
+                    "plan_approved:1:1".into(),
+                ),
+                (
+                    TaskEvent::ImplementationStarted {
+                        run_id: "factory-task1-implementer-1".into(),
+                    },
+                    "impl:factory-task1-implementer-1".into(),
+                ),
+                (
+                    TaskEvent::PrCreated {
+                        pr_number: 25,
+                        head_sha: sha.clone(),
+                    },
+                    "pr:1:25".into(),
+                ),
+                (
+                    TaskEvent::CiStarted {
+                        head_sha: sha.clone(),
+                    },
+                    "m3:ci:1:{sha}".into(),
+                ),
+                (
+                    TaskEvent::ReviewStarted {
+                        head_sha: sha.clone(),
+                    },
+                    "m3:rev:1:{sha}:1".into(),
+                ),
+                (
+                    TaskEvent::FindingsConsolidated {
+                        head_sha: sha.clone(),
+                        blocking: 0,
+                    },
+                    "m3:cons:1:{sha}:1".into(),
+                ),
+            ];
+            for (e, k) in evs {
+                store.record(id, &e, &k).expect("walk");
+            }
+            assert_eq!(
+                store.project(id).expect("project").state,
+                TaskState::AwaitingMerge
+            );
+            sha
+        };
+
+        let (store, path) = mk("cycle");
+        let id = store
+            .create_task("factory merge", "factory")
+            .expect("create");
+        let sha = walk_to_awaiting(&store, id);
+        let replay = store.replay(id).expect("replay");
+        assert_eq!(merge_guard_phase(&replay, id, 25), GuardPhase::Fresh);
+        // PARK: legal from AwaitingMerge now (was `Invalid`, swallowed).
+        let esc = TaskEvent::Escalated {
+            reason: EscalationReason::ReviewerDisagreement,
+        };
+        let gkey = format!("m3:factory_merge_guard:{id}:25");
+        assert!(
+            store.record(id, &esc, &gkey).expect("guard park"),
+            "first tick appends"
+        );
+        let t = store.project(id).expect("project");
+        assert_eq!(t.state, TaskState::Escalated);
+        assert_eq!(t.pre_escalation, Some(TaskState::AwaitingMerge));
+        // PACKET GATE: the second tick's append dedups → false → the
+        // caller must not rewrite the packet (used to, every tick).
+        assert!(
+            !store.record(id, &esc, &gkey).expect("re-park"),
+            "dedup bool is the packet-once gate"
+        );
+        let replay = store.replay(id).expect("replay");
+        assert_eq!(merge_guard_phase(&replay, id, 25), GuardPhase::Parked);
+        // RESUME: row returns to the watch state, phase flips to apply.
+        store
+            .record(id, &TaskEvent::EscalationResume, "resume:guard:1")
+            .expect("resume");
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::AwaitingMerge
+        );
+        let replay = store.replay(id).expect("replay");
+        assert_eq!(merge_guard_phase(&replay, id, 25), GuardPhase::Resumed);
+        // APPLY: the resumed observe falls through to the closeout.
+        for (e, k) in merged_closeout(TaskState::AwaitingMerge, id, 25, &sha) {
+            store.record(id, &e, &k).expect("closeout");
+        }
+        assert_eq!(store.project(id).expect("project").state, TaskState::Merged);
+        let (pr_number, head) = store.latest_head(id).expect("head").expect("present");
+        assert_eq!((pr_number, head.as_str()), (25, sha.as_str()));
+        clean(&path);
+
+        // ABANDON leaves the row: Rejected, phase stays Parked forever.
+        let (store, path) = mk("abandon");
+        let id2 = store
+            .create_task("factory merge", "factory")
+            .expect("create");
+        walk_to_awaiting(&store, id2);
+        let gkey = format!("m3:factory_merge_guard:{id2}:25");
+        store.record(id2, &esc, &gkey).expect("park");
+        store
+            .record(id2, &TaskEvent::EscalationAbandon, "abandon:guard:1")
+            .expect("abandon");
+        assert_eq!(
+            store.project(id2).expect("project").state,
+            TaskState::Rejected
+        );
+        let replay = store.replay(id2).expect("replay");
+        assert_eq!(merge_guard_phase(&replay, id2, 25), GuardPhase::Parked);
+        clean(&path);
     }
 }

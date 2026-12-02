@@ -808,8 +808,21 @@ fn main() {
 mod tests {
     use super::*;
 
+    /// Process-wide serialization for tests that mutate the environment
+    /// (M4-review nit 22): `set_var`/`remove_var` touch process-global
+    /// state, so tests sharing a knob (FACTORY_CONFIG,
+    /// FACTORY_LLM_API_BASE, the knob probes) raced under the default
+    /// parallel harness — one test's `remove_var` deleted another's
+    /// `set_var` mid-assertion. Poisoned lock = a holder panicked
+    /// mid-mutation; every holder sets what it needs first, so proceed.
+    static ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+        ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn pick_prefers_flag_then_env_then_existing_then_default() {
+        let _env = env_guard();
         let flag = pick(
             Some(PathBuf::from("/flag/path")),
             "FACTORY_TEST_KNOB_UNUSED",
@@ -1345,6 +1358,7 @@ secrets = ["SPEC_REPO_TOKEN"]
     /// egress, no credential.
     #[test]
     fn cmd_status_prints_the_effective_spec_line() {
+        let _env = env_guard();
         static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let pid = std::process::id();

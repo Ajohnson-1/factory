@@ -63,12 +63,31 @@ any agent's or reviewer's verdict, and `factory-verify` rejects a policy-violati
   reviewers keep `GithubOnly` and the endpoint enters the effective spec's `egress` list tagged
   `runtime_llm` (at most one such entry, set by the daemon's own config — never by a repo or an agent).
   Registry destinations (crates.io/static.crates.io) are tagged `registry` from the repo entry. Enforcement is
-  an nftables chain (`FACTORY-Egress`, managed via iptables-nft from the daemon's host network namespace with
-  `CAP_NET_ADMIN`, hooked at `DOCKER-USER` position 1 for the task network's 172.30.0.0/16): established +
-  DNS(udp/53) + each allowlisted destination's **resolved IPv4 addresses**, then a final DROP. IPv4-only by
-  design — iptables is ip-family and an AAAA-only destination is a hard error at resolution (a v6-capable
-  allowlist would need an ip6tables twin; the resolved-target probes confirmed this choice; live proof: exit
-  run (a)).
+  a pair of nftables generations (`FACTORY-Egress-A`/`FACTORY-Egress-B`, managed via iptables-restore/iptables-nft
+  from the daemon's host network namespace with `CAP_NET_ADMIN`, hooked from `DOCKER-USER` position 1 for the task
+  network's 172.30.0.0/16): established + DNS(udp/53) + each allowlisted destination's **resolved IPv4 addresses**,
+  then a final DROP. IPv4-only by design — iptables is ip-family and an AAAA-only destination is a hard error at
+  resolution (a v6-capable allowlist would need an ip6tables twin; the resolved-target probes confirmed this
+  choice; live proof: exit run (a)). The sync is **atomic and reconciling** (M4-review findings 1–3): each rebuild
+  builds the spare generation in ONE `iptables-restore --noflush` transaction, then inserts its `DOCKER-USER` jump
+  before deleting the old one (no traffic window is un-judged; a crash mid-flip converges on the next sync), and
+  each launch's declared destinations ride `factory-launch:<container>` comment tags so the next reconciliation —
+  run before EVERY launch, not just on target-set change — carries only rules whose owning `factory-task*` container
+  is still running. Chain content is **daemon-owned**: an untagged or foreign rule inside a `FACTORY-Egress*`
+  generation is NOT carried — it is dropped, because the generation is rebuilt from the running launches' declared
+  specs, not edited in place (external state that must survive belongs in `DOCKER-USER`, which the daemon only
+  ever prepends its own jump to). Reconciliation is concurrency-safe (round-2 item 3): the whole
+  enumerate/rebuild/flip sequence runs under a process-wide sync lock, and every successful sync pins its launch
+  name in a bounded pending registry — `docker ps` does not report a container that `docker run` has not started
+  yet, so without the pin a concurrent sync would classify the just-committed rules dead-owner and drop them for
+  the new container's whole life; pinned names expire once `docker ps` observes them or after a fixed age. When no
+  subnet jump exists the sync additionally scans both generations and the round-1 legacy chain (`FACTORY-Egress`)
+  for running-owned rules before rebuilding — "no jump" is not "nothing to carry" (a generation built by a sync
+  that crashed before its insert still holds live launches' openings) — and a host mid-upgrade from the legacy
+  single chain has its running rules carried into the new generation while its jump and husk are retired once.
+  An existing `factory-task` network
+  whose `IPAM` subnet is not exactly 172.30.0.0/16 is refused at `ensure_task_network` (the egress hook and the
+  DNS pin both assume it; a stale network must be deleted deliberately, not silently repinned).
 
 ## 4. Advisory vs mechanical
 
@@ -84,6 +103,12 @@ Two independent layers, deliberately not wired to each other:
 The CI re-check exists because the pre-PR check runs in the daemon's trust domain: re-running the policy checks on
 GitHub Actions against the pushed commit catches a compromised daemon or a launch bug. Protected paths are enforced
 in both places; the policy source cannot be edited by the task because it is not in the checkout (§2, last row).
+The judge FILE itself — `scripts/check_pr_policy.py` — is protected policy in every registry entry that carries the
+re-check job (the factory entry covers it, and `.github/workflows/recheck.yml`, via `scripts/**` and
+`.github/workflows/**`): rewriting the judge or its pipeline is a rules change that needs a human-approved plan,
+and the workflow additionally executes only the BASE commit's copy of judge, registry, and judge-test suite, so a PR
+can neither edit its judge in the checkout nor judge itself with an edited one (M4-review finding 5; the base copy
+and the scoped per-`[[repos]]`-entry selection are pinned by `scripts/test_check_pr_policy.py`).
 
 ## 5. Credentials: mint, lifetime, rotation
 
@@ -105,7 +130,13 @@ in both places; the policy source cannot be edited by the task because it is not
 - **Deviation (M4 as landed):** the deploy credential is a fine-grained PAT, which cannot self-mint child tokens,
   so a "minted token" is a per-launch **file copy of the repo-scoped PAT**, mounted 0400 read-only at
   `/run/secrets/task_token` and revoked by file deletion + a `token_mints.revoked_at` stamp (TTL enforced at
-  mint time and by boot purge; the per-launch lifecycle of the rows matches this section). The permission story
+  mint time and by boot purge; the per-launch lifecycle of the rows matches this section). The boot and stop
+  sweeps are driven by the `token_mints` rows themselves — every un-revoked mint dies at a daemon bounce,
+  including one whose task row went terminal before its revoke landed (M4-review finding 10), so "nothing
+  survives a daemon bounce" holds across crash windows, not just clean paths. The file is created `O_CREAT`
+  mode 0400 — the bits exist before the secret does (finding 11; a write-then-chmod window left it
+  world-readable, racing the `factory-exec` launch gate that refuses any `token_file` whose mode is not
+  exactly 0400). The permission story
   therefore leans on GitHub-side repo scope plus the daemon's retained push authority for merges, not on
   child-token scopes; a GitHub App installation token (true per-task mint, no `master` push permission) is the
   future drop-in replacement. pr-agent keeps its advisory env credential (`allow_credential_env`), an accepted
@@ -124,6 +155,10 @@ in both places; the policy source cannot be edited by the task because it is not
   runner container and the store, using the repo's exported secret inventory (names + known values from the
   registry). A trace row exists only in redacted form; the raw stream inside the container dies with the container.
   Order is a hard invariant: redact → write; there is no window where a stored artifact holds an unredacted value.
+  Coverage follows the shapes the JSONL corpus actually carries — quoted key/value assignments (`"NAME":"value"`,
+  finding 8) and complete PEM private-key blocks BEGIN..END inclusive (the base64 body IS the key material;
+  finding 9) — pinned by `crates/factory-store/src/redaction.rs` tests, and deliberately wider than the CI diff
+  judge's line-shaped twin where the formats differ.
 - **Retention:** redacted traces of `Merged`/`Rejected`/`Escalated` tasks are kept for the life of the factory
   dataset (they are the evaluation corpus); traces of `Cancelled` tasks and of `RunStatus::Interrupted` runs are
   purged after 30 days. Cost and usage rows (`Usage` attribution per task and per agent) are retained with the
@@ -137,7 +172,12 @@ policy enforcement, mount policy including `FORBIDDEN_CONTAINER_PATHS` + `spec_v
 token policy, protected-path rejection with CI re-check, and trace redaction. Until then, a `config/repos.toml`
 entry for the factory repo MUST NOT be schedulable — the orchestrator refuses tasks whose repo is the factory repo
 while the M4 enforcement flag is unset. Rationale: a self-modifying agent edits the prompts, reviewer config, and
-scoring logic that gate it; those paths are protected in every repo and always Tier 3 (8A §4/§6), and the mechanical
+scoring logic that gate it; in task repos those paths are protected and always Tier 3 (8A §4/§6). The factory's own
+registry entry protects its enforcement surface — the gate commands (`Makefile`), the sandbox image (`Dockerfile`),
+`compose.yaml`, workflows, `scripts/**`, `docs/specs/**`, the registry, and the core crates — with one honest
+deviation from the blanket wording: per 13A §6 the factory's self-modification targets (`AGENTS.md`,
+`review-guide/**`, prompts) stay deliberately unprotected, because they are precisely what a self-modification
+task exists to edit, and the human `approve` flow, not a protected glob, is their gate. The mechanical
 layers above are the only thing standing between an injected self-edit and policy tampering.
 
 ## 8. Day-one floor (M1) vs full policy (M4)

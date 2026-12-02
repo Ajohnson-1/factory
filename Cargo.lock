@@ -454,6 +454,7 @@ dependencies = [
  "factory-github",
  "factory-store",
  "factory-verify",
+ "rusqlite",
  "serde",
  "serde_json",
  "thiserror",

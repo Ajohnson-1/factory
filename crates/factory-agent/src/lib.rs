@@ -250,24 +250,35 @@ pub const DEFAULT_ENV: &[(&str, &str)] = &[
     ("PI_CODING_AGENT_DIR", "/agent"),
 ];
 
-/// Pure spec assembly (docker never touched): worktree mount rw|ro per
-/// role, extra mounts and cache volumes passed through untouched, and the
-/// env gated to exactly the assignment names — `DEFAULT_ENV` first, launch
-/// assignments overriding by name. `factory-exec::spec_violations` still
-/// runs at `DockerSandbox::run`, so a forbidden mount or credential-shaped
-/// name fails the launch here too. `task_id` is recovered from the
-/// `factory-task<id>-…` convention purely for labeling.
-pub fn build_spec(launch: &OmpLaunch, prompt: &str, timeout_secs: u64) -> TaskSpec {
+/// The env a built agent spec carries: `DEFAULT_ENV` plus the launch's
+/// assignments, DEFAULT_ENV first with assignments OVERRIDING by name
+/// (never a duplicate name). One function because the status preview
+/// (`flow::effective_spec`) and the real launch (`build_spec`) must agree
+/// byte-for-byte on the merged view (M4-review nit 23: the preview used to
+/// re-implement this merge as an append, a second convention).
+pub fn merge_env_assignments(extra: &[(String, String)]) -> Vec<(String, String)> {
     let mut env_assignments: Vec<(String, String)> = DEFAULT_ENV
         .iter()
         .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
         .collect();
-    for (name, value) in &launch.env_assignments {
+    for (name, value) in extra {
         match env_assignments.iter_mut().find(|(n, _)| n == name) {
             Some(slot) => slot.1 = value.clone(),
             None => env_assignments.push((name.clone(), value.clone())),
         }
     }
+    env_assignments
+}
+
+/// Pure spec assembly (docker never touched): worktree mount rw|ro per
+/// role, extra mounts and cache volumes passed through untouched, and the
+/// env gated to exactly the assignment names — [`merge_env_assignments`].
+/// `factory-exec::spec_violations` still
+/// runs at `DockerSandbox::run`, so a forbidden mount or credential-shaped
+/// name fails the launch here too. `task_id` is recovered from the
+/// `factory-task<id>-…` convention purely for labeling.
+pub fn build_spec(launch: &OmpLaunch, prompt: &str, timeout_secs: u64) -> TaskSpec {
+    let env_assignments = merge_env_assignments(&launch.env_assignments);
     let env_allowlist = env_assignments.iter().map(|(k, _)| k.clone()).collect();
     TaskSpec {
         task_id: task_id_from_container_name(&launch.container_name),

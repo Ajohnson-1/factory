@@ -203,7 +203,20 @@ pub fn apply(task: &Task, event: &TaskEvent) -> Result<Task, TransitionError> {
             }
         }
 
-        (s @ (TaskState::Implementing | TaskState::ChecksAndReview), Escalated { .. })
+        // `Escalated` is the human-park event: budget/reviewer paths fire
+        // it from `Implementing`/`ChecksAndReview`, and the factory merge
+        // guard (13A §5, round-2 item 1) fires it from the WATCH states —
+        // a factory PR merged by a human while the row still watches must
+        // park WITHOUT closing (owner-gated master). `BudgetExhausted`
+        // keeps its narrower origins: nothing budget-related fires from
+        // `PrOpen`/`AwaitingMerge`.
+        (
+            s @ (TaskState::Implementing
+            | TaskState::ChecksAndReview
+            | TaskState::PrOpen
+            | TaskState::AwaitingMerge),
+            Escalated { .. },
+        )
         | (s @ (TaskState::Implementing | TaskState::ChecksAndReview), BudgetExhausted { .. }) => {
             t.pre_escalation = Some(s);
             t.state = TaskState::Escalated;
@@ -625,6 +638,50 @@ mod tests {
         );
         assert_eq!(t.state, TaskState::Escalated);
         assert_eq!(t.review_round, MAX_REVIEW_ROUNDS);
+    }
+
+    #[test]
+    fn guard_park_from_watch_states_preserves_origin_for_resume() {
+        // Round-2 item 1 (13A §5): the factory merge guard fires
+        // `Escalated` from `PrOpen` and `AwaitingMerge` — the states a
+        // merged-but-still-watched row is actually in. Before this edge
+        // the append died as `Invalid` and the row never parked.
+        // `pre_escalation` must carry the watch state so
+        // `EscalationResume` returns exactly there.
+        for origin in [TaskState::PrOpen, TaskState::AwaitingMerge] {
+            let mut t = to_pr_open();
+            if origin == TaskState::AwaitingMerge {
+                t = through(
+                    t,
+                    &[
+                        CiStarted {
+                            head_sha: "s".into(),
+                        },
+                        ReviewStarted {
+                            head_sha: "s".into(),
+                        },
+                        FindingsConsolidated {
+                            head_sha: "s".into(),
+                            blocking: 0,
+                        },
+                    ],
+                );
+                assert_eq!(t.state, TaskState::AwaitingMerge);
+            }
+            let t = ev(
+                &t,
+                &Escalated {
+                    reason: EscalationReason::ReviewerDisagreement,
+                },
+            );
+            assert_eq!(t.state, TaskState::Escalated, "park from {origin:?}");
+            assert_eq!(t.pre_escalation, Some(origin));
+            let r = ev(&t, &EscalationResume);
+            assert_eq!(r.state, origin, "resume returns to {origin:?}");
+            assert_eq!(r.pre_escalation, None);
+            let a = ev(&t, &EscalationAbandon);
+            assert_eq!(a.state, TaskState::Rejected);
+        }
     }
 
     #[test]

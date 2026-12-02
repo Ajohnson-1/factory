@@ -11,8 +11,10 @@ editing `config/repos.toml` inside the diff changes nothing here, exactly the
 "decls live outside the worktree" rule of the plan-version gate (11A §3).
 
 Inputs (environment, set by the workflow):
-  BASE_SHA  the PR base commit sha (github.event.pull_request.base.sha)
-  BODY      the PR body text (github.event.pull_request.body)
+  BASE_SHA    the PR base commit sha (github.event.pull_request.base.sha)
+  BODY        the PR body text (github.event.pull_request.body)
+  PR_OWNER    the PR base repo owner (base.repo.owner.login) — REQUIRED
+  PR_REPO     the PR base repo name  (base.repo.name)         — REQUIRED
 
 M4-review defect 2: the workflow extracts THIS script's base-commit copy to
 `/tmp/judge_base.py` and a sibling `/tmp/base_repos.toml` (also from BASE),
@@ -23,14 +25,26 @@ reads its sibling registry (`-- REGISTRY from the same base commit --`).
 
 Decision, mirroring the daemon gate's shape:
   touched = `git diff --name-only $BASE_SHA...HEAD`
-  protected = the union of every `protected_paths` glob of every [[repos]]
-    block in the base commit's config/repos.toml (the factory's own
-    is_factory entry joins the same arrays when it lands)
+  globs = the protected_paths of the ONE [[repos]] block of the base
+    commit's config/repos.toml whose owner/repo match PR_OWNER/PR_REPO —
+    never the union across entries (finding 16: DiscordMod's `deploy/**`
+    is not the factory's rule, and demanding its declaration on an
+    unrelated repo's PR is a false gate as surely as missing a real one);
+    no matching entry means this repo is not governed by this policy file
+    and the run passes (exit 0, loudly skipped).
   FAIL (exit 1) on any touched path matching a protected glob, UNLESS the
   body contains the marker `Protected paths:` AND every matched pattern
   appears (substring, per pattern) AFTER the marker — the same per-pattern
   declaration discipline as `protected_path_decls` (11A §3), asserted in the
   human-written PR body instead of an approved plan row.
+
+This script's own file is protected policy in every registry entry that
+carries this CI job (the factory entry covers it via `scripts/**`; finding
+5): a judge rewrite is a rules change only a human-approved plan may make —
+and the workflow runs the BASE commit's copy regardless (defect 2 above), so
+a PR can neither edit its judge in the checkout nor judge itself with an
+edited one. Its behavior is pinned by `scripts/test_check_pr_policy.py`,
+which the same workflow runs from BASE.
 
 Matching semantics are the repo's own `matches_protected` twin (factory-core
 plan.rs path_in_scope, used by scope drift and the security trigger): a
@@ -76,13 +90,49 @@ def git(*args: str) -> str:
     return proc.stdout
 
 
-def parse_protected_globs(text: str) -> list:
-    """Every protected_paths entry of every [[repos]] block (stdlib subset
-    parse: the array-literal bodies, quoted strings only)."""
+def parse_repo_entries(text: str) -> list:
+    """One `(owner, repo, [protected globs])` per `[[repos]]` block that
+    carries GitHub coordinates (M4-review finding 16). Stdlib subset parse:
+    the registry is chunked header-to-header (`[[repos]]` up to the next
+    one, so a trailing `[repos.github]` table — TOML attaches it to the
+    last array element — stays inside its block's chunk); coordinates come
+    from `owner = "…"`/`repo = "…"` lines OR the inline
+    `github = { owner = "…", repo = "…" }` form, protected_paths from the
+    block's `protected_paths = [...]` array literal(s), quoted strings only.
+    A block without coordinates cannot be a PR target and is skipped.
+    The point of per-block parsing: one repo's `deploy/**` must NOT judge
+    another repo's `deploy/docker-compose.yml` (live miss: a DiscordMod-only
+    pattern would have demanded a DiscordMod declaration on every factory
+    PR touching a same-named path, and vice versa)."""
+    entries = []
+    heads = [m.start() for m in re.finditer(r"(?m)^\s*\[\[repos\]\]\s*$", text)]
+    for i, start in enumerate(heads):
+        chunk = text[start : heads[i + 1] if i + 1 < len(heads) else len(text)]
+        owner = re.search(r'owner\s*=\s*"([^"]*)"', chunk)
+        repo = re.search(r'repo\s*=\s*"([^"]*)"', chunk)
+        if not (owner and repo):
+            continue
+        globs = []
+        for block in re.finditer(r"protected_paths\s*=\s*\[(.*?)\]", chunk, re.DOTALL):
+            globs.extend(re.findall(r'"([^"]*)"', block.group(1)))
+        entries.append((owner.group(1), repo.group(1), globs))
+    return entries
+
+
+def select_globs(entries: list, owner: str, repo: str) -> "list | None":
+    """The protected globs of the registry entry whose GitHub coordinates
+    match the PR base repo — the ONLY globs this run may apply. GitHub
+    names are case-insensitive, so comparison is casefolded. No matching
+    entry returns None: an unregistered repo is not governed by this
+    policy file, and the caller passes (it is not this repo's judge)."""
+    want = (owner.casefold(), repo.casefold())
     globs = []
-    for block in re.finditer(r"protected_paths\s*=\s*\[(.*?)\]", text, re.DOTALL):
-        globs.extend(re.findall(r'"([^"]*)"', block.group(1)))
-    return globs
+    found = False
+    for entry_owner, entry_repo, entry_globs in entries:
+        if (entry_owner.casefold(), entry_repo.casefold()) == want:
+            found = True
+            globs.extend(entry_globs)  # duplicate entries union (defensive)
+    return globs if found else None
 
 
 def _segment_star(seg: str, part: str) -> bool:
@@ -142,9 +192,18 @@ def matches_protected(pattern: str, path: str) -> bool:
 def main() -> int:
     base = os.environ.get("BASE_SHA", "").strip()
     body = os.environ.get("BODY") or ""
+    owner = os.environ.get("PR_OWNER", "").strip()
+    repo = os.environ.get("PR_REPO", "").strip()
     if not base:
         print(
             "check_pr_policy: BASE_SHA not set (workflow must pass the PR base sha)",
+            file=sys.stderr,
+        )
+        return 2
+    if not owner or not repo:
+        print(
+            "check_pr_policy: PR_OWNER/PR_REPO not set (workflow must pass the "
+            "PR base repo coordinates — the judge is per-entry, never a union)",
             file=sys.stderr,
         )
         return 2
@@ -162,7 +221,13 @@ def main() -> int:
             file=sys.stderr,
         )
         raise
-    globs = parse_protected_globs(config_text)
+    globs = select_globs(parse_repo_entries(config_text), owner, repo)
+    if globs is None:
+        print(
+            f"SKIP: base registry ({base}:{CONFIG}) has no [[repos]] entry for "
+            f"{owner}/{repo} — that repo is not governed by this policy file"
+        )
+        return 0
     touched = [
         p
         for p in git("diff", "--name-only", f"{base}...HEAD").splitlines()

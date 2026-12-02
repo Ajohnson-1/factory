@@ -10,8 +10,12 @@
 //! model key only via environment variables (no file-mount option), so this
 //! factory-owned container carries the token CONTENT in `env_assignments`
 //! (`GITHUB__USER_TOKEN`). Agent launches keep the file-mount rule; M4
-//! hardens. No worktree mount: PR-Agent fetches the diff via the API, so
-//! the vestigial worktree bind is `/` read-only. `GithubOnly` maps to the
+//! hardens. PR-Agent fetches the diff via the API and reads no repo file,
+//! but the mandatory worktree bind is narrowed to the checkout under
+//! review, read-only (M4-review finding 17, 11A §10): binding `/` exposed
+//! the whole host namespace — /home, /etc, every credential file — to a
+//! container carrying a user token; an escape there was unconfined.
+//! `GithubOnly` maps to the
 //! default bridge until the M4 firewall, which keeps the LAN LLM endpoint
 //! reachable (§10).
 
@@ -19,7 +23,6 @@ use crate::RuntimeError;
 use factory_exec::{
     DockerSandbox, EgressDest, EgressSource, ExecError, ExecResult, NetworkPolicy, TaskSpec,
 };
-use std::path::PathBuf;
 
 /// Default image when `FACTORY_PR_AGENT_IMAGE` is unset.
 pub const DEFAULT_IMAGE: &str = "pragent/pr-agent:latest";
@@ -127,6 +130,7 @@ pub fn pr_agent_spec(
     pr_url: &str,
     runner_timeout_secs: u64,
     run_id: &str,
+    checkout: &std::path::Path,
 ) -> TaskSpec {
     let env_assignments = vec![
         // Token CONTENT in env, never in argv (documented 11A deviation).
@@ -149,8 +153,10 @@ pub fn pr_agent_spec(
     TaskSpec {
         task_id: crate::task_id_from_container_name(run_id),
         runner_image: cfg.image.clone(),
-        // Vestigial bind: PR-Agent needs no repo, `/` ro is the §10 pin.
-        worktree: PathBuf::from("/"),
+        // Narrowed bind (finding 17): the checkout under review, mounted
+        // ro at /work — PR-Agent reads no file from it (the diff comes via
+        // the API), but the bind is mandatory and `/` was over-broad.
+        worktree: checkout.to_path_buf(),
         network: NetworkPolicy::GithubOnly,
         env_allowlist,
         mounts: vec![],
@@ -212,8 +218,16 @@ pub fn run_pr_agent_review(
     pr_url: &str,
     runner_timeout_secs: u64,
     run_id: &str,
+    checkout: &std::path::Path,
 ) -> Result<String, RuntimeError> {
-    let spec = pr_agent_spec(cfg, github_token, pr_url, runner_timeout_secs, run_id);
+    let spec = pr_agent_spec(
+        cfg,
+        github_token,
+        pr_url,
+        runner_timeout_secs,
+        run_id,
+        checkout,
+    );
     let exec = DockerSandbox::run(&spec, None).map_err(|e| match e {
         ExecError::SpecViolations(v) => RuntimeError::Launch(format!("launch rejected: {v:?}")),
         ExecError::Docker(d) => RuntimeError::Launch(d),
@@ -231,6 +245,7 @@ pub fn run_pr_agent_review(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let map: std::collections::HashMap<String, String> = pairs
@@ -335,10 +350,15 @@ mod tests {
             "https://github.com/o/r/pull/16",
             900,
             "factory-task7-pragent-abc1234",
+            std::path::Path::new("/host/checkout"),
         );
         assert_eq!(spec.task_id, 7);
         assert_eq!(spec.runner_image, DEFAULT_IMAGE);
-        assert_eq!(spec.worktree, PathBuf::from("/"));
+        assert_eq!(
+            spec.worktree,
+            PathBuf::from("/host/checkout"),
+            "narrowed bind: the checkout under review, not the host root (finding 17)"
+        );
         assert!(spec.worktree_readonly);
         assert!(spec.mounts.is_empty() && spec.cache_volumes.is_empty());
         assert_eq!(spec.network, NetworkPolicy::GithubOnly);

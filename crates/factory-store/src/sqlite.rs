@@ -1358,7 +1358,12 @@ impl Store {
     }
 
     /// Live (un-revoked) mints for a task, launch order: what the recovery
-    /// pass revokes before re-dispatch, and what the TTL sweeper expires.
+    /// pass revokes before re-dispatch, and what a drive-error sweep kills
+    /// (`revoke_leaked_mints`). There is deliberately no time-based
+    /// sweeper: a mint's liveness is a fact about its task and containers,
+    /// judged exactly (11A §5; M4-review finding 10), and the one expiry
+    /// that is time-based — the GitHub App installation token itself — is
+    /// enforced at mint time and by GitHub.
     pub fn open_token_mints(&self, task_id: u64) -> Result<Vec<TokenMintRow>, StoreError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
@@ -1426,6 +1431,11 @@ impl Store {
     /// Production code NEVER calls this; tests use it to exercise the
     /// drift shapes where the stored row and the replay disagree (the
     /// board bug under repair) without driving a full lifecycle.
+    /// `#[doc(hidden)]` (round-2 item 13): this is an apply-bypassing
+    /// UPDATE on a protected crate — public only so sibling-crate tests
+    /// can reach it; it is deliberately absent from the documented API
+    /// surface a new caller would discover.
+    #[doc(hidden)]
     pub fn forge_task_state(&self, id: u64, state: &TaskState) -> Result<(), StoreError> {
         let conn = self.conn()?;
         let n = conn.execute(
