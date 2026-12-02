@@ -294,12 +294,36 @@ pub fn extend_plan_md(body: &str, extra_scope: &[String]) -> String {
 /// delta version is never approvable at the plan's original tier. The
 /// wording is part of the hash: approving this body is approving exactly
 /// these files at Tier3.
-pub fn extend_plan_md_protected(body: &str, protected_paths: &[String]) -> String {
+///
+/// `patterns` are the registry `protected_paths` entries the touched files
+/// hit ([`factory_verify::matched_protected_patterns`]). They ride as the
+/// CI declaration line — `Protected paths: <patterns>` — because the re-check
+/// judge (`scripts/check_pr_policy.py`) requires every MATCHED PATTERN as a
+/// substring after that marker, and a path list never contains its pattern
+/// (`deploy/**` is not a substring of `deploy/docker-compose.yml`): a
+/// daemon-generated Tier-3 PR must pass its own re-check (M4-review
+/// finding 6). The delta's `protected_path_decls` carry the same patterns
+/// (see the gate below), so the PR body built after approval declares them
+/// to CI too.
+pub fn extend_plan_md_protected(
+    body: &str,
+    protected_paths: &[String],
+    patterns: &[String],
+) -> String {
     let mut md = body.trim_end().to_string();
     md.push_str("\n\n## Protected paths touched\n\n");
     for p in protected_paths {
         md.push_str(&format!("- `{p}`\n"));
     }
+    let declared = if patterns.is_empty() {
+        "none".to_string()
+    } else {
+        patterns.join(", ")
+    };
+    md.push_str(&format!(
+        "\n{} {declared}\n",
+        factory_verify::PROTECTED_DECL_MARKER
+    ));
     md.push_str(
         "\nThe implementation touched these registry-protected paths without a \
          declaration in the approved plan version. The approval binding is revoked \
@@ -575,12 +599,25 @@ fn finish_drive(
     Ok(())
 }
 
+/// States whose row already has a PR head recorded by the merge/head
+/// observer (`PrUpdated`/`PrCreated` from GitHub), where the drive's
+/// `PrCreated` append is INVALID — and redundant, the PR exists on GitHub
+/// and its head is in the log. The push-and-PR step treats these as
+/// adopted-PR success instead of aborting the drive on the transition
+/// error (M4-review finding 14; pinned against `state::apply` in the tests).
+fn pr_created_is_superseded(state: TaskState) -> bool {
+    matches!(
+        state,
+        TaskState::PrOpen | TaskState::ChecksAndReview | TaskState::AwaitingMerge
+    )
+}
+
 /// The one `RuntimeLlm` egress entry for a networked launch (11A §2/§3:
 /// the daemon-config model endpoint is a config destination, never
 /// agent-chosen; the spec gate caps it at one). Unset knob = empty: the
 /// launch keeps baseline GitHub egress only and a model call fails loudly
 /// rather than the firewall quietly opening whatever the agent picks.
-fn llm_egress(llm_endpoint: Option<&str>) -> Option<EgressDest> {
+pub(crate) fn llm_egress(llm_endpoint: Option<&str>) -> Option<EgressDest> {
     llm_endpoint.map(|destination| EgressDest {
         destination: destination.to_string(),
         source: EgressSource::RuntimeLlm,
@@ -679,12 +716,29 @@ fn token_mount(host: PathBuf) -> Mount {
 /// (container == host, `repo_store: true`) even for the read-only
 /// reviewer identity; the implementer takes it writable, the reviewer and
 /// the status preview mirror it per identity.
-fn checkout_store_mount(cfg: &RepoConfig, read_only: bool) -> Mount {
+pub(crate) fn checkout_store_mount(cfg: &RepoConfig, read_only: bool) -> Mount {
     Mount {
         host: cfg.checkout.clone(),
         container: cfg.checkout.clone(),
         read_only,
         repo_store: true,
+    }
+}
+
+/// The reviewer guide bind (11A §2 "read-only export" row): the guide dir
+/// (env knob, default repo-relative) mounted read-only at /review-guide by
+/// every reviewer launch. SINGLE SOURCE: `review::reviewer_launch` and the
+/// `factory status` preview of the reviewer identity both build from here
+/// (M4-review nit: the mount was duplicated and free to drift).
+pub(crate) fn review_guide_mount() -> Mount {
+    Mount {
+        host: env_or(
+            "FACTORY_REVIEW_GUIDE_DIR",
+            "/home/factory/factory/review-guide",
+        ),
+        container: "/review-guide".into(),
+        read_only: true,
+        repo_store: false,
     }
 }
 
@@ -804,19 +858,15 @@ pub(crate) fn check_spec(
     }
 }
 
-/// The env a BUILT agent spec carries: `DEFAULT_ENV` plus the flow's
-/// additions — the exact list `factory_agent::build_spec` assembles for
-/// every agent launch (no name collides between the two halves, so an
-/// order-preserving append equals its merge). Only the status preview
-/// needs the merged view; real launches hand [`agent_env`] to
-/// `build_spec` and let it merge.
+/// The env a BUILT agent spec carries — the exact list
+/// [`factory_agent::build_spec`] assembles for every agent launch: both
+/// halves now call the SAME [`factory_agent::merge_env_assignments`], so
+/// the status preview and the real launch cannot drift (M4-review nit 23;
+/// this used to re-implement the merge as an order-preserving append).
+/// Only the status preview needs the merged view; real launches hand
+/// [`agent_env`] to `build_spec` and let it merge.
 fn agent_spec_env() -> Vec<(String, String)> {
-    let mut env: Vec<(String, String)> = factory_agent::DEFAULT_ENV
-        .iter()
-        .map(|(name, value)| (name.to_string(), value.to_string()))
-        .collect();
-    env.extend(agent_env());
-    env
+    factory_agent::merge_env_assignments(&agent_env())
 }
 
 /// The EFFECTIVE launch shape of a projected task state — the 11A §8
@@ -840,9 +890,9 @@ fn agent_spec_env() -> Vec<(String, String)> {
 /// * `PrOpen|ChecksAndReview|AwaitingMerge` — the REVIEWER identity:
 ///   read-only worktree + read-only checkout and review-guide mounts,
 ///   model egress, no credential. `review::reviewer_launch` is the
-///   ground truth for this row; its guide-mount logic is not extractable
-///   without touching review.rs, so the two policy mounts are replicated
-///   here — keep both in step if the reviewer mounts ever move.
+///   ground truth for this row; both build their mounts from the SAME
+///   helpers ([`checkout_store_mount`], [`review_guide_mount`]), so the
+///   preview and the launch cannot drift (M4-review nit 23).
 ///
 /// Honest-preview caveats (the SHAPE is exact; these are not live facts):
 /// the implementer `token_file` names the deterministic FUTURE mint path
@@ -911,18 +961,7 @@ pub fn effective_spec(
                 .first()
                 .cloned()
                 .unwrap_or_else(|| "reviewer".into());
-            let mounts = vec![
-                checkout_store_mount(cfg, true),
-                Mount {
-                    host: env_or(
-                        "FACTORY_REVIEW_GUIDE_DIR",
-                        "/home/factory/factory/review-guide",
-                    ),
-                    container: "/review-guide".into(),
-                    read_only: true,
-                    repo_store: false,
-                },
-            ];
+            let mounts = vec![checkout_store_mount(cfg, true), review_guide_mount()];
             (
                 role,
                 worktree,
@@ -1369,9 +1408,16 @@ pub fn drive_implementation(
         // exactly these files" true per version (M4-review defect 1).
         let prior_decls = store.approved_protected_decls(task_id)?;
         let decls = {
-            // Deterministic order: prior approved order first, then new.
+            // Deterministic order: prior approved order first, then the
+            // new drift∩protected PATHS, then the registry PATTERNS they
+            // hit (finding 6: the CI judge reads pattern text, so the
+            // approved row that authorizes a protected touch declares the
+            // pattern in the judge's own language, not only the path).
             let mut ordered = prior_decls;
-            for d in &drift_protected {
+            for d in drift_protected.iter().chain(
+                factory_verify::matched_protected_patterns(&drift_protected, &cfg.protected_paths)
+                    .iter(),
+            ) {
                 if !ordered.iter().any(|x| x == d) {
                     ordered.push(d.clone());
                 }
@@ -1452,16 +1498,22 @@ pub fn drive_implementation(
         // row is SELF-CONTAINED — approving it authorizes every protected
         // touch of the tree, and the gate re-run passes on the same tree
         // even when an earlier decl lived in a superseded row.
+        // The CI patterns the undeclared touches hit: the delta declares
+        // BOTH languages — the exact paths (what the daemon gate re-runs
+        // match by the pattern matcher) and the registry patterns (what
+        // the CI judge demands after its marker, finding 6).
+        let undeclared_patterns =
+            factory_verify::matched_protected_patterns(&undeclared, &cfg.protected_paths);
         let delta_decls = {
             let mut ordered = decls.clone();
-            for p in &undeclared {
+            for p in undeclared.iter().chain(undeclared_patterns.iter()) {
                 if !ordered.iter().any(|x| x == p) {
                     ordered.push(p.clone());
                 }
             }
             ordered
         };
-        let body = extend_plan_md_protected(&plan.body, &undeclared);
+        let body = extend_plan_md_protected(&plan.body, &undeclared, &undeclared_patterns);
         let hash = hash_body(&body);
         let delta_tier = tier.max(RiskTier::Tier3);
         let acceptance = parse_acceptance_criteria(&body);
@@ -1557,10 +1609,54 @@ pub fn drive_implementation(
                 &plan.body,
                 &evidence,
                 &plan.hash,
-                &plan.protected_path_decls,
+                // The CI declaration payload (finding 6): the approved
+                // decls UNION the registry patterns this diff actually
+                // hits. The judge demands every matched pattern after its
+                // marker; a planner declaring the path `deploy/x.sh` would
+                // otherwise pass the daemon gate (pattern matcher covers
+                // it) yet fail the independent re-check (pattern text
+                // missing). Unioning here keeps both judges speaking to the
+                // same facts, from the daemon's view of the diff.
+                &{
+                    let mut declared = decls.clone();
+                    for pat in
+                        factory_verify::matched_protected_patterns(&touched, &cfg.protected_paths)
+                    {
+                        if !declared.iter().any(|d| d == &pat) {
+                            declared.push(pat);
+                        }
+                    }
+                    declared
+                },
             ),
         )?,
     };
+    // M4-review finding 14: the catch-all merge observer may have landed a
+    // human's head push THROUGH THIS DRIVE (`PrUpdated` is the legal
+    // `Implementing -> PrOpen` edge). The PR then exists and its head is
+    // already recorded under the watch's key, and appending `PrCreated`
+    // would fail as an invalid transition, aborting the drive before
+    // `finish_drive` hygiene (failed drive + late token revoke per push).
+    // The push above is done and GitHub has the PR — treat it as
+    // adopted-PR success; the watch owns the row from here.
+    if pr_created_is_superseded(rec.state()?) {
+        store.set_pr_url(
+            task_id,
+            &format!(
+                "https://github.com/{}/{}/pull/{}",
+                cfg.github.owner, cfg.github.repo, pr.number
+            ),
+        )?;
+        writeln!(
+            out,
+            "task {task_id}: PR #{n} head already observed by the merge watch mid-drive \
+             (row in {state:?}); push adopted, no PrCreated append",
+            n = pr.number,
+            state = rec.state()?
+        )?;
+        finish_drive(store, task_id, &launched, out)?;
+        return Ok(StepOutcome::PrCreated);
+    }
     let appended = rec.record_keyed(
         &format!("pr:{task_id}:{}", pr.number),
         TaskEvent::PrCreated {
@@ -2223,16 +2319,24 @@ mod tests {
     #[test]
     fn protected_extension_names_every_path_and_forces_tier3() {
         // The delta body the pre-PR gate parks on: approved words verbatim,
-        // the intersecting paths listed, and the Tier3 forced-rollback note
-        // IN the hashed body — the tier emphasis is approval-bound, not a
-        // log line (11A §3, 8A §4).
+        // the intersecting paths listed, the CI pattern declaration line,
+        // and the Tier3 forced-rollback note IN the hashed body — the tier
+        // emphasis is approval-bound, not a log line (11A §3, 8A §4). The
+        // patterns ride the body because the hash must bind what the CI
+        // judge will read (finding 6).
         let base = assemble_plan_md("add a field", &s(&["src/api/**"]), &[], &s(&["green"]));
-        let extended =
-            extend_plan_md_protected(&base, &s(&["Makefile", ".github/workflows/ci.yml"]));
+        let paths = s(&["Makefile", ".github/workflows/ci.yml"]);
+        let patterns = s(&["Makefile", ".github/workflows/**"]);
+        let extended = extend_plan_md_protected(&base, &paths, &patterns);
         assert!(extended.starts_with(base.trim_end()));
         assert!(extended.contains("## Protected paths touched"));
         assert!(extended.contains("- `Makefile`"));
         assert!(extended.contains("- `.github/workflows/ci.yml`"));
+        let seg = extended
+            .split(factory_verify::PROTECTED_DECL_MARKER)
+            .nth(1)
+            .expect("delta carries the CI marker line");
+        assert!(seg.contains(".github/workflows/**"), "{seg}");
         assert!(extended.contains("Tier3"));
         assert_ne!(
             hash_body(&extended),
@@ -2242,10 +2346,7 @@ mod tests {
         // Same inputs, same bytes (the hash binds the approval).
         assert_eq!(
             hash_body(&extended),
-            hash_body(&extend_plan_md_protected(
-                &base,
-                &s(&["Makefile", ".github/workflows/ci.yml"])
-            ))
+            hash_body(&extend_plan_md_protected(&base, &paths, &patterns))
         );
         // parse_acceptance_criteria keeps seeing the original criteria
         // section, untouched by the appended one.
@@ -2279,5 +2380,222 @@ mod tests {
         let utf8 = "é".repeat(6000); // 2 bytes per char
         let t = tail_str(&utf8, 1001); // odd byte cut lands inside a char
         assert!(t.starts_with('é') && t.len() <= 1001 && t.len() >= 1000);
+    }
+
+    // ---------------------------------------------------------------- store-integration guards
+
+    use std::sync::atomic::AtomicU64;
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_store(tag: &str) -> (Store, std::path::PathBuf) {
+        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "factory-flow-test-{}-{n}-{}.sqlite3",
+            std::process::id(),
+            tag,
+        ));
+        let _ = std::fs::remove_file(&path);
+        (Store::open(&path).expect("open"), path)
+    }
+
+    fn clean(path: &std::path::Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    /// Walk a fresh row to `Implementing` through the store (the same
+    /// events and canonical keys a real drive appended).
+    fn to_implementing(store: &Store, id: u64) {
+        store
+            .record(
+                id,
+                &TaskEvent::PlanningStarted {
+                    run_id: format!("r{id}"),
+                },
+                &format!("planning:{id}"),
+            )
+            .expect("planning");
+        store
+            .record(
+                id,
+                &TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h".into(),
+                    tier: RiskTier::Tier2,
+                },
+                &format!("plan_generated:{id}:1"),
+            )
+            .expect("plan");
+        store
+            .record(
+                id,
+                &TaskEvent::PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+                &format!("plan_approved:{id}:1"),
+            )
+            .expect("approve");
+        store
+            .record(
+                id,
+                &TaskEvent::ImplementationStarted {
+                    run_id: format!("factory-task{id}-implementer-1"),
+                },
+                &format!("impl:factory-task{id}-implementer-1"),
+            )
+            .expect("impl");
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::Implementing
+        );
+    }
+
+    #[test]
+    fn observer_pr_update_supersedes_the_pr_created_append() {
+        // Finding 14 regression, at the store: a human head push during an
+        // `Implementing` drive lands through the merge observer as
+        // `PrUpdated` (the legal Implementing→PrOpen edge); the drive's
+        // later `PrCreated` append then FAILS as an invalid transition —
+        // which is exactly what used to abort the drive before
+        // `finish_drive`. `pr_created_is_superseded` must agree with the
+        // state machine in both directions: watch states supersede (raw
+        // append rejected), the pre-PR states do not (raw append lands).
+        let (store, path) = temp_store("supersede");
+        let id = store.create_task("push race", "r").expect("create");
+        to_implementing(&store, id);
+        let head = "c".repeat(40);
+        // The observer's append, under the watch's own key.
+        assert!(store
+            .record(
+                id,
+                &TaskEvent::PrUpdated {
+                    head_sha: head.clone()
+                },
+                &format!("m3:prupd:{id}:{head}")
+            )
+            .expect("observer PrUpdated"));
+        assert_eq!(store.project(id).expect("project").state, TaskState::PrOpen);
+        // Why the guard exists: the raw PrCreated now dies as a transition.
+        let err = store
+            .record(
+                id,
+                &TaskEvent::PrCreated {
+                    pr_number: 7,
+                    head_sha: head.clone(),
+                },
+                &format!("pr:{id}:7"),
+            )
+            .expect_err("invalid transition from PrOpen");
+        assert!(matches!(err, StoreError::Transition(_)), "{err}");
+        // The guard agrees with the state machine on every watch state.
+        for st in [
+            TaskState::PrOpen,
+            TaskState::ChecksAndReview,
+            TaskState::AwaitingMerge,
+        ] {
+            assert!(pr_created_is_superseded(st), "{st:?} must supersede");
+        }
+        for st in [TaskState::Approved, TaskState::Implementing] {
+            assert!(!pr_created_is_superseded(st), "{st:?} must still create");
+        }
+        // And in the un-raced shape the append is legal and lands fresh.
+        let (fresh, fresh_path) = temp_store("supersede-fresh");
+        let id2 = fresh.create_task("normal drive", "r").expect("create");
+        to_implementing(&fresh, id2);
+        assert!(
+            fresh
+                .record(
+                    id2,
+                    &TaskEvent::PrCreated {
+                        pr_number: 8,
+                        head_sha: head.clone()
+                    },
+                    &format!("pr:{id2}:8")
+                )
+                .expect("fresh append"),
+            "Implementing accepts PrCreated (the normal path)"
+        );
+        clean(&path);
+        clean(&fresh_path);
+    }
+
+    #[test]
+    fn protected_gate_parks_before_any_push() {
+        // Flow-level gate decision (step 5.5, pure inputs): touched paths
+        // that hit a registry pattern with NO covering approved decl make
+        // the gate fire — and in the drive the non-empty result RETURNS
+        // `AwaitingPlanApproval` before step 6, so `factory_git::push_branch`
+        // is never reached: an undeclared protected touch never has a PR.
+        // (The live shape of this was factory #1: `Makefile` touched, the
+        // approved plan declared nothing covering it.)
+        let protected = s(&["Makefile", "deploy/**", ".github/workflows/**"]);
+        let touched = s(&["src/main.rs", "deploy/docker-compose.yml"]);
+        let undeclared = factory_verify::undeclared_protected(&touched, &protected, &[]);
+        assert_eq!(
+            undeclared,
+            s(&["deploy/docker-compose.yml"]),
+            "gate fires before push"
+        );
+        // The declaration the approval must contain to clear the SAME gate.
+        assert!(
+            factory_verify::undeclared_protected(&touched, &protected, &s(&["deploy/**"]))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn protected_delta_and_pr_body_pass_the_ci_judges_matching_rules() {
+        // Finding 6 round-trip: the CI judge (`scripts/check_pr_policy.py`)
+        // splits the PR body on `Protected paths:` and requires every
+        // matched registry PATTERN after the marker. The daemon's delta
+        // plan body and the post-approval PR body must both survive those
+        // rules for a Tier-3 protected push — asserted with the same
+        // matcher (factory-verify) the gate and the judge twin.
+        let protected = s(&[".github/workflows/**", "deploy/**", "Makefile"]);
+        let touched = s(&["deploy/docker-compose.yml", "Makefile"]);
+        let patterns = factory_verify::matched_protected_patterns(&touched, &protected);
+        assert_eq!(patterns, s(&["deploy/**", "Makefile"]));
+        let undeclared = factory_verify::undeclared_protected(&touched, &protected, &[]);
+        assert_eq!(undeclared, touched);
+
+        // The delta plan body the human approves.
+        let delta = extend_plan_md_protected("# Plan\n\nsummary\n", &undeclared, &patterns);
+        let seg = delta
+            .split(factory_verify::PROTECTED_DECL_MARKER)
+            .nth(1)
+            .expect("delta carries the marker");
+        for pat in &patterns {
+            assert!(
+                seg.contains(pat),
+                "delta must declare {pat:?} after the marker: {seg}"
+            );
+        }
+        // The delta's decls (paths ∪ patterns) are what step 6 unions into
+        // the PR body; the judge then finds every matched pattern.
+        let delta_decls: Vec<String> = undeclared.iter().chain(patterns.iter()).cloned().collect();
+        let pr = pr_body(&delta, "EVIDENCE", "h", &delta_decls);
+        let seg = pr
+            .split(factory_verify::PROTECTED_DECL_MARKER)
+            .nth(1)
+            .expect("PR carries the marker");
+        for pat in &patterns {
+            assert!(
+                seg.contains(pat),
+                "PR body must declare {pat:?} after the marker: {seg}"
+            );
+        }
+        // And the old path-only language genuinely FAILED those rules:
+        // `deploy/**` is not a substring of `deploy/docker-compose.yml`.
+        let old_style = pr_body("P", "E", "h", &undeclared);
+        let seg = old_style
+            .split(factory_verify::PROTECTED_DECL_MARKER)
+            .nth(1)
+            .expect("marker");
+        assert!(
+            patterns.iter().any(|pat| !seg.contains(pat)),
+            "path-only declarations must not satisfy the judge: {seg}"
+        );
     }
 }

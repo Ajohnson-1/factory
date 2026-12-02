@@ -159,6 +159,27 @@ fn matches_protected(pattern: &str, path: &str) -> bool {
     scope_drift(&[pattern.to_string()], &[path.to_string()]).is_empty()
 }
 
+/// The CI-facing declaration marker (`scripts/check_pr_policy.py` splits
+/// PR bodies on exactly this line; the daemon-side bodies must carry it).
+pub const PROTECTED_DECL_MARKER: &str = "Protected paths:";
+
+/// The registry patterns hit by at least one of `paths` (registry order,
+/// deduped). The CI judge demands every MATCHED PATTERN after the
+/// `Protected paths:` marker, not the touched paths — `deploy/**` is not a
+/// substring of `deploy/docker-compose.yml` — so this list, not the file
+/// names, is the declaration payload of any daemon-generated body
+/// (M4-review finding 6: the two sides spoke different languages and a
+/// Tier-3 protected PR failed its own re-check).
+pub fn matched_protected_patterns(paths: &[String], protected_paths: &[String]) -> Vec<String> {
+    let mut hit: Vec<String> = Vec::new();
+    for pat in protected_paths {
+        if paths.iter().any(|p| matches_protected(pat, p)) && !hit.iter().any(|h| h == pat) {
+            hit.push(pat.clone());
+        }
+    }
+    hit
+}
+
 /// The pre-PR protected-path gate (docs/specs/11A §3, 8A §4): touched paths
 /// that hit a registry `protected_paths` pattern but are covered by NO
 /// pattern in `declared` — the approved plan version's
@@ -659,6 +680,28 @@ mod tests {
             s(&["Makefile", "deploy/run.sh"]),
             "touched order preserved; unprotected paths never listed"
         );
+    }
+
+    #[test]
+    fn matched_patterns_are_the_ci_declaration_payload() {
+        // Finding 6: the CI judge declares against registry PATTERNS, not
+        // touched paths. The payload must be the patterns themselves, in
+        // registry order, deduped, hitting with the same matcher the gate
+        // uses (`deploy/**` covers `deploy/docker-compose.yml`; the path
+        // does not contain the pattern).
+        let protected = s(&["Makefile", "deploy/**", ".github/workflows/**"]);
+        let touched = s(&["deploy/docker-compose.yml", "src/main.rs", "Makefile"]);
+        assert_eq!(
+            matched_protected_patterns(&touched, &protected),
+            s(&["Makefile", "deploy/**"]),
+            "registry order; untouched patterns never listed"
+        );
+        // Two paths under one pattern yield the pattern once.
+        assert_eq!(
+            matched_protected_patterns(&s(&["deploy/a.sh", "deploy/nested/b.sh"]), &protected),
+            s(&["deploy/**"])
+        );
+        assert!(matched_protected_patterns(&s(&["README.md"]), &protected).is_empty());
     }
 
     #[test]
