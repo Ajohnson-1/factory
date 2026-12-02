@@ -504,7 +504,9 @@ fn record_infra_fault(
     task_id: u64,
     out: &mut impl Write,
 ) -> Result<(), WorkerError> {
-    let attempts = store.next_attempt(task_id, "implementer")?.saturating_sub(1);
+    let attempts = store
+        .next_attempt(task_id, "implementer")?
+        .saturating_sub(1);
     let run_id = if attempts == 0 {
         "prelaunch".to_string()
     } else {
@@ -2399,12 +2401,13 @@ is_factory = true
             infra_fail_streak(&replay),
             INFRA_FAULT_BOUND - 1,
             "every tick appended its own event: {:?}",
-            replay.iter().map(|r| r.dedup_key.as_str()).collect::<Vec<_>>()
+            replay
+                .iter()
+                .map(|r| r.dedup_key.as_str())
+                .collect::<Vec<_>>()
         );
         assert!(
-            String::from_utf8(out.clone())
-                .expect("utf8")
-                .is_empty(),
+            String::from_utf8(out.clone()).expect("utf8").is_empty(),
             "below the bound nothing is printed"
         );
         record_infra_fault(&store, id, &mut out).expect("bounded tick");
@@ -2628,7 +2631,11 @@ is_factory = true
         );
         assert!(!file.exists(), "the credential file is deleted");
         assert!(store.all_open_token_mints().unwrap().is_empty());
-        assert_eq!(revoke_all_open_tokens(&store, &mut std::io::sink()), 0, "idempotent");
+        assert_eq!(
+            revoke_all_open_tokens(&store, &mut std::io::sink()),
+            0,
+            "idempotent"
+        );
         let _ = std::fs::remove_file(&file);
         clean(&db_path);
     }
@@ -2670,7 +2677,9 @@ is_factory = true
             rec(infra.clone()),
             rec(TaskEvent::AgentRunInterrupted {
                 run_id: "r2".into(),
-                reason: InterruptReason::Signaled { signal: "TERM".into() },
+                reason: InterruptReason::Signaled {
+                    signal: "TERM".into(),
+                },
             }),
         ];
         assert_eq!(infra_fail_streak(&events), 0);

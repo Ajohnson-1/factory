@@ -740,7 +740,8 @@ mod tests {
         // still blacks the BEGIN — the only provably-key byte range of a
         // truncated stream. The stray END and the body lines stay (8A §5
         // truncation rule, unchanged from finding 9).
-        let text = "-----BEGIN RSA PRIVATE KEY-----\nQUJDREVGR0hJSk==\n-----END EC PRIVATE KEY-----\n";
+        let text =
+            "-----BEGIN RSA PRIVATE KEY-----\nQUJDREVGR0hJSk==\n-----END EC PRIVATE KEY-----\n";
         let out = super::redact(text, &[]);
         assert!(
             !out.contains("-----BEGIN RSA"),

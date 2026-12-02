@@ -658,13 +658,7 @@ mod tests {
     #[test]
     fn pr_body_checklist_is_the_repos_own_gates() {
         // A factory PR carries factory gates and none of DiscordMod's.
-        let body = pr_body(
-            "P",
-            "E",
-            "h",
-            &[],
-            &["policy-recheck".to_string()],
-        );
+        let body = pr_body("P", "E", "h", &[], &["policy-recheck".to_string()]);
         assert!(body.contains("- [ ] policy-recheck"), "{body}");
         assert!(!body.contains("floorplan"), "{body}");
         assert!(!body.contains("embed images"), "{body}");
