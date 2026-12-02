@@ -554,10 +554,22 @@ pub fn revoke_task_tokens(store: &Store, task_id: u64) -> usize {
 /// defect 7: an `open_tasks` sweep walks past a mint whose task crashed
 /// between the `Merged` append and its revoke, leaking the credential
 /// forever). Same file+row pair-delete as [`revoke_task_tokens`], once per
-/// open row; returns how many died. Hygiene never fails the caller.
-pub fn revoke_all_open_tokens(store: &Store) -> usize {
-    let Ok(open) = store.all_open_token_mints() else {
-        return 0;
+/// open row; returns how many died. Hygiene never fails the caller — but
+/// it never fails SILENTLY either (round-2 item 8): "0 stale" printed over
+/// an unreadable store claimed a clean sweep the store never granted, so
+/// every fault path prints a loud `REVOKER-FAULT` line naming what could
+/// not be done before returning the count.
+pub fn revoke_all_open_tokens(store: &Store, out: &mut impl Write) -> usize {
+    let open = match store.all_open_token_mints() {
+        Ok(open) => open,
+        Err(e) => {
+            let _ = writeln!(
+                out,
+                "REVOKER-FAULT: could not enumerate open token mints ({e}) — \
+                 task tokens may survive this bounce; check token_mints"
+            );
+            return 0;
+        }
     };
     let now = Utc::now();
     let mut revoked = 0;
@@ -568,11 +580,24 @@ pub fn revoke_all_open_tokens(store: &Store) -> usize {
             minted_at: now,
             expires_at: row.expires_at,
         };
-        if factory_github::revoke(&mint).is_ok()
-            && store.revoke_token_mint(&row.launch, now).is_ok()
-        {
-            revoked += 1;
+        if let Err(e) = factory_github::revoke(&mint) {
+            let _ = writeln!(
+                out,
+                "REVOKER-FAULT: revoke for {} failed ({e}) — mint may survive",
+                row.launch
+            );
+            continue;
         }
+        if let Err(e) = store.revoke_token_mint(&row.launch, now) {
+            let _ = writeln!(
+                out,
+                "REVOKER-FAULT: file for {} revoked but the row stamp failed ({e}) — \
+                 next sweep will retry",
+                row.launch
+            );
+            continue;
+        }
+        revoked += 1;
     }
     revoked
 }

@@ -772,7 +772,7 @@ impl Worker {
         // recovery); their credential files die here, and every future
         // launch mints fresh. Files may already be deleted — that is the
         // expected shape; the row stamp is the audit record.
-        let revoked = revoke_all_open_tokens(&self.store);
+        let revoked = revoke_all_open_tokens(&self.store, out);
         writeln!(
             out,
             "boot revoke: {revoked} stale task token(s) from a previous daemon"
@@ -1353,7 +1353,7 @@ impl Worker {
         // and "nothing survives a daemon bounce" must not depend on which
         // side of a two-write window the crash landed. Every un-revoked
         // mint dies here — file + row stamp — whichever task it belongs to.
-        let revoked = revoke_all_open_tokens(&self.store);
+        let revoked = revoke_all_open_tokens(&self.store, out);
         writeln!(
             out,
             "stop ({}): {} run(s) signaled, {} lease(s) released, {revoked} task token(s) revoked, tasks parked",
@@ -2522,6 +2522,49 @@ is_factory = true
     }
 
     #[test]
+    fn revoker_fault_is_loud_not_zero_stale() {
+        // Round-2 item 8: "0 stale task token(s)" printed over a store that
+        // could not even enumerate the mints claimed a clean sweep the
+        // store never granted. A faulting sweep must say so.
+        let (store, db_path) = temp_store("revoker-fault");
+        let id = implementing_task(&store);
+        store
+            .insert_token_mint(
+                &format!("factory-task{id}-implementer-1"),
+                id,
+                "/nonexistent/mint.token",
+                Utc::now(),
+                Utc::now(),
+            )
+            .unwrap();
+        // Second connection destroys the table the sweep enumerates: every
+        // later statement on the daemon's handle faults.
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("second conn");
+            conn.execute_batch("DROP TABLE token_mints")
+                .expect("drop mints");
+        }
+        let mut out = Vec::new();
+        let revoked = revoke_all_open_tokens(&store, &mut out);
+        let log = String::from_utf8(out).expect("utf8");
+        assert_eq!(revoked, 0);
+        assert!(
+            log.contains("REVOKER-FAULT"),
+            "the fault must print, not hide behind the count: {log}"
+        );
+        // A healthy store prints no fault line.
+        let (store2, db2) = temp_store("revoker-clean");
+        let mut out2 = Vec::new();
+        assert_eq!(revoke_all_open_tokens(&store2, &mut out2), 0);
+        assert!(
+            String::from_utf8(out2).expect("utf8").is_empty(),
+            "clean sweep stays quiet"
+        );
+        clean(&db2);
+        clean(&db_path);
+    }
+
+    #[test]
     fn boot_revoke_revokes_terminal_task_mints() {
         // M4-review defect 7: the boot sweep is driven by `token_mints`
         // rows, not by `open_tasks`. A crash between the `Merged` append
@@ -2579,13 +2622,13 @@ is_factory = true
             )
             .unwrap();
         assert_eq!(
-            revoke_all_open_tokens(&store),
+            revoke_all_open_tokens(&store, &mut std::io::sink()),
             1,
             "the orphaned terminal mint dies at boot"
         );
         assert!(!file.exists(), "the credential file is deleted");
         assert!(store.all_open_token_mints().unwrap().is_empty());
-        assert_eq!(revoke_all_open_tokens(&store), 0, "idempotent");
+        assert_eq!(revoke_all_open_tokens(&store, &mut std::io::sink()), 0, "idempotent");
         let _ = std::fs::remove_file(&file);
         clean(&db_path);
     }
