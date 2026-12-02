@@ -69,4 +69,4 @@ jobs:
       - name: cargo fmt + clippy + test — CI reproduces locally
         run: |
           docker run --rm -v "$PWD":/work -w /work rust:1-slim-bookworm \
-            bash -lc "cargo test -p factory-exec -p factory-verify -p factory-core -p factory-orchestrator -p factory-cli"
+            bash -c "cargo test -p factory-exec -p factory-verify -p factory-core -p factory-orchestrator -p factory-cli"
