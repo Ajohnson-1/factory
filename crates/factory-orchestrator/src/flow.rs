@@ -1553,7 +1553,12 @@ pub fn drive_implementation(
             &title,
             &branch,
             &cfg.base_branch,
-            &pr_body(&plan.body, &evidence, &plan.hash),
+            &pr_body(
+                &plan.body,
+                &evidence,
+                &plan.hash,
+                &plan.protected_path_decls,
+            ),
         )?,
     };
     let appended = rec.record_keyed(

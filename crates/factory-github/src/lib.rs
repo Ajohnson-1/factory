@@ -555,17 +555,37 @@ fn map_pr_entry(entry: &serde_json::Value) -> Result<PrState, GhError> {
 }
 
 /// The PR body: plan, evidence, the plan hash the implementer was bound to,
-/// and a checklist naming exactly the onboarding §3 gate checks so the human
-/// reviewer confirms the same three things CI does.
+/// the CI-facing declaration line, and a checklist naming exactly the
+/// onboarding §3 gate checks so the human reviewer confirms the same three
+/// things CI does.
+///
+/// The `Protected paths:` line is the layer-3 contract (13A §2): the CI
+/// judge (`scripts/check_pr_policy.py`) demands the marker PLUS every
+/// matched glob as a substring after it. The approved row's
+/// `protected_path_decls` (the same data the daemon's in-process gate
+/// judges with, 11A §3) ride verbatim — empty means `none`, and any
+/// protected touch then fails CI, which is the honest verdict: nothing
+/// was declared.
 ///
 /// The trailing image satisfies the `pr-images` shape rule (inline `![...]()`
 /// required, `raw.githubusercontent.com` a hard fail — private repo, the
 /// proxy fetches without auth). The real committed-PNG pipeline lands with
 /// M3; until then this is the placeholder reference.
-pub fn pr_body(plan_summary_md: &str, evidence_md: &str, plan_hash: &str) -> String {
+pub fn pr_body(
+    plan_summary_md: &str,
+    evidence_md: &str,
+    plan_hash: &str,
+    protected_path_decls: &[String],
+) -> String {
+    let decls = if protected_path_decls.is_empty() {
+        "none".to_string()
+    } else {
+        protected_path_decls.join(", ")
+    };
     format!(
         "## Plan\n\n{plan_summary_md}\n\n## Evidence\n\n{evidence_md}\n\n\
          plan-hash: {plan_hash}\n\n\
+         Protected paths: {decls}\n\n\
          ### Pre-merge checklist\n\n\
          - [ ] floorplan matches the code (AGENT.MD §10)\n\
          - [ ] PR details embed images (AGENT.MD §9)\n\
@@ -580,7 +600,7 @@ mod tests {
 
     #[test]
     fn pr_body_carries_all_gate_artifacts() {
-        let body = pr_body("PLAN SUMMARY", "EVIDENCE MD", "abc123");
+        let body = pr_body("PLAN SUMMARY", "EVIDENCE MD", "abc123", &[]);
         // §3 check names, verbatim.
         assert!(body.contains("floorplan matches the code (AGENT.MD §10)"));
         assert!(body.contains("PR details embed images (AGENT.MD §9)"));
@@ -594,8 +614,33 @@ mod tests {
     }
 
     #[test]
+    fn pr_body_carries_the_ci_declaration_line() {
+        // Layer-3 contract (13A §2): the CI judge splits the body on
+        // `Protected paths:` and requires every matched glob as a
+        // substring after the marker. Declared globs ride verbatim; an
+        // empty decl list says `none` — an undeclared protected touch
+        // then FAILS CI (the honest verdict), a declared one passes.
+        let declared = pr_body(
+            "P",
+            "E",
+            "h",
+            &["crates/factory-orchestrator/**".to_string()],
+        );
+        let seg = declared.split("Protected paths:").nth(1).expect("marker");
+        assert!(seg.contains("crates/factory-orchestrator/**"), "{declared}");
+        let none = pr_body("P", "E", "h", &[]);
+        let seg = none.split("Protected paths:").nth(1).expect("marker");
+        assert!(seg.trim_start().starts_with("none"), "{none}");
+        // The marker sits before the checklist so both humans and the
+        // judge find the declaration above the fold.
+        assert!(
+            none.find("Protected paths:").unwrap() < none.find("### Pre-merge checklist").unwrap()
+        );
+    }
+
+    #[test]
     fn pr_body_sections_in_order() {
-        let body = pr_body("S", "E", "h");
+        let body = pr_body("S", "E", "h", &[]);
         let at = |s: &str| body.find(s).expect("section missing");
         assert!(at("## Plan") < at("## Evidence"));
         assert!(at("## Evidence") < at("plan-hash:"));
