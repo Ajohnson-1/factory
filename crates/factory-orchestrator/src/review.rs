@@ -816,9 +816,18 @@ fn dispatch_round(
                     cfg.github.owner, cfg.github.repo
                 );
                 let store = store.clone();
+                // Narrowed advisory bind (finding 17): the checkout under
+                // review, ro — never the host root.
+                let checkout = cfg.checkout.clone();
                 agent_handle = Some(std::thread::spawn(move || {
-                    let res =
-                        run_pr_agent_review(&pa, &token, &pr_url, AGENT_TIMEOUT_SECS, &run_id);
+                    let res = run_pr_agent_review(
+                        &pa,
+                        &token,
+                        &pr_url,
+                        AGENT_TIMEOUT_SECS,
+                        &run_id,
+                        &checkout,
+                    );
                     match res {
                         Ok(text) => {
                             let usage = extract_run_usage(&text);
