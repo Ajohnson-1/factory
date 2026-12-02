@@ -1314,6 +1314,22 @@ pub fn drive_implementation(
         } else {
             tier.max(RiskTier::Tier3)
         };
+        // Decls are CUMULATIVE: the delta row carries everything the human
+        // already approved PLUS the new drift∩protected paths. The gate
+        // judges against the union of approved rows (below) either way, but
+        // a self-describing approved row keeps "approving v N authorizes
+        // exactly these files" true per version (M4-review defect 1).
+        let prior_decls = store.approved_protected_decls(task_id)?;
+        let decls = {
+            // Deterministic order: prior approved order first, then new.
+            let mut ordered = prior_decls;
+            for d in &drift_protected {
+                if !ordered.iter().any(|x| x == d) {
+                    ordered.push(d.clone());
+                }
+            }
+            ordered
+        };
         let body = extend_plan_md(&plan.body, &drift);
         let hash = hash_body(&body);
         let scope = plan
@@ -1334,7 +1350,7 @@ pub fn drive_implementation(
                 delta_tier,
                 &scope,
                 &acceptance,
-                &drift_protected,
+                &decls,
             )?,
         };
         rec.record_keyed(
@@ -1355,18 +1371,17 @@ pub fn drive_implementation(
 
     // 5.5. Pre-PR protected-path gate (docs/specs/11A §3, 8A §4): touched
     // paths that hit a registry `protected_paths` pattern but NO pattern the
-    // APPROVED plan version declared. The decls come from the `approvals`-
-    // joined `plan_versions` row — the approved words, not the newest row,
-    // and never anything inside the worktree — so the implementation cannot
-    // relax its own judge. Non-empty ⇒ the approval binding is revoked for
-    // the delta: the task re-parks for plan approval BEFORE any push, so no
-    // PR exists for an undeclared protected touch. The drift gate parked
-    // first, so everything reaching here is in scope; this gate asks the
-    // second question — was the in-scope protected file DECLARED?
-    let decls = store
-        .approved_plan_version(task_id)?
-        .map(|p| p.protected_path_decls)
-        .unwrap_or_default();
+    // APPROVED plan versions declared. The decls come from the UNION of the
+    // `approvals`-joined `plan_versions` rows — the approved words of EVERY
+    // version the human signed, never the newest row alone (M4-review
+    // defect 1: newest-only judging oscillates {A,B} forever), never
+    // anything inside the worktree — so the implementation cannot relax its
+    // own judge. Non-empty ⇒ the approval binding is revoked for the delta:
+    // the task re-parks for plan approval BEFORE any push, so no PR exists
+    // for an undeclared protected touch. The drift gate parked first, so
+    // everything reaching here is in scope; this gate asks the second
+    // question — was the in-scope protected file DECLARED?
+    let decls = store.approved_protected_decls(task_id)?;
     let undeclared = factory_verify::undeclared_protected(&touched, &cfg.protected_paths, &decls);
     if !undeclared.is_empty() {
         rec.record_keyed(
@@ -1385,8 +1400,19 @@ pub fn drive_implementation(
         // The delta version: approved body verbatim + the "Protected paths
         // touched" section (Tier3 forced-rollback note included, 8A §4);
         // scope UNCHANGED (drift already parks any out-of-scope touch);
-        // decls = the intersecting paths, so approving this version approves
-        // exactly these files and the gate re-run passes on the same tree.
+        // decls = prior approved decls ∪ the intersecting paths, so this
+        // row is SELF-CONTAINED — approving it authorizes every protected
+        // touch of the tree, and the gate re-run passes on the same tree
+        // even when an earlier decl lived in a superseded row.
+        let delta_decls = {
+            let mut ordered = decls.clone();
+            for p in &undeclared {
+                if !ordered.iter().any(|x| x == p) {
+                    ordered.push(p.clone());
+                }
+            }
+            ordered
+        };
         let body = extend_plan_md_protected(&plan.body, &undeclared);
         let hash = hash_body(&body);
         let delta_tier = tier.max(RiskTier::Tier3);
@@ -1400,7 +1426,7 @@ pub fn drive_implementation(
                 delta_tier,
                 &plan.scope_paths,
                 &acceptance,
-                &undeclared,
+                &delta_decls,
             )?,
         };
         rec.record_keyed(

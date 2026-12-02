@@ -355,6 +355,33 @@ pub fn stop_bookkeeping(
     Ok(appended)
 }
 
+/// The drive-error hygiene sweep (M4-review defect 6): revoke every live
+/// mint of the task whose drive just died with `Err` — that drive never
+/// reached its `finish_drive` pair, so a mint made before the fault is
+/// still live. Returns the count (0 = quiet, the common case). Separate
+/// from [`revoke_task_tokens`] only in that a store fault propagates: this
+/// runs on an error path that is already reporting, and a store that fails
+/// here must not be swallowed twice.
+fn revoke_leaked_mints(store: &Store, task_id: u64) -> Result<usize, WorkerError> {
+    let now = Utc::now();
+    let mints = store.open_token_mints(task_id)?;
+    let mut revoked = 0;
+    for row in mints {
+        let mint = factory_github::TokenMint {
+            launch: row.launch.clone(),
+            file: std::path::PathBuf::from(&row.file),
+            minted_at: now,
+            expires_at: row.expires_at,
+        };
+        if factory_github::revoke(&mint).is_ok()
+            && store.revoke_token_mint(&row.launch, now).is_ok()
+        {
+            revoked += 1;
+        }
+    }
+    Ok(revoked)
+}
+
 /// The escalation decision packet (12A §10), exactly three sections,
 /// derived entirely from the event log: what is still failing (the caller's
 /// trigger lines), what was tried, and exactly one recommendation with the
@@ -746,20 +773,21 @@ impl Worker {
                 {
                     report.recovered += 1;
                 }
-                // 11A §5, recovery half: a re-dispatched implementation
-                // step must earn a FRESH mint — every un-revoked file a
-                // crashed launch left behind dies (delete + row stamp)
-                // before the new one is written, so at most one live mint
-                // exists per launch identity and the audit trail shows the
-                // crashed credential's real lifetime. Watch recoveries
-                // (reviewer launches) mint nothing; the check is scoped to
-                // the drive shape.
-                if matches!(action, TaskAction::RecoverThenDrive { .. }) {
+                // 11A §5 + M4-review defect 6: EVERY claimed dispatch starts
+                // from zero live mints for the task. The pre-dispatch revoke
+                // used to be gated on the recovery shape, but a drive can
+                // die AFTER minting — the error propagates past `finish_drive`
+                // (`?` on a git/github/store fault, a panic), and its 0400
+                // token file + open row survive until the next dispatch. The
+                // re-dispatch kills any leftover first, so at most one live
+                // mint exists per launch identity and the audit trail shows
+                // each credential's real lifetime.
+                {
                     let revoked = revoke_task_tokens(&self.store, id);
                     if revoked > 0 {
                         writeln!(
                             out,
-                            "task {id}: recovery revoked {revoked} stale task token(s) before re-dispatch"
+                            "task {id}: dispatch revoked {revoked} un-revoked task token(s) before re-dispatch"
                         )?;
                     }
                 }
@@ -900,6 +928,19 @@ impl Worker {
             }
             Err(err) => {
                 report.failed += 1;
+                // M4-review defect 6: a drive that died with `Err` never ran
+                // its `finish_drive` pair, so any mint it made (a git/github
+                // fault AFTER the launch mint) is still live here. Kill it
+                // before the error is recorded — the next dispatch also
+                // sweeps (pre-dispatch revoke), but the window between drive
+                // death and re-dispatch must not hold a credential.
+                let revoked = revoke_leaked_mints(&self.store, task_id)?;
+                if revoked > 0 {
+                    writeln!(
+                        out,
+                        "task {task_id}: drive error path revoked {revoked} leaked task token(s)"
+                    )?;
+                }
                 self.record_drive_error(task_id, err, out)?;
             }
         }
@@ -2049,6 +2090,54 @@ is_factory = true
         // Another task's mints are untouched (the count is per task).
         assert_eq!(revoke_task_tokens(&store, id + 999), 0);
         let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn drive_error_path_revokes_leaked_mints() {
+        // M4-review defect 6: a drive that returns `Err` never runs its
+        // `finish_drive` pair; the mint made before the fault would stay
+        // live across ticks. `finish_drive_outcome`'s Err arm sweeps it.
+        let (store, db_path) = temp_store("leak-sweep");
+        let id = implementing_task(&store);
+        let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
+        let file = std::env::temp_dir().join(format!(
+            "factory-worker-test-{}-{n}-leak.token",
+            std::process::id(),
+        ));
+        std::fs::write(&file, "ghp_leak_leak_leak\n").unwrap();
+        store
+            .insert_token_mint(
+                &format!("factory-task{id}-implementer-1"),
+                id,
+                &file.to_string_lossy(),
+                Utc::now(),
+                Utc::now(),
+            )
+            .unwrap();
+        let mut out = Vec::new();
+        // The pre-sweep: what `finish_drive_outcome`'s Err arm runs before
+        // `record_drive_error`; then the error mapping itself.
+        let swept = revoke_leaked_mints(&store, id).expect("sweep");
+        assert_eq!(swept, 1);
+        if swept > 0 {
+            writeln!(
+                out,
+                "task {id}: drive error path revoked {swept} leaked task token(s)"
+            )
+            .unwrap();
+        }
+        assert!(!file.exists(), "the leaked credential file is gone");
+        assert!(
+            store.open_token_mints(id).unwrap().is_empty(),
+            "the leaked row is stamped revoked"
+        );
+        let log = String::from_utf8(out).expect("utf8");
+        assert!(
+            log.contains("drive error path revoked 1 leaked task token(s)"),
+            "{log}"
+        );
+        let _ = std::fs::remove_file(&file);
         clean(&db_path);
     }
 }

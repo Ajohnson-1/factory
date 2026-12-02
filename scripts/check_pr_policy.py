@@ -14,6 +14,13 @@ Inputs (environment, set by the workflow):
   BASE_SHA  the PR base commit sha (github.event.pull_request.base.sha)
   BODY      the PR body text (github.event.pull_request.body)
 
+M4-review defect 2: the workflow extracts THIS script's base-commit copy to
+`/tmp/judge_base.py` and a sibling `/tmp/base_repos.toml` (also from BASE),
+then runs the extracted copy — a PR can rewrite `config/repos.toml` AND
+`scripts/check_pr_policy.py` in its own diff, so running the checkout's copy
+means the PR judged itself with its own edited code. The extracted judge
+reads its sibling registry (`-- REGISTRY from the same base commit --`).
+
 Decision, mirroring the daemon gate's shape:
   touched = `git diff --name-only $BASE_SHA...HEAD`
   protected = the union of every `protected_paths` glob of every [[repos]]
@@ -43,6 +50,19 @@ import sys
 
 MARKER = "Protected paths:"
 CONFIG = "config/repos.toml"
+
+
+def base_sibling() -> "str | None":
+    """The BASE registry the workflow extracted next to this script
+    (`git show $BASE_SHA:config/repos.toml > /tmp/base_repos.toml`, then it
+    runs /tmp/judge_base.py — the BASE copy of this file). If this script is
+    running from that extraction, the sibling is the judge's data; a manual
+    run from a checkout has no sibling and falls back to `git show` below.
+    Either way the globs come from BASE, never from the worktree."""
+    sibling = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "base_repos.toml"
+    )
+    return sibling if os.path.exists(sibling) else None
 
 
 def git(*args: str) -> str:
@@ -128,8 +148,13 @@ def main() -> int:
             file=sys.stderr,
         )
         return 2
+    sibling = base_sibling()
     try:
-        config_text = git("show", f"{base}:{CONFIG}")
+        if sibling:
+            with open(sibling) as fh:
+                config_text = fh.read()
+        else:
+            config_text = git("show", f"{base}:{CONFIG}")
     except SystemExit:
         print(
             f"check_pr_policy: {CONFIG} missing at base {base} — there is no "

@@ -655,6 +655,40 @@ impl Store {
         latest_plan(&conn, task_id, true)
     }
 
+    /// The UNION of `protected_path_decls` over every approved plan version
+    /// (version order, deduped). Approval is cumulative: the protected-touch
+    /// story of a task is the set of files a human has ever authorized, not
+    /// just the newest authorized row. Judging against the newest row alone
+    /// oscillates: touched {A,B}; drift parks B (its delta declares B),
+    /// approved; the gate then flags A — whose declaration lived in the
+    /// earlier approved row — and parks again; approving that parks B again,
+    /// alternating forever (M4-review defect 1).
+    pub fn approved_protected_decls(&self, task_id: u64) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT p.protected_path_decls FROM plan_versions p \
+             WHERE p.task_id = ?1 \
+               AND EXISTS (SELECT 1 FROM approvals a WHERE a.plan_version_id = p.id) \
+             ORDER BY p.id",
+        )?;
+        let rows = stmt
+            .query_map(params![task_id as i64], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let mut union: Vec<String> = Vec::new();
+        for raw in rows {
+            let decls: Vec<String> = serde_json::from_str(&raw).map_err(|e| {
+                StoreError::Sql(format!("bad protected_path_decls for task {task_id}: {e}"))
+            })?;
+            for d in decls {
+                if !union.contains(&d) {
+                    union.push(d);
+                }
+            }
+        }
+        Ok(union)
+    }
+
     /// Bind the latest unapproved plan version: approvals row +
     /// `PlanApproved` event (dedup `plan_approved:{task}:{version}`) in ONE
     /// transaction; `false` if nothing pending (or already approved — the
@@ -2085,6 +2119,117 @@ mod tests {
         assert!(store.approve_plan(id, "human").unwrap());
         assert!(!store.approve_plan(id, "human").unwrap());
         assert!(store.verify_projection(id).unwrap());
+    }
+
+    #[test]
+    fn approved_protected_decls_accumulate_across_approved_versions() {
+        // M4-review defect 1 regression: judging against the NEWEST approved
+        // row alone oscillates — v2 approves `deploy/**`, the next delta
+        // carries only `Makefile`, and a still-touched `deploy/**` would
+        // re-park forever. The union is the judge.
+        let db = TempDb::new("decls-union");
+        let store = db.open();
+        let id = store.create_task("p", "r").unwrap();
+        plan_v1(&store, id);
+        store.approve_plan(id, "human").unwrap();
+        // Drift round one happens where the real gate runs it: after
+        // approval, in Implementing.
+        store
+            .record(id, &WorktreeCreated { path: "/w".into() }, "wt:1")
+            .unwrap();
+        store
+            .record(
+                id,
+                &ImplementationStarted {
+                    run_id: "impl-1".into(),
+                },
+                "impl:1",
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &ScopeDriftDetected {
+                    paths: vec!["deploy/run.sh".into()],
+                },
+                "drift:1",
+            )
+            .unwrap();
+        let v2 = store
+            .insert_plan_version(
+                id,
+                "h2",
+                "## Plan v2\n",
+                RiskTier::Tier3,
+                &["src/a.rs".into(), "deploy/run.sh".into()],
+                &["tests pass".into()],
+                &["deploy/**".into()],
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &PlanGenerated {
+                    plan_version_id: v2,
+                    hash: "h2".into(),
+                    tier: RiskTier::Tier3,
+                },
+                "plan_generated:1:2",
+            )
+            .unwrap();
+        assert!(store.approve_plan(id, "human").unwrap());
+        // Drift round two from the real shape: approve v2, re-enter
+        // Implementing, drift again — v3 approves a `Makefile` touch only;
+        // WITHOUT the union fix its row alone drops `deploy/**`.
+        store
+            .record(id, &WorktreeCreated { path: "/w".into() }, "wt:round2")
+            .unwrap();
+        store
+            .record(
+                id,
+                &ImplementationStarted {
+                    run_id: "impl-2".into(),
+                },
+                "impl:2",
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &ScopeDriftDetected {
+                    paths: vec!["Makefile".into()],
+                },
+                "drift:2",
+            )
+            .unwrap();
+        let v3 = store
+            .insert_plan_version(
+                id,
+                "h3",
+                "## Plan v3\n",
+                RiskTier::Tier3,
+                &["src/a.rs".into(), "deploy/run.sh".into(), "Makefile".into()],
+                &["tests pass".into()],
+                &["Makefile".into()],
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &PlanGenerated {
+                    plan_version_id: v3,
+                    hash: "h3".into(),
+                    tier: RiskTier::Tier3,
+                },
+                "plan_generated:1:3",
+            )
+            .unwrap();
+        assert!(store.approve_plan(id, "human").unwrap());
+        assert_eq!(
+            store.approved_protected_decls(id).unwrap(),
+            vec!["deploy/**".to_string(), "Makefile".to_string()],
+            "cumulative union of approved decls, version order"
+        );
     }
 
     #[test]

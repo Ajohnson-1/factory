@@ -1,51 +1,37 @@
-# CI re-check for the factory repo (docs/specs/11A §3/§4). Every policy gate
-# the factory enforces — the `spec_violations` launch gate, the state machine,
-# the protected-path declaration discipline — is enforced IN-PROCESS by the
-# daemon. A compromised or regressed daemon/launch-code could stop enforcing
-# them mid-flight, and the GitHub Free plan has NO server-side branch
-# protection: this job IS the mechanical backstop (11A §4), re-running the
-# judgment code outside the daemon and outside the PR's own diff.
-#
-# Two halves:
-#   1. the launch-code regression net (11A §3): the sandbox/policy/state unit
-#      gates re-run hermetically here — a `spec_violations` relaxation
-#      without failing-then-green tests, or a state-machine arm that stops
-#      rejecting `ProtectedPathsUndeclared` from non-Implementing states,
-#      dies on this run rather than shipping an unenforced launch.
-#   2. the protected-path re-check (11A §4): `scripts/check_pr_policy.py`
-#      judges the PR against the BASE COMMIT's `config/repos.toml` globs —
-#      the PR cannot relax its own judge by editing the registry inside its
-#      own diff; protected touches must be declared in the PR body.
 name: policy-recheck
-
+# Second mechanical line of defense for protected paths (docs/specs/11A §4):
+# the daemon-side gate lives in the same repo (and same compromised daemon)
+# as the change, so CI re-runs the decision independently. GitHub Free has NO
+# server-side CODE_OWNERS/CODEOWNERS enforcement, so this workflow IS the
+# branch-protection stand-in for every repo the daemon pushes to.
+#
+# M4-review defects 2 + 3 fixed here: the PR's own checkout can edit this
+# workflow, `scripts/check_pr_policy.py`, and `config/repos.toml`, so BOTH
+# the judge script and the registry are extracted from the BASE COMMIT and
+# run from there — a PR cannot rewrite the code that judges it or the globs
+# it is judged against. The PR body travels as a plain env var: heredoc
+# interpolation used to put attacker-controlled text into the executed
+# script itself.
 on:
   pull_request:
-
 jobs:
-  policy-recheck:
-    runs-on: ubuntu-latest
+  recheck:
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
-          # Full history: the judge reads the base commit's registry file
-          # (`git show $BASE_SHA:config/repos.toml`) and diffs
-          # `BASE_SHA...HEAD`; a shallow checkout can see neither.
           fetch-depth: 0
-
-      # Hermetic on purpose (no cargo-cache layers): the point is a clean
-      # re-run of the gates that protect every launch, not throughput.
-      - name: launch-code regression net (11A §3)
-        uses: docker://rust:1-slim-bookworm
-        with:
-          args: cargo test -p factory-exec -p factory-verify -p factory-core
-
-      - name: protected-path re-check (11A §4)
+      - name: protected-path re-check (judge + data from BASE)
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BODY: ${{ github.event.pull_request.body }}
         run: |
-          BODY="$(cat <<'PR_BODY_EOF'
-          ${{ github.event.pull_request.body }}
-          PR_BODY_EOF
-          )"
-          export BODY
-          python3 scripts/check_pr_policy.py
+          set -eu
+          git show "$BASE_SHA:scripts/check_pr_policy.py" > /tmp/judge_base.py
+          git show "$BASE_SHA:config/repos.toml" > /tmp/base_repos.toml
+          # BODY is env, never interpolated into the script. The judge reads
+          # its sibling base registry (/tmp/base_repos.toml) automatically.
+          python3 /tmp/judge_base.py
+      - name: floorplan — CI reproduces locally
+        run: docker run --rm -v "$PWD":/work -w /work rust:1-slim-bookworm \
+          bash -lc "cargo test -p factory-exec -p factory-verify -p factory-core"
