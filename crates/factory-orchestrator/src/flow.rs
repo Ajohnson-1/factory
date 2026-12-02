@@ -587,17 +587,24 @@ fn llm_egress(llm_endpoint: Option<&str>) -> Option<EgressDest> {
     })
 }
 
-/// The registry-declared build registries as `Registry`-tagged egress
-/// entries (11A §2: cargo fetches reach exactly these hosts; adding one is
-/// a `config/repos.toml` policy change, auditable by source tag).
+/// The registry-declared build registries AND extra `egress_allow`
+/// destinations as `Registry`-tagged egress entries (11A §2: cargo fetches
+/// reach exactly the `registries` hosts; `egress_allow` is the same
+/// file-declared channel for anything else a repo's builds need — both are
+/// `config/repos.toml` policy changes, auditable by source tag; deduped so
+/// a host listed twice yields one rule).
 fn registry_egress(cfg: &RepoConfig) -> Vec<EgressDest> {
-    cfg.registries
+    let mut entries: Vec<EgressDest> = cfg
+        .registries
         .iter()
+        .chain(cfg.egress_allow.iter())
         .map(|destination| EgressDest {
             destination: destination.clone(),
             source: EgressSource::Registry,
         })
-        .collect()
+        .collect();
+    entries.dedup_by(|a, b| a.destination == b.destination);
+    entries
 }
 
 /// Mint the per-launch credential for one implementer container (docs/
@@ -1086,7 +1093,12 @@ pub fn drive_implementation(
     // suppresses the replayed append, the path check skips `git worktree
     // add` on the existing tree — the prior attempt's partial diff survives
     // in it for the agent to continue from (12A §5 step 5).
-    factory_git::fetch_ssh(&cfg.checkout, &cfg.github.ssh_url(), ssh_key, known_hosts)?;
+    factory_git::fetch_ssh(
+        &cfg.checkout,
+        &cfg.github.ssh_url(),
+        cfg.deploy_key_or(ssh_key),
+        known_hosts,
+    )?;
     let planned =
         factory_git::worktree_path(&cfg.worktrees_root.to_string_lossy(), &cfg.name, task_id);
     let worktree = if planned.exists() {
@@ -1490,7 +1502,7 @@ pub fn drive_implementation(
     factory_git::push_branch(
         &worktree,
         &cfg.github.ssh_url(),
-        ssh_key,
+        cfg.deploy_key_or(ssh_key),
         known_hosts,
         &branch,
     )?;

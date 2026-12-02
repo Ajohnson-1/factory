@@ -57,3 +57,58 @@ secrets = [
 [repos.github]
 owner = "Ajohnson-1"
 repo = "DiscordMod"
+
+# The factory's own entry (docs/specs/13A; M4-review defect 9): the daemon
+# schedules tasks against this repo, opens its own PRs, and — under the
+# observe-only merge guard in review.rs — never applies its own merges to
+# factory master (owner-gated; a GitHub merge parks the row for a human).
+# `is_factory = true` binds it to the [settings] self_modification gate.
+#
+# BOOTSTRAP (13A §3): this commit also declares the protection. The
+# protected paths are the factory's rule set — judge code, registry data,
+# state machine, event enum, gates, sandbox, CI workflow, and this file —
+# so the human who approves a plan owns every change to the rules, and a
+# task edits only outside them (or parks on the gate). Patterns follow the
+# same semantics as the daemon gate and scripts/check_pr_policy.py:
+# `<prefix>/**` = equals-or-under.
+[[repos]]
+name = "factory"
+github = { owner = "Ajohnson-1", repo = "factory" }
+checkout = "/home/factory/factory"
+base_branch = "master"
+runner_image = "factory-runner-rust:local"
+worktrees_root = "/home/factory/factory-worktrees"
+checks = [
+  "cargo fmt --all -- --check",
+  "cargo clippy --workspace --all-targets -- -D warnings",
+  "cargo test --workspace --all-targets",
+]
+protected_paths = [
+  "config/repos.toml",
+  "scripts/**",
+  ".github/workflows/**",
+  "compose.yaml",
+  "RewritePlan.md",
+  "docs/specs/**",
+  "crates/factory-core/**",
+  "crates/factory-orchestrator/**",
+  "crates/factory-store/**",
+  "crates/factory-exec/**",
+  "crates/factory-verify/**",
+  "crates/factory-git/**",
+  "crates/factory-github/**",
+  "crates/factory-agent/**",
+]
+env_allowlist = ["PATH", "HOME", "CARGO_TARGET_DIR", "GIT_TERMINAL_PROMPT", "PI_CODING_AGENT_DIR"]
+required_checks = ["policy-recheck"]
+ci_repro = [
+  { name = "policy-recheck", command = "python3 scripts/check_pr_policy.py" },
+]
+reviewers = ["correctness", "security"]
+registries = ["crates.io", "static.crates.io"]
+egress_allow = []
+secrets = []
+# Per-repo deploy key (the defect-9 plumbing: `RepoConfig::deploy_key_or`;
+# absent entries fall back to the daemon default = the DiscordMod key).
+deploy_key = "/run/secrets/github_deploy_key_factory"
+is_factory = true

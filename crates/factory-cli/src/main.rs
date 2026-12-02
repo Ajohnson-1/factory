@@ -945,6 +945,7 @@ mod tests {
             registries: vec!["crates.io".into()],
             egress_allow: vec![],
             secrets: vec!["GATE_REPO_TOKEN".into()],
+            deploy_key: None,
             is_factory: false,
         };
         let repos = [cfg.clone()];

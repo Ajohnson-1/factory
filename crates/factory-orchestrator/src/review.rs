@@ -428,6 +428,43 @@ pub fn observe_merge(
         return Ok(StepOutcome::Waiting);
     }
     let sha = pr.merge_sha.clone().unwrap_or_else(|| pr.head_sha.clone());
+    // Observe-only on the factory's own repo (M4-review defect 9, owner
+    // policy 2026-12-02): a human merged a factory PR on GitHub — do NOT
+    // walk the row terminal. The task parks `Escalated { reason:
+    // ReviewerDisagreement }` with a packet saying a merge happened that
+    // the daemon is not authorized to apply; `factory resume` (EscalationResume)
+    // lets the next observe close it, `EscalationAbandon`/takeover leaves
+    // the row for the human. The mechanical rule lives here, not in a
+    // reviewer verdict (AGENTS.md: the code enforces).
+    if cfg.is_factory {
+        let state = store.project(task_id)?.state;
+        if state != TaskState::Escalated {
+            watch_append(
+                store,
+                task_id,
+                &TaskEvent::Escalated {
+                    reason: factory_core::event::EscalationReason::ReviewerDisagreement,
+                },
+                &format!("m3:factory_merge_guard:{task_id}:{}", pr.number),
+                out,
+            )?;
+        }
+        let summary = crate::worker::escalation_summary(
+            factory_core::event::EscalationReason::ReviewerDisagreement,
+            &[format!(
+                "PR #{n} merged at {sha} on the factory's own repo; the daemon applies merges on other repos but factory master is owner-gated — resume to apply, abandon to leave the row",
+                n = pr.number
+            )],
+            &store.replay(task_id)?,
+        );
+        store.write_escalation(task_id, "factory_merge_guard", &summary)?;
+        writeln!(
+            out,
+            "task {task_id}: factory PR #{} merged at {sha} — merge NOT auto-applied (factory master is owner-gated); resume or abandon the escalation",
+            pr.number
+        )?;
+        return Ok(StepOutcome::Escalated);
+    }
     let state = store.project(task_id)?.state;
     // Stale-row closeout: append exactly the watch events this head would
     // have produced, under the watch's own dedup keys (12A §9). The pure
@@ -582,7 +619,7 @@ fn round_facts(store: &Store, task_id: u64, sha: &str) -> Result<RoundFacts, Flo
 /// then the detached freeze (contract §7 step 4).
 fn prepare_worktree(
     cfg: &RepoConfig,
-    ssh_key: &std::path::Path,
+    default_key: &std::path::Path,
     known_hosts: &std::path::Path,
     task_id: u64,
     sha: &str,
@@ -598,7 +635,12 @@ fn prepare_worktree(
             &cfg.base_branch,
         )?;
     }
-    factory_git::fetch_ssh(&cfg.checkout, &cfg.github.ssh_url(), ssh_key, known_hosts)?;
+    factory_git::fetch_ssh(
+        &cfg.checkout,
+        &cfg.github.ssh_url(),
+        cfg.deploy_key_or(default_key),
+        known_hosts,
+    )?;
     factory_git::checkout_detached(&planned, sha)?;
     Ok(planned)
 }

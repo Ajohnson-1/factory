@@ -1,0 +1,164 @@
+# 13A — Self-modification: the rule set the factory obeys when it edits itself
+
+Status: normative. Implements the M4-review requirement (§7#2 "the
+self-modification rule set is a spec, not a vibe") and defect 9 ("the
+factory has no registry entry, so its own CI has no algedonic route").
+Complements 8A (review/merge), 11A (sandbox/credentials), 12A (lifecycle).
+
+## 0. The problem in one paragraph
+
+The daemon executes prompts into PRs against repos described in
+`config/repos.toml`. When the repo it edits is *itself*, every invariant
+gets a second reading: the code being changed includes the code doing the
+judging, the registry includes the entry that schedules the change, and the
+merge lands on the branch the next daemon boots from. This spec is the rule
+set that keeps self-modification inside the same mechanical discipline as
+every other task — enforcement in code, escalation to humans, never a
+verdict deciding policy.
+
+## 1. The factory is a registry entry like any other
+
+`config/repos.toml` carries a `[[repos]]` entry `name = "factory"`,
+`is_factory = true`. It is *data*: the daemon fetches, worktrees, launches,
+checks, pushes, and watches PRs for it exactly as for DiscordMod. What the
+entry adds beyond an ordinary repo:
+
+- `[settings] self_modification` gates it (`schedulable`, worker tick +
+  CLI `run`): while false, no task drives the factory against itself. The
+  flag is flipped only by a human commit — the M4 exit-run commit raised
+  it (11A §2).
+- `protected_paths` is the rule set (below).
+- `deploy_key = "/run/secrets/github_deploy_key_factory"` — per-repo ssh
+  identity (defect 9 plumbing): `RepoConfig::deploy_key_or` selects it at
+  every fetch/push; the daemon default remains the fallback for entries
+  without the field. `ssh_url()` always names `github.com`; the *key* is
+  the identity (`IdentitiesOnly=yes`), so no ssh aliases reach the
+  container.
+- `required_checks = ["policy-recheck"]`: the CI judge of §2 is a required
+  check for the factory's own PRs — the algedonic route defect 9 asked
+  for: factory CI failures now flow through `CiStarted`/`CiCompleted`
+  observation like any other repo's, instead of being invisible.
+- The daemon's compose mounts its own checkout (`${HOME}/factory`,
+  path-identical). It mutates only refs/objects inside `.git` (fetch,
+  worktree add); the shared working tree stays the human's.
+
+## 2. The rule set is the data; the base commit is the judge
+
+What a self-modification PR may not touch without a human's signed
+declaration is exactly the entry's `protected_paths` — the rule set is
+`config/repos.toml`, not a prose list the reviewers memorize:
+
+- `config/repos.toml`, `scripts/**`, `.github/workflows/**`, `compose.yaml`
+  — the policy, the CI judge script, the CI definition, the container
+  mounts;
+- `RewritePlan.md`, `docs/specs/**` — the architecture and specs;
+- `crates/factory-core/**`, `crates/factory-store/**` — the state machine
+  (`state::apply` is the ONLY state transition) and the event enum, and
+  the durable event store;
+- `crates/factory-orchestrator/**`, `crates/factory-verify/**`,
+  `crates/factory-exec/**`, `crates/factory-git/**`,
+  `crates/factory-github/**`, `crates/factory-agent/**` — the gates, the
+  policy enforcement, the sandbox, the transports.
+
+Three mechanical layers, each reading the BASE commit, never the PR's
+tree (a PR cannot relax its own judge — the same discipline as the
+plan-version gate of 11A §3, extended to the judge's CODE):
+
+1. **Plan gate (daemon, flow.rs step ~1312)**: drift out of the approved
+   scope parks the task; a drift∩protected delta carries CUMULATIVE
+   declarations — the prior approved rows' decls plus the new paths — so
+   approving version N authorizes the whole protected tree of that plan,
+   not just version N's diff (M4-review defect 1: newest-row-only judging
+   oscillated {A,B} forever).
+2. **Pre-PR gate (daemon, flow.rs 5.5)**: `undeclared_protected` judges
+   touched paths against `Store::approved_protected_decls` — the UNION of
+   every `approvals`-joined `plan_versions` row. Non-empty ⇒ the approval
+   binding is revoked for the delta, the task re-parks for
+   `factory approve` BEFORE any push. The decls live in SQLite joined to
+   human approvals — outside the worktree, always.
+3. **CI re-check (`.github/workflows/recheck.yml` +
+   `scripts/check_pr_policy.py`)**: extracts BOTH the judge script and the
+   registry from `github.event.pull_request.base.sha` and runs the judge
+   from `/tmp` against its sibling base registry. The PR body arrives as a
+   plain env var (never heredoc-interpolated — defect 3 was shell
+   injection through the body; defect 2 was the PR choosing its own judge
+   code). FAIL = required-check red = `merge_ready` false, with GitHub
+   Free's lack of server-side branch protection compensated by the check
+   being `required_checks`-gated in the daemon's own merge decision.
+
+Declaration format: every matched pattern appears, verbatim, after a
+`Protected paths:` marker — in the approved plan row (layers 1–2) or the
+human-written PR body (layer 3). Substring, per pattern.
+
+## 3. The bootstrap
+
+The paradox (M4-review §7#2): the PR that ADDS the factory entry defines
+its own protection — a task could add itself with zero protected paths.
+Resolution: the bootstrap is a HUMAN commit. The commit that lands the
+`[[repos]]` entry (2026-12-02, this spec's sibling change) simultaneously
+declares the full `protected_paths` set — protection exists before any
+self-modification PR can exist, and every later edit to the protection
+itself is a protected touch, judged from the base, declared in an approved
+plan row. `is_factory` + `[settings] self_modification` cannot be
+self-raised: both are protected (`config/repos.toml`), and the worker
+gate refuses factory tasks while the flag is down.
+
+## 4. The test contract is unchanged and enforced twice
+
+`make fmt` / `make clippy -- -D warnings` / `make test` run as the entry's
+`checks` in the task container (pre-PR, all must pass), and CI re-runs the
+floorplan subset (`cargo test -p factory-exec -p factory-verify -p
+factory-core`) in `recheck.yml`. A behavior change to `factory-core`
+without a failing-then-green test does not exist (AGENTS.md #5); the CI
+gate mechanically catches a PR whose tests do not run.
+
+## 5. Escalation surfaces
+
+When self-modification stalls, the human sees exactly the 12A §10 packet
+(`escalations` table, `factory status`, PR comment via the review loop):
+`ScopeDriftUnresolved` (narrow scope), `BudgetCap` (abandon/resubmit),
+`LoopCap`/`SecurityFinding`/`ReviewerDisagreement` (take over), and
+`InfraFault` (M4-review defect 8: ≥`INFRA_FAULT_BOUND` consecutive
+Infrastructure failures park the task — persistent DNS/docker/git faults
+are an environment alarm, not an infinite retry). `write_escalation` rows
+carry the reason verbatim; the daemon stops touching the row until
+`factory resume` / `factory takeover` / `EscalationAbandon`.
+
+Two self-modification-specific surfaces:
+
+- **Projection anomaly (M4-review §9.A3)**: every tick re-derives each
+  open task's projection from its replay log; a divergence parks the task
+  out of scheduling (`TickReport::anomalous`) instead of driving a corrupt
+  row. Self-modification bug classes (a bad `apply` arm shipped by a
+  self-mod PR) land here, visibly, not silently.
+- **Merge guard (defect 9, owner policy)**: the factory entry is
+  observe-only for merges. `observe_merge` never applies `Merged` to a
+  factory task: a human who merged the PR on GitHub gets an
+  `Escalated { ReviewerDisagreement }` row with a `factory_merge_guard`
+  packet — `factory resume` applies the closeout, abandon leaves the row.
+  Factory master moves only by human hands.
+
+## 6. What a self-modification task CAN change
+
+Everything NOT matched by the entry's protected globs: docs outside
+`docs/specs/`, prompts, `review-guide/`, `docs/onboarding/`, task-side
+helpers, and the non-protected parts of `crates/factory-cli/**` — the
+human-facing surface whose behavior is constrained by the protected core
+it calls. A task that needs a rule changed does not change it: it files
+the drift, parks for approval, and the human's `factory approve` (layer 1)
+plus PR-body declaration (layer 3) move the rule. The orchestrator owns
+policy; agents never decide it (AGENTS.md #2).
+
+## 7. Failure-mode table
+
+| fault | mechanical response |
+|---|---|
+| task edits protected path, undeclared | pre-PR gate: approval revoked, delta plan row parks for approve (before push) |
+| task edits protected path, declared | passes daemon gates; CI judge (base code+data) re-checks independently |
+| task rewrites `scripts/check_pr_policy.py` or the workflow | judge runs from BASE anyway; PR itself is protected-touch |
+| task relaxes `protected_paths` in its diff | registry read from base at both layers; relaxation invisible until merged |
+| task ships an oscillating gate | decls are the cumulative union; the regression test (`approved_protected_decls_accumulate_across_approved_versions`) pins it |
+| infra dies (docker/DNS/git) | retries in place to the bound, then `InfraFault` packet parks the task |
+| corrupt projection after a bad self-mod merge | tick parks the ANOMALY row out of scheduling |
+| human merges factory PR | merge guard parks the row for an explicit resume/abandon |
+| daemon crash mid-mint / mid-`Merged` | boot sweep revokes by `token_mints` rows incl. terminal tasks (defect 7) |

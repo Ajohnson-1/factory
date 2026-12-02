@@ -91,6 +91,20 @@ pub fn dedup_targets(resolved: Vec<ResolvedTarget>) -> Vec<ResolvedTarget> {
         .collect()
 }
 
+/// Keep the IPv4 addresses, in order, as strings (the pure half of
+/// [`resolve_host_v4`], unit-testable without a resolver). IPv4-only is a
+/// policy rule, not an accident: the task bridge carries no IPv6, and
+/// `iptables` ip-family rules reject v6 literals — the firewall judges
+/// exactly the traffic the container can send (M4-review nit: the rule was
+/// only asserted implicitly, inside a DNS-dependent path).
+fn keep_ipv4(addrs: impl IntoIterator<Item = std::net::SocketAddr>) -> Vec<String> {
+    addrs
+        .into_iter()
+        .filter(|a| a.is_ipv4())
+        .map(|a| a.ip().to_string())
+        .collect()
+}
+
 /// Query a host once and return its IPv4 addresses as strings (empty = the
 /// answer held no A record). Split out so [`resolve_to_convergence`] is
 /// unit-testable with a fake rotator; the real call is std's getaddrinfo.
@@ -98,10 +112,7 @@ fn resolve_host_v4(host: &str, port: u16) -> Result<Vec<String>, String> {
     let addrs = (host, port)
         .to_socket_addrs()
         .map_err(|e| format!("resolve egress {host}:{port}: {e}"))?;
-    Ok(addrs
-        .filter(|a| a.is_ipv4())
-        .map(|a| a.ip().to_string())
-        .collect())
+    Ok(keep_ipv4(addrs))
 }
 
 /// Repeatedly resolve until two consecutive full rounds add no new address,
@@ -598,5 +609,28 @@ mod tests {
                 ("151.101.1.183".to_string(), 8080u16),
             ]
         );
+    }
+
+    #[test]
+    fn only_ipv4_answers_reach_the_firewall() {
+        // M4-review nit regression for the v4-only rule: the task bridge
+        // has no IPv6 route and `iptables` (ip-family) rejects v6 literals,
+        // so a mixed answer must yield exactly the v4 addresses, order
+        // kept — and a v6-only answer yields the empty set, which
+        // `resolve_egress` turns into a hard launch error (fail-closed:
+        // allowlisting a v6-only host would promise egress the sandbox
+        // cannot use).
+        let mixed: Vec<std::net::SocketAddr> = vec![
+            "[2606:50c0:8000::7]:443".parse().unwrap(),
+            "140.82.112.4:443".parse().unwrap(),
+            "[2606:50c0:8001::6]:443".parse().unwrap(),
+            "140.82.113.4:443".parse().unwrap(),
+        ];
+        assert_eq!(
+            keep_ipv4(mixed),
+            vec!["140.82.112.4".to_string(), "140.82.113.4".to_string()],
+        );
+        let v6_only: Vec<std::net::SocketAddr> = vec!["[2606:50c0:8000::7]:443".parse().unwrap()];
+        assert!(keep_ipv4(v6_only).is_empty(), "v6 never reaches the chain");
     }
 }

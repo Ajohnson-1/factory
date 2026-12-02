@@ -10,7 +10,7 @@
 //! table (`github = { owner = ..., repo = ... }`), not as a one-line header
 //! with trailing key-values.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -92,6 +92,16 @@ pub struct RepoConfig {
     /// daemon env at launch. Explicit like the other two — the inventory
     /// is enforced per repo, not defaulted.
     pub secrets: Vec<String>,
+    /// The ssh deploy key this repo's fetches/pushes authenticate with,
+    /// as seen INSIDE the daemon container (M4-review defect 9: the key
+    /// was a daemon-global `/run/secrets/discordmod_deploy_key`, so adding
+    /// a second repo meant its pushes carried the wrong key). Path-identical
+    /// convention like `checkout`: the host file is bind-mounted to the
+    /// same path. Absence = the daemon's default key (the key
+    /// `Worker::new` is constructed with); existing registries stay
+    /// byte-compatible.
+    #[serde(default)]
+    pub deploy_key: Option<PathBuf>,
     /// Marks the factory repo's own registry entry: tasks against it are
     /// self-modification and run only while the global
     /// [`Settings::self_modification`] gate is raised (11A §2: the factory
@@ -100,6 +110,17 @@ pub struct RepoConfig {
     /// is not the factory), never enforcement.
     #[serde(default)]
     pub is_factory: bool,
+}
+
+impl RepoConfig {
+    /// The deploy key this repo's git-over-ssh traffic authenticates with:
+    /// the registry's per-repo `deploy_key` when set, the daemon default
+    /// otherwise (M4-review defect 9: one daemon-global key cannot serve
+    /// two repos; `ssh -i` + `IdentitiesOnly=yes` picks the identity
+    /// per fetch/push, so this is the only choice point).
+    pub fn deploy_key_or<'a>(&'a self, default_key: &'a Path) -> &'a Path {
+        self.deploy_key.as_deref().unwrap_or(default_key)
+    }
 }
 
 /// Daemon-wide gates, the optional top-level `[settings]` table of
@@ -287,6 +308,7 @@ secrets = ["DISCORD_BOT_TOKEN", "DISCORD_LOGIN_CLIENT_SECRET", "PROVIDER_OPENAI_
             .iter()
             .map(|s| s.to_string())
             .collect(),
+            deploy_key: None,
             is_factory: false,
         }
     }
@@ -414,6 +436,71 @@ repo = "DiscordMod"
         // enforcement stack was proven live).
         assert!(!cfg.is_factory);
         assert!(load_settings(SHIPPED).self_modification);
+    }
+
+    #[test]
+    fn shipped_file_carries_the_factory_entry_bootstrap() {
+        // M4-review defect 9 + 13A §3: the live config/repos.toml carries
+        // the factory's own entry, and THE SAME FILE declares its
+        // protection (the bootstrap is a human commit; protection exists
+        // before any self-modification PR can). Read from disk so the
+        // runtime file, not a fixture copy, is what the daemon loads.
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../config/repos.toml"
+        ))
+        .expect("the shipped registry file loads");
+        let repos = parse_registry(&text).expect("live registry parses");
+        let cfg = find(&repos, "factory").expect("factory is registered");
+        assert!(cfg.is_factory, "the entry is marked as the factory");
+        assert_eq!(cfg.github.owner, "Ajohnson-1");
+        assert_eq!(cfg.github.repo, "factory");
+        assert_eq!(cfg.base_branch, "master");
+        assert_eq!(cfg.checks.len(), 3, "fmt + clippy + test");
+        assert!(
+            cfg.protected_paths
+                .contains(&"config/repos.toml".to_string()),
+            "the rule set protects the registry itself (13A §2)"
+        );
+        assert!(
+            cfg.protected_paths
+                .contains(&"crates/factory-core/**".to_string()),
+            "the state machine is protected",
+        );
+        assert!(
+            cfg.protected_paths
+                .contains(&".github/workflows/**".to_string()),
+            "the CI judge workflow is protected",
+        );
+        assert_eq!(cfg.required_checks, vec!["policy-recheck".to_string()]);
+        assert_eq!(cfg.reviewers, vec!["correctness", "security"]);
+        assert_eq!(
+            cfg.deploy_key,
+            Some(PathBuf::from("/run/secrets/github_deploy_key_factory")),
+            "the factory entry pins its own deploy key (defect 9)"
+        );
+        // Per-repo identity selection (RepoConfig::deploy_key_or): set wins,
+        // absent falls back to the daemon default.
+        assert_eq!(
+            cfg.deploy_key_or(Path::new("/run/secrets/discordmod_deploy_key")),
+            Path::new("/run/secrets/github_deploy_key_factory")
+        );
+        let dm = find(&repos, "discordmod").expect("discordmod is registered");
+        assert_eq!(dm.deploy_key, None);
+        assert_eq!(
+            dm.deploy_key_or(Path::new("/run/secrets/discordmod_deploy_key")),
+            Path::new("/run/secrets/discordmod_deploy_key"),
+            "entries without the field keep the daemon default"
+        );
+        // The gate: schedulability follows [settings].
+        let settings = load_settings(&text);
+        assert!(settings.self_modification);
+        assert!(schedulable(&settings, cfg).is_ok());
+        let closed = Settings {
+            self_modification: false,
+        };
+        assert!(schedulable(&closed, cfg).is_err());
+        assert!(schedulable(&closed, dm).is_ok());
     }
 
     #[test]

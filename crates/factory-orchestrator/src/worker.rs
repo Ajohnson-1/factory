@@ -88,6 +88,10 @@ pub struct TickReport {
     /// A stop request consumed mid-tick (Some(force)); the tick stopped
     /// early and `run_forever` exits after handling it.
     pub stop_requested: Option<bool>,
+    /// Tasks parked as anomalous this tick (A3): the stored projection and
+    /// the replay disagree, so the row is NOT scheduled until a human
+    /// resolves the divergence (`factory verify` prints both sides).
+    pub anomalous: usize,
 }
 
 /// The per-task decision, factored out of side effects so the whole policy
@@ -695,29 +699,6 @@ impl Worker {
             self.lease_ttl_secs,
             self.drain_timeout_secs,
         )?;
-        // Once per daemon boot (docs/specs/11A §6): drop the expired trace
-        // corpus — files of `Interrupted` runs and of `Cancelled` tasks
-        // that finished ≥30 days ago. Merged/Rejected/Escalated runs are
-        // corpus and never appear here. File first, column second: the
-        // DB must never keep pointing at a path it just lost; an
-        // already-deleted file is the expected state, not an error.
-        let expired = self.store.purge_expired_traces(Utc::now())?;
-        let mut files_gone = 0usize;
-        for (run_id, path) in &expired {
-            match std::fs::remove_file(path) {
-                Ok(()) => files_gone += 1,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => writeln!(out, "boot purge: trace {path} ({run_id}): {e}")?,
-            }
-        }
-        let run_ids: Vec<&str> = expired.iter().map(|(run_id, _)| run_id.as_str()).collect();
-        let cleared = self.store.clear_trace_paths(&run_ids)?;
-        writeln!(
-            out,
-            "boot purge: {} expired trace(s) selected, {} file(s) removed, {cleared} trace_path(s) cleared",
-            expired.len(),
-            files_gone,
-        )?;
         // Once per daemon boot (docs/specs/11A §5): "nothing survives a
         // daemon bounce" — a `docker rm -f` crash bypasses `handle_stop`,
         // so the boot half revokes every un-revoked mint, driven by the
@@ -752,12 +733,65 @@ impl Worker {
     /// side-effectful lives behind `plan_for_task`'s decision and the
     /// integration-tested drive.
     pub fn tick(&self, out: &mut impl Write) -> Result<TickReport, WorkerError> {
+        // Retention sweep (docs/specs/11A §6), once per tick: drop the
+        // expired trace corpus — files of `Interrupted` runs and of
+        // `Cancelled` tasks that finished ≥30 days ago. Merged/Rejected/
+        // Escalated runs are corpus and never appear here. File first,
+        // column second: the DB must never keep pointing at a path it just
+        // lost; an already-deleted file is the expected state, not an
+        // error. In `tick` (not boot-only, M4-review nit): a long-lived
+        // daemon ages the corpus continuously, and a `factory tick`
+        // one-shot sweeps too.
+        let expired = self.store.purge_expired_traces(Utc::now())?;
+        let mut files_gone = 0usize;
+        for (run_id, path) in &expired {
+            match std::fs::remove_file(path) {
+                Ok(()) => files_gone += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => writeln!(out, "tick purge: trace {path} ({run_id}): {e}")?,
+            }
+        }
+        let run_ids: Vec<&str> = expired.iter().map(|(run_id, _)| run_id.as_str()).collect();
+        let cleared = self.store.clear_trace_paths(&run_ids)?;
+        if !expired.is_empty() {
+            writeln!(
+                out,
+                "tick purge: {} expired trace(s) selected, {} file(s) removed, {cleared} trace_path(s) cleared",
+                expired.len(),
+                files_gone,
+            )?;
+        }
         let ids = self.store.open_tasks()?;
         let rows = self.store.all_tasks()?;
         // Re-read the `[settings]` gates every tick (11A §2): a human flip
         // of `self_modification` lands within one poll, no restart.
         let settings = registry_settings(&self.config_path);
         let mut report = TickReport::default();
+        // A3 (M4-review): the board bug this remediation repairs — a row
+        // whose stored projection and replay log disagree (`forge`/crash
+        // shapes) must NEVER be scheduled: every decision below trusts the
+        // projection, the replay is ground truth. Park the row (print +
+        // count + skip scheduling); the human resolves it via
+        // `factory verify`, which prints both sides.
+        let ids: Vec<u64> = ids
+            .into_iter()
+            .filter(|id| match self.store.verify_projection(*id) {
+                Ok(true) => true,
+                Ok(false) => {
+                    report.anomalous += 1;
+                    let _ = writeln!(
+                        out,
+                        "task {id}: ANOMALY — stored projection disagrees with the event replay; scheduling parked"
+                    );
+                    false
+                }
+                Err(e) => {
+                    report.anomalous += 1;
+                    let _ = writeln!(out, "task {id}: verify failed ({e}); scheduling parked");
+                    false
+                }
+            })
+            .collect();
         for id in ids {
             // Stop is polled before every task so a request lands within
             // one drive of latency, not one full tick (12A §9).
@@ -2446,5 +2480,54 @@ is_factory = true
         // A different failure kind resets too.
         let events = vec![rec(infra), rec(f(FailureKind::Agent))];
         assert_eq!(infra_fail_streak(&events), 0);
+    }
+    #[test]
+    fn tick_skips_an_anomalous_task_and_parks_scheduling() {
+        // A3 (M4-review): the projection-vs-replay divergence is the board
+        // bug this remediation repairs. A forged row (stored state !=
+        // replay projection) must never be scheduled: `tick` verifies,
+        // prints the ANOMALY line, counts it in `TickReport::anomalous`,
+        // and leaves the task untouched (no lease churn, no dispatch).
+        // A well-formed neighbour schedules normally beside it.
+        let (store, db_path) = temp_store("tick-anomaly");
+        let bad = implementing_task(&store);
+        // Forge: replay says `Implementing`, the row lies `Received`.
+        store
+            .forge_task_state(bad, &TaskState::Received)
+            .expect("forge");
+        assert!(
+            !store.verify_projection(bad).unwrap(),
+            "the forged row is detectably anomalous"
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "factory-worker-test-{}-tick-anomaly",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::env::set_var("FACTORY_TRACES_DIR", dir.join("traces"));
+        std::env::set_var("FACTORY_PROMPTS_DIR", dir.join("prompts"));
+        std::env::set_var("FACTORY_TOKENS_DIR", dir.join("tokens"));
+        std::env::set_var("FACTORY_CONFIG", dir.join("repos.toml"));
+        let worker = Worker::new(
+            Vec::new(),
+            Store::open(db_path.as_path()).expect("second store"),
+            GitHub::from_token(String::new()),
+            dir.join("id_ed25519"),
+            dir.join("known_hosts"),
+        )
+        .expect("worker");
+        let mut out = Vec::new();
+        let report = worker.tick(&mut out).expect("tick");
+        let log = String::from_utf8(out).expect("utf8");
+        assert_eq!(report.anomalous, 1, "the forged row is counted: {log}");
+        assert!(log.contains(&format!("task {bad}: ANOMALY")), "{log}");
+        assert_eq!(report.claimed, 0, "an anomalous row is never claimed");
+        // Untouched: still anomalous, still `Received`, no lease stamped.
+        assert!(!store.verify_projection(bad).unwrap());
+        assert_eq!(store.project(bad).unwrap().state, TaskState::Received);
+        // The tick also swept traces (idempotent: nothing expired here).
+        assert_eq!(report.failed + report.claimed, 0, "nothing dispatched");
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
     }
 }
