@@ -172,7 +172,12 @@ policy enforcement, mount policy including `FORBIDDEN_CONTAINER_PATHS` + `spec_v
 token policy, protected-path rejection with CI re-check, and trace redaction. Until then, a `config/repos.toml`
 entry for the factory repo MUST NOT be schedulable — the orchestrator refuses tasks whose repo is the factory repo
 while the M4 enforcement flag is unset. Rationale: a self-modifying agent edits the prompts, reviewer config, and
-scoring logic that gate it; those paths are protected in every repo and always Tier 3 (8A §4/§6), and the mechanical
+scoring logic that gate it; in task repos those paths are protected and always Tier 3 (8A §4/§6). The factory's own
+registry entry protects its enforcement surface — the gate commands (`Makefile`), the sandbox image (`Dockerfile`),
+`compose.yaml`, workflows, `scripts/**`, `docs/specs/**`, the registry, and the core crates — with one honest
+deviation from the blanket wording: per 13A §6 the factory's self-modification targets (`AGENTS.md`,
+`review-guide/**`, prompts) stay deliberately unprotected, because they are precisely what a self-modification
+task exists to edit, and the human `approve` flow, not a protected glob, is their gate. The mechanical
 layers above are the only thing standing between an injected self-edit and policy tampering.
 
 ## 8. Day-one floor (M1) vs full policy (M4)
