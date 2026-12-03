@@ -1892,10 +1892,13 @@ impl Worker {
     /// "Newly observed" = the replay projects `Merged` (the A3 discipline:
     /// projection from the log, never the row column) and the id is not
     /// yet in `spot_audited`. The counter and the set are process-local:
-    /// a restart re-observes each closed row once and re-arms the counter
+    /// a restart re-OBSERVES each closed row once and re-arms the counter
     /// from zero, so the cadence is approximate by construction — which
     /// is the feature: S3* cannot predict which merge gets the spot check
-    /// because even this daemon cannot. An unknown reviewer name in the
+    /// because even this daemon cannot. A re-OBSERVED row is not
+    /// re-DISPATCHED: the deterministic run ids make the store the durable
+    /// once-per-row marker (round-1 finding 12, see the prefix check in
+    /// the walk). An unknown reviewer name in the
     /// registry prints the same skip line the gating rounds print. A
     /// pass `Err` is the outcome-probe's infra shape (print +
     /// [`record_infra_fault`] — the merged
@@ -1939,6 +1942,27 @@ impl Worker {
                 continue;
             };
             let sha7 = &sha[..7.min(sha.len())];
+            // Round-1 finding 12: restart tolerance. `spot_audited` and the
+            // counter are process-local, but the run id is deterministic
+            // (`spot-audit-{id}-{sha7}-{name}`), so after a restart the
+            // k-th merged row used to be re-observed: `start_run` hit its
+            // PRIMARY KEY, the audit returned Err, and every previously
+            // audited row printed "infra fault" once per boot. The run
+            // rows ARE the durable marker — if any exist for this row's
+            // merged sha, the audit happened, and re-running it is noise.
+            let audited_prefix = format!("spot-audit-{id}-{sha7}-");
+            if self
+                .store
+                .runs_for(id)?
+                .iter()
+                .any(|r| r.run_id.starts_with(&audited_prefix))
+            {
+                writeln!(
+                    out,
+                    "SPOT-AUDIT task {id} sha {sha7}: run rows already present (audited by an earlier process); skipped"
+                )?;
+                continue;
+            }
             let mut findings = 0usize;
             let mut approvals = 0usize;
             for name in &cfg.reviewers {
@@ -4392,6 +4416,23 @@ spot_audit_every = 1
                 (st.answer.clone(), st.findings.clone())
             };
             let (approved, n) = answer?;
+            // The production pass opens and closes its run row (the run
+            // table is what makes round-1 finding 12's restart check see
+            // an audit that happened); the scripted pass mirrors that
+            // write set too.
+            self.store
+                .start_run(task_id, run_id, 1, role)
+                .map_err(|e| e.to_string())?;
+            self.store
+                .finish_run(
+                    run_id,
+                    RunStatusName::Completed,
+                    None,
+                    None,
+                    Some(0),
+                    Some(0),
+                )
+                .map_err(|e| e.to_string())?;
             // The production pass's exact write set: finding rows keyed
             // UNIQUE by (task, sha, file, line, class) (8A §2)…
             for f in &findings {
@@ -4500,6 +4541,50 @@ spot_audit_every = 1
         assert_eq!(audit.calls(), 2, "the 4th new merge is the k-th again");
         assert_eq!(audit.last_call().expect("call").0, m4);
         let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn spot_audit_survives_restart_without_redispatch() {
+        // Round-1 finding 12: `spot_audited` is process-local, so a fresh
+        // daemon re-OBSERVES every closed row. It must not re-DISPATCH:
+        // the deterministic run ids make the run table the durable
+        // once-per-row marker. Pre-fix the second boot re-ran the audit,
+        // `start_run` collided on the existing PK, and the row printed an
+        // infra fault per boot per role.
+        let (store, db_path) = temp_store("spot-restart");
+        let m = merged_task_at(&store, &db_path, "audit", outcome_now());
+        let (mut worker, dir) = worker_on(&db_path, "spot-restart");
+        worker.repos = parse_registry(AUDIT_REGISTRY).expect("audit registry");
+        let audit = ScriptedAudit::new(&store, Ok((true, 1)), vec![]);
+        worker.spot_audit = Box::new(audit.clone());
+        let mut out = Vec::new();
+        worker.spot_audit_merged(&mut out).expect("boot 1");
+        assert_eq!(audit.calls(), 1, "cadence 1 audits the new merge");
+        // Boot 2: a brand-new worker, empty process-local set.
+        let (mut worker2, dir2) = worker_on(&db_path, "spot-restart-2");
+        worker2.repos = parse_registry(AUDIT_REGISTRY).expect("audit registry");
+        let audit2 = ScriptedAudit::new(&store, Ok((true, 1)), vec![]);
+        worker2.spot_audit = Box::new(audit2.clone());
+        let mut out2 = Vec::new();
+        worker2.spot_audit_merged(&mut out2).expect("boot 2");
+        let log2 = String::from_utf8(out2).expect("utf8");
+        assert_eq!(audit2.calls(), 0, "the store says it was audited: {log2}");
+        assert!(
+            log2.contains("run rows already present (audited by an earlier process)"),
+            "the skip is stated, not silent: {log2}"
+        );
+        assert!(
+            !log2.contains("infra fault"),
+            "no phantom infra fault across a restart: {log2}"
+        );
+        assert_eq!(
+            audit_run_ids(&db_path, "review_verdicts", m).len(),
+            1,
+            "the durable audit rows are still exactly one pass deep"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
         clean(&db_path);
     }
 
@@ -4955,6 +5040,75 @@ spot_audit_every = 1
                 "task {id}: walked claims release their lease"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn cap_zero_parks_dispatch_loudly_and_keeps_rows_claimable() {
+        // Round-1 finding 10, pinned: `max_parallel_tasks = 0` is the
+        // documented pause-claiming knob — every launch-capable row prints
+        // the cap line and stays open (no claim, no dispatch), and unlike
+        // the regulator latch there is no daemon-wide park: human-parked
+        // rows keep being walked, and every row stays claimable by anyone.
+        // The sibling opt-outs (watch window `outcome_watch_days = 0`)
+        // share the rule: 0 is a deliberate operator answer, never an
+        // accident.
+        let (store, db_path) = temp_store("cap-zero");
+        let id = store.create_task("do the thing", "r").expect("create");
+        store
+            .record(
+                id,
+                &TaskEvent::PlanningStarted {
+                    run_id: format!("factory-task{id}-planner-1"),
+                },
+                &format!("planning:{id}"),
+            )
+            .expect("planning");
+        store
+            .record(
+                id,
+                &TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h".into(),
+                    tier: RiskTier::Tier2,
+                },
+                &format!("plan_generated:{id}:1"),
+            )
+            .expect("plan");
+        store
+            .record(
+                id,
+                &TaskEvent::PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+                &format!("plan_approved:{id}:1"),
+            )
+            .expect("approve");
+        // `Approved` is launch-capable (it dispatches the implementer).
+        let (worker, dir) = worker_on(&db_path, "cap-zero");
+        std::fs::write(
+            &worker.config_path,
+            "[settings]\nself_modification = false\nmax_parallel_tasks = 0\n",
+        )
+        .expect("registry settings");
+        let mut out = Vec::new();
+        let report = worker.tick(&mut out).expect("tick");
+        let log = String::from_utf8(out).expect("utf8");
+        assert_eq!(report.claimed, 0, "cap 0 launches nothing: {log}");
+        assert!(
+            log.contains("launch cap 0 reached (max_parallel_tasks)"),
+            "the pause prints its reason, it never starves silently: {log}"
+        );
+        assert!(
+            !worker.regulator.latched(),
+            "a knob at 0 is operator choice, not an anomaly"
+        );
+        assert!(
+            store.claim(id, "someone-else", 60).expect("claim"),
+            "the capped row stays fully claimable"
+        );
         let _ = std::fs::remove_dir_all(&dir);
         clean(&db_path);
     }

@@ -1905,13 +1905,21 @@ pub(crate) fn escalate_budget(
             )?;
         }
         _ => {
+            // Round-1 finding 11: this arm carried the SAME collision the
+            // arm above fixed — `{usage.agent_invocations}` does not move
+            // across a resume (usage is cumulative, invocations unchanged
+            // when the cap is still exceeded at the same count), so the
+            // re-escalation after `factory escalate` appended NOTHING
+            // while `write_escalation` still fired a fresh packet EVERY
+            // tick. Tail-keyed like its sibling: post-resume escalations
+            // append fresh, crashed-tick re-runs still collide.
             store.record(
                 task_id,
                 &TaskEvent::AgentRunFailed {
                     run_id: planned_run_id.to_string(),
                     kind: FailureKind::BudgetExhaustion,
                 },
-                &format!("escalated:{task_id}:budget_cap:{}", usage.agent_invocations),
+                &format!("escalated:{task_id}:budget_cap:{tail}"),
             )?;
         }
     }
@@ -2680,6 +2688,89 @@ mod tests {
             events
                 .iter()
                 .filter(|r| matches!(r.event, TaskEvent::BudgetExhausted { .. }))
+                .count(),
+            2,
+            "both escalations are log facts, not swallowed collisions"
+        );
+        clean(&db_path);
+    }
+
+    #[test]
+    fn any_state_budget_re_escalation_after_resume_appends_fresh() {
+        // Round-1 finding 11 mirror of the test above for the `_`-state
+        // arm (`Approved`: the gate refuses the launch before any
+        // implementer exists, so the escalation rides
+        // `AgentRunFailed { BudgetExhaustion }`). Its key used to be
+        // `{usage.agent_invocations}`, which does NOT move across a
+        // resume: the second escalation collided (no event, row stayed
+        // `Approved`) while the packet was rewritten every tick.
+        let (store, db_path) = temp_store("budget-resume-approved");
+        let id = store.create_task("approved spin", "r").expect("create");
+        store
+            .record(
+                id,
+                &TaskEvent::PlanningStarted {
+                    run_id: format!("r{id}"),
+                },
+                &format!("planning:{id}"),
+            )
+            .expect("planning");
+        store
+            .record(
+                id,
+                &TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h".into(),
+                    tier: RiskTier::Tier2,
+                },
+                &format!("plan_generated:{id}:1"),
+            )
+            .expect("plan");
+        store
+            .record(
+                id,
+                &TaskEvent::PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+                &format!("plan_approved:{id}:1"),
+            )
+            .expect("approve");
+        assert_eq!(store.project(id).expect("p0").state, TaskState::Approved);
+        escalate_budget(&store, id, "tokens", "factory-task{id}-implementer-1").expect("e1");
+        assert_eq!(
+            store.project(id).expect("p1").state,
+            TaskState::Escalated,
+            "the any-state route parks from Approved"
+        );
+        store
+            .record(id, &TaskEvent::EscalationResume, &format!("esc:{id}"))
+            .expect("resume");
+        assert_eq!(
+            store.project(id).expect("p2").state,
+            TaskState::Approved,
+            "resume restores Approved"
+        );
+        // Same run id, same cumulative invocations — the old key collided
+        // here and the row spun: gate refused, event swallowed, packet
+        // rewritten each tick.
+        escalate_budget(&store, id, "tokens", "factory-task{id}-implementer-1").expect("e2");
+        assert_eq!(
+            store.project(id).expect("p3").state,
+            TaskState::Escalated,
+            "re-exhaustion after resume parks again from Approved"
+        );
+        let events = store.replay(id).expect("replay");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|r| matches!(
+                    &r.event,
+                    TaskEvent::AgentRunFailed {
+                        kind: FailureKind::BudgetExhaustion,
+                        ..
+                    }
+                ))
                 .count(),
             2,
             "both escalations are log facts, not swallowed collisions"
