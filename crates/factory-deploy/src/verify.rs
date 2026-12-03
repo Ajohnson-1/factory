@@ -519,7 +519,7 @@ fn verify_self(runner: &dyn Runner, dir: &str) -> VerifyVerdict {
         Some(ts) => {
             let shown = run(
                 runner,
-                &format!("systemctl --user show {SELF_UNIT} -p ActiveEnterTimestamp"),
+                &format!("TZ=UTC0 systemctl --user show {SELF_UNIT} -p ActiveEnterTimestamp"),
             );
             match (parse_systemd_ts(&shown.stdout), parse_deploy_ts(&ts)) {
                 (Some(entered), Some(deployed)) if entered >= deployed => (
@@ -541,7 +541,7 @@ fn verify_self(runner: &dyn Runner, dir: &str) -> VerifyVerdict {
                 (None, _) => (
                     false,
                     format!(
-                        "ActiveEnterTimestamp unreadable from `systemctl show` output '{}'",
+                        "ActiveEnterTimestamp unreadable from `systemctl show` output '{}' — expected UTC (TZ=UTC0 was requested) or a numeric offset; a bare zone abbreviation fails closed rather than skewing the bound",
                         clip(shown.stdout.trim(), 120)
                     ),
                 ),
@@ -585,16 +585,27 @@ fn verify_self(runner: &dyn Runner, dir: &str) -> VerifyVerdict {
     }
 }
 
-/// `systemctl show -p ActiveEnterTimestamp` prints `Fri 2026-12-03
-/// 04:44:40 UTC` (empty or `n/a` for a unit that never started).
+/// `systemctl show -p ActiveEnterTimestamp` prints
+/// `Fri 2026-12-03 04:44:40 UTC` (empty or `n/a` for a unit that never
+/// started) — and on a NON-UTC host it prints that host's zone: systemd's
+/// formatter does not reliably honor `TZ`, so the probe asks for UTC
+/// (`TZ=UTC0`, round-2 minor: assuming the UTC token silently re-based a
+/// `CEST` stamp by hours, shifting the restart-landed floor) but the
+/// parser does NOT assume the answer. It accepts a numeric offset tail
+/// (`+0100` / `+01:00` via `%z`) or a literal `UTC`, and REFUSES anything
+/// else: an unresolvable zone abbreviation fails closed (None ⇒ check
+/// FAILS loudly) instead of silently skewing the bound.
 fn parse_systemd_ts(out: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     let body = out
         .lines()
         .find_map(|l| l.strip_prefix("ActiveEnterTimestamp="))?
         .trim();
-    let body = body.strip_suffix(" UTC").unwrap_or(body);
     let (_, rest) = body.split_once(' ')?; // drop the weekday token
-    chrono::NaiveDateTime::parse_from_str(rest, "%Y-%m-%d %H:%M:%S")
+    if let Ok(dt) = chrono::DateTime::parse_from_str(rest, "%Y-%m-%d %H:%M:%S %z") {
+        return Some(dt.with_timezone(&chrono::Utc));
+    }
+    let naive = rest.strip_suffix(" UTC")?;
+    chrono::NaiveDateTime::parse_from_str(naive.trim(), "%Y-%m-%d %H:%M:%S")
         .ok()
         .map(|n| chrono::TimeZone::from_utc_datetime(&chrono::Utc, &n))
 }
@@ -2147,6 +2158,40 @@ mod tests {
             .calls()
             .iter()
             .all(|c| !c.contains("ActiveEnterTimestamp")));
+    }
+
+    #[test]
+    fn systemd_ts_parser_is_zone_proofed() {
+        // Round-2 minor R2-2: the probe requests TZ=UTC0, but the parser
+        // may not ASSUME the answer — a non-UTC host used to make
+        // restart-landed fail every verify (or worse, before the fail
+        // closed: read a CEST stamp as UTC and skew the bound by hours).
+        use chrono::{TimeZone, Utc};
+        let utc = parse_systemd_ts("ActiveEnterTimestamp=Fri 2026-12-03 04:44:40 UTC\n");
+        assert_eq!(
+            utc,
+            Some(
+                Utc.with_ymd_and_hms(2026, 12, 3, 4, 44, 40)
+                    .single()
+                    .expect("valid utc")
+            )
+        );
+        // A numeric offset tail resolves to the true instant:
+        // 05:44:40+0100 is the same moment as 04:44:40 UTC.
+        let offset = parse_systemd_ts("ActiveEnterTimestamp=Fri 2026-12-03 05:44:40 +0100\n");
+        assert_eq!(offset, utc, "offset tail resolves to the same instant");
+        assert!(
+            parse_systemd_ts("ActiveEnterTimestamp=Fri 2026-12-03 5:44:40 PM +01:00").is_none(),
+            "a 12-hour clock is not systemd's format"
+        );
+        // An unresolvable zone ABBREVIATION fails closed — never a guess.
+        assert!(
+            parse_systemd_ts("ActiveEnterTimestamp=Fri 2026-12-03 05:44:40 CEST\n").is_none(),
+            "a bare zone name must not be re-based as UTC"
+        );
+        // Never-started units and noise.
+        assert!(parse_systemd_ts("ActiveEnterTimestamp=n/a\n").is_none());
+        assert!(parse_systemd_ts("").is_none());
     }
 
     #[test]

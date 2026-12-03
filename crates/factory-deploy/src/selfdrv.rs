@@ -211,6 +211,13 @@ pub fn self_deploy(
         }
     }
 
+    // The ledger ts is captured BEFORE the arm (round-2 minor): the
+    // restart-landed floor is the unit's ActiveEnterTimestamp ≥ the last
+    // history ts, and the armed restart fires ~2 s after this call — a ts
+    // stamped after the arm round-trip could POSTDATE the actual restart
+    // and make the honest check fail its own deploy. Pre-arm, the bound
+    // is strictly older than the restart that lands.
+    let entry_ts = now_ts();
     // Arm the detached restart; return IMMEDIATELY — completion is the
     // verify gate's proof (unit active + a board poll after the restart).
     let arm = runner.run(&arm_command(), None, ARM_TIMEOUT_MS);
@@ -223,7 +230,7 @@ pub fn self_deploy(
     }
     let via = format!("systemd-run {UNIT} in {RESTART_ARM_SECONDS}s");
     let entry = HistoryEntry {
-        ts: now_ts(),
+        ts: entry_ts,
         sha: sha.clone(),
         short: short.clone(),
         image: SELF_IMAGE.to_string(),
@@ -361,6 +368,10 @@ pub fn self_rollback(
             ),
         });
     }
+    // Pre-arm ts capture, same bound reasoning as `self_deploy`
+    // (round-2 minor): the ledger ts must never postdate the restart it
+    // documents.
+    let entry_ts = now_ts();
     let arm = runner.run(&arm_command(), None, ARM_TIMEOUT_MS);
     if arm.code != Some(0) {
         return Err(DeployError::Remote {
@@ -371,7 +382,7 @@ pub fn self_rollback(
     }
     let via = format!("systemd-run {UNIT} in {RESTART_ARM_SECONDS}s");
     let entry = HistoryEntry {
-        ts: now_ts(),
+        ts: entry_ts,
         sha: sha.clone(),
         short: target.short.clone(),
         image: SELF_IMAGE.to_string(),
@@ -417,6 +428,7 @@ mod tests {
     use super::*;
     use crate::config::Driver;
     use crate::ssh::fake::FakeRunner;
+    use crate::ssh::{Run, Runner};
 
     fn spec() -> DeploySpec {
         DeploySpec {
@@ -825,5 +837,111 @@ mod tests {
         let o = self_rollback(&f, &spec(), &mut sink).unwrap();
         assert_eq!(o.sha, PREV);
         assert!(o.restart_armed);
+    }
+
+    /// Runner wrapper that STAMPS the wall clock around the `systemd-run`
+    /// arm and delays it 40 ms — the in-process fake completes a command
+    /// in microseconds, so without the delay "captured before the arm"
+    /// and "captured after" land in the same millisecond and the ordering
+    /// is unobservable.
+    struct ArmStamped<'a> {
+        inner: &'a FakeRunner,
+        arm_before_ms: std::sync::Mutex<u64>,
+    }
+    fn now_ms() -> u64 {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_millis() as u64
+    }
+    impl Runner for ArmStamped<'_> {
+        fn run(&self, cmd: &str, stdin: Option<&str>, timeout_ms: u64) -> Run {
+            let arm = cmd.contains("systemd-run");
+            if arm {
+                *self.arm_before_ms.lock().unwrap() = now_ms();
+            }
+            let r = self.inner.run(cmd, stdin, timeout_ms);
+            if arm {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            r
+        }
+    }
+    fn entry_ts_from_append(cmd: &str) -> u64 {
+        // `printf '%s\n' '<json>' >> dir/.deploy-history` — take the
+        // brace-balanced span between the first `{` and the last `}`.
+        let open = cmd.find('{').expect("append carries the entry json");
+        let close = cmd.rfind('}').expect("entry json closes");
+        let v: serde_json::Value =
+            serde_json::from_str(&cmd[open..=close]).expect("entry json parses");
+        chrono::DateTime::parse_from_rfc3339(v["ts"].as_str().expect("ts"))
+            .expect("ts parses as RFC3339")
+            .timestamp_millis() as u64
+    }
+
+    #[test]
+    fn ledger_ts_is_captured_before_the_restart_arm() {
+        // Round-2 minor R2-3: with `ts: now_ts()` AFTER the arm, the
+        // ledger entry can postdate the actual restart (the unit enters
+        // active ~arm+2 s, the append rides ssh/runner latency) and the
+        // restart-landed gate FALSE-FAILs a deploy that landed. The floor
+        // must predate the arm: entry ts ≤ arm start. Pre-fix the 40 ms
+        // delay puts every captured ts at arm_before+40ms, failing here.
+        let _env = env_guard();
+        let f = FakeRunner::new();
+        script_ff(&f, HEAD);
+        // previous entry is a DIFFERENT sha ⇒ idempotence guard proceeds
+        f.enqueue_ok(hist_entry(
+            "2026-12-01T09:00:00.000Z",
+            PREV,
+            "abcd123",
+            "deploy",
+        ));
+        f.enqueue_ok("Running in transient scope\n"); // arm
+        f.enqueue_ok(""); // append
+        let w = ArmStamped {
+            inner: &f,
+            arm_before_ms: std::sync::Mutex::new(0),
+        };
+        let mut sink = |_l: &str| {};
+        self_deploy(&w, &spec(), &mut sink).expect("deploy");
+        let arm_before = *w.arm_before_ms.lock().unwrap();
+        assert_ne!(arm_before, 0, "the arm really ran through the stamp");
+        let entry_ms = entry_ts_from_append(f.cmds().last().expect("append"));
+        assert!(
+            entry_ms <= arm_before + 1,
+            "ledger ts {entry_ms} postdates the arm start {arm_before} — the entry would bound restart-landed above the real restart"
+        );
+    }
+
+    #[test]
+    fn rollback_ledger_ts_is_captured_before_the_restart_arm() {
+        let _env = env_guard();
+        let f = FakeRunner::new();
+        f.enqueue_ok(""); // test -d .git
+        f.enqueue_ok(""); // clean
+        f.enqueue_ok(format!(
+            "{}\n{}",
+            hist_entry("2026-12-02T01:00:00.000Z", PREV, "abcd123", "deploy"),
+            hist_entry("2026-12-03T01:00:00.000Z", HEAD, "cafe123", "deploy"),
+        )); // bounce target = PREV
+        f.enqueue_ok(""); // checkout --detach PREV
+        f.enqueue_ok(format!("{PREV}\n")); // rev-parse HEAD
+        f.enqueue_ok("Running in transient scope\n"); // arm
+        f.enqueue_ok(""); // append
+        let w = ArmStamped {
+            inner: &f,
+            arm_before_ms: std::sync::Mutex::new(0),
+        };
+        let mut sink = |_l: &str| {};
+        self_rollback(&w, &spec(), &mut sink).expect("rollback");
+        let arm_before = *w.arm_before_ms.lock().unwrap();
+        assert_ne!(arm_before, 0, "the arm really ran through the stamp");
+        let entry_ms = entry_ts_from_append(f.cmds().last().expect("append"));
+        assert!(
+            entry_ms <= arm_before + 1,
+            "rollback ledger ts {entry_ms} postdates the arm start {arm_before}"
+        );
     }
 }
