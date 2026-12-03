@@ -27,14 +27,19 @@
 //   ai-hosts-probe         — a node probe delivered on SSH STDIN to
 //     `compose exec -T bot node -` (the image has no curl; node global fetch),
 //     run budget 60s, per-fetch AbortSignal 30s (cold embedder load observed
-//     ~13s). The endpoint config is discovered from the bot container's own
-//     env (`exec -T bot printenv SUSHI_HOST / MEMORY_EMBEDDING_HOST /
-//     VMLX_HOST` — DeploySpec carries no host fields; a missing host var FAILS
-//     with a named detail, zero probe calls). The embeddings target is composed
-//     host-side as (memoryEmbeddingHost || vmlxHost) verbatim + '/embeddings'
-//     (embedder.js hostUrl() parity — never a port guess) and baked into the
-//     payload's first line `const EMBED_TARGET = <json>;` — the old stdin
-//     mechanism, mirrored. The probe GETs <sushiHost>:12345/v1/models (data
+//     ~13s). The endpoint config is the SHARED hostCfg: the parsed
+//     /app/config/config.json the memory gate read (`exec -T bot cat`, the
+//     bind-mounted prod truth — the live compose layout sets NO AI-host env
+//     vars, first live verify 2026-12-03; sushiHost is read by PROBE_SRC
+//     itself inside the container, no harness discovery). An unreadable/
+//     unparseable config SKIPS the probe with the named
+//     "host config unreadable" detail, zero probe calls. The embeddings
+//     target is composed host-side as (memoryEmbeddingHost || vmlxHost)
+//     verbatim + '/embeddings' (embedder.js hostUrl() parity — never a port
+//     guess) and baked into the payload's first line
+//     `const EMBED_TARGET = <json>;` (JSON.stringify parity: falsy config ⇒
+//     `null`, and the probe names the missing config itself) — the old
+//     stdin mechanism, mirrored. The probe GETs <sushiHost>:12345/v1/models (data
 //     must be a non-empty array) and POSTs the embeddings endpoint, printing
 //     MODELS=/EMBED_DIM=; EMBED_DIM must equal the memory gate's expected dim —
 //     2560 means the sushi chat endpoint is answering /v1/embeddings (the
@@ -386,7 +391,7 @@ pub fn verify_deploy_with_pause(
     });
 
     // ---- 2. memory boot vs strict config intent --------------------------------
-    let (pass, detail, expected_dim) = memory_gate(runner, dir, &started);
+    let (pass, detail, expected_dim, host_cfg) = memory_gate(runner, dir, &started);
     checks.push(Check {
         name: "memory-boot-consistency".into(),
         pass,
@@ -396,9 +401,12 @@ pub fn verify_deploy_with_pause(
     // ---- 3. in-container AI hosts probe (ssh stdin payload) ---------------------
     // (gate numbering follows the deleted verify-deploy.js order: discovery,
     // health s1/s2, memory-boot-consistency, ai-hosts-probe, gateway-ready,
-    // logs-classifier.) Transient infra retries IN PLACE on the pause hook;
+    // logs-classifier.) The gate consumes the SAME parsed config.json the
+    // memory gate read — the old verify's shared `hostCfg` — for the
+    // embeddings target. Transient infra retries IN PLACE on the pause hook;
     // config defects run exactly once.
-    let (probe_pass, probe_detail) = probe_gate(runner, dir, expected_dim, pause);
+    let (probe_pass, probe_detail) =
+        probe_gate(runner, dir, expected_dim, host_cfg.as_ref(), pause);
     checks.push(Check {
         name: "ai-hosts-probe".into(),
         pass: probe_pass,
@@ -879,14 +887,15 @@ fn extract_dim(line: &str) -> Option<f64> {
 }
 
 /// Gate 2: boot lines vs STRICT config intent. Returns (pass, detail,
-/// expected_dim); the dim is Some once the host config was read and parsed —
-/// the ai-hosts-probe gate consumes it (the old verify shared hostCfg the
-/// same way), None when this gate aborted before any intent could be derived.
+/// expected_dim, host_cfg); dim is Some and host_cfg the parsed document
+/// once the config was read and parsed — the ai-hosts-probe gate consumes
+/// both exactly the way the old verify shared `hostCfg`, and both stay None
+/// when this gate aborted before any intent could be derived.
 fn memory_gate(
     runner: &dyn Runner,
     dir: &str,
     started: &HashMap<String, Option<String>>,
-) -> (bool, String, Option<f64>) {
+) -> (bool, String, Option<f64>, Option<serde_json::Value>) {
     let logs = run(
         runner,
         &format!(
@@ -906,6 +915,7 @@ fn memory_gate(
                 clip(trim2(logs.stderr.trim(), cfg.stderr.trim()), 300)
             ),
             None,
+            None,
         );
     }
     if cfg.code != Some(0) {
@@ -916,6 +926,7 @@ fn memory_gate(
                 unwrap_code(cfg.code),
                 clip(cfg.stderr.trim(), 200)
             ),
+            None,
             None,
         );
     }
@@ -928,6 +939,7 @@ fn memory_gate(
                     "config.json is not parseable JSON: {}",
                     clip(cfg.stdout.trim(), 120)
                 ),
+                None,
                 None,
             )
         }
@@ -976,6 +988,7 @@ fn memory_gate(
                 "aiMemoryEnabled={raw_json} is not a JSON boolean — the runtime treats only strict true as enabled (a string value silently disables memory; env AI_MEMORY_ENABLED={env_json} is not 'true')"
             ),
             Some(expected_dim),
+            Some(host_cfg.clone()),
         );
     }
     let intent = env_enabled
@@ -1057,7 +1070,7 @@ fn memory_gate(
             "no memory boot line in the scanned log window".into(),
         )
     };
-    (pass, detail, Some(expected_dim))
+    (pass, detail, Some(expected_dim), Some(host_cfg))
 }
 
 /// embedder.js hostUrl() parity (the old verify-deploy.js:163-168
@@ -1065,6 +1078,23 @@ fn memory_gate(
 /// slashes stripped, '/embeddings' appended. Never a port/path guess.
 fn embed_endpoint(raw: &str) -> String {
     format!("{}/embeddings", raw.trim_end_matches('/'))
+}
+
+/// Node `cfg.memoryEmbeddingHost || cfg.vmlxHost` (verify-deploy.js:164):
+/// JS || truthiness — absent, null, false, "" and 0 fall through; any other
+/// value is the raw host (numbers/true stringify, as JS would coerce them).
+/// None = both falsy = embedEndpoint's `null` (EMBED_TARGET = null).
+fn embed_raw_from_cfg(cfg: &serde_json::Value) -> Option<String> {
+    ["memoryEmbeddingHost", "vmlxHost"]
+        .iter()
+        .filter_map(|key| cfg.get(*key))
+        .find_map(|v| match v {
+            serde_json::Value::Null | serde_json::Value::Bool(false) => None,
+            serde_json::Value::String(s) if s.is_empty() => None,
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Number(n) if n.as_f64() == Some(0.0) => None,
+            other => Some(other.to_string()),
+        })
 }
 
 /// A probe run classified as TRANSIENT infra: RETRYABLE=1 marker on probe
@@ -1229,13 +1259,16 @@ fn probe_outcome(
     (true, detail)
 }
 
-/// Gate 3: the in-container AI hosts probe. The endpoints are NOT in
-/// DeploySpec (FINAL — nine fields), so the gate discovers them from the bot
-/// container's own env via `compose exec -T bot printenv` — the memory gate's
-/// mechanism: SUSHI_HOST must be set; the embeddings raw host is
-/// MEMORY_EMBEDDING_HOST ?? VMLX_HOST (embedder.js hostUrl() precedence).
-/// A missing host var FAILS with a named detail and ZERO probe calls (the
-/// probe would only echo its own config-missing error back, 60s later).
+/// Gate 3: the in-container AI hosts probe. Discovery is the SHARED
+/// hostCfg — the parsed /app/config/config.json the memory gate already
+/// read (the old verify-deploy.js:345→425 `hostCfg` chain), because that
+/// bind-mounted file is prod truth: the live compose layout (first live
+/// verify, 2026-12-03) sets NO AI-host env vars in the bot container, so
+/// env-based discovery could never pass a real deploy. The embeddings raw
+/// host is memoryEmbeddingHost || vmlxHost under JS truthiness; absent ⇒
+/// EMBED_TARGET = null is baked and the probe names the missing config
+/// itself (exit 1), exactly like the original. sushiHost needs no harness
+/// discovery at all — PROBE_SRC reads config.json inside the container.
 /// expected_dim None = the memory gate never got a readable config — same
 /// skip the old verify recorded as `skipped: host config unreadable`.
 /// The stdin payload mirrors the old injection exactly:
@@ -1249,35 +1282,24 @@ fn probe_gate(
     runner: &dyn Runner,
     dir: &str,
     expected_dim: Option<f64>,
+    host_cfg: Option<&serde_json::Value>,
     pause: &dyn Fn(std::time::Duration),
 ) -> (bool, String) {
-    if env_var(runner, dir, "bot", "SUSHI_HOST").is_none() {
-        return (
-            false,
-            "host config missing: SUSHI_HOST is not set in the bot container env (compose printenv) — probe skipped, zero probe calls".into(),
-        );
-    }
-    let embed_raw = env_var(runner, dir, "bot", "MEMORY_EMBEDDING_HOST")
-        .or_else(|| env_var(runner, dir, "bot", "VMLX_HOST"));
-    let Some(embed_raw) = embed_raw else {
-        return (
-            false,
-            "host config missing: neither MEMORY_EMBEDDING_HOST nor VMLX_HOST is set in the bot container env (compose printenv) — no embeddings endpoint (memoryEmbeddingHost || vmlxHost parity) — probe skipped, zero probe calls".into(),
-        );
-    };
     let Some(expected_dim) = expected_dim else {
         return (
             false,
             "skipped: host config unreadable (see memory-boot-consistency) — probe skipped, zero probe calls".into(),
         );
     };
-    let embed_target = embed_endpoint(&embed_raw);
+    let embed_target = host_cfg
+        .and_then(embed_raw_from_cfg)
+        .map(|raw| embed_endpoint(&raw));
     // The old payload, mirrored: `const probeInput =
     // \`const EMBED_TARGET = ${JSON.stringify(embedTarget)};\n${PROBE_SRC}\``
     // — the target arrives baked-in as a const line so the probe mirrors
-    // embedder.js hostUrl() EXACTLY without guessing.
-    let target_lit =
-        serde_json::to_string(&embed_target).unwrap_or_else(|_| format!("\"{embed_target}\""));
+    // embedder.js hostUrl() EXACTLY without guessing; None stringifies to
+    // `null` (JSON.stringify(null) parity).
+    let target_lit = serde_json::to_string(&embed_target).unwrap_or_else(|_| "null".to_string());
     let payload = format!("const EMBED_TARGET = {target_lit};\n{PROBE_SRC}");
     let cmd = format!("cd {dir} && docker compose --env-file {ENV_FILE} exec -T bot node -");
     let mut probe = runner.run(&cmd, Some(&payload), PROBE_TIMEOUT_MS);
@@ -1605,22 +1627,16 @@ mod tests {
         );
         f.on(
             "exec -T bot cat",
-            vec![ok_line("{\"aiMemoryEnabled\":true}")],
+            vec![ok_line(
+                "{\"aiMemoryEnabled\":true,\"sushiHost\":\"http://192.168.0.145:12345/v1\",\"memoryEmbeddingHost\":\"http://192.168.0.145:8080/v1\"}"
+            )],
         );
         // printenv exit 1 for both env vars = unset = the NORMAL answer.
         f.on("printenv AI_MEMORY_ENABLED", vec![exit(1, "", "")]);
         f.on("printenv MEMORY_EMBEDDING_DIMENSION", vec![exit(1, "", "")]);
-        // ai-hosts-probe discovery: sushi host set, embed host set (vmlx
-        // unset = the NORMAL answer); probe prints its contract lines.
-        f.on(
-            "printenv SUSHI_HOST",
-            vec![ok_line("http://192.168.0.145:12345/v1\n")],
-        );
-        f.on(
-            "printenv MEMORY_EMBEDDING_HOST",
-            vec![ok_line("http://192.168.0.145:8080/v1\n")],
-        );
-        f.on("printenv VMLX_HOST", vec![exit(1, "", "")]);
+        // ai-hosts-probe: endpoints come from the config.json above (prod
+        // layout — no AI-host env in the bot container); probe prints its
+        // contract lines.
         f.on(
             "exec -T bot node -",
             vec![ok_line("MODELS=3\nEMBED_DIM=1024\n")],
@@ -2315,13 +2331,16 @@ mod tests {
     fn probe_stdin_carries_verbatim_source_and_baked_target() {
         // The old injection, mirrored: `const EMBED_TARGET = <json>;` +
         // newline + PROBE_SRC byte-for-byte, delivered on the probe call's
-        // stdin. memoryEmbeddingHost beats VMLX_HOST verbatim, trailing
-        // slashes stripped, '/embeddings' appended (hostUrl() parity — no
-        // port guessing).
+        // stdin. memoryEmbeddingHost beats vmlxHost (JS || truthiness),
+        // trailing slashes stripped, '/embeddings' appended (hostUrl()
+        // parity — no port guessing). Hosts come from the shared
+        // config.json read, never from container env.
         let f = happy_runner();
         f.on(
-            "printenv MEMORY_EMBEDDING_HOST",
-            vec![ok_line("http://embed.local:9999/custom/v1///\n")],
+            "exec -T bot cat",
+            vec![ok_line(
+                "{\"aiMemoryEnabled\":true,\"memoryEmbeddingHost\":\"http://embed.local:9999/custom/v1///\",\"vmlxHost\":\"http://vmlx.local/v1\"}"
+            )],
         );
         let v = verify_deploy_with_pause(&f, &spec_docker(), &noop);
         assert!(
@@ -2343,12 +2362,14 @@ mod tests {
             stdin.contains("AbortSignal.timeout(30000)"),
             "the 30s per-fetch budget rides in the source"
         );
-        // vmlxHost fallback: MEMORY_EMBEDDING_HOST unset → VMLX verbatim.
+        // vmlxHost fallback: empty memoryEmbeddingHost is falsy (JS ||), so
+        // vmlxHost rides verbatim.
         let f = happy_runner();
-        f.on("printenv MEMORY_EMBEDDING_HOST", vec![exit(1, "", "")]);
         f.on(
-            "printenv VMLX_HOST",
-            vec![ok_line("http://192.168.0.145:8080/v1\n")],
+            "exec -T bot cat",
+            vec![ok_line(
+                "{\"aiMemoryEnabled\":true,\"memoryEmbeddingHost\":\"\",\"vmlxHost\":\"http://192.168.0.145:8080/v1\"}"
+            )],
         );
         let v = verify_deploy_with_pause(&f, &spec_docker(), &noop);
         assert!(
@@ -2485,35 +2506,84 @@ mod tests {
     }
 
     #[test]
-    fn probe_missing_host_env_fails_with_zero_probe_runs() {
-        // SUSHI_HOST unset (printenv exit 1) → named FAIL, the 60s probe is
-        // never dispatched.
+    fn probe_missing_embedding_config_bakes_null_target() {
+        // Node parity (verify-deploy.js:425): hostCfg readable but no
+        // embedding host → EMBED_TARGET = null is baked and the probe STILL
+        // runs; the probe names the missing config itself (exit 1 stderr).
         let f = happy_runner();
-        f.on("printenv SUSHI_HOST", vec![exit(1, "", "")]);
-        let v = verify_deploy_with_pause(&f, &spec_docker(), &noop);
-        let p = find(&v, "ai-hosts-probe");
-        assert!(!p.pass);
-        assert!(p.detail.contains("SUSHI_HOST"), "{}", p.detail);
-        assert_eq!(
-            f.call_count_containing("exec -T bot node -"),
-            0,
-            "{:?}",
-            f.calls()
+        f.on(
+            "exec -T bot cat",
+            vec![ok_line(
+                "{\"aiMemoryEnabled\":true,\"sushiHost\":\"http://192.168.0.126:12345/v1\"}",
+            )],
         );
-        assert_eq!(v.verdict, "FAIL");
-        // No embeddings host at all: MEMORY_EMBEDDING_HOST AND VMLX_HOST both
-        // unset → named FAIL (both vars), still zero probe runs.
-        let f = happy_runner();
-        f.on("printenv MEMORY_EMBEDDING_HOST", vec![exit(1, "", "")]);
+        // The real probe against a null EMBED_TARGET exits 1 with its own
+        // named stderr (PROBE_SRC line 4); the fake mirrors that exactly.
+        f.on(
+            "exec -T bot node -",
+            vec![exit(
+                1,
+                "",
+                "probe: no embedding host configured (memoryEmbeddingHost/vmlxHost)",
+            )],
+        );
         let v = verify_deploy_with_pause(&f, &spec_docker(), &noop);
         let p = find(&v, "ai-hosts-probe");
-        assert!(!p.pass);
+        assert!(!p.pass, "{}", p.detail);
+        assert!(p.detail.contains("probe exit 1"), "{}", p.detail);
         assert!(
-            p.detail.contains("MEMORY_EMBEDDING_HOST") && p.detail.contains("VMLX_HOST"),
+            p.detail.contains("no embedding host configured"),
             "{}",
             p.detail
         );
-        assert_eq!(f.call_count_containing("exec -T bot node -"), 0);
+        let stdin = f
+            .stdin_for("exec -T bot node -")
+            .expect("probe stdin payload");
+        assert!(stdin.starts_with("const EMBED_TARGET = null;\n"), "{stdin}");
+        assert_eq!(f.call_count_containing("exec -T bot node -"), 1);
+        assert_eq!(v.verdict, "FAIL");
+    }
+
+    #[test]
+    fn probe_discovers_hosts_from_config_json_not_env() {
+        // First LIVE verify (2026-12-03): the prod compose layout never sets
+        // SUSHI_HOST / MEMORY_EMBEDDING_HOST / VMLX_HOST — prod truth is the
+        // bind-mounted /app/config/config.json (docs/deploy-host.md §5), the
+        // same file Node read (verify-deploy.js:345 hostCfg → :425
+        // embedEndpoint(hostCfg)). Env-based discovery failed the matcher on
+        // every real deploy; the gate now shares the memory gate's parsed
+        // config and never printenvs the AI hosts.
+        let f = happy_runner();
+        f.on(
+            "exec -T bot cat",
+            vec![ok_line(
+                "{\"aiMemoryEnabled\":true,\"sushiHost\":\"http://192.168.0.126:12345/v1\",\"memoryEmbeddingHost\":\"http://192.168.0.159:8123/v1\"}"
+            )],
+        );
+        let v = verify_deploy_with_pause(&f, &spec_docker(), &noop);
+        let p = find(&v, "ai-hosts-probe");
+        assert!(p.pass, "{}", p.detail);
+        assert!(
+            !f.calls().iter().any(|c| c.contains("printenv SUSHI_HOST")
+                || c.contains("printenv MEMORY_EMBEDDING_HOST")
+                || c.contains("printenv VMLX_HOST")),
+            "AI hosts come from config.json, never printenv: {:?}",
+            f.calls()
+        );
+        assert_eq!(
+            f.call_count_containing("exec -T bot cat"),
+            1,
+            "one config read shared by both gates"
+        );
+        let stdin = f
+            .stdin_for("exec -T bot node -")
+            .expect("probe stdin payload");
+        assert!(
+            stdin
+                .starts_with("const EMBED_TARGET = \"http://192.168.0.159:8123/v1/embeddings\";\n"),
+            "{stdin}"
+        );
+        assert_eq!(v.verdict, "PASS");
     }
 
     #[test]
