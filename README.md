@@ -85,3 +85,50 @@ through the daemon's CI fix loop. M3's verification loops
 ([#16](https://github.com/Ajohnson-1/DiscordMod/pull/16)) shipped earlier.
 Next (M5): maintainability reviewer, repo #2, factory self-modification
 (`self_modification` is now raised), deploy ownership, Laya dataset export.
+
+## Deploy
+
+`factory deploy <repo> <stage> [--config <registry.toml>]` — the factory
+drives its own deploys. This is a daemon/operator-side op, never a task: the
+task sandbox sees no docker socket and no deploy key (11A §2), so the
+docker-ssh driver talks ssh to the deploy host from this process and the self
+driver runs in place through LocalRunner. Exit codes pass through verbatim:
+0 ok / 1 remote or local command failed / 2 config-preflight (fail-closed,
+ZERO remote calls); `verify` maps its own verdict the same way (0 PASS /
+1 FAIL / 2 config). A stage belongs to its driver — running one the driver
+cannot serve is a loud exit-2 refusal. All stages take `--dry-run`: prints
+the resolved spec + the planned stage, zero remote calls.
+
+| Stage | Driver | What |
+| --- | --- | --- |
+| `build [--ref <ref>]` | docker-ssh | resolve a ref on the deploy host (default: `base_branch`) to a full sha, build `<image_repo>:sha-<short7>` there — host-local image, never pushed; the stdout tail `SHA=/SHORT=/IMAGE=` is the scheduler contract |
+| `deploy --sha <full-sha>` | docker-ssh | compose up + one append-only `.deploy-history` entry; the sha is `build`'s `SHA=` line — missing `--sha` is exit 2 |
+| `rollback` | docker-ssh | bounce to the second-to-last `.deploy-history` entry (no rebuild; appends an `action:"rollback"` entry) |
+| `verify` | both | the post-deploy gate: JSON verdict on stdout, human summary on stderr, `[VERIFY:PASS]/[VERIFY:FAIL]` grammar |
+| `self` | self | fast-forward the runtime clone to `origin/<base_branch>` and arm the detached daemon restart (`systemd-run --user`; `FACTORY_DEPLOY_FORCE` bypasses the idempotence guard). Run it on the HOST as the `factory` user — the daemon container does not mount the systemd user bus, so inside it the arm fails loudly (exit 1) |
+
+```bash
+# make cli forwards only GITHUB_TOKEN, and the docker-ssh driver needs
+# DEPLOY_HOST in the CLI env even for --dry-run (the host preflight runs
+# before the dry-run prints) — pass it on the compose run:
+docker compose run --rm -e GITHUB_TOKEN -e DEPLOY_HOST factory \
+  deploy discordmod build --dry-run &&
+  docker compose run --rm -e GITHUB_TOKEN -e DEPLOY_HOST factory deploy discordmod build
+# then: deploy discordmod deploy --sha <SHA= from build>, then verify
+factory deploy factory self   # self driver, on the host as the factory user
+```
+
+The target is the registry's `[repos.deploy]` sub-table — `driver`
+(`docker-ssh | self`; an unknown spelling exits 2, never a silent pick),
+`dir` (compose dir / runtime clone), `repo_url`, `image_repo` (docker-ssh
+only), `base_branch`; absence of the sub-table means the deploy
+target is unowned and the command refuses — absence is never a guess.
+Resolution chain: hard-coded defaults < `DEPLOY_*` env overrides
+(`DEPLOY_DRIVER/HOST/USER/KEY/DIR/REPO/IMAGE_REPO/BASE_BRANCH/ACTOR`) <
+registry — except `host` and `deploy_actor`, which come from the environment
+only (a machine address is not registry policy). **The docker-ssh driver
+requires `DEPLOY_HOST` and has no default**: unset or explicitly empty exits
+2 with zero remote calls; `self` legitimately runs with no host. Host
+provisioning and day-2 ops: `docs/deploy-host.md`; the append-only
+`.deploy-history` format and env/secret-values-never-logged invariants:
+`review-guide/deploy-ssh.md`.
