@@ -4229,8 +4229,6 @@ outcome_watch_days = 0
         // printed for task 9 before this read fix.
         let (store, db_path) = temp_store("outcome-zero");
         let merged_at = outcome_now();
-        let (store, db_path) = temp_store("outcome-zero");
-        let merged_at = outcome_now();
         let id = store
             .create_task("poisoned log", "watched")
             .expect("create");
