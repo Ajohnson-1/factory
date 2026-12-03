@@ -86,7 +86,16 @@ pub fn default_budgets() -> (Budget, Budget, Budget) {
     let review_rounds = crate::state::MAX_REVIEW_ROUNDS;
     (
         Budget {
-            tokens: 3_000_000,
+            // Second recalibration same day (M5 exit run, 04:20 UTC): a
+            // crash-light docs round-trip — planner + implementer + one
+            // fix batch + push + PR — measured 3,814,788 tokens, so the
+            // 3M cap tripped the review-dispatch gate with a live PR #4
+            // already open. The tripling below was sized for
+            // implementer+fixes only; review rounds re-send the diff
+            // twice per round (correctness+security, Tier-1 truncated),
+            // so the caps move to 5/10/20M — still one order below any
+            // cloud-API bill, still the launch gate's only teeth.
+            tokens: 5_000_000,
             wall_clock_secs: 14_400,
             // 6 -> 8 (2026-12-03, M5 exit run): the host disk filled mid-drive
             // and docker refused every subsequent launch (exit 125 — a
@@ -107,7 +116,7 @@ pub fn default_budgets() -> (Budget, Budget, Budget) {
             dollars_cents: 1_500,
         },
         Budget {
-            tokens: 6_000_000,
+            tokens: 10_000_000,
             wall_clock_secs: 28_800,
             agent_invocations: 16,
             tool_calls: 2_000,
@@ -117,7 +126,7 @@ pub fn default_budgets() -> (Budget, Budget, Budget) {
             dollars_cents: 6_000,
         },
         Budget {
-            tokens: 12_000_000,
+            tokens: 20_000_000,
             wall_clock_secs: 57_600,
             agent_invocations: 28,
             tool_calls: 4_000,
