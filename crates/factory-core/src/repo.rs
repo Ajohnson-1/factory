@@ -274,16 +274,18 @@ pub struct Settings {
     /// flipped to true only by the human-approved exit-run commit that
     /// proves the factory end-to-end, never by a task itself.
     pub self_modification: bool,
-    /// The claim cap per tick (C5 cybernetic float): a daemon claims at
-    /// most N open tasks in one `tick` pass, deliberately BELOW host
+    /// The launch-claim cap per tick (C5 cybernetic float): a daemon makes
+    /// at most N launch-capable claims (implementation drives and
+    /// review-cycle watch) in one `tick` pass, deliberately BELOW host
     /// capacity, so a crashed or anomalous drive cannot serialize the
     /// whole queue behind one diagnosis — with a suspect row parked, the
     /// surviving idle slots stay for the next tick instead of burning
-    /// leases on tasks that share its suspicion. Bump deliberately, in
-    /// lockstep with real diagnostic bandwidth. `#[serde(default)]` IS
-    /// permitted: absence removes nothing — the getter answers with
-    /// [`DEFAULT_MAX_PARALLEL_TASKS`], keeping pre-C5 registries
-    /// byte-compatible.
+    /// leases on tasks that share its suspicion. Human-parked rows and the
+    /// `AwaitingMerge` merge-poll are walked without spending credit (they
+    /// launch nothing). Bump deliberately, in lockstep with real diagnostic
+    /// bandwidth. `#[serde(default)]` IS permitted: absence removes nothing
+    /// — the getter answers with [`DEFAULT_MAX_PARALLEL_TASKS`], keeping
+    /// pre-C5 registries byte-compatible.
     #[serde(default)]
     pub max_parallel_tasks: Option<u64>,
 }

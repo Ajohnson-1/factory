@@ -181,6 +181,21 @@ fn plan_for_task(
     }
 }
 
+/// Which states' claims may launch a container: the implementation drive
+/// plus the review-cycle watch (`PrOpen`/`ChecksAndReview` dispatch
+/// reviewer rounds). `AwaitingMerge` watch is a pure GitHub poll and
+/// `plan_for_task` Skips every other state without dispatching — none of
+/// those spend the C5 claim-cap credit (see the walk in `tick`).
+fn launch_eligible(state: TaskState) -> bool {
+    matches!(
+        state,
+        TaskState::Approved
+            | TaskState::Implementing
+            | TaskState::PrOpen
+            | TaskState::ChecksAndReview
+    )
+}
+
 /// Which unfinished runs the stop must interrupt and account for: graceful
 /// lets runs finish (nothing to book here — the drive closes its own rows),
 /// force interrupts every in-flight run. Both park; neither fails a task
@@ -1198,7 +1213,7 @@ impl Worker {
         // of `self_modification` lands within one poll, no restart.
         let settings = registry_settings(&self.config_path);
         // C5 claim cap (see the walk below): the `[settings]` float on how
-        // many rows one pass may take into a lease.
+        // many launch-capable claims (drive/review watch) one pass may take.
         let claim_cap = settings.max_parallel_tasks();
         let mut claims_this_tick = 0u64;
         let mut report = TickReport::default();
@@ -1292,24 +1307,25 @@ impl Worker {
             let Some(row) = rows.iter().find(|r| r.id == id) else {
                 continue;
             };
-            // C5 claim cap: at most `max_parallel_tasks` claims per tick
-            // pass. Honest rule over the existing lease fields: a drive
-            // is synchronous, so every row this pass claims holds a live
-            // lease stamped `self.owner` from its claim until the
-            // bottom-of-iteration release — the per-tick claim count is
-            // therefore the upper bound on live self-held leases this
-            // walk can create, and it is never credited back mid-walk
-            // (a released claim does not re-admit a row the same tick).
-            // Cap 0 = park claiming (operator choice); the default is 1.
-            // The point is the float: with a suspect row parked or a
-            // drive crashed mid-diagnosis, one pass cannot subscribe the
-            // whole queue behind it — the rows past the cap stay open,
-            // unleased, and wait for the next tick.
-            if claims_this_tick >= claim_cap {
+            // C5 claim cap: at most `max_parallel_tasks` LAUNCHING claims
+            // per tick pass. The float bounds container launches, not
+            // claims: `plan_for_task` Skips (human-parked rows, whose
+            // claims release unredeemed) and `AwaitingMerge` watch (a pure
+            // GitHub poll launching nothing) never spend credit — before
+            // this, one indefinitely-parked AwaitingMerge row ate the cap
+            // every tick and starved every Approved task behind it, and a
+            // single human-parked row starved the queue the same way.
+            // Launch-capable claims (drive + review-cycle watch) hold the
+            // credit for the whole synchronous drive; it is never credited
+            // back mid-walk. Cap 0 = park task dispatch (operator choice);
+            // the default is 1. Bookkeeping launches (spot audits, outcome
+            // probes) run above this walk and are bounded by their own
+            // throttles, not this float.
+            if launch_eligible(row.state) && claims_this_tick >= claim_cap {
                 report.skipped += 1;
                 writeln!(
                     out,
-                    "task {id}: tick claim cap {claim_cap} reached (max_parallel_tasks); row stays open for the next tick"
+                    "task {id}: launch cap {claim_cap} reached (max_parallel_tasks); row stays open for the next tick"
                 )?;
                 continue;
             }
@@ -4794,11 +4810,14 @@ spot_audit_every = 1
     }
 
     #[test]
-    fn tick_claim_cap_walks_one_row_per_pass_and_the_next_pass_takes_the_next() {
-        // C5: `[settings] max_parallel_tasks = 1` ⇒ tick 1 claims the
-        // first open row (and walks its decision) and leaves the second
-        // UNCLAIMED; once the first is finished (cancelled out of the
-        // open set here), tick 2 claims the other.
+    fn claim_cap_gates_launches_and_human_parked_rows_never_spend_credit() {
+        // C5: `[settings] max_parallel_tasks = 1` bounds LAUNCHING claims.
+        // Two human-parked (Received) rows in the open set are both walked
+        // in ONE pass with cap 1 — their claims never redeem a launch, so
+        // they must not starve the queue (the pre-fix shape: the first
+        // skip-claim ate the cap and every later row waited a tick each,
+        // and an indefinitely-parked AwaitingMerge row starved Approved
+        // rows forever). The cap predicate itself is pinned separately.
         let (store, db_path) = temp_store("claim-cap");
         let a = store.create_task("first", "r").expect("create");
         let b = store.create_task("second", "r").expect("create");
@@ -4809,44 +4828,64 @@ spot_audit_every = 1
         )
         .expect("registry settings");
         let mut out = Vec::new();
-        let report = worker.tick(&mut out).expect("tick 1");
+        let report = worker.tick(&mut out).expect("tick");
         let log = String::from_utf8(out).expect("utf8");
-        assert_eq!(report.skipped, 2, "one walked, one held: {log}");
+        assert_eq!(report.skipped, 2, "both rows walked: {log}");
         assert!(
             log.contains(&format!("task {a}: skip (")),
             "the first row was claimed and walked: {log}"
         );
         assert!(
-            log.contains(&format!(
-                "task {b}: tick claim cap 1 reached (max_parallel_tasks); row stays open for the next tick"
-            )),
-            "the second row was never claimed: {log}"
+            log.contains(&format!("task {b}: skip (")),
+            "the second row was claimed and walked, not capped: {log}"
         );
-        assert_eq!(
-            store
-                .all_tasks()
-                .expect("rows")
-                .into_iter()
-                .find(|r| r.id == b)
-                .expect("b row")
-                .lease_owner,
-            None,
-            "the capped row stayed leaseless"
-        );
-        // Finish the first (terminal ⇒ out of the open set) and tick again.
-        store
-            .record(a, &TaskEvent::CancelRequested, &format!("cap:cancel:{a}"))
-            .expect("cancel a");
-        let mut out2 = Vec::new();
-        let report2 = worker.tick(&mut out2).expect("tick 2");
-        let log2 = String::from_utf8(out2).expect("utf8");
         assert!(
-            log2.contains(&format!("task {b}: skip (")),
-            "the second tick claims+walks the other: {log2}"
+            !log.contains("launch cap"),
+            "no launch-capable claim spent credit: {log}"
         );
-        assert!(!log2.contains("tick claim cap"), "no cap hit left: {log2}");
-        assert_eq!(report2.skipped, 1);
+        for id in [a, b] {
+            assert_eq!(
+                store
+                    .all_tasks()
+                    .expect("rows")
+                    .into_iter()
+                    .find(|r| r.id == id)
+                    .expect("row")
+                    .lease_owner,
+                None,
+                "task {id}: walked claims release their lease"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
         clean(&db_path);
+    }
+
+    #[test]
+    fn launch_eligible_credits_only_container_launches() {
+        // The C5 credit predicate: implementation drives and review-cycle
+        // watch launch containers and spend credit; the AwaitingMerge
+        // merge-poll and every human-parked state do not.
+        for s in [
+            TaskState::Approved,
+            TaskState::Implementing,
+            TaskState::PrOpen,
+            TaskState::ChecksAndReview,
+        ] {
+            assert!(launch_eligible(s), "{s:?} claims may launch");
+        }
+        for s in [
+            TaskState::Received,
+            TaskState::Planning,
+            TaskState::AwaitingAnswer,
+            TaskState::AwaitingPlanApproval,
+            TaskState::AwaitingMerge,
+            TaskState::Escalated,
+            TaskState::HumanTakeover,
+            TaskState::Merged,
+            TaskState::Cancelled,
+            TaskState::Rejected,
+        ] {
+            assert!(!launch_eligible(s), "{s:?} claims never launch");
+        }
     }
 }
