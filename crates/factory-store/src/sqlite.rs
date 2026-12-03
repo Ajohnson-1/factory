@@ -1105,6 +1105,54 @@ impl Store {
         Ok(rows)
     }
 
+    /// The M6 exit-criterion instrument: per `tasks.repo`, how many
+    /// DISTINCT tasks have a `Merged` event recorded at or after `since` —
+    /// the weekly merge rate the milestone target is read against, from the
+    /// same timestamped fact [`Store::outcome_stats`] counts cumulatively.
+    /// Event match reuses the compact-JSON `"type":"merged"` convention
+    /// (see [`Store::outcome_stats`]); DISTINCT task_id means a row counted
+    /// once however many merge-shaped events its log carries.
+    ///
+    /// The window is applied in Rust, not in SQL: `at` is `to_rfc3339`, whose
+    /// fractional digits depend on the clock's sub-second value, so a lexical
+    /// `>=` would decide a boundary row by how many digits it happened to
+    /// print. Rows are merge events — a handful per repo — so parsing them
+    /// costs nothing and the comparison is exact. An `at` that will not parse
+    /// (a foreign row) is skipped rather than guessed into the window.
+    pub fn merged_counts_since(
+        &self,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<(String, usize)>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT t.repo, e.task_id, e.at FROM task_events e \
+             JOIN tasks t ON t.id = e.task_id WHERE e.event LIKE ?1",
+        )?;
+        let rows = stmt
+            .query_map(params!["%\"type\":\"merged\"%"], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)? as u64,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut per_repo: std::collections::BTreeMap<String, std::collections::BTreeSet<u64>> =
+            Default::default();
+        for (repo, task_id, at) in rows {
+            let Ok(at) = DateTime::parse_from_rfc3339(&at) else {
+                continue;
+            };
+            if at.with_timezone(&Utc) >= since {
+                per_repo.entry(repo).or_default().insert(task_id);
+            }
+        }
+        Ok(per_repo
+            .into_iter()
+            .map(|(repo, ids)| (repo, ids.len()))
+            .collect())
+    }
+
     /// The A8 verification-overhead aggregate: per `tasks.tier` (the serde
     /// names: `Tier1`/`Tier2`/`Tier3`), `(verification tokens,
     /// implementation tokens)` as `SUM(COALESCE(agent_runs.tokens, 0))` —
@@ -3533,6 +3581,116 @@ CREATE TABLE IF NOT EXISTS plan_versions (
             );
         }
         assert_eq!(store.project(id).unwrap().state, TaskState::Implementing);
+    }
+
+    /// Walk a task to `Merged` through the legal PR chain (`PrCreated` →
+    /// `CiStarted` → `ReviewStarted` → `FindingsConsolidated` → `Merged`).
+    /// Returns the merge SHA so a caller can pin the event's `at` afterwards.
+    fn to_merged(store: &Store, id: u64, tier: RiskTier) -> String {
+        to_implementing(store, id, tier);
+        let sha = format!("sha{id}");
+        let steps: Vec<TaskEvent> = vec![
+            PrCreated {
+                pr_number: 100 + id,
+                head_sha: sha.clone(),
+            },
+            CiStarted {
+                head_sha: sha.clone(),
+            },
+            ReviewStarted {
+                head_sha: sha.clone(),
+            },
+            FindingsConsolidated {
+                head_sha: sha,
+                blocking: 0,
+            },
+            Merged {
+                sha: format!("sha{id}"),
+            },
+        ];
+        for (i, ev) in steps.iter().enumerate() {
+            assert!(
+                store.record(id, ev, &format!("mrg-{id}-{i}")).unwrap(),
+                "merge step {i}"
+            );
+        }
+        assert_eq!(store.project(id).unwrap().state, TaskState::Merged);
+        format!("sha{id}")
+    }
+
+    /// Age a task's `Merged` event to an exact timestamp: `record` stamps
+    /// `at` with the wall clock, and the window test needs an aged row the
+    /// store itself wrote (the same pin the orchestrator's merged-outcome
+    /// tests use).
+    fn pin_merged_event_at(store: &Store, task_id: u64, at: DateTime<Utc>) {
+        let conn = store.conn().expect("conn");
+        let n = conn
+            .execute(
+                "UPDATE task_events SET at = ?1 WHERE task_id = ?2 AND event LIKE ?3",
+                params![at.to_rfc3339(), task_id as i64, "%\"type\":\"merged\"%"],
+            )
+            .expect("age the merged event");
+        assert_eq!(n, 1, "exactly one merged event per task");
+    }
+
+    /// The M6 weekly-merge instrument: the window is applied to the merge
+    /// event's timestamp, not to the row's terminal state — an aged merge
+    /// leaves the count while the row stays `Merged`; two tasks in one repo
+    /// count separately; a repo whose only merge aged out drops out of the
+    /// list (the window has no merges to report from it, unlike `drift_stats`
+    /// which keeps a zero row because its denominator is still meaningful);
+    /// a task with an open PR contributes nothing.
+    #[test]
+    fn merged_counts_since_windows_by_merge_event_time_per_repo() {
+        let db = TempDb::new("merged-since");
+        let store = db.open();
+        let week = TimeDelta::try_days(7).expect("7 days");
+        let since = Utc::now() - week;
+        assert!(
+            store.merged_counts_since(since).unwrap().is_empty(),
+            "an empty board counts no merges"
+        );
+
+        let aged = store.create_task("aged merge", "alpha").unwrap();
+        to_merged(&store, aged, RiskTier::Tier1);
+        pin_merged_event_at(&store, aged, since - TimeDelta::try_seconds(1).expect("1s"));
+        let fresh = store.create_task("fresh merge", "alpha").unwrap();
+        to_merged(&store, fresh, RiskTier::Tier2);
+        let other = store.create_task("fresh merge elsewhere", "beta").unwrap();
+        to_merged(&store, other, RiskTier::Tier1);
+        let open_pr = store.create_task("pr not merged", "beta").unwrap();
+        to_implementing(&store, open_pr, RiskTier::Tier1);
+        store
+            .record(
+                open_pr,
+                &PrCreated {
+                    pr_number: 7,
+                    head_sha: "deadbeef".into(),
+                },
+                &format!("open-{open_pr}"),
+            )
+            .unwrap();
+        // A second repo whose only merge aged out: absent from the window.
+        let quiet = store.create_task("aged merge elsewhere", "gamma").unwrap();
+        to_merged(&store, quiet, RiskTier::Tier1);
+        pin_merged_event_at(&store, quiet, since - week);
+
+        assert_eq!(
+            store.merged_counts_since(since).unwrap(),
+            vec![("alpha".to_string(), 1), ("beta".to_string(), 1)],
+            "one merge per repo inside the window; aged ones out; repo order stable"
+        );
+        // The whole-history read is the same query with a window that starts
+        // before the fixtures: every merged task counts, once each.
+        assert_eq!(
+            store.merged_counts_since(since - week).unwrap(),
+            vec![
+                ("alpha".to_string(), 2),
+                ("beta".to_string(), 1),
+                ("gamma".to_string(), 1),
+            ],
+            "widening the window adds the aged merges and nothing else"
+        );
     }
 
     /// Drift rate reads zero for a clean repo (the honest `0/t` row),
