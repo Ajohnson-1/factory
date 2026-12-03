@@ -97,18 +97,15 @@ pub fn default_budgets() -> (Budget, Budget, Budget) {
             // cloud-API bill, still the launch gate's only teeth.
             tokens: 5_000_000,
             wall_clock_secs: 14_400,
-            // 6 -> 8 (2026-12-03, M5 exit run): the host disk filled mid-drive
-            // and docker refused every subsequent launch (exit 125 — a
-            // TRANSPORT failure that lands as an agent failure, so four
-            // never-started attempts ate four invocation slots in a row).
-            // The original 6 was "clean run plus two crash-recoveries"; a
-            // crash LOOP on a fixed external fault can burn it before the
-            // human even sees the streak park. Two slots of loop headroom,
-            // nothing else moved; the streak bound (5) still parks a spinning
-            // task well before the cap, and the misclassification of
-            // docker-level launch failures is recorded as follow-up, not
-            // papered over here.
-            agent_invocations: 8,
+            // 6 -> 8 -> 12 (M5 exit run): reviewer dispatch is a launch
+            // too, gated on this same dimension. The exit run's
+            // disk-crash loop alone burned 7 invocations before PR #4,
+            // and a clean round-trip is 1 planner + 1 implementer + 2
+            // fix batches + up to 3 review rounds x 2 reviewers +
+            // redispatch slack = ~12. Sized for the whole lifecycle;
+            // the per-run attempt-streak bound (5) still catches spin
+            // loops long before this cap.
+            agent_invocations: 12,
             tool_calls: 400,
             ci_reruns: 3,
             pr_updates: 5,
@@ -118,7 +115,8 @@ pub fn default_budgets() -> (Budget, Budget, Budget) {
         Budget {
             tokens: 10_000_000,
             wall_clock_secs: 28_800,
-            agent_invocations: 16,
+            // 16 -> 24: same reviewer-dispatch reasoning as Tier 1.
+            agent_invocations: 24,
             tool_calls: 2_000,
             ci_reruns: 5,
             pr_updates: 10,
@@ -128,7 +126,8 @@ pub fn default_budgets() -> (Budget, Budget, Budget) {
         Budget {
             tokens: 20_000_000,
             wall_clock_secs: 57_600,
-            agent_invocations: 28,
+            // 28 -> 36: same reviewer-dispatch reasoning as Tier 1.
+            agent_invocations: 36,
             tool_calls: 4_000,
             ci_reruns: 5,
             pr_updates: 15,
