@@ -32,7 +32,10 @@ use crate::driver::{
 use crate::ssh::{detail, quote, Runner, ARM_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, SELF_GIT_TIMEOUT_MS};
 
 /// The systemd user unit owning the daemon (name frozen by the old
-/// deploy-factory.js UNIT + verify-factory.js unitActiveLinux).
+/// deploy-factory.js UNIT + verify-factory.js unitActiveLinux). THE single
+/// source for the name — `verify::SELF_UNIT` aliases this constant, so the
+/// gate that arms, the idempotence guard, and verify can never drift to
+/// two spellings again (M5 review round-1 finding 3).
 pub const UNIT: &str = "factory-daemon.service";
 /// Head start before the armed restart fires (old RESTART_DELAY_MS = 2000).
 pub const RESTART_ARM_SECONDS: u64 = 2;
@@ -247,6 +250,159 @@ pub fn self_deploy(
         restart_armed: true,
         via,
     })
+}
+
+/// `rollback` for the factory repo itself (old deploy-factory.js self
+/// rollback; M5 review round-1 finding 5 — the plan's P6 said the SELF
+/// driver's logic gets re-implemented too, and the remnants were already
+/// here: `self_deploy` attaches the branch a rollback leaves detached,
+/// the idempotence guard reads `action:"rollback"` entries, and
+/// `parse_history` tolerates the truncated last line a killed rollback
+/// append produces. Only the function was missing.): bounce to the
+/// second-to-last deployable history entry (`deploy` or `rollback` —
+/// repeated rollbacks therefore toggle between the two most recent
+/// states, the docker-ssh rollback's own semantics), checkout it out
+/// DETACHED (the posture `self_deploy` knows how to attach back), arm the
+/// same restart, append the `action:"rollback"` entry. No `fetch`: a
+/// rollback must not advance local refs by accident, and the target sha
+/// is by construction already local (it ran here before).
+pub fn self_rollback(
+    runner: &dyn Runner,
+    spec: &DeploySpec,
+    out: &mut dyn FnMut(&str),
+) -> Result<SelfOutputs, DeployError> {
+    let dir = &spec.dir;
+    let r = runner.run(&format!("test -d {dir}/.git"), None, SELF_GIT_TIMEOUT_MS);
+    if r.code != Some(0) {
+        return Err(preflight(format!(
+            "runtime clone {dir} is not a git checkout — clone it first (git clone origin {dir})"
+        )));
+    }
+    let r = run_checked(
+        runner,
+        "git status",
+        &format!("git -C {dir} status --porcelain"),
+        SELF_GIT_TIMEOUT_MS,
+    )?;
+    if !r.stdout.trim().is_empty() {
+        return Err(preflight(format!(
+            "runtime clone {dir} has uncommitted changes — commit/stash first (fail-closed: deploy never clobbers local work)"
+        )));
+    }
+    let hist = runner.run(
+        &format!("cat {dir}/{HISTORY_FILE}"),
+        None,
+        SELF_GIT_TIMEOUT_MS,
+    );
+    let entries = parse_history(&hist.stdout);
+    let states: Vec<&HistoryEntry> = entries
+        .iter()
+        .filter(|e| e.action == "deploy" || e.action == "rollback")
+        .collect();
+    if states.len() < 2 {
+        return Err(preflight(format!(
+            "history under {dir} has {} deployable entr(y|ies) — nothing to roll back to (rollback bounces to the second-to-last entry)",
+            states.len()
+        )));
+    }
+    let target = states[states.len() - 2];
+    let last = states[states.len() - 1];
+    if !is_hex40(&target.sha) {
+        return Err(preflight(format!(
+            "history target sha {:?} is not a full hex revision",
+            target.sha
+        )));
+    }
+    // Idempotent re-entry (crash after the arm, before the append would
+    // mean the append DID happen; this guards the completed case): the
+    // rollback already recorded as the last state targets the same sha
+    // and the unit is active ⇒ no second self-kill, no second append.
+    if last.action == "rollback" && last.sha == target.sha && !deploy_force_flag() {
+        let active = runner.run(
+            &format!("systemctl --user is-active {UNIT}"),
+            None,
+            DEFAULT_TIMEOUT_MS,
+        );
+        if active.code == Some(0) {
+            out(&format!(
+                "ROLLED-BACK {} sha={} clone={dir} restart skipped — rollback to this sha already recorded and unit active since {}",
+                target.short, target.sha, last.ts
+            ));
+            return Ok(SelfOutputs {
+                sha: target.sha.clone(),
+                short: target.short.clone(),
+                image: SELF_IMAGE.to_string(),
+                skipped: true,
+                restart_armed: false,
+                via: "restart skipped (rollback already active on this sha)".into(),
+            });
+        }
+    }
+    run_checked(
+        runner,
+        &format!("checkout --detach {}", target.sha),
+        &format!("git -C {dir} checkout --detach {}", quote(&target.sha)),
+        SELF_GIT_TIMEOUT_MS,
+    )?;
+    let r = run_checked(
+        runner,
+        "rev-parse HEAD",
+        &format!("git -C {dir} rev-parse HEAD"),
+        SELF_GIT_TIMEOUT_MS,
+    )?;
+    let sha = r.stdout.trim().to_string();
+    if sha != target.sha {
+        return Err(DeployError::Remote {
+            step: "rev-parse HEAD".into(),
+            code: r.code,
+            detail: format!(
+                "checkout landed on {sha:?}, not the history target {:?}",
+                target.sha
+            ),
+        });
+    }
+    let arm = runner.run(&arm_command(), None, ARM_TIMEOUT_MS);
+    if arm.code != Some(0) {
+        return Err(DeployError::Remote {
+            step: "systemd-run restart arm".into(),
+            code: arm.code,
+            detail: detail(&arm),
+        });
+    }
+    let via = format!("systemd-run {UNIT} in {RESTART_ARM_SECONDS}s");
+    let entry = HistoryEntry {
+        ts: now_ts(),
+        sha: sha.clone(),
+        short: target.short.clone(),
+        image: SELF_IMAGE.to_string(),
+        actor: resolve_actor(spec),
+        action: "rollback".to_string(),
+    };
+    run_checked(
+        runner,
+        "append .deploy-history",
+        &format!(
+            "printf '%s\\n' {} >> {dir}/{HISTORY_FILE}",
+            quote(&history_entry_json(&entry))
+        ),
+        SELF_GIT_TIMEOUT_MS,
+    )?;
+    out(&format!(
+        "ROLLED-BACK {} sha={sha} clone={dir} restart armed via {via}",
+        target.short
+    ));
+    Ok(SelfOutputs {
+        sha,
+        short: target.short.clone(),
+        image: entry.image,
+        skipped: false,
+        restart_armed: true,
+        via,
+    })
+}
+
+fn is_hex40(s: &str) -> bool {
+    s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// Unique suffix for per-call temp files (shared with the ssh seam).
@@ -554,5 +710,120 @@ mod tests {
     #[test]
     fn thread_seq_increments() {
         assert!(thread_seq() < thread_seq());
+    }
+
+    fn hist_entry(ts: &str, sha: &str, short: &str, action: &str) -> String {
+        format!(
+            "{{\"ts\":\"{ts}\",\"sha\":\"{sha}\",\"short\":\"{short}\",\"image\":\"daemon\",\"actor\":\"tester\",\"action\":\"{action}\"}}"
+        )
+    }
+
+    const PREV: &str = "abcd1234abcd1234abcd1234abcd1234abcd1234";
+
+    #[test]
+    fn self_rollback_checks_out_target_arms_and_appends_rollback() {
+        let _env = env_guard();
+        let f = FakeRunner::new();
+        f.enqueue_ok(""); // test -d .git
+        f.enqueue_ok(""); // status --porcelain clean
+        f.enqueue_ok(format!(
+            "{}\n{}\n",
+            hist_entry("2026-12-02T01:00:00.000Z", PREV, "abcd123", "deploy"),
+            hist_entry("2026-12-03T01:00:00.000Z", HEAD, "cafe123", "deploy"),
+        )); // history: target = PREV (second-to-last)
+        f.enqueue_ok(""); // checkout --detach PREV
+        f.enqueue_ok(format!("{PREV}\n")); // rev-parse HEAD == target
+        f.enqueue_ok("Running in transient scope\n"); // systemd-run arm
+        f.enqueue_ok(""); // history append
+        let mut lines: Vec<String> = Vec::new();
+        let o = self_rollback(&f, &spec(), &mut |l| lines.push(l.to_string())).unwrap();
+        assert_eq!(o.sha, PREV);
+        assert_eq!(o.short, "abcd123");
+        assert!(!o.skipped && o.restart_armed);
+        assert!(lines[0].starts_with(&format!(
+            "ROLLED-BACK abcd123 sha={PREV} clone=/home/factory/factory restart armed via systemd-run factory-daemon.service in 2s"
+        )));
+        let cmds = f.cmds();
+        assert_eq!(cmds[2], "cat /home/factory/factory/.deploy-history");
+        assert_eq!(
+            cmds[3],
+            format!("git -C /home/factory/factory checkout --detach '{PREV}'"),
+            "rollback checks the target out DETACHED (self_deploy re-attaches)"
+        );
+        assert!(
+            cmds.iter().all(|c| !c.contains("fetch")),
+            "a rollback must not advance refs by a fetch: {cmds:?}"
+        );
+        let append = cmds.last().expect("append");
+        assert!(append.contains(&format!("\"sha\":\"{PREV}\"")));
+        assert!(append.contains("\"action\":\"rollback\""), "{append}");
+        assert!(append.contains(">> /home/factory/factory/.deploy-history"));
+    }
+
+    #[test]
+    fn self_rollback_without_two_states_is_preflight_exit_2() {
+        let _env = env_guard();
+        let f = FakeRunner::new();
+        f.enqueue_ok(""); // test -d .git
+        f.enqueue_ok(""); // clean
+        f.enqueue_ok(hist_entry(
+            "2026-12-03T01:00:00.000Z",
+            HEAD,
+            "cafe123",
+            "deploy",
+        )); // one entry ⇒ nothing to bounce to
+        let mut sink = |_l: &str| {};
+        let e = self_rollback(&f, &spec(), &mut sink).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(format!("{e:?}").contains("nothing to roll back to"));
+        // decided from the history alone: no checkout, no arm, no append
+        assert_eq!(f.cmds().len(), 3);
+    }
+
+    #[test]
+    fn self_rollback_active_guard_skips_second_arm() {
+        let _env = env_guard();
+        let f = FakeRunner::new();
+        f.enqueue_ok(""); // test -d .git
+        f.enqueue_ok(""); // clean
+        f.enqueue_ok(format!(
+            "{}\n{}\n",
+            hist_entry("2026-12-02T01:00:00.000Z", PREV, "abcd123", "deploy"),
+            hist_entry("2026-12-03T01:00:00.000Z", PREV, "abcd123", "rollback"),
+        )); // target == last (same sha) and the last is the rollback
+        f.enqueue_ok("active\n"); // is-active ⇒ guard fires
+        let mut lines: Vec<String> = Vec::new();
+        let o = self_rollback(&f, &spec(), &mut |l| lines.push(l.to_string())).unwrap();
+        assert!(o.skipped && !o.restart_armed);
+        assert!(lines[0].contains("restart skipped — rollback to this sha already recorded"));
+        let cmds = f.cmds();
+        assert!(
+            cmds.iter()
+                .all(|c| !c.contains("systemd-run") && !c.contains(">>")),
+            "skip means no arm and no append: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn self_rollback_truncated_history_tail_still_targets_the_last_complete_pair() {
+        let _env = env_guard();
+        let f = FakeRunner::new();
+        f.enqueue_ok(""); // test -d .git
+        f.enqueue_ok(""); // clean
+                          // a killed append left a torn last line: dropped, the pair below
+                          // (deploy PREV, deploy HEAD) is the bounce source.
+        f.enqueue_ok(format!(
+            "{}\n{}\n{{\"ts\":\"2026-12-04T0",
+            hist_entry("2026-12-02T01:00:00.000Z", PREV, "abcd123", "deploy"),
+            hist_entry("2026-12-03T01:00:00.000Z", HEAD, "cafe123", "deploy"),
+        ));
+        f.enqueue_ok(""); // checkout --detach PREV
+        f.enqueue_ok(format!("{PREV}\n")); // rev-parse HEAD
+        f.enqueue_ok("Running in transient scope\n"); // arm
+        f.enqueue_ok(""); // append
+        let mut sink = |_l: &str| {};
+        let o = self_rollback(&f, &spec(), &mut sink).unwrap();
+        assert_eq!(o.sha, PREV);
+        assert!(o.restart_armed);
     }
 }

@@ -17,7 +17,9 @@ use factory_core::repo::{
 use factory_core::state::TaskState;
 use factory_deploy::config::{expand_tilde, ConfigError, Driver};
 use factory_deploy::ssh::{LocalRunner, Runner, SshRunner};
-use factory_deploy::{build_ref, deploy_sha, rollback, self_deploy, verify_deploy, DeploySpec};
+use factory_deploy::{
+    build_ref, deploy_sha, rollback, self_deploy, self_rollback, verify_deploy, DeploySpec,
+};
 use factory_exec::DockerSandbox;
 use factory_github::GitHub;
 use factory_orchestrator::effective_spec;
@@ -1049,12 +1051,16 @@ fn parse_deploy_driver(s: &str) -> Result<Driver, ConfigError> {
 /// naming itself. The merged spec re-validates: config failure = exit 2,
 /// zero remote calls. `key_path` gets the same tilde discipline the env
 /// value has (`expand_tilde` — it is the local `ssh -i` identity file).
-fn resolve_deploy_spec(deploy: &DeployCfg) -> Result<DeploySpec, ConfigError> {
+/// `require_host=false` is the `--dry-run` path: the promise is ZERO
+/// remote calls, so printing the resolved spec must not demand the host
+/// VALUE — the guard still fires on any stage that talks (and again in
+/// `SshRunner::new`).
+fn resolve_deploy_spec(deploy: &DeployCfg, require_host: bool) -> Result<DeploySpec, ConfigError> {
     if let Some(d) = deploy.driver.as_deref() {
         let _ = parse_deploy_driver(d)?;
         std::env::set_var("DEPLOY_DRIVER", d);
     }
-    let mut spec = DeploySpec::from_env_and_defaults()?;
+    let mut spec = DeploySpec::from_env_and_defaults_unvalidated()?;
     if let Some(d) = deploy.driver.as_deref() {
         spec.driver = parse_deploy_driver(d)?;
     }
@@ -1076,7 +1082,9 @@ fn resolve_deploy_spec(deploy: &DeployCfg) -> Result<DeploySpec, ConfigError> {
     if let Some(v) = &deploy.key_path {
         spec.key_path = expand_tilde(v);
     }
-    spec.validate()?;
+    if require_host {
+        spec.validate()?;
+    }
     Ok(spec)
 }
 
@@ -1125,19 +1133,21 @@ fn cmd_deploy(repo: &str, config: Option<PathBuf>, stage: DeployStage) -> ! {
             "deploy: repo {repo:?} has no [repos.deploy] sub-table — the deploy target is unowned; add driver/dir/repo_url/base_branch to config/repos.toml first (M5 deploy ownership: absence is never a guess)"
         )),
     };
-    let spec = match resolve_deploy_spec(deploy) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("deploy: {e}");
-            std::process::exit(e.exit_code());
-        }
-    };
     let dry_run = match &stage {
         DeployStage::Build { dry_run, .. }
         | DeployStage::Deploy { dry_run, .. }
         | DeployStage::Rollback { dry_run }
         | DeployStage::Verify { dry_run }
         | DeployStage::SelfDeploy { dry_run } => *dry_run,
+    };
+    // --dry-run resolves the SAME chain but without the host guard: zero
+    // remote calls includes zero demands for a value it will never use.
+    let spec = match resolve_deploy_spec(deploy, !dry_run) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("deploy: {e}");
+            std::process::exit(e.exit_code());
+        }
     };
     let stage_label = match &stage {
         DeployStage::Build { .. } => "build",
@@ -1146,16 +1156,17 @@ fn cmd_deploy(repo: &str, config: Option<PathBuf>, stage: DeployStage) -> ! {
         DeployStage::Verify { .. } => "verify",
         DeployStage::SelfDeploy { .. } => "self",
     };
-    // A stage belongs to its driver: build/deploy/rollback are the
-    // docker-ssh transport's (the self artifact is the clone, not an
-    // image); `self` is the self driver's in-place git + systemd dance.
-    // Only `verify` speaks both (verify_self is the crate's second path).
+    // A stage belongs to its driver: build/deploy are the docker-ssh
+    // transport's (the self artifact is the clone, not an image); `self`
+    // is the self driver's in-place git + systemd dance. `verify` and
+    // `rollback` speak BOTH: verify has verify_self, and rollback bounces
+    // the deploy history on both transports — compose-up for docker-ssh,
+    // detached checkout for self (both read the same .deploy-history;
+    // finding 5 wired the self side).
     let required = match &stage {
-        DeployStage::Build { .. } | DeployStage::Deploy { .. } | DeployStage::Rollback { .. } => {
-            Some(Driver::DockerSsh)
-        }
+        DeployStage::Build { .. } | DeployStage::Deploy { .. } => Some(Driver::DockerSsh),
         DeployStage::SelfDeploy { .. } => Some(Driver::SelfDriver),
-        DeployStage::Verify { .. } => None,
+        DeployStage::Rollback { .. } | DeployStage::Verify { .. } => None,
     };
     if let Some(d) = required {
         if spec.driver != d {
@@ -1214,9 +1225,13 @@ fn cmd_deploy(repo: &str, config: Option<PathBuf>, stage: DeployStage) -> ! {
         );
         println!(
             "  host:        {}",
-            spec.host
-                .clone()
-                .unwrap_or_else(|| "<unset — the self driver runs in place>".to_string())
+            spec.host.clone().unwrap_or_else(|| match spec.driver {
+                Driver::DockerSsh => "<unset — talking stages exit 2 until DEPLOY_HOST \
+                                      reaches this container: `docker compose run -e \
+                                      DEPLOY_HOST …` or the shell env (docs/deploy-host.md)>"
+                    .to_string(),
+                Driver::SelfDriver => "<unset — the self driver runs in place>".to_string(),
+            })
         );
         println!("  user:        {}", spec.user);
         println!("  key_path:    {}", spec.key_path);
@@ -1251,9 +1266,22 @@ fn cmd_deploy(repo: &str, config: Option<PathBuf>, stage: DeployStage) -> ! {
             }
         }
         DeployStage::Rollback { .. } => {
-            if let Err(e) = rollback(runner.as_ref(), &spec, &mut out) {
-                eprintln!("deploy: {e}");
-                std::process::exit(e.exit_code());
+            // Same history-bounce semantics on both transports; the self
+            // driver checks the target out detached, docker-ssh bounces
+            // the compose stack (finding 5).
+            match spec.driver {
+                Driver::DockerSsh => {
+                    if let Err(e) = rollback(runner.as_ref(), &spec, &mut out) {
+                        eprintln!("deploy: {e}");
+                        std::process::exit(e.exit_code());
+                    }
+                }
+                Driver::SelfDriver => {
+                    if let Err(e) = self_rollback(runner.as_ref(), &spec, &mut out) {
+                        eprintln!("deploy: {e}");
+                        std::process::exit(e.exit_code());
+                    }
+                }
             }
         }
         DeployStage::SelfDeploy { .. } => {
@@ -1263,6 +1291,15 @@ fn cmd_deploy(repo: &str, config: Option<PathBuf>, stage: DeployStage) -> ! {
             }
         }
         DeployStage::Verify { .. } => {
+            // The self restart is armed with a 2s delay; verifying inside
+            // that window reads the pre-restart unit state. Wait past the
+            // arm window before probing (the restart-landed gate then
+            // proves the landing rather than trusting the moment).
+            if matches!(spec.driver, Driver::SelfDriver) {
+                std::thread::sleep(std::time::Duration::from_secs(
+                    factory_deploy::selfdrv::RESTART_ARM_SECONDS + 3,
+                ));
+            }
             let verdict = verify_deploy(runner.as_ref(), &spec);
             verdict.to_json_stdout();
             verdict.print_summary_stderr();
@@ -2352,7 +2389,7 @@ secrets = ["SPEC_REPO_TOKEN"]
             user: None,
             key_path: None,
         };
-        let spec = resolve_deploy_spec(&cfg).expect("the self driver needs no DEPLOY_HOST");
+        let spec = resolve_deploy_spec(&cfg, true).expect("the self driver needs no DEPLOY_HOST");
         assert_eq!(spec.driver, Driver::SelfDriver);
         assert!(spec.host.is_none(), "in-place deploy carries no host");
         assert_eq!(
@@ -2457,8 +2494,19 @@ secrets = ["SPEC_REPO_TOKEN"]
             user: None,
             key_path: None,
         };
-        let spec = resolve_deploy_spec(&cfg).expect("DEPLOY_HOST set ⇒ resolves");
+        let spec = resolve_deploy_spec(&cfg, true).expect("DEPLOY_HOST set ⇒ resolves");
         assert_eq!(spec.driver, Driver::DockerSsh);
+        // The --dry-run resolution of the SAME repo with NO host: the
+        // zero-remote-calls promise means the host guard must not fire
+        // here (review round-1 minor; live probe found the exit-2 dead
+        // end). require_host=true on the same env stays exit 2.
+        std::env::remove_var("DEPLOY_HOST");
+        let printed = resolve_deploy_spec(&cfg, false).expect("dry-run prints without a host");
+        assert!(printed.host.is_none());
+        let e = resolve_deploy_spec(&cfg, true)
+            .expect_err("a talking docker-ssh stage still fails closed without the host");
+        assert_eq!(e.exit_code(), 2);
+        std::env::set_var("DEPLOY_HOST", "deploy.example");
         assert_eq!(spec.dir, "/opt/discord-bot", "registry beats env");
         assert_eq!(
             spec.image_repo, "ghcr.io/ajohnson-1/discord-bot",

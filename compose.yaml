@@ -31,6 +31,13 @@ services:
       FACTORY_PR_AGENT: "true"
       FACTORY_LLM_API_BASE: http://192.168.0.126:12345/v1
       FACTORY_LLM_MODEL: Qwen3.8-Flash-Next-Abliterated-Sushi-3bpw
+      # Deploy-host address passthrough (M5 review round 1): compose reads
+      # the host .env for INTERPOLATION only — a .env DEPLOY_HOST never
+      # reaches a container unless the service names it here. The `${…:-}`
+      # default keeps `docker compose up` happy when it is unset; the
+      # docker-ssh driver still fails closed (exit 2, zero remote calls)
+      # with the forwarding hint in its error text.
+      DEPLOY_HOST: ${DEPLOY_HOST:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - factory-home:/var/lib/factory
