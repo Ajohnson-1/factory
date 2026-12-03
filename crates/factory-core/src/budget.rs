@@ -88,7 +88,18 @@ pub fn default_budgets() -> (Budget, Budget, Budget) {
         Budget {
             tokens: 3_000_000,
             wall_clock_secs: 14_400,
-            agent_invocations: 6,
+            // 6 -> 8 (2026-12-03, M5 exit run): the host disk filled mid-drive
+            // and docker refused every subsequent launch (exit 125 — a
+            // TRANSPORT failure that lands as an agent failure, so four
+            // never-started attempts ate four invocation slots in a row).
+            // The original 6 was "clean run plus two crash-recoveries"; a
+            // crash LOOP on a fixed external fault can burn it before the
+            // human even sees the streak park. Two slots of loop headroom,
+            // nothing else moved; the streak bound (5) still parks a spinning
+            // task well before the cap, and the misclassification of
+            // docker-level launch failures is recorded as follow-up, not
+            // papered over here.
+            agent_invocations: 8,
             tool_calls: 400,
             ci_reruns: 3,
             pr_updates: 5,

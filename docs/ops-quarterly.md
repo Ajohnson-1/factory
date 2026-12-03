@@ -85,6 +85,26 @@ removes counteraction classes (fewer paths, narrower tiers, fewer commands)
 is a variety cut and must be justified against that count, not against
 convenience.
 
+## Capacity
+
+The host disk is a control boundary, not just an ops detail: the M5 exit
+run's task died four ways from one full filesystem (task-check binaries
+failed to write, `docker run` refused launches with exit 125 — landing in
+the AGENT-failure taxonomy and burning invocation budget on runs that
+never started — the daemon's own release build, and every sibling's
+overlay snapshot). Check quarterly, and after any image rebuild streak:
+
+- [ ] `df -h /` — below 90% with headroom for one full
+      `cargo test --workspace` in a task container (a few GB).
+- [ ] `docker system df` — prune builder cache (`docker builder prune`);
+      images: the laya sidecar alone is ~9 GB; old `ghcr.io/.../discord-bot:sha-*`
+      layers from superseded deploys are the next to go (the append-only
+      `.deploy-history` keeps the audit even when the local image is pruned —
+      rollback to a pruned sha re-pulls or fails loudly, never silently).
+- [ ] Per-repo `*-target` cargo volumes are the growable ones:
+      `*/debug/incremental` is safe to delete at any time (rebuild cost
+      only). `factory-discordmod-target` reached 12 GB on this host.
+
 ## Drills
 
 - [ ] Any "unused" mechanism cut for efficiency in the last quarter? Any
