@@ -864,10 +864,21 @@ fn print_gate(store: &Store, repos: &[RepoConfig], row: &TaskRow, sha: &str, out
 
 /// `factory export laya` (M5, docs/specs/12A §2): one JSONL line per task
 /// — the full machine-readable record for operator-side LLM-judge scoring.
-/// The events are the store's `Recorded` JSON verbatim; the store writes
-/// events only through `record`, whose redaction is a store-insert
-/// invariant (crate::redaction), so the export inherits the scrubbed text
-/// and must not re-implement redaction here.
+///
+/// Redaction IS a store-insert invariant for AGENT TRACES only (11A §6:
+/// `factory-agent::write_trace` scrubs before the trace file exists).
+/// Event payloads, findings, verdicts, and escalation summaries reach the
+/// store RAW (`record_in` inserts `serde_json::to_string(event)`), and the
+/// dataset ships all four — so the export scrubs every serialized line
+/// against the same inventory the daemon uses for traces (registry secret
+/// names resolved against this process's env, plus the GitHub token
+/// content). Mechanical, not advisory: a secret pasted into a task prompt
+/// can no longer ride `task_created` into a shareable file.
+///
+/// Residual (accepted): a secret whose VALUE is absent from the resolving
+/// env and matches none of the three redactor passes still ships — the
+/// same floor trace redaction has; the passes are deterministic and the
+/// inventory is whatever this process can see.
 fn cmd_export(db: Option<PathBuf>, out_path: PathBuf) {
     let store = open_store(db);
     let rows = match store.all_tasks() {
@@ -878,87 +889,139 @@ fn cmd_export(db: Option<PathBuf>, out_path: PathBuf) {
         Ok(f) => f,
         Err(e) => die(format!("cannot open export {}: {e}", out_path.display())),
     };
+    let inventory = laya_inventory();
+    let refs: Vec<(&str, &str)> = inventory
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
     for row in &rows {
-        let events = match store.replay(row.id) {
-            Ok(e) => e,
-            Err(e) => die(format!("task {}: {e}", row.id)),
-        };
-        // The prompt lives in the genesis event (the projection carries
-        // only the state machine), and every task has that row.
-        let prompt = events
-            .iter()
-            .find_map(|rec| match &rec.event {
-                TaskEvent::TaskCreated { prompt, .. } => Some(prompt.clone()),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let outcome_regressions: Vec<TaskEvent> = events
-            .iter()
-            .filter(|rec| matches!(rec.event, TaskEvent::OutcomeRegression { .. }))
-            .map(|rec| rec.event.clone())
-            .collect();
-        let plan_versions = match store.plan_versions(row.id) {
-            Ok(p) => p,
-            Err(e) => die(format!("task {}: {e}", row.id)),
-        };
-        let runs = match store.runs_for(row.id) {
-            Ok(r) => r,
-            Err(e) => die(format!("task {}: {e}", row.id)),
-        };
-        let findings = match store.findings_all(row.id) {
-            Ok(f) => f,
-            Err(e) => die(format!("task {}: {e}", row.id)),
-        };
-        let verdicts = match store.verdicts_for(row.id) {
-            Ok(v) => v,
-            Err(e) => die(format!("task {}: {e}", row.id)),
-        };
-        let escalations = match store.escalations_for(row.id) {
-            Ok(e) => e,
-            Err(e) => die(format!("task {}: {e}", row.id)),
-        };
-        let line = serde_json::json!({
-            "task_id": row.id,
-            "repo": row.repo,
-            "prompt": prompt,
-            "tier": row.tier,
-            "state": row.state,
-            "events": events,
-            "plan_versions": plan_versions,
-            "runs": runs,
-            "findings": findings
-                .into_iter()
-                .map(|(id, head_sha, f)| {
-                    serde_json::json!({"id": id, "head_sha": head_sha, "finding": f})
-                })
-                .collect::<Vec<_>>(),
-            "verdicts": verdicts
-                .into_iter()
-                .map(|(reviewer, head_sha, approved)| {
-                    serde_json::json!({
-                        "reviewer": reviewer, "head_sha": head_sha, "approved": approved,
-                    })
-                })
-                .collect::<Vec<_>>(),
-            "escalations": escalations
-                .into_iter()
-                .map(|(reason, summary)| {
-                    serde_json::json!({"reason": reason, "summary": summary})
-                })
-                .collect::<Vec<_>>(),
-            "outcome_regressions": outcome_regressions,
-        });
-        match serde_json::to_string(&line) {
+        match laya_line(&store, row, &refs) {
             Ok(json) => {
                 let _ = writeln!(file, "{json}");
             }
-            Err(e) => die(format!(
-                "task {}: cannot serialize export line: {e}",
-                row.id
-            )),
+            Err(e) => die(format!("task {}: {e}", row.id)),
         }
     }
     println!("exported {} tasks to {}", rows.len(), out_path.display());
+}
+
+/// The export scrub inventory: every repo-declared secret NAME from the
+/// registry resolved against this process's env (values the env doesn't
+/// carry pair empty — the name-keyed scrub still arms), plus the GitHub
+/// token content if a ladder file or `GITHUB_TOKEN` exists. Unlike every
+/// other registry reader this one is permissive: an unreadable registry
+/// degrades the scrub (warned on stderr), it never kills an export of
+/// data that is already on disk.
+fn laya_inventory() -> Vec<(String, String)> {
+    let reg_path = pick(
+        None,
+        "FACTORY_CONFIG",
+        &["/opt/factory/config/repos.toml", "config/repos.toml"],
+    );
+    let mut names: Vec<String> = Vec::new();
+    match std::fs::read_to_string(&reg_path) {
+        Ok(text) => match parse_registry(&text) {
+            Ok(repos) => {
+                for repo in repos {
+                    for name in repo.secrets {
+                        if !names.contains(&name) {
+                            names.push(name);
+                        }
+                    }
+                }
+            }
+            Err(e) => eprintln!(
+                "export: registry {} unparseable ({e}) — scrubbing with env token only",
+                reg_path.display()
+            ),
+        },
+        Err(_) => eprintln!(
+            "export: no registry at {} — scrub inventory degraded to env token",
+            reg_path.display()
+        ),
+    }
+    let gh_token =
+        match pick_option_exists(None, "FACTORY_TOKEN_FILE", &["/run/secrets/github_token"]) {
+            Some(tf) => std::fs::read_to_string(&tf)
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            None => std::env::var("GITHUB_TOKEN").unwrap_or_default(),
+        };
+    secret_inventory(&names, &gh_token)
+}
+
+/// One task's JSONL line: the full record serialized, then scrubbed
+/// through the store's redactor over the serialized text (a secret can
+/// ride any section — prompt, event payloads, findings, escalations).
+/// Pure over the store + inventory so it is testable without the CLI's
+/// registry/file ladder.
+fn laya_line(store: &Store, row: &TaskRow, inventory: &[(&str, &str)]) -> Result<String, String> {
+    let events = store
+        .replay(row.id)
+        .map_err(|e| format!("task {}: {e}", row.id))?;
+    // The prompt lives in the genesis event (the projection carries
+    // only the state machine), and every task has that row.
+    let prompt = events
+        .iter()
+        .find_map(|rec| match &rec.event {
+            TaskEvent::TaskCreated { prompt, .. } => Some(prompt.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let outcome_regressions: Vec<TaskEvent> = events
+        .iter()
+        .filter(|rec| matches!(rec.event, TaskEvent::OutcomeRegression { .. }))
+        .map(|rec| rec.event.clone())
+        .collect();
+    let plan_versions = store
+        .plan_versions(row.id)
+        .map_err(|e| format!("task {}: {e}", row.id))?;
+    let runs = store
+        .runs_for(row.id)
+        .map_err(|e| format!("task {}: {e}", row.id))?;
+    let findings = store
+        .findings_all(row.id)
+        .map_err(|e| format!("task {}: {e}", row.id))?;
+    let verdicts = store
+        .verdicts_for(row.id)
+        .map_err(|e| format!("task {}: {e}", row.id))?;
+    let escalations = store
+        .escalations_for(row.id)
+        .map_err(|e| format!("task {}: {e}", row.id))?;
+    let line = serde_json::json!({
+        "task_id": row.id,
+        "repo": row.repo,
+        "prompt": prompt,
+        "tier": row.tier,
+        "state": row.state,
+        "events": events,
+        "plan_versions": plan_versions,
+        "runs": runs,
+        "findings": findings
+            .into_iter()
+            .map(|(id, head_sha, f)| {
+                serde_json::json!({"id": id, "head_sha": head_sha, "finding": f})
+            })
+            .collect::<Vec<_>>(),
+        "verdicts": verdicts
+            .into_iter()
+            .map(|(reviewer, head_sha, approved)| {
+                serde_json::json!({
+                    "reviewer": reviewer, "head_sha": head_sha, "approved": approved,
+                })
+            })
+            .collect::<Vec<_>>(),
+        "escalations": escalations
+            .into_iter()
+            .map(|(reason, summary)| {
+                serde_json::json!({"reason": reason, "summary": summary})
+            })
+            .collect::<Vec<_>>(),
+        "outcome_regressions": outcome_regressions,
+    });
+    let text = serde_json::to_string(&line).map_err(|e| format!("task {}: {e}", row.id))?;
+    Ok(factory_store::redaction::redact(&text, inventory))
 }
 
 fn cmd_stop(db: Option<PathBuf>, force: bool) {
@@ -2221,6 +2284,59 @@ secrets = ["SPEC_REPO_TOKEN"]
         // (no embedded newline broke the JSONL framing).
         assert_eq!(lines[1]["plan_versions"].as_array().unwrap().len(), 0);
         let _ = std::fs::remove_file(&out_path);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+        }
+    }
+
+    /// M5 review round-1 finding 2: the export ships events/findings/
+    /// verdicts/escalations verbatim, and the store writes those RAW —
+    /// redaction was only ever a TRACE-insert invariant. An inventory
+    /// secret value pasted into a task prompt must not survive into the
+    /// line, and a pattern secret must fall to the deterministic passes
+    /// even with an empty inventory (the line stays parseable JSONL).
+    #[test]
+    fn laya_line_scrubs_secrets_before_the_file_writes() {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let pid = std::process::id();
+        let db_path =
+            std::env::temp_dir().join(format!("factory-cli-export-scrub-{pid}-{n}.sqlite3"));
+        let _ = std::fs::remove_file(&db_path);
+        let store = Store::open(&db_path).expect("open temp store");
+        let secret = "zzzSecretValue123456789";
+        let id = store
+            .create_task(&format!("rotate {secret} and ship it"), "specrepo")
+            .expect("create");
+        let rows = store.all_tasks().expect("rows");
+        let row = rows.iter().find(|r| r.id == id).expect("row");
+        let inv = [("DISCORD_BOT_TOKEN", secret)];
+        let line = laya_line(&store, row, &inv).expect("line");
+        assert!(
+            !line.contains(secret),
+            "inventory value rode raw into the export: {line}"
+        );
+        assert!(
+            line.contains("[redacted:DISCORD_BOT_TOKEN]"),
+            "scrub marker missing: {line}"
+        );
+        serde_json::from_str::<serde_json::Value>(&line).expect("scrubbed line still parses");
+        // Pattern pass needs no inventory: a GitHub-shaped token scrubs
+        // even when the value is nowhere in the env.
+        let id2 = store
+            .create_task("leak ghp_A1b2C3d4E5f6G7h8I9j0Kl here", "specrepo")
+            .expect("create2");
+        let rows2 = store.all_tasks().expect("rows2");
+        let row2 = rows2.iter().find(|r| r.id == id2).expect("row2");
+        let line2 = laya_line(&store, row2, &[]).expect("line2");
+        assert!(
+            !line2.contains("ghp_A1b2C3d4E5f6G7h8I9j0Kl"),
+            "pattern secret survived an empty inventory: {line2}"
+        );
+        assert!(
+            line2.contains("[redacted:pattern]"),
+            "pass-3 marker: {line2}"
+        );
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
         }

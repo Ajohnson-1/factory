@@ -88,13 +88,31 @@ TSV_COLUMNS = [
 ]
 
 
+def event_payload(event):
+    """Unwrap the export's Recorded envelope.
+
+    `factory export laya` emits the store's Recorded rows VERBATIM:
+    {"seq", "dedup_key", "at", "event": {"type": ..., ...}}. Reading
+    `type` off the envelope reads a field that never exists — M5 review
+    round-1 finding 1: every drift/escalation count was silently 0
+    (task 9 truly carries 3 scope_drift + 3 escalation events; the
+    committed judge digest said 0/0). Tolerates both shapes: nested
+    payload wins, bare top-level event (a hand-written dataset) still
+    reads.
+    """
+    if isinstance(event, dict):
+        payload = event.get("event")
+        return payload if isinstance(payload, dict) else event
+    return {}
+
+
 def derive_event_counts(record):
     """Scope-drift / escalation event counts derived from events[]."""
     drift = escalations = 0
     for event in record.get("events") or []:
-        etype = ""
         if isinstance(event, dict):
-            etype = str(event.get("type") or event.get("kind") or "").lower()
+            payload = event_payload(event)
+            etype = str(payload.get("type") or payload.get("kind") or "").lower()
         else:
             etype = str(event).lower()
         if "scope_drift" in etype or "scope drift" in etype:
@@ -108,7 +126,9 @@ def summarize_findings(findings):
     counts = {}
     for f in findings or []:
         if isinstance(f, dict):
-            sev = str(f.get("severity", "unknown"))
+            # Export shape: {"id", "head_sha", "finding": {severity, ...}}
+            payload = f.get("finding") if isinstance(f.get("finding"), dict) else f
+            sev = str(payload.get("severity", "unknown"))
             counts[sev] = counts.get(sev, 0) + 1
     return counts
 
@@ -117,7 +137,11 @@ def summarize_verdicts(verdicts):
     counts = {}
     for v in verdicts or []:
         if isinstance(v, dict):
-            key = str(v.get("type") or v.get("kind") or v.get("verdict") or "unknown")
+            # Export shape: {"reviewer", "head_sha", "approved": bool}
+            if "approved" in v:
+                key = "approved" if v.get("approved") else "rejected"
+            else:
+                key = str(v.get("type") or v.get("kind") or v.get("verdict") or "unknown")
             counts[key] = counts.get(key, 0) + 1
         else:
             counts[str(v)] = counts.get(str(v), 0) + 1
