@@ -211,8 +211,9 @@ impl RunStatusName {
 /// (parsed back on read). `protected_path_decls` is the planner's declared
 /// protected-path patterns (docs/specs/11A §3): the approved row's decls are
 /// the pre-PR gate's judge, stored OUTSIDE the worktree so the
-/// implementation cannot relax them.
-#[derive(Debug, Clone)]
+/// implementation cannot relax them. `Serialize` so the Laya export embeds
+/// rows verbatim (M5, docs/specs/12A §2).
+#[derive(Debug, Clone, Serialize)]
 pub struct PlanRow {
     pub id: u64,
     pub hash: String,
@@ -234,8 +235,9 @@ pub struct TaskRow {
     pub lease_expires_at: Option<String>,
 }
 
-/// One `agent_runs` row (`status` is the raw stored name).
-#[derive(Debug, Clone)]
+/// One `agent_runs` row (`status` is the raw stored name). `Serialize` so
+/// the Laya export embeds rows verbatim (M5, docs/specs/12A §2).
+#[derive(Debug, Clone, Serialize)]
 pub struct RunRow {
     pub run_id: String,
     pub task_id: u64,
@@ -900,6 +902,254 @@ impl Store {
             )
             .optional()?;
         Ok(summary)
+    }
+
+    // ---- M5: Laya dataset export reads + outcome aggregate (12A §2) ----
+
+    /// Every `plan_versions` row for a task, version order (`id` ASC):
+    /// `latest_plan_version` answers newest-only for the flow; the export
+    /// needs the whole approval story.
+    pub fn plan_versions(&self, task_id: u64) -> Result<Vec<PlanRow>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, hash, body, tier, scope_paths, protected_path_decls \
+             FROM plan_versions WHERE task_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map(params![task_id as i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|(id, hash, body, tier, scope_json, decls_json)| {
+                Ok(PlanRow {
+                    id: id.max(0) as u64,
+                    hash,
+                    body,
+                    tier,
+                    scope_paths: serde_json::from_str(&scope_json)?,
+                    protected_path_decls: serde_json::from_str(&decls_json)?,
+                })
+            })
+            .collect()
+    }
+
+    /// Every `agent_runs` row for a task in attempt order — the full launch
+    /// history, finished or not, with role/usage/trace columns (the
+    /// `unfinished_runs`/`run_exists` probes never surface the whole set).
+    pub fn runs_for(&self, task_id: u64) -> Result<Vec<RunRow>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT run_id, task_id, attempt, role, status, detail, trace_path, tokens, \
+             tool_calls, started_at, finished_at \
+             FROM agent_runs WHERE task_id = ?1 ORDER BY attempt, run_id",
+        )?;
+        let rows = stmt
+            .query_map(params![task_id as i64], map_run_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Every findings row for a task across all heads, insertion order:
+    /// `(id, head_sha, finding)`. Unlike `findings_for` this applies NO
+    /// false-positive filter — the human-reclassification record is part
+    /// of the reviewer-accuracy dataset, so the export reads all rows.
+    pub fn findings_all(&self, task_id: u64) -> Result<Vec<(i64, String, Finding)>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, head_sha, reviewer, file, line, severity, class, rationale, \
+             suggested_fix FROM findings WHERE task_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map(params![task_id as i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(
+                |(
+                    id,
+                    head_sha,
+                    reviewer,
+                    file,
+                    line,
+                    severity,
+                    class,
+                    rationale,
+                    suggested_fix,
+                )| {
+                    Ok((
+                        id,
+                        head_sha.clone(),
+                        Finding {
+                            reviewer,
+                            head_sha,
+                            file,
+                            line: line.max(0) as u32,
+                            severity: dec(&severity)?,
+                            class: dec(&class)?,
+                            rationale,
+                            suggested_fix,
+                        },
+                    ))
+                },
+            )
+            .collect()
+    }
+
+    /// Every reviewer verdict for a task, insertion order:
+    /// `(reviewer, head_sha, approved)`.
+    pub fn verdicts_for(&self, task_id: u64) -> Result<Vec<(String, String, bool)>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT reviewer, head_sha, approved FROM review_verdicts \
+             WHERE task_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map(params![task_id as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)? != 0,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Every escalation packet for a task in insertion order:
+    /// `(reason, summary)`. `latest_escalation` answers newest-only.
+    pub fn escalations_for(&self, task_id: u64) -> Result<Vec<(String, String)>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt =
+            conn.prepare("SELECT reason, summary FROM escalations WHERE task_id = ?1 ORDER BY id")?;
+        let rows = stmt
+            .query_map(params![task_id as i64], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// The `status` outcome aggregate (M5 P2): `(merged task count, tasks
+    /// with at least one outcome_regression event)`. The event match is a
+    /// LIKE over the stored serde JSON: `record_in` writes
+    /// `serde_json::to_string` output, whose internally-tagged struct
+    /// variants always begin `"type":"<name>"` with no whitespace — the
+    /// compact form is a store-write fact, not an assumption. The state
+    /// match reuses the `enc` serde-name convention rather than a name
+    /// re-derived by hand.
+    pub fn outcome_stats(&self) -> Result<(usize, usize), StoreError> {
+        let conn = self.conn()?;
+        let merged: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE state = ?1",
+            params![enc(&TaskState::Merged)?],
+            |row| row.get(0),
+        )?;
+        let regressed: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT task_id) FROM task_events WHERE event LIKE ?1",
+            params!["%\"type\":\"outcome_regression\"%"],
+            |row| row.get(0),
+        )?;
+        Ok((merged.max(0) as usize, regressed.max(0) as usize))
+    }
+
+    /// The A2 scope-drift aggregate: per `tasks.repo`,
+    /// `(tasks with at least one ScopeDriftDetected event, total tasks)`.
+    /// The event match reuses [`Store::outcome_stats`]'s compact-JSON
+    /// convention (`"type":"scope_drift_detected"`); the DISTINCT-task_id
+    /// subquery counts a drifted task once however many drift rounds it
+    /// took. Drift rate is the planner-quality lever (docs/specs/12A §4):
+    /// every drifted task burns a full re-plan cycle the scope gate could
+    /// have tightened away at `approve`. Repos with tasks always appear
+    /// (the LEFT JOIN keeps zero-drift repos — `0/t` is the honest good
+    /// reading); a repo with no tasks has no row at all.
+    pub fn drift_stats(&self) -> Result<Vec<(String, usize, usize)>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT t.repo, \
+             COUNT(DISTINCT CASE WHEN d.task_id IS NOT NULL THEN t.id END), \
+             COUNT(DISTINCT t.id) \
+             FROM tasks t \
+             LEFT JOIN ( \
+               SELECT DISTINCT task_id FROM task_events WHERE event LIKE ?1 \
+             ) d ON d.task_id = t.id \
+             GROUP BY t.repo ORDER BY t.repo",
+        )?;
+        let rows = stmt
+            .query_map(params!["%\"type\":\"scope_drift_detected\"%"], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?.max(0) as usize,
+                    row.get::<_, i64>(2)?.max(0) as usize,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// The A8 verification-overhead aggregate: per `tasks.tier` (the serde
+    /// names: `Tier1`/`Tier2`/`Tier3`), `(verification tokens,
+    /// implementation tokens)` as `SUM(COALESCE(agent_runs.tokens, 0))` —
+    /// an unfinished run (NULL usage) contributes zero, never vanishes.
+    /// Classification is by the EXACT role strings `start_run` writes in
+    /// production:
+    ///
+    /// | role string                                | bucket         | production site |
+    /// |---|---|---|
+    /// | `correctness` / `security` / `maintainability` | verification | reviewer names flow into `start_run(task_id, run_id, attempt, &name)` (factory-orchestrator review.rs `dispatch_round`), names validated against `AgentRole::from_name` (factory-agent lib.rs) |
+    /// | `pr-agent`                                   | verification | advisory PR-review pass, `start_run(task_id, run_id, 1, "pr-agent")` (review.rs) |
+    /// | `planner`                                    | verification | planning/re-plan identity: `run_id factory-task<id>-planner-<seq>` + spec role `"planner"` (flow.rs planning loop / `effective_spec`) — re-plans are what drift burns |
+    /// | `implementer`                                | implementation | `start_run(task_id, run_id, attempt, "implementer")` (flow.rs). Fix batches run under the SAME role: red CI moves the task back to `Implementing` (review.rs) and the round is "exactly ONE implementer run" (flow.rs M3 §7) — CI-fix tokens are implementation tokens by grep, not a separate bucket |
+    ///
+    /// LOUDLY: any role string not in the verification column counts as
+    /// implementation — the SQL's ELSE arm is the implementation sum, so a
+    /// new role NEVER silently vanishes from the ratio; it lands on the
+    /// cheap side until this table classifies it. Rows whose task has no
+    /// projected tier (`tasks.tier IS NULL`; tier arrives with
+    /// `PlanGenerated`, before any dispatch ever ran) cannot attribute to
+    /// a tier and form no row here.
+    pub fn overhead_stats(&self) -> Result<Vec<(String, i64, i64)>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT t.tier, \
+             SUM(CASE WHEN r.role IN \
+               ('planner','correctness','security','maintainability','reviewer','pr-agent') \
+               THEN COALESCE(r.tokens, 0) ELSE 0 END), \
+             SUM(CASE WHEN r.role IN \
+               ('planner','correctness','security','maintainability','reviewer','pr-agent') \
+               THEN 0 ELSE COALESCE(r.tokens, 0) END) \
+             FROM agent_runs r JOIN tasks t ON t.id = r.task_id \
+             WHERE t.tier IS NOT NULL \
+             GROUP BY t.tier ORDER BY t.tier",
+        )?;
+        let rows = stmt
+            .query_map(params![], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     // ---- M3: CI check states (8A §3) ----
@@ -3176,5 +3426,421 @@ CREATE TABLE IF NOT EXISTS plan_versions (
         // Releasing a free lease is a harmless no-op (idempotent).
         store.release_lease(id).unwrap();
         store.release_lease(id).unwrap();
+    }
+
+    // ---- M5: Laya export reads + outcome aggregate (12A §2) ----
+
+    use factory_core::event::outcome_dedup_key;
+
+    /// PrOpen → Merged on `head` (the legal tail the replay test scripts).
+    fn merge_pr(store: &Store, id: u64, head: &str) {
+        let tail: Vec<TaskEvent> = vec![
+            CiStarted {
+                head_sha: head.into(),
+            },
+            ReviewStarted {
+                head_sha: head.into(),
+            },
+            FindingsConsolidated {
+                head_sha: head.into(),
+                blocking: 0,
+            },
+            Merged { sha: head.into() },
+        ];
+        for (i, ev) in tail.iter().enumerate() {
+            assert!(
+                store.record(id, ev, &format!("merge-tail-{i}")).unwrap(),
+                "tail {i}"
+            );
+        }
+        assert_eq!(store.project(id).unwrap().state, TaskState::Merged);
+    }
+
+    /// Merged → still Merged after one outcome observation (the legal
+    /// self-loop, deduped per observed sha).
+    fn regress(store: &Store, id: u64, observed_sha: &str) {
+        assert!(
+            store
+                .record(
+                    id,
+                    &OutcomeRegression {
+                        observed_sha: observed_sha.into(),
+                        summary: "reverted by follow-up commit".into(),
+                    },
+                    &outcome_dedup_key(id, observed_sha),
+                )
+                .unwrap(),
+            "regression records on a merged task"
+        );
+        assert_eq!(store.project(id).unwrap().state, TaskState::Merged);
+    }
+
+    /// The aggregate counts each side exactly: (0,0) empty, a merged task
+    /// alone is (1,0), an observation makes it (1,1), a second observation
+    /// on the same task counts once (DISTINCT), and an open task with no
+    /// regression contributes to neither count.
+    #[test]
+    fn outcome_stats_counts_merged_and_regressed_tasks() {
+        let db = TempDb::new("outcome-stats");
+        let store = db.open();
+        assert_eq!(store.outcome_stats().unwrap(), (0, 0), "empty store");
+        let a = store.create_task("merged probe", "r").unwrap();
+        open_pr(&store, a, "abc123");
+        merge_pr(&store, a, "abc123");
+        assert_eq!(store.outcome_stats().unwrap(), (1, 0), "merged, unwatched");
+        regress(&store, a, "def456");
+        assert_eq!(store.outcome_stats().unwrap(), (1, 1), "one regressed");
+        regress(&store, a, "789abc");
+        store.create_task("still open", "r").unwrap();
+        assert_eq!(
+            store.outcome_stats().unwrap(),
+            (1, 1),
+            "distinct tasks counted; the open task is neither"
+        );
+        assert!(store.verify_projection(a).unwrap());
+    }
+
+    /// Drive a task to `Implementing` with the same legal prefix as
+    /// [`open_pr`], stopping before the PR — the state `ScopeDriftDetected`
+    /// is legal from (state.rs), and `PlanGenerated` projects the tier.
+    /// Dedup keys carry the task id (`dedup_key` is globally unique).
+    fn to_implementing(store: &Store, id: u64, tier: RiskTier) {
+        let steps: Vec<TaskEvent> = vec![
+            PlanningStarted {
+                run_id: format!("p{id}"),
+            },
+            PlanGenerated {
+                plan_version_id: 1,
+                hash: format!("h{id}"),
+                tier,
+            },
+            PlanApproved {
+                plan_version_id: 1,
+                actor: "human".into(),
+            },
+            WorktreeCreated {
+                path: format!("/w{id}"),
+            },
+            ImplementationStarted {
+                run_id: format!("i{id}"),
+            },
+        ];
+        for (i, ev) in steps.iter().enumerate() {
+            assert!(
+                store.record(id, ev, &format!("impl-{id}-{i}")).unwrap(),
+                "step {i}"
+            );
+        }
+        assert_eq!(store.project(id).unwrap().state, TaskState::Implementing);
+    }
+
+    /// Drift rate reads zero for a clean repo (the honest `0/t` row),
+    /// counts one drifted task of two per repo, and stays absent for a
+    /// store with no tasks at all.
+    #[test]
+    fn drift_stats_counts_tasks_once_per_repo_with_zero_rows() {
+        let db = TempDb::new("drift-stats");
+        let store = db.open();
+        assert!(store.drift_stats().unwrap().is_empty(), "no tasks, no rows");
+        let clean = store.create_task("clean probe", "alpha").unwrap();
+        to_implementing(&store, clean, RiskTier::Tier2);
+        assert_eq!(
+            store.drift_stats().unwrap(),
+            vec![("alpha".to_string(), 0, 1)],
+            "a clean repo still reports its total"
+        );
+        let a = store.create_task("drift probe", "beta").unwrap();
+        let b = store.create_task("clean probe", "beta").unwrap();
+        to_implementing(&store, a, RiskTier::Tier2);
+        to_implementing(&store, b, RiskTier::Tier1);
+        store
+            .record(
+                a,
+                &ScopeDriftDetected {
+                    paths: vec!["src/outside.rs".into()],
+                },
+                &format!("drift-{a}"),
+            )
+            .unwrap();
+        assert_eq!(
+            store.drift_stats().unwrap(),
+            vec![("alpha".to_string(), 0, 1), ("beta".to_string(), 1, 2),],
+            "one drifted of two; repo order stable"
+        );
+    }
+
+    /// Role classification against the EXACT production role strings:
+    /// planner/reviewer/pr-agent tokens land on the verification side,
+    /// implementer (initial round AND fix-batch rounds) on the
+    /// implementation side, an unknown role falls to implementation
+    /// (never silently dropped), an unfinished run (NULL tokens) counts
+    /// as zero, and a tierless task forms no row.
+    #[test]
+    fn overhead_stats_buckets_roles_by_exact_production_names() {
+        let db = TempDb::new("overhead-stats");
+        let store = db.open();
+        assert!(
+            store.overhead_stats().unwrap().is_empty(),
+            "no runs, no rows"
+        );
+        let id = store.create_task("overhead probe", "r").unwrap();
+        // A tierless run row attributes to no tier and forms no row.
+        store
+            .start_run(
+                id,
+                &format!("factory-task{id}-untiered-1"),
+                1,
+                "implementer",
+            )
+            .unwrap();
+        store
+            .finish_run(
+                &format!("factory-task{id}-untiered-1"),
+                RunStatusName::Completed,
+                None,
+                None,
+                Some(999),
+                None,
+            )
+            .unwrap();
+        assert!(
+            store.overhead_stats().unwrap().is_empty(),
+            "tierless task forms no tier row"
+        );
+        to_implementing(&store, id, RiskTier::Tier2);
+        let finish = |role: &str, tokens: Option<i64>| {
+            let run_id = format!("factory-task{id}-{role}-1");
+            store.start_run(id, &run_id, 1, role).unwrap();
+            store
+                .finish_run(&run_id, RunStatusName::Completed, None, None, tokens, None)
+                .unwrap();
+        };
+        finish("planner", Some(400));
+        finish("correctness", Some(300));
+        finish("security", Some(200));
+        finish("maintainability", Some(100));
+        finish("pr-agent", Some(50));
+        finish("implementer", Some(500));
+        finish("implementer-fix", Some(25)); // unknown role -> implementation
+                                             // An unfinished run (never finished => tokens stay NULL) counts 0.
+        store
+            .start_run(
+                id,
+                &format!("factory-task{id}-implementer-2"),
+                2,
+                "implementer",
+            )
+            .unwrap();
+        // A Tier3 task with implementation-only usage proves the GROUP BY.
+        let t3 = store.create_task("tier3 probe", "r").unwrap();
+        store
+            .record(
+                t3,
+                &PlanningStarted {
+                    run_id: format!("p{t3}"),
+                },
+                &format!("impl-{t3}-0"),
+            )
+            .unwrap();
+        store
+            .record(
+                t3,
+                &PlanGenerated {
+                    plan_version_id: 1,
+                    hash: format!("h{t3}"),
+                    tier: RiskTier::Tier3,
+                },
+                &format!("impl-{t3}-1"),
+            )
+            .unwrap();
+        store
+            .start_run(
+                t3,
+                &format!("factory-task{t3}-implementer-1"),
+                1,
+                "implementer",
+            )
+            .unwrap();
+        store
+            .finish_run(
+                &format!("factory-task{t3}-implementer-1"),
+                RunStatusName::Completed,
+                None,
+                None,
+                Some(700),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            store.overhead_stats().unwrap(),
+            vec![
+                // Tier2 carries the earlier 999-token run too: it formed
+                // no row while the task was tierless and lands on the
+                // implementation side once `PlanGenerated` projects the tier.
+                (
+                    "Tier2".to_string(),
+                    400 + 300 + 200 + 100 + 50,
+                    999 + 500 + 25
+                ),
+                ("Tier3".to_string(), 0, 700),
+            ],
+            "review-side roles sum to verification; implementer, unknown, \
+             and NULL-usage runs to implementation"
+        );
+    }
+
+    /// The full launch history reads back — role, tokens, tool_calls,
+    /// trace_path, status — in attempt order, unfinished runs included.
+    #[test]
+    fn runs_for_reads_every_attempt_with_role_and_usage() {
+        let db = TempDb::new("runs-for");
+        let store = db.open();
+        let id = store.create_task("p", "r").unwrap();
+        assert!(store.runs_for(id).unwrap().is_empty(), "no runs yet");
+        store
+            .start_run(id, "factory-task1-planner-1", 1, "planner")
+            .unwrap();
+        store
+            .finish_run(
+                "factory-task1-planner-1",
+                RunStatusName::Completed,
+                Some("done"),
+                Some("/tmp/plan-trace.jsonl"),
+                Some(1200),
+                Some(30),
+            )
+            .unwrap();
+        store
+            .start_run(id, "factory-task1-implementer-2", 2, "implementer")
+            .unwrap();
+        let runs = store.runs_for(id).unwrap();
+        assert_eq!(runs.len(), 2, "finished AND running rows export");
+        assert_eq!(runs[0].attempt, 1, "attempt order");
+        assert_eq!(runs[0].role, "planner");
+        assert_eq!(runs[0].status, "completed");
+        assert_eq!(runs[0].detail.as_deref(), Some("done"));
+        assert_eq!(runs[0].tokens, Some(1200));
+        assert_eq!(runs[0].tool_calls, Some(30));
+        assert_eq!(runs[0].trace_path.as_deref(), Some("/tmp/plan-trace.jsonl"));
+        assert!(
+            runs[0].finished_at.is_some(),
+            "closed row carries its close"
+        );
+        assert_eq!(runs[1].attempt, 2);
+        assert_eq!(runs[1].role, "implementer", "role survives the row");
+        assert_eq!(runs[1].status, "running");
+        assert_eq!(runs[1].tokens, None, "unfinished run has no usage yet");
+        assert!(runs[1].finished_at.is_none());
+        // Scoped per task: a fresh task sees none of these rows.
+        let other = store.create_task("other", "r").unwrap();
+        assert!(store.runs_for(other).unwrap().is_empty());
+    }
+
+    /// Every version in version order — `latest_plan_version` answers
+    /// newest-only; the dataset needs the whole approval story.
+    #[test]
+    fn plan_versions_returns_all_versions_ascending() {
+        let db = TempDb::new("plan-versions-all");
+        let store = db.open();
+        let id = store.create_task("p", "r").unwrap();
+        assert!(store.plan_versions(id).unwrap().is_empty(), "no plans yet");
+        let v1 = plan_v1(&store, id);
+        let v2 = store
+            .insert_plan_version(
+                id,
+                "h2d",
+                "## v2 extended\n",
+                RiskTier::Tier3,
+                &["src/b.rs".into()],
+                &["tests pass".into()],
+                &["src/b.rs".into()],
+            )
+            .unwrap();
+        let all = store.plan_versions(id).unwrap();
+        assert_eq!(all.len(), 2, "both versions, not just the latest");
+        assert_eq!([all[0].id, all[1].id], [v1, v2], "ascending id order");
+        assert_eq!(all[0].hash, "h1");
+        assert_eq!(all[0].body, "## Plan v1\n");
+        assert_eq!(all[0].tier, enc(&RiskTier::Tier2).unwrap());
+        assert!(all[0].protected_path_decls.is_empty());
+        assert_eq!(all[1].tier, enc(&RiskTier::Tier3).unwrap());
+        assert_eq!(all[1].scope_paths, vec!["src/b.rs".to_string()]);
+        assert_eq!(all[1].protected_path_decls, vec!["src/b.rs".to_string()]);
+    }
+
+    /// Export reads across every head and every kind: findings with their
+    /// ids (false positives included), verdicts with the approve flag,
+    /// escalation packets in insertion order.
+    #[test]
+    fn findings_all_verdicts_for_escalations_for_roundtrip() {
+        let db = TempDb::new("export-reads");
+        let store = db.open();
+        let id = store.create_task("p", "r").unwrap();
+        open_pr(&store, id, "sha1");
+        assert!(store
+            .insert_finding(
+                id,
+                "rev-1",
+                &finding_at(
+                    "src/a.rs",
+                    3,
+                    Severity::Blocking,
+                    FindingClass::BlockingDefect
+                ),
+            )
+            .unwrap());
+        assert!(store
+            .insert_finding(
+                id,
+                "rev-2",
+                &finding_at("src/b.rs", 9, Severity::Minor, FindingClass::FalsePositive),
+            )
+            .unwrap());
+        let found = store.findings_all(id).unwrap();
+        assert_eq!(found.len(), 2);
+        assert!(found[0].0 < found[1].0, "row ids ascend (insertion order)");
+        assert_eq!(found[0].1, "sha1");
+        assert_eq!(found[0].2.file, "src/a.rs");
+        assert_eq!(found[0].2.line, 3);
+        assert_eq!(found[0].2.severity, Severity::Blocking);
+        assert_eq!(found[0].2.class, FindingClass::BlockingDefect);
+        assert_eq!(
+            found[1].2.class,
+            FindingClass::FalsePositive,
+            "the false-positive row exports — the accuracy record is dataset"
+        );
+        assert_eq!(found[1].2.head_sha, "sha1", "the finding's own sha intact");
+        assert!(store
+            .record_verdict(id, "v-1", "correctness", "sha1", true)
+            .unwrap());
+        assert!(store
+            .record_verdict(id, "v-2", "security", "sha1", false)
+            .unwrap());
+        assert_eq!(
+            store.verdicts_for(id).unwrap(),
+            vec![
+                ("correctness".to_string(), "sha1".to_string(), true),
+                ("security".to_string(), "sha1".to_string(), false),
+            ]
+        );
+        store
+            .write_escalation(id, "loop_cap", "## loop\nsecond red")
+            .unwrap();
+        store
+            .write_escalation(id, "budget", "## tokens\nspent")
+            .unwrap();
+        assert_eq!(
+            store.escalations_for(id).unwrap(),
+            vec![
+                ("loop_cap".to_string(), "## loop\nsecond red".to_string()),
+                ("budget".to_string(), "## tokens\nspent".to_string()),
+            ],
+            "insertion order, every packet — not just the latest"
+        );
+        // Scoped per task: a fresh task reads none of this.
+        let other = store.create_task("other", "r").unwrap();
+        assert!(store.findings_all(other).unwrap().is_empty());
+        assert!(store.verdicts_for(other).unwrap().is_empty());
+        assert!(store.escalations_for(other).unwrap().is_empty());
     }
 }

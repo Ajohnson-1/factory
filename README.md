@@ -59,6 +59,13 @@ make cli ARGS='status'    # one-shot CLI against the daemon's shared SQLite volu
 # /run/secrets/github_token) is needed for PR creation. Mounts: docker.sock,
 # DiscordMod checkout, worktrees root, factory-home volume (the event DB),
 # deploy key + known_hosts, omp config.
+make eval      # M5 S4 standing capacity (cybernetic plan A5): the scheduled eval
+               # scan — eval/cases.jsonl through the laya judge (detects JUDGE
+               # drift), environment drift (runner image, policy script, repos.toml),
+               # and GitHub API-shape canaries (eval/fixtures/). The compose
+               # `factory-eval` service reruns it weekly; dormant-control drills
+               # (C3) follow the schedule in docs/drills.md; the quarterly
+               # regulator review (§4 M6 + §8) is docs/ops-quarterly.md.
 ```
 
 Status: **M4 done** — the sandbox is a policy, not a suggestion: deny-by-default

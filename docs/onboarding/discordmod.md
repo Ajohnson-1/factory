@@ -197,3 +197,11 @@ controls, not just code.
    deploy time only).
 8. **Merge mechanics:** squash-vs-merge not provable (§1 INFERENCE); confirm with owner
    before first merge, and whether the factory merges at all or stops at green PR.
+
+**Judge rides this sidecar (M5):** the factory's operator-side dataset judge
+(`scripts/judge_laya.py`, run via `make judge`) posts task-record digests to the
+live laya sidecar at `127.0.0.1:8788` — the URL is a host fact like the sidecar
+notes above (§5/§7 item 7), so the judge takes `--base-url` instead of hardcoding
+topology, and its one-shot container runs with `--network=host` to reach loopback.
+The scores it writes (`eval/judge-report-*.tsv`) are operator-side and
+informational only: they never gate a factory run.

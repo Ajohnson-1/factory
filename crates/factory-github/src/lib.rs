@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -47,12 +47,44 @@ pub struct PrState {
     pub merge_sha: Option<String>,
 }
 
+/// One commit landed on the default branch, as the M5 outcome watcher
+/// senses it: sha, committer date, the full message, and `files` — the
+/// paths it touched (exact repo-relative paths, same vocabulary as
+/// [`GitHub::pr_changed_files`]). Serialize/Deserialize so the event and
+/// registry layers can round-trip it; callers never build it by hand —
+/// [`GitHub::commits_since`] produces it (sha/date/message from the commit
+/// list, `files` filled per commit from the detail fetch documented there).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitInfo {
+    pub sha: String,
+    pub date: DateTime<Utc>,
+    pub message: String,
+    pub files: Vec<String>,
+}
+
 #[derive(Debug, Error)]
 pub enum GhError {
     #[error("github api: {0}")]
     Api(String),
     #[error("io: {0}")]
     Io(String),
+}
+
+/// Render an octocrab error WITH its source chain. `octocrab::Error`'s
+/// variants display only the variant name alone — the `GitHub` variant
+/// (any non-2xx response) prints `"GitHub"` while the HTTP status, URL,
+/// and API message sit behind `source`. `map_err(|e| e.to_string())`
+/// leaked a useless `"github api: GitHub"` fault line (observed live on
+/// an outcome probe); walking the chain recovers the real reason.
+fn api_err(e: impl std::error::Error) -> String {
+    let mut msg = e.to_string();
+    let mut src: Option<&(dyn std::error::Error + 'static)> = e.source();
+    while let Some(s) = src {
+        msg.push_str(": ");
+        msg.push_str(&s.to_string());
+        src = s.source();
+    }
+    msg
 }
 
 /// Repo-scoped GitHub client. Holds only the token; the octocrab client is
@@ -106,7 +138,7 @@ impl GitHub {
         let octo = octocrab::Octocrab::builder()
             .personal_token(self.token.clone())
             .build()
-            .map_err(|e| GhError::Api(e.to_string()))?;
+            .map_err(|e| GhError::Api(api_err(e)))?;
         let payload = serde_json::json!({
             "title": title,
             "head": head,
@@ -116,7 +148,7 @@ impl GitHub {
         let resp: serde_json::Value = octo
             .post(format!("/repos/{owner}/{repo}/pulls"), Some(&payload))
             .await
-            .map_err(|e| GhError::Api(e.to_string()))?;
+            .map_err(|e| GhError::Api(api_err(e)))?;
         map_pr_head(&resp)
     }
 
@@ -146,7 +178,7 @@ impl GitHub {
         let octo = octocrab::Octocrab::builder()
             .personal_token(self.token.clone())
             .build()
-            .map_err(|e| GhError::Api(e.to_string()))?;
+            .map_err(|e| GhError::Api(api_err(e)))?;
         let query = serde_json::json!({
             "state": "open",
             "head": format!("{owner}:{head_branch}"),
@@ -154,7 +186,7 @@ impl GitHub {
         let resp: serde_json::Value = octo
             .get(format!("/repos/{owner}/{repo}/pulls"), Some(&query))
             .await
-            .map_err(|e| GhError::Api(e.to_string()))?;
+            .map_err(|e| GhError::Api(api_err(e)))?;
         first_pr_head(&resp)
     }
 
@@ -193,7 +225,7 @@ impl GitHub {
         let octo = octocrab::Octocrab::builder()
             .personal_token(self.token.clone())
             .build()
-            .map_err(|e| GhError::Api(e.to_string()))?;
+            .map_err(|e| GhError::Api(api_err(e)))?;
         // Every workflow run for this sha, all workflows and all events
         // (push and pull_request both trigger the required checks).
         let mut run_ids: Vec<u64> = Vec::new();
@@ -203,7 +235,7 @@ impl GitHub {
             let resp: serde_json::Value = octo
                 .get(format!("/repos/{owner}/{repo}/actions/runs"), Some(&query))
                 .await
-                .map_err(|e| GhError::Api(e.to_string()))?;
+                .map_err(|e| GhError::Api(api_err(e)))?;
             let batch = map_workflow_run_ids(&resp)?;
             // A short page is the last page; a full one promises more.
             let full = batch.len() == 100;
@@ -227,7 +259,7 @@ impl GitHub {
                         Some(&query),
                     )
                     .await
-                    .map_err(|e| GhError::Api(e.to_string()))?;
+                    .map_err(|e| GhError::Api(api_err(e)))?;
                 let batch = map_jobs(run_id, &resp)?;
                 let full = batch.len() == 100;
                 tagged.extend(batch.into_iter().map(|job| (run_id, job)));
@@ -265,7 +297,7 @@ impl GitHub {
         let octo = octocrab::Octocrab::builder()
             .personal_token(self.token.clone())
             .build()
-            .map_err(|e| GhError::Api(e.to_string()))?;
+            .map_err(|e| GhError::Api(api_err(e)))?;
         let query = serde_json::json!({
             "state": "all",
             "head": format!("{owner}:{head_branch}"),
@@ -273,7 +305,7 @@ impl GitHub {
         let resp: serde_json::Value = octo
             .get(format!("/repos/{owner}/{repo}/pulls"), Some(&query))
             .await
-            .map_err(|e| GhError::Api(e.to_string()))?;
+            .map_err(|e| GhError::Api(api_err(e)))?;
         map_pr_state(&resp)
     }
 
@@ -302,7 +334,7 @@ impl GitHub {
         let octo = octocrab::Octocrab::builder()
             .personal_token(self.token.clone())
             .build()
-            .map_err(|e| GhError::Api(e.to_string()))?;
+            .map_err(|e| GhError::Api(api_err(e)))?;
         let payload = serde_json::json!({ "body": body });
         // Only the HTTP outcome matters; the reply body (the created
         // comment) is read as a value and dropped.
@@ -312,8 +344,142 @@ impl GitHub {
                 Some(&payload),
             )
             .await
-            .map_err(|e| GhError::Api(e.to_string()))?;
+            .map_err(|e| GhError::Api(api_err(e)))?;
         Ok(())
+    }
+
+    /// Every path the PR touched (`GET /repos/{owner}/{repo}/pulls/
+    /// {pr_number}/files`), the watched set the M5 outcome watcher
+    /// intersects later commits against (exact paths, same vocabulary as
+    /// [`CommitInfo::files`]). Unlike the Checks API, which answers 403
+    /// for this token (see [`GitHub::list_check_runs`]), plain REST
+    /// pull-files is squarely inside the granted surface. Same pagination
+    /// discipline as every list here: `per_page=100`, keep incrementing
+    /// `page` until a page comes back short — a merged PR can touch more
+    /// than one page of files and a truncated set silently hides the
+    /// regression that lands on the dropped path.
+    pub fn pr_changed_files(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<String>, GhError> {
+        let runtime = tokio::runtime::Runtime::new()
+            .map_err(|e| GhError::Api(format!("tokio runtime: {e}")))?;
+        runtime.block_on(self.pr_changed_files_async(owner, repo, pr_number))
+    }
+
+    async fn pr_changed_files_async(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<String>, GhError> {
+        let octo = octocrab::Octocrab::builder()
+            .personal_token(self.token.clone())
+            .build()
+            .map_err(|e| GhError::Api(api_err(e)))?;
+        let mut paths: Vec<String> = Vec::new();
+        let mut page: u64 = 1;
+        loop {
+            let query = serde_json::json!({ "per_page": 100, "page": page });
+            let resp: serde_json::Value = octo
+                .get(
+                    format!("/repos/{owner}/{repo}/pulls/{pr_number}/files"),
+                    Some(&query),
+                )
+                .await
+                .map_err(|e| GhError::Api(api_err(e)))?;
+            let batch = map_pr_file_names(&resp)?;
+            // A short page is the last page; a full one promises more.
+            let full = batch.len() == 100;
+            paths.extend(batch);
+            if !full {
+                break;
+            }
+            page += 1;
+        }
+        Ok(paths)
+    }
+
+    /// Every commit on the default branch since `since`
+    /// (`GET /repos/{owner}/{repo}/commits?since={since rfc3339 Z}&per_page=100`,
+    /// no `sha` parameter so GitHub lists from the default branch head;
+    /// `since` is inclusive of commits dated exactly at it — the merge
+    /// commit itself lands at `merged_at`, and calling with
+    /// `since = merged_at` keeps its sha visible for revert matching in
+    /// [`detect_outcome_regression`]). Paginated `page`-by-page until a
+    /// short page, same rule as every list here.
+    ///
+    /// N+1 cost, stated honestly: the list shape carries sha, message and
+    /// committer date but NO touched paths, so each listed commit is
+    /// fetched once more (`GET /repos/{owner}/{repo}/commits/{sha}`,
+    /// `per_page=100`) to populate [`CommitInfo::files`]. That is one
+    /// extra request per commit, bounded by the watch window's commit
+    /// count (post-merge activity on a factory repo is a handful of
+    /// commits per `outcome_watch_days` window, never thousands). The
+    /// detail's file list is itself one page of at most 100 entries: a
+    /// commit touching more files reports only its first page, so a path
+    /// beyond entry 100 can hide an intersection — accepted for a
+    /// window-bounded heuristic.
+    pub fn commits_since(
+        &self,
+        owner: &str,
+        repo: &str,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<CommitInfo>, GhError> {
+        let runtime = tokio::runtime::Runtime::new()
+            .map_err(|e| GhError::Api(format!("tokio runtime: {e}")))?;
+        runtime.block_on(self.commits_since_async(owner, repo, since))
+    }
+
+    async fn commits_since_async(
+        &self,
+        owner: &str,
+        repo: &str,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<CommitInfo>, GhError> {
+        let octo = octocrab::Octocrab::builder()
+            .personal_token(self.token.clone())
+            .build()
+            .map_err(|e| GhError::Api(api_err(e)))?;
+        // GitHub takes ISO 8601; the `Z` second-precision form is what the
+        // API echoes back, so send exactly that.
+        let since_arg = since.to_rfc3339_opts(SecondsFormat::Secs, true);
+        let mut commits: Vec<CommitInfo> = Vec::new();
+        let mut page: u64 = 1;
+        loop {
+            let query = serde_json::json!({
+                "since": since_arg,
+                "per_page": 100,
+                "page": page,
+            });
+            let resp: serde_json::Value = octo
+                .get(format!("/repos/{owner}/{repo}/commits"), Some(&query))
+                .await
+                .map_err(|e| GhError::Api(api_err(e)))?;
+            let batch = map_commit_list_entries(&resp)?;
+            // A short page is the last page; a full one promises more.
+            let full = batch.len() == 100;
+            commits.extend(batch);
+            if !full {
+                break;
+            }
+            page += 1;
+        }
+        // Fill `files` per commit: the N+1 pass the doc-comment prices.
+        for commit in &mut commits {
+            let query = serde_json::json!({ "per_page": 100 });
+            let resp: serde_json::Value = octo
+                .get(
+                    format!("/repos/{owner}/{repo}/commits/{}", commit.sha),
+                    Some(&query),
+                )
+                .await
+                .map_err(|e| GhError::Api(api_err(e)))?;
+            commit.files = map_commit_files(&resp)?;
+        }
+        Ok(commits)
     }
 }
 
@@ -580,6 +746,199 @@ fn map_pr_entry(entry: &serde_json::Value) -> Result<PrState, GhError> {
     })
 }
 
+/// One page of the PR-files list response of
+/// `GET .../pulls/{n}/files`: every touched path (the entry's
+/// `filename`). A non-array body is an API failure (same shape rule as
+/// [`first_pr_head`]); an entry missing `filename` is an API failure —
+/// the outcome watcher intersects on exact paths and cannot watch a
+/// pathless entry, so no defaults.
+fn map_pr_file_names(resp: &serde_json::Value) -> Result<Vec<String>, GhError> {
+    let list = resp
+        .as_array()
+        .ok_or_else(|| GhError::Api("pull-files response is not an array".to_string()))?;
+    list.iter()
+        .map(|entry| {
+            entry
+                .get("filename")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .ok_or_else(|| GhError::Api("pull-file entry missing filename".to_string()))
+        })
+        .collect()
+}
+
+/// The commit list response of `GET .../commits?since=...`: every entry
+/// mapped to a [`CommitInfo`] with EMPTY `files` — the list shape carries
+/// no touched paths; [`GitHub::commits_since`] fills them per commit from
+/// the detail response via [`map_commit_files`]. `sha` mandatory (the
+/// watcher reports regressions by sha), `commit.message` mandatory (a
+/// commit it cannot summarize it cannot report), and
+/// `commit.committer.date` mandatory and RFC 3339-parseable (the window
+/// and the post-merge ordering are judged on it) — a response missing any
+/// is an API failure, never a default. The committer date, not the author
+/// date: on a merge-commit history the committer date is when the commit
+/// actually landed on the default branch.
+fn map_commit_list_entries(resp: &serde_json::Value) -> Result<Vec<CommitInfo>, GhError> {
+    let list = resp
+        .as_array()
+        .ok_or_else(|| GhError::Api("commits list response is not an array".to_string()))?;
+    list.iter().map(map_commit_list_entry).collect()
+}
+
+fn map_commit_list_entry(entry: &serde_json::Value) -> Result<CommitInfo, GhError> {
+    let sha = entry
+        .get("sha")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| GhError::Api("commit list entry missing sha".to_string()))?;
+    let commit = entry.get("commit");
+    let message = commit
+        .and_then(|c| c.get("message"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| GhError::Api(format!("commit {sha} missing commit.message")))?;
+    let raw_date = commit
+        .and_then(|c| c.get("committer"))
+        .and_then(|c| c.get("date"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| GhError::Api(format!("commit {sha} missing commit.committer.date")))?;
+    let date = DateTime::parse_from_rfc3339(raw_date)
+        .map_err(|e| {
+            GhError::Api(format!(
+                "commit {sha} has unparseable date {raw_date:?}: {e}"
+            ))
+        })?
+        .with_timezone(&Utc);
+    Ok(CommitInfo {
+        sha,
+        date,
+        message,
+        files: Vec::new(),
+    })
+}
+
+/// The `files` array of the commit detail response
+/// (`GET .../commits/{sha}`): every touched path (`filename`). A MISSING
+/// `files` key is an empty vec, not an error: GitHub omits the key
+/// entirely for a parentless commit (the repository's root commit — the
+/// one entry a wide window can legitimately hit whose touched paths are
+/// nothing). A present-but-non-array `files`, and an entry missing
+/// `filename`, are API failures — no defaults on the paths the outcome
+/// watcher intersects.
+fn map_commit_files(resp: &serde_json::Value) -> Result<Vec<String>, GhError> {
+    let list = match resp.get("files") {
+        None => return Ok(Vec::new()),
+        Some(v) => v
+            .as_array()
+            .ok_or_else(|| GhError::Api("commit detail files is not an array".to_string()))?,
+    };
+    list.iter()
+        .map(|entry| {
+            entry
+                .get("filename")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .ok_or_else(|| GhError::Api("commit file entry missing filename".to_string()))
+        })
+        .collect()
+}
+
+/// A candidate commit is a REVERT (not just a follow-up fix) when its
+/// first message line starts with `Revert ` — GitHub's own revert title
+/// — and its message body carries GitHub's own revert trailer
+/// `This reverts commit <sha>` naming one of the shas in `landed_shas`
+/// (the commits the watcher was given: the merge commit / landed squash
+/// / rebased head — any sha GitHub can name in a revert of work that
+/// reached this branch). Substring match, case-insensitive on both sides:
+/// the trailer rides mid-body, and shas are lowercase hex by construction.
+/// A `Revert `-titled commit whose trailer names a sha outside
+/// `landed_shas` (a revert reaching across branches, or a hand-written
+/// message citing the pre-merge head sha) is NOT classified as a revert —
+/// it still counts, as a follow-up fix.
+fn is_revert_of_landed(commit: &CommitInfo, landed_shas: &[String]) -> bool {
+    let first_line = commit.message.lines().next().unwrap_or("");
+    if !first_line.starts_with("Revert ") {
+        return false;
+    }
+    let lower = commit.message.to_lowercase();
+    landed_shas
+        .iter()
+        .any(|sha| lower.contains(&format!("this reverts commit {sha}")))
+}
+
+/// The M5 outcome watcher's pure decision, no I/O: given the merged PR's
+/// changed paths ([`GitHub::pr_changed_files`]), its merge time, the
+/// watch window, every commit that landed on the default branch since
+/// ([`GitHub::commits_since`], `files` populated — call with
+/// `since = merged_at` so the merge commit's own sha is present for
+/// revert matching), and `now`, report the regression the repo shows as
+/// `(offending_sha, one-line summary)`, or `None` when the outcome is
+/// clean.
+///
+/// Rules, in order:
+/// * window: `now` STRICTLY more than `watch_days` past `merged_at`
+///   closes the watch (exactly `watch_days` still watches) => `None`.
+///   A `watch_days` too large for `TimeDelta` is an open-ended window.
+/// * candidates: commits with `date` strictly after `merged_at` (the
+///   merge commit itself, dated `merged_at`, never indicts its own PR)
+///   whose `files` intersect `pr_files` on an EXACT path — a commit that
+///   did not touch the PR's work cannot have regressed it;
+/// * classification: `Revert `-titled naming a landed sha (see
+///   is_revert_of_landed) => `revert`, anything else => `follow-up fix`;
+/// * the offender is the candidate with the newest `date`; equal dates
+///   tie-break to the FIRST such entry in input order, so the verdict is
+///   deterministic across polls of a list GitHub already returns
+///   newest-first.
+///
+/// Summary is one line, exactly:
+/// `revert {sha7}: {first line} touching {k} of the PR's files` (or
+/// `follow-up fix …`), `sha7` the sha's first 7 chars, `k` the count of
+/// the commit's files intersecting `pr_files`. That string rides straight
+/// into `TaskEvent::OutcomeRegression`'s payload.
+pub fn detect_outcome_regression(
+    pr_files: &[String],
+    merged_at: DateTime<Utc>,
+    watch_days: i64,
+    commits: &[CommitInfo],
+    now: DateTime<Utc>,
+) -> Option<(String, String)> {
+    if TimeDelta::try_days(watch_days)
+        .is_some_and(|window| now.signed_duration_since(merged_at) > window)
+    {
+        return None;
+    }
+    let landed_shas: Vec<String> = commits.iter().map(|c| c.sha.to_lowercase()).collect();
+    let mut best: Option<(&CommitInfo, bool, usize)> = None;
+    for commit in commits {
+        if commit.date <= merged_at {
+            continue;
+        }
+        let k = commit
+            .files
+            .iter()
+            .filter(|f| pr_files.iter().any(|p| p == *f))
+            .count();
+        if k == 0 {
+            continue;
+        }
+        let newer = match best {
+            None => true,
+            Some((prev, _, _)) => commit.date > prev.date,
+        };
+        if newer {
+            best = Some((commit, is_revert_of_landed(commit, &landed_shas), k));
+        }
+    }
+    let (commit, revert, k) = best?;
+    let sha7: String = commit.sha.chars().take(7).collect();
+    let first_line = commit.message.lines().next().unwrap_or("");
+    let kind = if revert { "revert" } else { "follow-up fix" };
+    Some((
+        commit.sha.clone(),
+        format!("{kind} {sha7}: {first_line} touching {k} of the PR's files"),
+    ))
+}
+
 /// The PR body: plan, evidence, the plan hash the implementer was bound to,
 /// the CI-facing declaration line, and a checklist naming exactly the
 /// onboarding §3 gate checks so the human reviewer confirms the same three
@@ -708,6 +1067,44 @@ mod tests {
         let gh = GitHub::from_token_file(&path).expect("read token file");
         let _ = std::fs::remove_file(&path);
         assert_eq!(gh.token, "ghp_abc");
+    }
+
+    #[derive(Debug)]
+    struct ChainInner;
+    impl std::fmt::Display for ChainInner {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("HTTP 404 Not Found: GET /repos/x/y/commits")
+        }
+    }
+    impl std::error::Error for ChainInner {}
+
+    #[derive(Debug)]
+    struct ChainOuter;
+    impl std::fmt::Display for ChainOuter {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            // Exactly what octocrab 0.54's `Error::GitHub` variant prints
+            // alone: the variant name, nothing else.
+            f.write_str("GitHub")
+        }
+    }
+    impl std::error::Error for ChainOuter {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&ChainInner)
+        }
+    }
+
+    #[test]
+    fn api_err_renders_the_source_chain_the_variant_name_hides() {
+        // The live fault line was `github api: GitHub` — variant name only.
+        // The chain walk must recover the nested reason.
+        assert_eq!(
+            api_err(ChainOuter),
+            "GitHub: HTTP 404 Not Found: GET /repos/x/y/commits"
+        );
+        assert_eq!(
+            api_err(ChainInner),
+            "HTTP 404 Not Found: GET /repos/x/y/commits"
+        );
     }
 
     #[test]
@@ -1059,5 +1456,369 @@ mod tests {
         ] {
             assert!(matches!(map_pr_state(&bad), Err(GhError::Api(_))), "{bad}");
         }
+    }
+
+    // ---- M5 outcome watcher: fixtures + detector ----------------------
+
+    fn ts(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    fn paths(v: &[&str]) -> Vec<String> {
+        v.iter().map(|p| p.to_string()).collect()
+    }
+
+    fn cinfo(sha: &str, date: &str, message: &str, files: &[&str]) -> CommitInfo {
+        CommitInfo {
+            sha: sha.into(),
+            date: ts(date),
+            message: message.into(),
+            files: paths(files),
+        }
+    }
+
+    #[test]
+    fn map_pr_file_names_maps_filenames() {
+        let resp = serde_json::json!([
+            {"sha": "a1", "filename": "crates/factory-github/src/lib.rs", "status": "modified"},
+            {"sha": "a2", "filename": "docs/AGENT.md", "status": "added"},
+        ]);
+        assert_eq!(
+            map_pr_file_names(&resp).unwrap(),
+            paths(&["crates/factory-github/src/lib.rs", "docs/AGENT.md"])
+        );
+        // an empty array is a real answer (PR with no files listed)
+        assert_eq!(
+            map_pr_file_names(&serde_json::json!([])).unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn map_pr_file_names_shape_errors_are_api_errors() {
+        // non-array body and a filename-less entry: never defaults.
+        for bad in [
+            serde_json::json!({"message": "Not Found"}),
+            serde_json::json!([{"sha": "a1", "status": "modified"}]),
+        ] {
+            assert!(
+                matches!(map_pr_file_names(&bad), Err(GhError::Api(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn commits_list_fixture_maps_and_detail_fixture_fills_files() {
+        // Canned GET /repos/{o}/{r}/commits?since=... body: the list shape
+        // carries sha + commit.message + committer date, NO paths.
+        let list = serde_json::json!([
+            {"sha": "fix0001", "commit": {"message": "fix: watch window off-by-one\n\nbody",
+                "author": {"name": "rex", "date": "2026-12-01T09:00:00Z"},
+                "committer": {"name": "GitHub", "date": "2026-12-01T10:00:00Z"}}},
+            {"sha": "merge01", "commit": {"message": "feat: outcome watcher (#12)",
+                "committer": {"date": "2026-12-01T00:00:00Z"}}},
+        ]);
+        let mut commits = map_commit_list_entries(&list).unwrap();
+        assert_eq!(commits[0].sha, "fix0001");
+        assert_eq!(commits[0].date, ts("2026-12-01T10:00:00Z")); // committer, not author
+        assert_eq!(commits[0].message, "fix: watch window off-by-one\n\nbody");
+        assert!(commits[0].files.is_empty()); // the list has no paths
+                                              // Canned GET .../commits/{sha} detail body -> paths land in files.
+        let detail = serde_json::json!({
+            "sha": "fix0001",
+            "files": [{"filename": "crates/factory-github/src/lib.rs", "additions": 3},
+                      {"filename": "docs/AGENT.md", "additions": 1}],
+        });
+        commits[0].files = map_commit_files(&detail).unwrap();
+        assert_eq!(
+            commits[0],
+            cinfo(
+                "fix0001",
+                "2026-12-01T10:00:00Z",
+                "fix: watch window off-by-one\n\nbody",
+                &["crates/factory-github/src/lib.rs", "docs/AGENT.md"],
+            )
+        );
+    }
+
+    #[test]
+    fn map_commit_list_entries_shape_errors_are_api_errors() {
+        for bad in [
+            // non-array body
+            serde_json::json!({"message": "Not Found"}),
+            // missing sha
+            serde_json::json!([
+                {"commit": {"message": "x", "committer": {"date": "2026-12-01T00:00:00Z"}}}
+            ]),
+            // missing message
+            serde_json::json!([
+                {"sha": "a", "commit": {"committer": {"date": "2026-12-01T00:00:00Z"}}}
+            ]),
+            // missing committer date
+            serde_json::json!([{"sha": "a", "commit": {"message": "x"}}]),
+            // unparseable date
+            serde_json::json!([
+                {"sha": "a", "commit": {"message": "x", "committer": {"date": "yesterday"}}}
+            ]),
+        ] {
+            assert!(
+                matches!(map_commit_list_entries(&bad), Err(GhError::Api(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_commit_files_maps_paths_root_commit_is_empty() {
+        let resp = serde_json::json!({"sha": "a", "files": [{"filename": "src/a.rs"}]});
+        assert_eq!(map_commit_files(&resp).unwrap(), paths(&["src/a.rs"]));
+        // GitHub omits `files` entirely for a parentless (root) commit:
+        // legitimately zero touched paths, not a shape failure.
+        assert_eq!(
+            map_commit_files(&serde_json::json!({"sha": "root"})).unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn map_commit_files_shape_errors_are_api_errors() {
+        for bad in [
+            serde_json::json!({"sha": "a", "files": {"message": "Not Found"}}),
+            serde_json::json!({"sha": "a", "files": [{"status": "added"}]}),
+        ] {
+            assert!(
+                matches!(map_commit_files(&bad), Err(GhError::Api(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn detector_revert_of_landed_sha_reports_revert_with_exact_summary() {
+        let merged_at = ts("2026-12-01T00:00:00Z");
+        let commits = vec![
+            // GitHub returns newest-first: the revert, then the merge
+            // commit it names (dated exactly merged_at).
+            cinfo(
+                "rev2222bb",
+                "2026-12-02T09:00:00Z",
+                "Revert \"feat: outcome watcher (#12)\"\n\nThis reverts commit merge01.\n",
+                &["src/a.rs", "src/b.rs"],
+            ),
+            cinfo(
+                "merge01",
+                "2026-12-01T00:00:00Z",
+                "feat: outcome watcher (#12)",
+                &["src/a.rs", "src/b.rs"],
+            ),
+        ];
+        assert_eq!(
+            detect_outcome_regression(
+                &paths(&["src/a.rs", "src/b.rs"]),
+                merged_at,
+                7,
+                &commits,
+                ts("2026-12-03T00:00:00Z"),
+            ),
+            Some((
+                "rev2222bb".into(),
+                "revert rev2222: Revert \"feat: outcome watcher (#12)\" touching 2 of the PR's files".into(),
+            ))
+        );
+    }
+
+    #[test]
+    fn detector_followup_fix_reports_with_exact_summary() {
+        let merged_at = ts("2026-12-01T00:00:00Z");
+        let commits = vec![cinfo(
+            "fix0007zz",
+            "2026-12-02T11:30:00Z",
+            "fix: watch window off-by-one\n\nthe boundary poll skipped day 7",
+            &["src/a.rs", "src/unrelated.rs"],
+        )];
+        assert_eq!(
+            detect_outcome_regression(
+                &paths(&["src/a.rs", "src/b.rs"]),
+                merged_at,
+                7,
+                &commits,
+                ts("2026-12-02T12:00:00Z"),
+            ),
+            Some((
+                "fix0007zz".into(),
+                "follow-up fix fix0007: fix: watch window off-by-one touching 1 of the PR's files"
+                    .into(),
+            ))
+        );
+    }
+
+    #[test]
+    fn detector_no_intersection_is_none() {
+        let commits = vec![cinfo(
+            "other01",
+            "2026-12-02T09:00:00Z",
+            "chore: bump deps",
+            &["src/c.rs"], // shares no path with the PR
+        )];
+        assert_eq!(
+            detect_outcome_regression(
+                &paths(&["src/a.rs", "src/b.rs"]),
+                ts("2026-12-01T00:00:00Z"),
+                7,
+                &commits,
+                ts("2026-12-03T00:00:00Z"),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn detector_commits_at_or_before_merge_never_indict() {
+        let merged_at = ts("2026-12-01T00:00:00Z");
+        // A commit BEFORE the merge touching the PR's files (its own
+        // pre-merge history), and the merge commit itself dated exactly
+        // merged_at: neither is post-merge activity.
+        let commits = vec![
+            cinfo(
+                "merge01",
+                "2026-12-01T00:00:00Z",
+                "feat: x (#12)",
+                &["src/a.rs"],
+            ),
+            cinfo("pre0001", "2026-11-30T23:00:00Z", "wip", &["src/a.rs"]),
+        ];
+        assert_eq!(
+            detect_outcome_regression(
+                &paths(&["src/a.rs"]),
+                merged_at,
+                7,
+                &commits,
+                ts("2026-12-03T00:00:00Z"),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn detector_window_closed_at_watch_days_plus_one() {
+        let merged_at = ts("2026-12-01T00:00:00Z");
+        let commits = vec![cinfo(
+            "fix0007",
+            "2026-12-02T09:00:00Z",
+            "fix: broke it again",
+            &["src/a.rs"],
+        )];
+        // now = merged_at + (watch_days + 1) days: window shut, verdict None.
+        assert_eq!(
+            detect_outcome_regression(
+                &paths(&["src/a.rs"]),
+                merged_at,
+                7,
+                &commits,
+                ts("2026-12-09T00:00:00Z"),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn detector_window_open_at_exactly_watch_days() {
+        let merged_at = ts("2026-12-01T00:00:00Z");
+        let commits = vec![cinfo(
+            "fix0007",
+            "2026-12-02T09:00:00Z",
+            "fix: broke it again",
+            &["src/a.rs"],
+        )];
+        // exactly watch_days elapsed is still inside the window (strict >).
+        let hit = detect_outcome_regression(
+            &paths(&["src/a.rs"]),
+            merged_at,
+            7,
+            &commits,
+            ts("2026-12-08T00:00:00Z"),
+        );
+        assert_eq!(hit.unwrap().0, "fix0007");
+    }
+
+    #[test]
+    fn detector_picks_newest_offender_equal_dates_keep_first_input() {
+        let merged_at = ts("2026-12-01T00:00:00Z");
+        let now = ts("2026-12-08T00:00:00Z");
+        // GitHub newest-first order: newest offender wins over the older
+        // revert it follows.
+        let commits = vec![
+            cinfo(
+                "fix0007",
+                "2026-12-05T00:00:00Z",
+                "fix: retry after revert",
+                &["src/a.rs"],
+            ),
+            cinfo(
+                "rev2222",
+                "2026-12-02T00:00:00Z",
+                "Revert \"feat: x\"\n\nThis reverts commit merge01.\n",
+                &["src/a.rs"],
+            ),
+            cinfo("merge01", "2026-12-01T00:00:00Z", "feat: x", &["src/a.rs"]),
+        ];
+        assert_eq!(
+            detect_outcome_regression(&paths(&["src/a.rs"]), merged_at, 7, &commits, now)
+                .unwrap()
+                .0,
+            "fix0007"
+        );
+        // Equal dates: stable tie-break, FIRST entry in input order wins.
+        let tied = vec![
+            cinfo(
+                "first01",
+                "2026-12-03T00:00:00Z",
+                "first fix",
+                &["src/a.rs"],
+            ),
+            cinfo(
+                "secon01",
+                "2026-12-03T00:00:00Z",
+                "second fix",
+                &["src/a.rs"],
+            ),
+        ];
+        assert_eq!(
+            detect_outcome_regression(&paths(&["src/a.rs"]), merged_at, 7, &tied, now)
+                .unwrap()
+                .0,
+            "first01"
+        );
+    }
+
+    #[test]
+    fn detector_revert_title_with_unknown_sha_is_followup_fix() {
+        // `Revert `-titled, but its trailer names a sha that is NOT among
+        // the commits handed in: not confidently a revert of landed work,
+        // so it is reported as the weaker follow-up fix label.
+        let merged_at = ts("2026-12-01T00:00:00Z");
+        let commits = vec![
+            cinfo(
+                "rev3333",
+                "2026-12-02T00:00:00Z",
+                "Revert \"feat: x\"\n\nThis reverts commit dead0000ffffffffffffffffffffffffffff.\n",
+                &["src/a.rs"],
+            ),
+            cinfo("merge01", "2026-12-01T00:00:00Z", "feat: x", &["src/a.rs"]),
+        ];
+        let (sha, summary) = detect_outcome_regression(
+            &paths(&["src/a.rs"]),
+            merged_at,
+            7,
+            &commits,
+            ts("2026-12-03T00:00:00Z"),
+        )
+        .unwrap();
+        assert_eq!(sha, "rev3333");
+        assert_eq!(
+            summary,
+            "follow-up fix rev3333: Revert \"feat: x\" touching 1 of the PR's files"
+        );
     }
 }

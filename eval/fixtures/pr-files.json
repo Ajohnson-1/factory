@@ -1,0 +1,4 @@
+[
+  {"sha": "a1", "filename": "crates/factory-github/src/lib.rs", "status": "modified"},
+  {"sha": "a2", "filename": "docs/AGENT.md", "status": "added"}
+]

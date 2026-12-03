@@ -1,0 +1,5 @@
+{
+  "fixture": "GET /repos/{owner}/{repo}/commits?since=... response (list shape: sha + commit.message + committer date, NO paths)",
+  "source": "crates/factory-github/src/lib.rs commits_list_fixture_maps_and_detail_fixture_fills_files",
+  "required_key_paths": ["[]", "[].sha", "[].commit.message", "[].commit.committer.date"]
+}

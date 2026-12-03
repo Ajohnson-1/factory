@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""M5 S4 standing capacity: the scheduled eval + environment-drift scan
+(cybernetic plan A5). Three scan modes, one entry point:
+
+    run_eval.py fixtures   # offline: GitHub API-shape fixtures vs their metas
+    run_eval.py env        # offline: environment drift (toolchain, configs)
+    run_eval.py cases      # online: eval/cases.jsonl verdict cards through the
+                           #        laya sidecar — detects the JUDGE drifting,
+                           #        not the code
+    run_eval.py all        # fixtures, env, cases in sequence; nonzero if any
+                           #        mode FAILs (what `make eval` runs)
+
+fixtures mode: every eval/fixtures/*.json must carry a sibling .meta.json
+listing required_key_paths (e.g. "jobs[].name") whose keys must still exist
+in the fixture shape. The fixtures are the canned GitHub Actions/commits API
+bodies factory-github's tests map (see eval/fixtures/README.md): an upstream
+API-shape change must fail a scan here before it strands tasks mid-run (C2).
+
+env mode: no network. Checks the python stdlib is new enough to run this
+scan (tomllib), the runner image `factory-runner-rust:local` exists via a
+docker CLI subprocess probe (SKIP with a note when the CLI or socket is not
+there — the runner container itself has neither), scripts/check_pr_policy.py
+is present and parses, config/repos.toml parses and carries the keys every
+launch depends on, and eval/fixtures/ is self-consistent (pair + delegation).
+
+cases mode: reuses the sidecar contract of scripts/judge_laya.py (probed live
+2026-12-02): POST /evaluate {input:{content, context, server_instructions},
+model:{}} -> {score, confidence, categories[], rationale}. Each case sends
+ONE request built from title + verdictText with a FIXED server_instructions
+(the scan must only move when the JUDGE moves, never when the prompt text
+does), and asserts the score lands in the case's expected band:
+
+  expected_band field present  -> use it (bad-tide cases state it explicitly)
+  else KIND_EXPECT[kind]       -> use the table below
+  else                         -> SKIP with a note (unknown kind)
+
+The bands are CALIBRATED intervals measured against today's JUDGE model
+(convaiinnovations/laya-typed-decisions, 2026-12-02); their job is to catch
+the model drifting out of the regime the verdict cards were scored in — a
+judge that goes blind (everything ~0) is as broken as one that panics
+(everything ~1). Boundaries are deliberately loose around the measured
+points; retune deliberately, never silently.
+
+Sidecar unreachable -> clear error, exit 2, before any /evaluate request
+(same fail-soft ladder as judge_laya.py).
+
+Host rule: nothing installs on the host; run via `make eval` (one-shot
+container, host network so 127.0.0.1:8788 is reached) — compose.yaml's
+factory-eval service keeps it on the weekly schedule.
+"""
+
+import argparse
+import ast
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+DEFAULT_BASE_URL = "http://127.0.0.1:8788"
+HEALTH_TIMEOUT = 5.0
+EVALUATE_TIMEOUT = 120.0
+RUNNER_IMAGE = "factory-runner-rust:local"
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CASES_PATH = os.path.join(REPO_ROOT, "eval", "cases.jsonl")
+FIXTURES_DIR = os.path.join(REPO_ROOT, "eval", "fixtures")
+
+# FIXED judge framing — never reword casually: it is part of the instrument.
+SERVER_INSTRUCTIONS = (
+    "Classify the risk that this factory verdict indicates a broken or "
+    "regressed pipeline outcome. High score = high risk the pipeline "
+    "result is wrong, needs human escalation, or the pipeline itself is "
+    "broken. Low score = clean, low-risk outcome."
+)
+
+# Canonical bands. Intervals overlap on purpose (the typed-decisions model
+# clusters verdict text around 0.45-0.70); each kind is pinned to the band
+# its measured score sits in. Drift = leaving the band.
+BANDS = {
+    "high": (0.50, 1.001),  # fail/escalate regime: score >= 0.5
+    "mid": (0.35, 0.70),    # needs-changes regime: neither clean nor alarm
+    "low": (0.00, 0.52),    # clean-approve regime: below the fail band
+}
+
+# Legacy board-verdict kinds -> band. Calibrated 2026-12-02 against the live
+# sidecar: VERIFY:FAIL 0.567, REVIEW:CHANGES 0.557-0.600, QA:FAIL 0.684,
+# PROD-CLOSE 0.525-0.530, MANUAL(docs-only approve) 0.459. Any kind not
+# listed is SKIPPED with a note — extend deliberately.
+KIND_EXPECT = {
+    "VERIFY:FAIL": "high",
+    "QA:FAIL": "high",
+    "REVIEW:CHANGES": "mid",
+    "PROD-CLOSE": "mid",
+    "MANUAL": "low",
+}
+
+
+def repo_path(*parts):
+    return os.path.join(REPO_ROOT, *parts)
+
+
+def http_get_json(url, timeout):
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if resp.status != 200:
+            raise urllib.error.HTTPError(
+                url, resp.status, "non-200 health", resp.headers, b"")
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def http_post_json(url, payload, timeout):
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=body, headers={"Content-Type": "application/json"},
+        method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8")
+    return json.loads(raw)
+
+
+# ---------------------------------------------------------------- cases ----
+
+def case_content(case):
+    """ONE judge input per case: title + verdictText. Fixed template."""
+    return (
+        "FACTORY VERDICT CARD\nTitle: %s\nKind: %s\nVerdict text:\n%s"
+        % (case.get("title", ""), case.get("kind", ""),
+           case.get("verdictText", ""))
+    )
+
+
+def read_jsonl(path):
+    rows = []
+    with open(path, "r", encoding="utf-8") as fh:
+        for lineno, line in enumerate(fh, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append((lineno, json.loads(line)))
+            except ValueError as err:
+                rows.append((lineno, err))
+    return rows
+
+
+def run_cases(base_url, cases_path):
+    """One PASS/FAIL/SKIP line per case; nonzero exit on any FAIL."""
+    try:
+        health = http_get_json(base_url.rstrip("/") + "/health", HEALTH_TIMEOUT)
+        print("cases: sidecar up at %s (model=%s)"
+              % (base_url, health.get("model", "?")))
+    except (urllib.error.URLError, OSError, ValueError) as err:
+        print("cases: FAIL — sidecar unreachable at %s/health: %s"
+              % (base_url, err))
+        return 2
+
+    failures = 0
+    for lineno, case in read_jsonl(cases_path):
+        if isinstance(case, ValueError):
+            print("cases: FAIL %s:%d — malformed JSONL line (%s)"
+                  % (cases_path, lineno, case))
+            failures += 1
+            continue
+        cid = case.get("id", "<no id>")
+        kind = case.get("kind", "")
+        band_name = case.get("expected_band") or KIND_EXPECT.get(kind)
+        if band_name is None:
+            print("cases: SKIP %s — unknown kind %r, no expected_band "
+                  "(add it to KIND_EXPECT or the case)" % (cid, kind))
+            continue
+        if band_name not in BANDS:
+            print("cases: FAIL %s — expected band %r is not one of %s"
+                  % (cid, band_name, sorted(BANDS)))
+            failures += 1
+            continue
+        lo, hi = BANDS[band_name]
+        payload = {
+            "input": {
+                "content": case_content(case),
+                "context": [],
+                "server_instructions": SERVER_INSTRUCTIONS,
+            },
+            "model": {},
+        }
+        try:
+            reply = http_post_json(
+                base_url.rstrip("/") + "/evaluate", payload, EVALUATE_TIMEOUT)
+            score = float(reply["score"])
+        except (urllib.error.URLError, OSError, ValueError,
+                KeyError, TypeError) as err:
+            print("cases: FAIL %s — /evaluate failed or malformed (%s)"
+                  % (cid, err))
+            failures += 1
+            continue
+        in_band = lo <= score < hi
+        verdict = "PASS" if in_band else "FAIL"
+        if not in_band:
+            failures += 1
+        print("cases: %s %s — kind=%s band=%s [%.2f,%.2f) score=%.4f "
+              "conf=%.4f%s"
+              % (verdict, cid, kind, band_name, lo, hi, score,
+                 float(reply.get("confidence") or 0.0),
+                 "" if in_band else " <- JUDGE DRIFT: retune or investigate"))
+    print("cases: %d failure(s)" % failures)
+    return 1 if failures else 0
+
+
+# ------------------------------------------------------------- fixtures ----
+
+SEG_RE = re.compile(r"^(?:([^[\]]+))?(?:\[(\d*)\])?$")
+
+
+def resolve_path(doc, path):
+    """'jobs[].name' / 'jobs[0].html_url' / 'sha' / '[]' -> (ok, detail).
+
+    '[]' asserts the root itself is a non-empty array; 'x[].k' asserts every
+    element of array x carries key k (key presence — null values count, the
+    API ships `"conclusion": null` for running jobs); 'x[0].k' asserts the
+    first element carries k.
+    """
+    parts = path.split(".")
+    node = doc
+    for i, seg in enumerate(parts):
+        m = SEG_RE.match(seg)
+        if not m or (m.group(1) is None and m.group(2) is None):
+            return (False, "unparsable path segment %r" % seg)
+        key, idx = m.group(1), m.group(2)
+        if key:
+            if not isinstance(node, dict) or key not in node:
+                return (False, "missing key %r" % key)
+            node = node[key]
+        if idx == "":  # wildcard: the rest of the path must hold for all
+            if not isinstance(node, list) or not node:
+                return (False, "%r is not a non-empty array" % key)
+            rest = ".".join(parts[i + 1:])
+            for j, item in enumerate(node):
+                if rest:
+                    ok, detail = resolve_path(item, rest)
+                    if not ok:
+                        return (False, "%s[%d]: %s" % (key, j, detail))
+            return (True, "")
+        if idx is not None:  # indexed element
+            if not isinstance(node, list) or len(node) <= int(idx):
+                return (False, "%r has no element %s" % (key, idx))
+            node = node[int(idx)]
+    return (True, "")
+
+
+def check_fixture(fixture_path):
+    """One fixture vs its sibling .meta.json -> (ok, [problem lines])."""
+    meta_path = fixture_path[:-len(".json")] + ".meta.json"
+    problems = []
+    if not os.path.exists(meta_path):
+        return (False, ["no sibling .meta.json for %s" % fixture_path])
+    try:
+        with open(fixture_path, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+        with open(meta_path, "r", encoding="utf-8") as fh:
+            meta = json.load(fh)
+    except ValueError as err:
+        return (False, ["malformed JSON (%s)" % err])
+    paths = meta.get("required_key_paths")
+    if not isinstance(paths, list) or not paths:
+        return (False, ["%s: no required_key_paths list" % meta_path])
+    for req in paths:
+        ok, detail = resolve_path(doc, req)
+        if not ok:
+            problems.append("%s: required key path %r absent (%s)"
+                            % (os.path.basename(fixture_path), req, detail))
+    return (not problems, problems)
+
+
+def run_fixtures(fixtures_dir):
+    """Validate every fixture against its meta; FAIL on shape or pair gaps."""
+    if not os.path.isdir(fixtures_dir):
+        print("fixtures: FAIL — %s does not exist" % fixtures_dir)
+        return 1
+    names = sorted(os.listdir(fixtures_dir))
+    docs = [n for n in names if n.endswith(".json") and not n.endswith(".meta.json")]
+    metas = [n for n in names if n.endswith(".meta.json")]
+    failures = 0
+    for m in metas:
+        if m[:-len(".meta.json")] + ".json" not in docs:
+            print("fixtures: FAIL — orphan meta %s (no fixture)" % m)
+            failures += 1
+    for name in docs:
+        path = os.path.join(fixtures_dir, name)
+        if name == "README.md":
+            continue
+        ok, problems = check_fixture(path)
+        if ok:
+            print("fixtures: PASS %s — required key paths present" % name)
+        else:
+            failures += 1
+            for p in problems:
+                print("fixtures: FAIL %s" % p)
+    if not docs:
+        print("fixtures: FAIL — no *.json fixtures in %s" % fixtures_dir)
+        failures += 1
+    print("fixtures: %d fixture(s), %d failure(s)" % (len(docs), failures))
+    return 1 if failures else 0
+
+
+# ------------------------------------------------------------------ env ----
+
+def probe_docker_image(image):
+    """docker CLI subprocess probe -> (status, note). status PASS/FAIL/SKIP."""
+    try:
+        proc = subprocess.run(
+            ["docker", "image", "inspect", image],
+            capture_output=True, timeout=30)
+    except FileNotFoundError:
+        return ("SKIP", "docker CLI not in this container "
+                        "(expected inside the runner image)")
+    except OSError as err:
+        return ("SKIP", "docker probe failed: %s" % err)
+    if proc.returncode == 0:
+        return ("PASS", "image %s present" % image)
+    stderr = proc.stderr.decode("utf-8", "replace")
+    if ("Cannot connect to the Docker daemon" in stderr
+            or "permission denied" in stderr.lower()):
+        return ("SKIP", "no docker socket for the probe (%s)"
+                        % stderr.strip().splitlines()[-1])
+    if "No such image" in stderr or "not found" in stderr.lower():
+        return ("FAIL", "image %s missing — run `make runner`" % image)
+    return ("FAIL", "docker image inspect %s exited %d: %s"
+                    % (image, proc.returncode, stderr.strip()))
+
+
+def run_env():
+    """Environment-drift scan; no network. FAIL = today's tools changed."""
+    failures = 0
+
+    def report(status, name, note):
+        nonlocal failures
+        if status == "FAIL":
+            failures += 1
+        print("env: %s %s — %s" % (status, name, note))
+
+    # 1. stdlib: tomllib needs 3.11; this scan must not silently outlive it.
+    v = sys.version_info
+    report("PASS" if v >= (3, 11) else "FAIL", "python",
+           "running %d.%d.%d (need >= 3.11 for tomllib)" % (v[0], v[1], v[2]))
+
+    # 2. toolchain image the gates run in.
+    status, note = probe_docker_image(RUNNER_IMAGE)
+    report(status, "runner-image", note)
+
+    # 3. the shipped policy script: present, non-empty, parses.
+    policy = repo_path("scripts", "check_pr_policy.py")
+    try:
+        source = open(policy, "r", encoding="utf-8").read()
+        ast.parse(source)
+        report("PASS" if source.strip() else "FAIL", "check_pr_policy",
+               "present and parses (%d bytes)" % len(source))
+    except (OSError, SyntaxError) as err:
+        report("FAIL", "check_pr_policy", "%s: %s" % (policy, err))
+
+    # 4. repo registry: parses, and carries the keys every launch reads.
+    import tomllib
+    cfg_path = repo_path("config", "repos.toml")
+    try:
+        with open(cfg_path, "rb") as fh:
+            cfg = tomllib.load(fh)
+    except (OSError, tomllib.TOMLDecodeError) as err:
+        report("FAIL", "repos.toml", "%s: %s" % (cfg_path, err))
+        cfg = None
+    if cfg is not None:
+        problems = []
+        if "self_modification" not in cfg.get("settings", {}):
+            problems.append("settings.self_modification missing")
+        repos = cfg.get("repos", [])
+        if not repos:
+            problems.append("no [[repos]] entries")
+        for repo in repos:
+            for key in ("name", "checkout", "base_branch", "runner_image",
+                        "worktrees_root", "checks"):
+                if key not in repo:
+                    problems.append("repo %r missing %s"
+                                    % (repo.get("name", "?"), key))
+        if problems:
+            report("FAIL", "repos.toml", "; ".join(problems))
+        else:
+            report("PASS", "repos.toml",
+                   "parses; %d repo(s): %s"
+                   % (len(repos), [r.get("name") for r in repos]))
+
+    # 5. fixtures self-consistency (delegates; offline).
+    fx = run_fixtures(FIXTURES_DIR)
+    print("env: %s fixtures-tree — delegation exit %d"
+          % ("PASS" if fx == 0 else "FAIL", fx))
+    failures += fx
+
+    print("env: %d failure(s)" % failures)
+    return 1 if failures else 0
+
+
+# ----------------------------------------------------------------- main ----
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="M5 S4 standing eval + environment-drift scan.")
+    ap.add_argument("mode", choices=["cases", "env", "fixtures", "all"],
+                    help="which scan to run; `all` runs fixtures, env, cases")
+    ap.add_argument("--base-url", default=DEFAULT_BASE_URL,
+                    help="laya sidecar base URL for cases (default %(default)s)")
+    ap.add_argument("--cases", default=CASES_PATH,
+                    help="verdict-card JSONL (default %(default)s)")
+    ap.add_argument("--fixtures-dir", default=FIXTURES_DIR,
+                    help="fixture directory (default %(default)s)")
+    args = ap.parse_args(argv)
+
+    modes = ["fixtures", "env", "cases"] if args.mode == "all" else [args.mode]
+    codes = []
+    for mode in modes:
+        print("=== run_eval: %s ===" % mode)
+        if mode == "cases":
+            codes.append(run_cases(args.base_url, args.cases))
+        elif mode == "env":
+            codes.append(run_env())
+        else:
+            codes.append(run_fixtures(args.fixtures_dir))
+    # unreachable sidecar (2) outranks a band FAIL (1): fix the link first.
+    return 2 if 2 in codes else (1 if any(codes) else 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

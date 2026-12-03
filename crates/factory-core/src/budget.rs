@@ -68,13 +68,44 @@ impl Usage {
 /// a crash-and-resume cycle plus one human turnaround blows any cap that only
 /// fits a clean run). The caps now fit a clean run plus two crash-recoveries;
 /// everything else keeps the original shape until the next data says otherwise.
+///
+/// Second tuning (2026-12-03, M5 exit run): the same docs-only Tier-1 shape
+/// (README deploy section, 21 turns, 25 tool calls — no loop) cost a SINGLE
+/// implementer run 1,187,716 tokens against the 1M cap. The local endpoint
+/// re-sends the whole context every turn, so per-task token cost scales with
+/// turns×context, not with work done; the old numbers, calibrated on
+/// interrupted attempts of an earlier model/config mix, strangled one clean
+/// docs run — and once spent they starved the review dispatch behind them
+/// too. The token caps tripled (Tier 1 → 3M, keeping the 1:2:4 tier ratio);
+/// every other budget dimension — invocations, tool calls, CI reruns, PR
+/// updates, review rounds, wall clock — is untouched, because those measured
+/// behavior, not transport overhead. Planner runs are still not counted in
+/// `usage` (they run CLI-side; recorded as a known accounting gap, not a
+/// silent one).
 pub fn default_budgets() -> (Budget, Budget, Budget) {
     let review_rounds = crate::state::MAX_REVIEW_ROUNDS;
     (
         Budget {
-            tokens: 1_000_000,
+            // Second recalibration same day (M5 exit run, 04:20 UTC): a
+            // crash-light docs round-trip — planner + implementer + one
+            // fix batch + push + PR — measured 3,814,788 tokens, so the
+            // 3M cap tripped the review-dispatch gate with a live PR #4
+            // already open. The tripling below was sized for
+            // implementer+fixes only; review rounds re-send the diff
+            // twice per round (correctness+security, Tier-1 truncated),
+            // so the caps move to 5/10/20M — still one order below any
+            // cloud-API bill, still the launch gate's only teeth.
+            tokens: 5_000_000,
             wall_clock_secs: 14_400,
-            agent_invocations: 6,
+            // 6 -> 8 -> 12 (M5 exit run): reviewer dispatch is a launch
+            // too, gated on this same dimension. The exit run's
+            // disk-crash loop alone burned 7 invocations before PR #4,
+            // and a clean round-trip is 1 planner + 1 implementer + 2
+            // fix batches + up to 3 review rounds x 2 reviewers +
+            // redispatch slack = ~12. Sized for the whole lifecycle;
+            // the per-run attempt-streak bound (5) still catches spin
+            // loops long before this cap.
+            agent_invocations: 12,
             tool_calls: 400,
             ci_reruns: 3,
             pr_updates: 5,
@@ -82,9 +113,10 @@ pub fn default_budgets() -> (Budget, Budget, Budget) {
             dollars_cents: 1_500,
         },
         Budget {
-            tokens: 2_000_000,
+            tokens: 10_000_000,
             wall_clock_secs: 28_800,
-            agent_invocations: 16,
+            // 16 -> 24: same reviewer-dispatch reasoning as Tier 1.
+            agent_invocations: 24,
             tool_calls: 2_000,
             ci_reruns: 5,
             pr_updates: 10,
@@ -92,9 +124,10 @@ pub fn default_budgets() -> (Budget, Budget, Budget) {
             dollars_cents: 6_000,
         },
         Budget {
-            tokens: 4_000_000,
+            tokens: 20_000_000,
             wall_clock_secs: 57_600,
-            agent_invocations: 28,
+            // 28 -> 36: same reviewer-dispatch reasoning as Tier 1.
+            agent_invocations: 36,
             tool_calls: 4_000,
             ci_reruns: 5,
             pr_updates: 15,

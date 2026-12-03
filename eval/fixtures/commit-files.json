@@ -1,0 +1,7 @@
+{
+  "sha": "fix0001",
+  "files": [
+    {"filename": "crates/factory-github/src/lib.rs", "additions": 3},
+    {"filename": "docs/AGENT.md", "additions": 1}
+  ]
+}

@@ -14,7 +14,42 @@ CARGO := $(DOCKER) run --rm \
 	-v $(REGISTRY_VOL):/usr/local/cargo/registry \
 	--entrypoint cargo $(RUST_IMAGE)
 
-.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs egress-smoke
+.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs egress-smoke judge eval
+
+# M5 operator-side LLM judge: score an exported laya dataset through the live
+# laya sidecar (127.0.0.1:8788 — a host fact, see docs/onboarding/discordmod.md).
+# One-shot python3 in the runner image (python3 present — egress-smoke above),
+# repo mounted path-identically, host network so the loopback sidecar is
+# reachable. Scoring is informational, never gating.
+# ARGS='<file>.jsonl [--post-hoc --weights q,p,r]'; bare `make judge` judges
+# the newest eval/laya-*.jsonl export if present.
+LAST_LAYA_EXPORT := $(shell ls -t eval/laya-*.jsonl 2>/dev/null | head -n1)
+judge:
+	@if [ -z "$(ARGS)$(LAST_LAYA_EXPORT)" ]; then \
+		echo 'judge: no dataset; pass ARGS=<file>.jsonl or export one to eval/laya-*.jsonl' >&2; exit 1; fi
+	$(DOCKER) run --rm --network=host \
+		-v $(CURDIR):$(CURDIR) -w $(CURDIR) \
+		--entrypoint python3 $(RUST_IMAGE) \
+		scripts/judge_laya.py $(if $(ARGS),$(ARGS),$(LAST_LAYA_EXPORT))
+
+# M5 S4 standing capacity (cybernetic plan A5): the scheduled eval scan.
+# Three modes, one entry: fixtures (GitHub API-shape canaries, offline),
+# env (toolchain/config drift, no network), cases (eval/cases.jsonl verdict
+# cards through the live laya judge — detects the JUDGE drifting, not the
+# code). One-shot python3 in the runner image (python3 present — egress-smoke
+# above), repo mounted path-identically, host network so the loopback sidecar
+# (cases) is reached, docker socket passed through for the env mode's image
+# probe — inside the runner image there is no docker CLI so that probe SKIPs
+# with a note, which is honest: the scan is already running inside the image
+# it probes, so `docker run` failing on a missing image gates it upstream.
+# Any FAIL exits nonzero; compose.yaml's factory-eval service keeps it weekly
+# (docs/drills.md).
+eval:
+	$(DOCKER) run --rm --network=host \
+		-v $(CURDIR):$(CURDIR) -w $(CURDIR) \
+		-v /var/run/docker.sock:/var/run/docker.sock \
+		--entrypoint python3 $(RUST_IMAGE) \
+		scripts/run_eval.py all
 
 build:
 	$(CARGO) build --workspace

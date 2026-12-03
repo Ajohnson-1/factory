@@ -43,8 +43,9 @@ against the same frozen SHA. Re-dispatch does not start a new round and does not
 unstructured reviewer prose is discarded, not parsed.
 
 - `Severity`: `Info | Minor | Major | Blocking | Security` (ordered ascending).
-- `FindingClass`: `BlockingDefect | NonBlockingSuggestion | HumanQuestion | FalsePositive`.
-  Reviewers MUST classify, not just complain.
+- `FindingClass`: `BlockingDefect | NonBlockingSuggestion | HumanQuestion | FalsePositive | Maintainability`.
+  Reviewers MUST classify, not just complain. `Maintainability` is the maintainability reviewer's class (M5 P1):
+  a finding of that class never blocks on class alone, exactly like the other non-`BlockingDefect` classes.
 
 Consolidation dedupes on `Finding::dedup_key()` = `head_sha:file:class:line` — three reviewers reporting the same
 defect at the same site collapse to one work item; different class or site is not a dupe.
@@ -55,8 +56,8 @@ The single mechanical rule for whether a finding keeps a round open is `Finding:
 
 Only those three conditions keep a round open. Consequences, all code-enforced:
 
-- `NonBlockingSuggestion` and any `Info`/`Minor`/`Major` finding with `class != BlockingDefect` never block merge;
-  they are handed to the implementer fix batch as optional items at its discretion.
+- `NonBlockingSuggestion` and `Maintainability`, and any `Info`/`Minor`/`Major` finding with `class != BlockingDefect`,
+  never block merge; they are handed to the implementer fix batch as optional items at its discretion.
 - `HumanQuestion` routes to the **human, never to the implementer**: the consolidator records `AskPending { run_id }`,
   `apply` parks the task in `TaskState::AwaitingAnswer` with `asked_from` set, and `Answered { actor }` returns it.
   A `HumanQuestion` never enters the fix batch.
@@ -66,6 +67,10 @@ Only those three conditions keep a round open. Consequences, all code-enforced:
 - `open_blocking_findings` in `MergeReadiness` (3) is the count of findings on the current head SHA where `blocks()`
   is true and whose `FindingClass` has not since been superseded (fixed by a later round, or reclassified by the
   human to `FalsePositive`).
+
+Outcome labels for the Laya dataset come from `OutcomeRegression` events (12A §2): whether a merged change held up
+— reverted, follow-up-fixed, or CI-red on its touched files within the repo's watch window — is the label source,
+never the merge itself.
 
 ## 3. `merge_ready` — the only merge predicate
 
@@ -164,8 +169,10 @@ data deletion, protected paths).
 
 Tier gates (v0 §9, mechanically checked per §3/§5): Tier 1 = deterministic checks + one agent reviewer;
 Tier 2 = full plan + all reviewers; Tier 3 = full plan with explicit rollback + all reviewers + §5 acknowledgment +
-human merge after reading the diff. The reviewer set per repo is registry data (`config/repos.toml`); `required`
-means "must have approved this exact SHA" inside `reviewers_approved_head`.
+human merge after reading the diff. The reviewer set per repo is registry data (`config/repos.toml`); the reviewer
+domains are `correctness` | `security` | `maintainability` (M5 P1: the maintainability reviewer joins the set —
+Tier 1 runs only the registry's first domain, Tier 2/3 run all of them); `required` means "must have approved this
+exact SHA" inside `reviewers_approved_head`.
 
 ## 7. Human comments in the round budget
 

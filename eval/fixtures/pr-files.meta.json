@@ -1,0 +1,5 @@
+{
+  "fixture": "GET /repos/{owner}/{repo}/pulls/{n}/files response",
+  "source": "crates/factory-github/src/lib.rs map_pr_file_names_maps_filenames",
+  "required_key_paths": ["[]", "[].filename", "[].status"]
+}

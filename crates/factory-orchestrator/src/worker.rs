@@ -15,7 +15,8 @@
 //! the task's unfinished runs immediately — the post-drive mapping then
 //! dedups against the watcher's appends (`interrupt:{run_id}`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,21 +24,23 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 
 use factory_agent::pr_agent::PrAgentCfg;
-use factory_agent::{OmpAdapter, RuntimeError};
-use factory_core::event::{EscalationReason, FailureKind, InterruptReason, Recorded, TaskEvent};
+use factory_agent::{AgentRole, OmpAdapter, RuntimeError};
+use factory_core::event::{
+    outcome_dedup_key, EscalationReason, FailureKind, InterruptReason, Recorded, TaskEvent,
+};
 use factory_core::repo::{find, load_settings, schedulable, RepoConfig, Settings};
-use factory_core::state::TaskState;
+use factory_core::state::{TaskState, TransitionError};
 use factory_exec::DockerSandbox;
-use factory_github::GitHub;
+use factory_github::{detect_outcome_regression, GitHub};
 use factory_store::{RunRow, RunStatusName, Store, StoreError};
 
 use crate::flow::{
     drive_implementation, revoke_all_open_tokens, revoke_task_tokens, Deps, FlowError, StepOutcome,
 };
-use crate::review::{drive_review_cycle, observe_merge};
+use crate::review::{drive_review_cycle, observe_merge, spot_audit_pass};
 
 /// Lease heartbeat cadence while a drive is in flight (12A §4).
 const HEARTBEAT_SECS: u64 = 15;
@@ -176,6 +179,21 @@ fn plan_for_task(
     } else {
         TaskAction::Drive
     }
+}
+
+/// Which states' claims may launch a container: the implementation drive
+/// plus the review-cycle watch (`PrOpen`/`ChecksAndReview` dispatch
+/// reviewer rounds). `AwaitingMerge` watch is a pure GitHub poll and
+/// `plan_for_task` Skips every other state without dispatching — none of
+/// those spend the C5 claim-cap credit (see the walk in `tick`).
+fn launch_eligible(state: TaskState) -> bool {
+    matches!(
+        state,
+        TaskState::Approved
+            | TaskState::Implementing
+            | TaskState::PrOpen
+            | TaskState::ChecksAndReview
+    )
 }
 
 /// Which unfinished runs the stop must interrupt and account for: graceful
@@ -429,7 +447,7 @@ pub const INFRA_FAULT_BOUND: usize = 5;
 /// ticks must produce a NEW event each time (otherwise the streak can never
 /// grow past the first), while a genuine duplicate replay of the same tick
 /// collides and stays quiet.
-fn replay_tail_seq(events: &[Recorded]) -> i64 {
+pub(crate) fn replay_tail_seq(events: &[Recorded]) -> i64 {
     events.last().map(|r| r.seq).unwrap_or(0)
 }
 
@@ -446,6 +464,7 @@ fn replay_tail_seq(events: &[Recorded]) -> i64 {
 /// fire only when `record` actually appended (round-2 item 4).
 pub fn enforce_infra_bound(
     store: &Store,
+    reg: &Regulator,
     task_id: u64,
     out: &mut impl Write,
 ) -> Result<(), WorkerError> {
@@ -463,6 +482,7 @@ pub fn enforce_infra_bound(
     let reason = EscalationReason::InfraFault;
     let appended = append_event(
         store,
+        reg,
         task_id,
         TaskEvent::Escalated { reason },
         &format!(
@@ -501,6 +521,7 @@ pub fn enforce_infra_bound(
 /// any append still can't happen: the fault itself advances the tail.)
 fn record_infra_fault(
     store: &Store,
+    reg: &Regulator,
     task_id: u64,
     out: &mut impl Write,
 ) -> Result<(), WorkerError> {
@@ -513,17 +534,42 @@ fn record_infra_fault(
         format!("factory-task{task_id}-implementer-{attempts}")
     };
     let tail = replay_tail_seq(&store.replay(task_id)?);
+    let key = format!("infra_failed:{task_id}:{run_id}:{tail}");
+    // TERMINAL rows cannot carry fault events: `apply` rejects
+    // `AgentRunFailed` from `Merged`/`Cancelled`/`Rejected`, so the append
+    // below could only fail as a Transition — and `append_event`'s anomaly
+    // branch trips the A3 regulator, a daemon-wide park of claiming. That
+    // would be the wrong control decision here: a transient GitHub/docker
+    // fault sensed while observing a CLOSED row is a fault, not a
+    // state-machine anomaly. Print the same loud anomaly line (the print is
+    // the operator signal) and count nothing — no append, no bound, no
+    // packet, no latch; the bound's state gate could never park a terminal
+    // row anyway, and the probe paths' throttles (the outcome observer's
+    // day-stamp, the spot auditor's once-per-row set) already bound the
+    // retry rate, so skipping the append carries no spin risk. The
+    // non-terminal tick path is byte-for-byte unchanged: fault appended,
+    // streak grows, bound parks at the limit.
+    let state = store.project(task_id)?.state;
+    if state.is_terminal() {
+        writeln!(
+            out,
+            "task {task_id}: anomaly, event {key} rejected — {}",
+            TransitionError::Terminal(state)
+        )?;
+        return Ok(());
+    }
     append_event(
         store,
+        reg,
         task_id,
         TaskEvent::AgentRunFailed {
-            run_id: run_id.clone(),
+            run_id,
             kind: FailureKind::Infrastructure,
         },
-        &format!("infra_failed:{task_id}:{run_id}:{tail}"),
+        &key,
         out,
     )?;
-    enforce_infra_bound(store, task_id, out)
+    enforce_infra_bound(store, reg, task_id, out)
 }
 
 /// The escalation decision packet (12A §10), exactly three sections,
@@ -644,6 +690,257 @@ pub fn escalation_summary(
     s
 }
 
+/// A3 actuator: the regulator latch (M4-review — a sensor without
+/// corrective power is not a control loop). Every anomaly this daemon
+/// sees — a rejected append in [`append_event`] or a projection-vs-replay
+/// mismatch in `tick`'s verify pass — latches this flag ONCE and parks
+/// the claiming loop: the daemon keeps ticking (trace sweeps, anomaly
+/// prints, in-flight lease holders finish their step) but refuses to
+/// claim or dispatch anything new until a human clears it. The latch is
+/// deliberately process-local, born unlatched in `Worker::new`: nothing
+/// clears it at runtime, so the human-clear path is
+/// `resolve the row (factory verify) -> restart the daemon`, and a fresh
+/// boot starts unlatched by construction — no store column, no drift.
+/// The payload lock is poison-tolerant the same way `shared` treats the
+/// drive report: an anomaly verdict must survive a panicking peer.
+/// `pub` only because [`enforce_infra_bound`] takes it on its public
+/// interface; the latch itself is constructed exclusively by
+/// `Worker::new` and tripped through the module-private helpers below.
+#[derive(Debug, Default)]
+pub struct Regulator {
+    /// Set once by the first anomaly; never cleared in-process.
+    latched: AtomicBool,
+    /// The first anomaly's trigger sentence — names the triggering task
+    /// and its dedup key / mismatch, and rides the escalation packet.
+    first: Mutex<Option<String>>,
+}
+
+impl Regulator {
+    fn latched(&self) -> bool {
+        self.latched.load(Ordering::SeqCst)
+    }
+
+    /// The first trigger sentence, poison-tolerant (see `shared`).
+    fn first(&self) -> Option<String> {
+        self.first.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+/// The regulator-fault escalation packet (12A §10 shape, exactly three
+/// sections): the first trigger sentence verbatim, what the daemon did
+/// about it, and the human-clear procedure. The reason string is the
+/// stable `"regulator_fault"` — `EscalationReason` has no variant for it
+/// and factory-core is frozen, and `write_escalation` takes `&str`.
+fn regulator_fault_summary(trigger: &str) -> String {
+    let mut s = String::from("## 1. What is still failing\n");
+    s.push_str(&format!("- {trigger}\n"));
+    s.push_str("\n## 2. What was tried\n");
+    s.push_str(
+        "- the daemon stopped trusting its own state machine: the anomaly print above is the evidence, and claiming is parked process-wide so no dispatch can act on a projection the replay disagrees with\n",
+    );
+    s.push_str("\n## 3. Recommendation\n");
+    s.push_str("- run `factory verify <task>` to diff the stored projection against the event replay and resolve the row, then restart the daemon — the restart IS the human-clear path for the latch — reason: regulator_fault\n");
+    s
+}
+
+/// The A8 overhead escalation packet (12A §10 shape, exactly three
+/// sections). The reason string is the stable `"overhead_alert"` —
+/// `EscalationReason` has no variant for it and factory-core is frozen,
+/// and `write_escalation` takes `&str` (same accommodation as
+/// `regulator_fault`). The packet anchors to the newest merged task, so
+/// §1 names that carrier: the alert is daemon-wide and the anchoring row
+/// is the carrier, not the culprit.
+fn overhead_alert_summary(tier: &str, ratio: f64, max: f64, anchor: u64) -> String {
+    let mut s = String::from("## 1. What is still failing\n");
+    s.push_str(&format!(
+        "- verification overhead on tier {tier}: {ratio:.1}x implementation tokens, ceiling {max} (carrier task {anchor})\n"
+    ));
+    s.push_str("\n## 2. What was tried\n");
+    s.push_str(
+        "- the daemon sensed the crossing from `overhead_stats` on its daily pass and printed the OVERHEAD-ALERT line; nothing was throttled — regulation unaffordable is a human decision, not a silent one\n",
+    );
+    s.push_str("\n## 3. Recommendation\n");
+    s.push_str("- see docs/ops-quarterly.md: review the tier's reviewer/planner spend against its implementation cost, retune the registry `verification_overhead_ratio_max` knobs or the tiering itself — reason: overhead_alert\n");
+    s
+}
+
+/// Trip the regulator latch: the FIRST anomaly flips the flag, records
+/// its trigger sentence, prints the loud `REGULATOR-FAULT:` line (naming
+/// the restart clear path) and writes exactly ONE escalation packet —
+/// never one per tick. Later anomalies latch quietly: the flag is already
+/// down and the first trigger is already the packet's evidence.
+fn regulator_trip(
+    store: &Store,
+    reg: &Regulator,
+    task_id: u64,
+    trigger: String,
+    out: &mut impl Write,
+) -> Result<(), WorkerError> {
+    if reg.latched.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    *reg.first.lock().unwrap_or_else(|p| p.into_inner()) = Some(trigger.clone());
+    writeln!(
+        out,
+        "REGULATOR-FAULT: {trigger}; claiming parked for this daemon process — resolve the anomaly, then restart the daemon (a restart is the human-clear path)"
+    )?;
+    store.write_escalation(
+        task_id,
+        "regulator_fault",
+        &regulator_fault_summary(&trigger),
+    )?;
+    Ok(())
+}
+
+/// Post-merge outcome sensing seam (M5 P2, 12A §2): everything the outcome
+/// observer needs from the post-merge world, behind one call. `Ok(None)`
+/// = looked, saw nothing; `Ok(Some((observed_sha, summary)))` = the
+/// regression commit and its one-line summary, the verbatim payload of
+/// `TaskEvent::OutcomeRegression`; `Err` = the look itself failed
+/// (transport, auth, API) — an infrastructure fault, never an anomaly.
+/// The worker calls this only through the seam, so tests script answers
+/// without a network.
+pub trait OutcomeProbe {
+    fn observe(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        merged_at: DateTime<Utc>,
+        watch_days: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Option<(String, String)>, String>;
+}
+
+/// The production probe: the three reads the outcome heuristic is built
+/// from — the PR's changed files, the commits landed since `merged_at`
+/// (the merge commit itself comes back in that list; the detector drops
+/// every commit at-or-before the merge timestamp), and the pure
+/// [`detect_outcome_regression`] over both. The client is built from the
+/// same resolved token bytes the worker's own `GitHub` cell holds, so the
+/// observer sees exactly the credential the drives see.
+pub struct GitHubOutcomeProbe {
+    gh: GitHub,
+}
+
+impl GitHubOutcomeProbe {
+    pub fn new(token: String) -> Self {
+        Self {
+            gh: GitHub::from_token(token),
+        }
+    }
+}
+
+impl OutcomeProbe for GitHubOutcomeProbe {
+    fn observe(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        merged_at: DateTime<Utc>,
+        watch_days: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Option<(String, String)>, String> {
+        let pr_files = self
+            .gh
+            .pr_changed_files(owner, repo, pr_number)
+            .map_err(|e| e.to_string())?;
+        let commits = self
+            .gh
+            .commits_since(owner, repo, merged_at)
+            .map_err(|e| e.to_string())?;
+        Ok(detect_outcome_regression(
+            &pr_files, merged_at, watch_days, &commits, now,
+        ))
+    }
+}
+
+/// The environment half of one spot-audit pass: the four daemon-side
+/// references every pass needs, bundled so the seam signature stays a
+/// readable length. Pure argument plumbing — no behavior of its own.
+pub struct SpotAuditEnv<'a> {
+    pub cfg: &'a RepoConfig,
+    pub store: &'a Store,
+    pub ssh_key: &'a Path,
+    pub known_hosts: &'a Path,
+}
+
+/// A4 spot-audit seam: everything the spot auditor needs to run ONE
+/// reviewer-role pass over a frozen, already-merged SHA. `Ok((approved,
+/// findings))` = the pass ran: its rows landed (run row, findings,
+/// verdict) — informational bookkeeping that never touches the event log
+/// or a task state; `Err` = the pass itself failed (launch, git, parse),
+/// an infrastructure fault, never an anomaly, and the worker routes it to
+/// [`record_infra_fault`] exactly like the outcome probe's `Err` arm. The
+/// worker calls this only through the seam, so tests script reviewer
+/// answers without docker or a network.
+pub trait SpotAuditProbe {
+    fn audit(
+        &self,
+        env: &SpotAuditEnv<'_>,
+        task_id: u64,
+        run_id: &str,
+        role: &str,
+        sha: &str,
+        out: &mut dyn Write,
+    ) -> Result<(bool, usize), String>;
+}
+
+/// The production pass: one reviewer container over the merged SHA through
+/// the same launch/prompt/verdict machinery a gating round uses
+/// ([`spot_audit_pass`]), just dispatched outside the round — its verdict
+/// rides a `spot-audit-*` run id and nothing else changes.
+pub struct ContainerSpotAudit {
+    prompts_dir: PathBuf,
+    traces_dir: PathBuf,
+    llm_endpoint: Option<String>,
+    gh_credential: String,
+}
+
+impl ContainerSpotAudit {
+    pub fn new(
+        prompts_dir: PathBuf,
+        traces_dir: PathBuf,
+        llm_endpoint: Option<String>,
+        gh_credential: String,
+    ) -> Self {
+        Self {
+            prompts_dir,
+            traces_dir,
+            llm_endpoint,
+            gh_credential,
+        }
+    }
+}
+
+impl SpotAuditProbe for ContainerSpotAudit {
+    fn audit(
+        &self,
+        env: &SpotAuditEnv<'_>,
+        task_id: u64,
+        run_id: &str,
+        role: &str,
+        sha: &str,
+        _out: &mut dyn Write,
+    ) -> Result<(bool, usize), String> {
+        spot_audit_pass(
+            env.cfg,
+            env.store,
+            env.ssh_key,
+            env.known_hosts,
+            &self.prompts_dir,
+            &self.traces_dir,
+            self.llm_endpoint.as_deref(),
+            &self.gh_credential,
+            task_id,
+            run_id,
+            role,
+            sha,
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
 /// The daemon: registry + store + GitHub client + deploy key, plus the
 /// knobs (`FACTORY_POLL_SECS`, `FACTORY_LEASE_TTL_SECS`, `FACTORY_DRAIN_SECS`
 /// and the same traces/prompts pick ladder the CLI `run` path uses).
@@ -655,6 +952,46 @@ pub struct Worker {
     /// tasks one at a time inside `tick`, so the client is taken out for
     /// each `Deps` and put straight back — single-threaded by construction.
     gh: RefCell<GitHub>,
+    /// M5 P2: the post-merge outcome observer's seam. Production is
+    /// [`GitHubOutcomeProbe`] built from the same credential bytes the
+    /// worker's `gh` cell was made from; tests script it (the network
+    /// never enters a test).
+    outcome_probe: Box<dyn OutcomeProbe>,
+    /// Outcome throttle: at most one probe call per merged task per
+    /// calendar day. Deliberately process-local, like the regulator latch:
+    /// a restart re-checks each merged row once — harmless, because the
+    /// `outcome:{task}:{sha}` dedup key makes a repeated observation a
+    /// silent no-op (`record` false ⇒ no packet, no print). Entries are
+    /// evicted when a row passes its watch window.
+    outcome_seen: RefCell<HashMap<u64, NaiveDate>>,
+    /// A4 spot-audit seam. Production is [`ContainerSpotAudit`] (the real
+    /// reviewer container over the merged SHA); tests script it — the
+    /// network and docker never enter a test.
+    spot_audit: Box<dyn SpotAuditProbe>,
+    /// A4 throttle: task ids whose `Merged` projection this process has
+    /// already seen. The spot-audit counter only advances on NEWLY seen
+    /// merges, so a steady-state daemon never re-counts or re-audits a
+    /// closed row. Process-local, like the regulator latch and the
+    /// outcome throttle: a restart re-observes each merged row once and
+    /// re-arms the counter from zero — accepted and documented, because
+    /// the audit's whole value is unpredictability, and a bounded
+    /// duplicate audit per restart is invisible next to that.
+    spot_audited: RefCell<HashSet<u64>>,
+    /// A4 cadence counter: how many NEW merged rows this process has
+    /// observed, one count across all tasks and repos. Every
+    /// `cfg.spot_audit_every()`-th observation of a given repo's task
+    /// triggers that task's audit. Approximate by design (process-local,
+    /// restart resets); S3* cannot know where in the cycle a restarted
+    /// daemon stands, which is exactly the unpredictability the audit is
+    /// for.
+    spot_merge_count: Cell<u64>,
+    /// A8 throttle: the last calendar day the verification-overhead gate
+    /// consulted `overhead_stats` (once per day, not once per tick).
+    overhead_seen: RefCell<Option<NaiveDate>>,
+    /// A8 dedup: which tiers already got today's `OVERHEAD-ALERT` (the
+    /// gate is daily, but the dedup makes a re-tick on the stamped day —
+    /// or a manual re-check — silent per tier).
+    overhead_alerted: RefCell<HashMap<String, NaiveDate>>,
     ssh_key: PathBuf,
     known_hosts: PathBuf,
     prompts_dir: PathBuf,
@@ -686,6 +1023,12 @@ pub struct Worker {
     /// next tick without a daemon restart; an unreadable file means every
     /// gate CLOSED, never a silent open.
     config_path: PathBuf,
+    /// A3 actuator: the process-latched regulator fault (see [`Regulator`]).
+    /// Latched by any anomaly surface — a rejected append in [`append_event`]
+    /// or a projection-vs-replay mismatch in `tick`'s verify pass — and it
+    /// parks this daemon's claiming loop until the process restarts (the
+    /// human-clear path).
+    regulator: Regulator,
     owner: String,
     poll_secs: u64,
     lease_ttl_secs: i64,
@@ -733,6 +1076,18 @@ impl Worker {
             repos,
             store,
             gh: RefCell::new(gh),
+            outcome_probe: Box::new(GitHubOutcomeProbe::new(gh_credential.clone())),
+            outcome_seen: RefCell::new(HashMap::new()),
+            spot_audit: Box::new(ContainerSpotAudit::new(
+                prompts_dir.clone(),
+                traces_dir.clone(),
+                daemon_llm_endpoint(),
+                gh_credential.clone(),
+            )),
+            spot_audited: RefCell::new(HashSet::new()),
+            spot_merge_count: Cell::new(0),
+            overhead_seen: RefCell::new(None),
+            overhead_alerted: RefCell::new(HashMap::new()),
             ssh_key,
             known_hosts,
             prompts_dir,
@@ -743,6 +1098,7 @@ impl Worker {
             llm_endpoint: daemon_llm_endpoint(),
             gh_credential,
             config_path: daemon_config_path(),
+            regulator: Regulator::default(),
             owner: daemon_owner(),
             poll_secs: env_num("FACTORY_POLL_SECS", DEFAULT_POLL_SECS),
             lease_ttl_secs: env_num("FACTORY_LEASE_TTL_SECS", DEFAULT_LEASE_TTL_SECS),
@@ -834,11 +1190,32 @@ impl Worker {
                 files_gone,
             )?;
         }
+        // M5 P2: the post-merge outcome observer (see
+        // [`Worker::observe_merged_outcomes`]). Placed here — after the
+        // trace sweep, BEFORE the claim/dispatch walk, and deliberately
+        // BEFORE the regulator gate below: sensing a merged row is
+        // bookkeeping, not claiming (a `Merged` row never enters the
+        // claim walk at all), so a latched daemon keeps observing exactly
+        // as it keeps sweeping traces and printing anomalies.
+        self.observe_merged_outcomes(Utc::now(), out)?;
+        // A4: the spot auditor (see [`Worker::spot_audit_merged`]) and
+        // A8: the verification-overhead gate (see
+        // [`Worker::observe_verification_overhead`]). Same placement
+        // discipline as the outcome observer — bookkeeping about closed
+        // rows and store aggregates, never a claim or a dispatch — so a
+        // latched daemon keeps auditing merged rows and keeps printing
+        // overhead alerts exactly as it keeps sweeping and observing.
+        self.spot_audit_merged(out)?;
+        self.observe_verification_overhead(Utc::now(), out)?;
         let ids = self.store.open_tasks()?;
         let rows = self.store.all_tasks()?;
         // Re-read the `[settings]` gates every tick (11A §2): a human flip
         // of `self_modification` lands within one poll, no restart.
         let settings = registry_settings(&self.config_path);
+        // C5 claim cap (see the walk below): the `[settings]` float on how
+        // many launch-capable claims (drive/review watch) one pass may take.
+        let claim_cap = settings.max_parallel_tasks();
+        let mut claims_this_tick = 0u64;
         let mut report = TickReport::default();
         // A3 (M4-review): the board bug this remediation repairs — a row
         // whose stored projection and replay log disagree (`forge`/crash
@@ -856,15 +1233,59 @@ impl Worker {
                         out,
                         "task {id}: ANOMALY — stored projection disagrees with the event replay; scheduling parked"
                     );
+                    // A3 actuator: the mismatch also trips the
+                    // regulator latch — a parked row is not enough, the
+                    // whole daemon lost the right to schedule. A packet
+                    // fault must never abort the verify pass: the per-row
+                    // park above holds regardless of the packet.
+                    if let Err(e) = regulator_trip(
+                        &self.store,
+                        &self.regulator,
+                        *id,
+                        format!(
+                            "task {id}: ANOMALY — stored projection disagrees with the event replay"
+                        ),
+                        out,
+                    ) {
+                        let _ = writeln!(out, "task {id}: regulator packet failed ({e})");
+                    }
                     false
                 }
                 Err(e) => {
+                    // A verify FAULT (store error) is not a regulator
+                    // trip: it says the DB blipped, not that projection
+                    // and replay diverge. Row parked this tick, retried
+                    // next; only a genuine mismatch (`Ok(false)`) latches.
                     report.anomalous += 1;
                     let _ = writeln!(out, "task {id}: verify failed ({e}); scheduling parked");
                     false
                 }
             })
             .collect();
+        // A3 actuator: the claiming gate. Placed AFTER the per-tick park
+        // bookkeeping (the trace sweep and the verify filter above —
+        // anomalies keep printing and counting every latched tick, so
+        // `TickReport::anomalous` stays meaningful) and BEFORE the
+        // claim/dispatch walk, because `claim` is the first side effect
+        // that ACTS on the projection: every decision below (lease
+        // stamping, `plan_for_task`, the drives) trusts it, and a latched
+        // regulator means that trust is already broken. In-flight lease
+        // holders still finish their step: drives are synchronous inside
+        // `tick`, so this return plus the walk-stop below is exactly
+        // "the current drive completes, nothing new is claimed". A lease
+        // this daemon holds is never force-released here — expiry
+        // recovery picks it up after the restart-clear.
+        if self.regulator.latched() {
+            let why = self
+                .regulator
+                .first()
+                .unwrap_or_else(|| "first anomaly unavailable".to_string());
+            writeln!(
+                out,
+                "tick: regulator fault latched ({why}); refusing to claim/dispatch new tasks — daemon restart clears the latch (human-clear path)"
+            )?;
+            return Ok(report);
+        }
         for id in ids {
             // Stop is polled before every task so a request lands within
             // one drive of latency, not one full tick (12A §9).
@@ -873,10 +1294,49 @@ impl Worker {
                 self.handle_stop(force, out)?;
                 return Ok(report);
             }
+            // A3 actuator, mid-tick half: an anomaly that landed DURING
+            // an earlier drive of this walk (a rejected append in
+            // `record_drive_error`) latches immediately, and the
+            // remaining rows are not claimed. The drive that just
+            // finished ran to completion — its lease released normally at
+            // the bottom of its iteration; that is "in-flight holders
+            // finish their step".
+            if self.regulator.latched() {
+                break;
+            }
             let Some(row) = rows.iter().find(|r| r.id == id) else {
                 continue;
             };
+            // C5 claim cap: at most `max_parallel_tasks` LAUNCHING claims
+            // per tick pass. The float bounds container launches, not
+            // claims: `plan_for_task` Skips (human-parked rows, whose
+            // claims release unredeemed) and `AwaitingMerge` watch (a pure
+            // GitHub poll launching nothing) never spend credit — before
+            // this, one indefinitely-parked AwaitingMerge row ate the cap
+            // every tick and starved every Approved task behind it, and a
+            // single human-parked row starved the queue the same way.
+            // Launch-capable claims (drive + review-cycle watch) hold the
+            // credit for the whole synchronous drive; it is never credited
+            // back mid-walk. Cap 0 = park task dispatch (operator choice);
+            // the default is 1. Bookkeeping launches (spot audits, outcome
+            // probes) run above this walk and are bounded by their own
+            // throttles, not this float.
+            if launch_eligible(row.state) && claims_this_tick >= claim_cap {
+                report.skipped += 1;
+                writeln!(
+                    out,
+                    "task {id}: launch cap {claim_cap} reached (max_parallel_tasks); row stays open for the next tick"
+                )?;
+                continue;
+            }
             let claimed = self.store.claim(id, &self.owner, self.lease_ttl_secs)?;
+            if claimed && launch_eligible(row.state) {
+                // Credit is spent only by claims that CAN launch (see the
+                // cap comment above): a walked human-parked row or an
+                // `AwaitingMerge` poll releases at the bottom of the
+                // iteration having launched nothing and consumed nothing.
+                claims_this_tick += 1;
+            }
             let unfinished = self.store.unfinished_runs(id)?;
             let orphan_ids: Vec<String> = unfinished.iter().map(|r| r.run_id.clone()).collect();
             let action = plan_for_task(
@@ -1240,7 +1700,7 @@ impl Worker {
                 } else {
                     format!("interrupt:{run_id}")
                 };
-                append_event(store, task_id, event, &key, out)?;
+                append_event(store, &self.regulator, task_id, event, &key, out)?;
             }
             FlowError::Agent(RuntimeError::Parse(_)) => {
                 // Bad verdict on an exited run: genuinely failed, kind
@@ -1256,6 +1716,7 @@ impl Worker {
                     )?;
                     append_event(
                         store,
+                        &self.regulator,
                         task_id,
                         TaskEvent::AgentRunFailed {
                             run_id: run.run_id.clone(),
@@ -1280,6 +1741,7 @@ impl Worker {
                     )?;
                     append_event(
                         store,
+                        &self.regulator,
                         task_id,
                         TaskEvent::AgentRunInterrupted {
                             run_id: run.run_id.clone(),
@@ -1308,7 +1770,336 @@ impl Worker {
     /// the decision packet — the algedonic signal that says "stop retrying,
     /// a human must look at the environment".
     fn infra_failure(&self, task_id: u64, out: &mut impl Write) -> Result<(), WorkerError> {
-        record_infra_fault(&self.store, task_id, out)
+        record_infra_fault(&self.store, &self.regulator, task_id, out)
+    }
+
+    /// M5 P2 post-merge outcome observer: every row whose REPLAY projects
+    /// `Merged` (projection from the log, never the row column — the A3
+    /// discipline) gets one GitHub look per calendar day for the repo's
+    /// `outcome_watch_days` window. `0` opts the repo out. Window expiry
+    /// is checked FIRST: past the window there is no probe call at all and
+    /// the throttle entry is evicted. Within it, `outcome_seen` throttles
+    /// to one call per task per calendar day (process-local; a restart
+    /// re-checks once — the `outcome:{task}:{sha}` dedup key makes the
+    /// repeated verdict silent). `merged_at` is the `Merged` event's
+    /// recorded time, `pr_number` the replay's latest `PrCreated` — the
+    /// number the merge observer walked in (contract: `Store::record`
+    /// writes the row's `pr_number` under that event). A fresh observation
+    /// appends `OutcomeRegression` through [`append_event`]: the append is
+    /// the legal no-op self-loop out of `Merged`, and a `Transition`
+    /// rejection rides the existing anomaly surface (print + latch), never
+    /// a panic. Packet and loud print fire ONLY when `record` actually
+    /// appended — dedup-false stays silent (the packet-once rule). A probe
+    /// `Err` is an infra fault, NOT an anomaly: it goes through
+    /// [`record_infra_fault`] with a throwaway `Regulator` (the shape the
+    /// infra tests already run) — `AgentRunFailed` is illegal from the
+    /// terminal `Merged` row, so `record_infra_fault` recognizes the closed
+    /// row and skips the append: same loud anomaly print, counted for
+    /// nothing, and the DAEMON's latch stays clear: a GitHub blip on a
+    /// closed task is not a state-machine fault, the same fault-vs-anomaly
+    /// split as `tick`'s verify-fault arm.
+    fn observe_merged_outcomes(
+        &self,
+        now: DateTime<Utc>,
+        out: &mut impl Write,
+    ) -> Result<(), WorkerError> {
+        for row in self.store.all_tasks()? {
+            let id = row.id;
+            if self.store.project(id)?.state != TaskState::Merged {
+                continue;
+            }
+            let Some(cfg) = find(&self.repos, &row.repo) else {
+                // Unregistered repo: no watch policy owns it.
+                continue;
+            };
+            let watch_days = cfg.outcome_watch_days();
+            if watch_days == 0 {
+                continue; // explicit opt-out (12A §2)
+            }
+            let replay = self.store.replay(id)?;
+            let merged_at = replay
+                .iter()
+                .rev()
+                .find_map(|r| matches!(r.event, TaskEvent::Merged { .. }).then_some(r.at));
+            let pr_number = replay.iter().rev().find_map(|r| match &r.event {
+                // The Dec-1 closeout bug (M4-review finding 7) appended a
+                // synthetic `PrCreated` with `pr_number: 0` under a
+                // distinct key; that fact is history now and the log is
+                // immutable, so the read skips zeros and takes the last
+                // REAL number. A log whose only number is 0 stays
+                // unwatchable rather than probing `/pulls/0` forever.
+                TaskEvent::PrCreated { pr_number, .. } if *pr_number != 0 => Some(*pr_number),
+                _ => None,
+            });
+            let (Some(merged_at), Some(pr_number)) = (merged_at, pr_number) else {
+                // Defensive: the projection says merged, so the log
+                // normally carries both facts; a log that cannot show its
+                // own merge stays untouched rather than probed on guesses.
+                continue;
+            };
+            if TimeDelta::try_days(i64::from(watch_days))
+                .is_some_and(|w| now.signed_duration_since(merged_at) > w)
+            {
+                self.outcome_seen.borrow_mut().remove(&id);
+                continue;
+            }
+            let today = now.date_naive();
+            if self.outcome_seen.borrow().get(&id) == Some(&today) {
+                continue;
+            }
+            // Stamp BEFORE the call: an `Err` was API work too, and the
+            // retry rides the next day (or the next boot).
+            self.outcome_seen.borrow_mut().insert(id, today);
+            match self.outcome_probe.observe(
+                &cfg.github.owner,
+                &cfg.github.repo,
+                pr_number,
+                merged_at,
+                i64::from(watch_days),
+                now,
+            ) {
+                Err(e) => {
+                    writeln!(
+                        out,
+                        "task {id}: outcome probe failed ({e}); infra fault, retried next day"
+                    )?;
+                    record_infra_fault(&self.store, &Regulator::default(), id, out)?;
+                }
+                Ok(Some((observed_sha, summary))) => {
+                    let key = outcome_dedup_key(id, &observed_sha);
+                    if append_event(
+                        &self.store,
+                        &self.regulator,
+                        id,
+                        TaskEvent::OutcomeRegression {
+                            observed_sha,
+                            summary: summary.clone(),
+                        },
+                        &key,
+                        out,
+                    )? {
+                        self.store
+                            .write_escalation(id, "outcome_regression", &summary)?;
+                        writeln!(out, "OUTCOME-REGRESSION task {id}: {summary}")?;
+                    }
+                }
+                Ok(None) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// A4 spot auditor: every newly observed `Merged` projection advances
+    /// one process-local counter across ALL tasks and repos; when a
+    /// task's repo cadence is reached (`count % cfg.spot_audit_every()`,
+    /// `0` = explicit opt-out) the merged task gets a fresh reviewer pass
+    /// on the merged SHA — dispatched OUTSIDE the round machinery, one
+    /// pass per `cfg.reviewers` role, through [`SpotAuditProbe`].
+    /// "Newly observed" = the replay projects `Merged` (the A3 discipline:
+    /// projection from the log, never the row column) and the id is not
+    /// yet in `spot_audited`. The counter and the set are process-local:
+    /// a restart re-observes each closed row once and re-arms the counter
+    /// from zero, so the cadence is approximate by construction — which
+    /// is the feature: S3* cannot predict which merge gets the spot check
+    /// because even this daemon cannot. An unknown reviewer name in the
+    /// registry prints the same skip line the gating rounds print. A
+    /// pass `Err` is the outcome-probe's infra shape (print +
+    /// [`record_infra_fault`] with a throwaway `Regulator` — the merged
+    /// row is never parked, the DAEMON's latch stays clear: a docker
+    /// blip on a closed task is not a state-machine fault). The audit is
+    /// INFORMATIONAL: its only writes are run rows, findings and verdicts
+    /// (see [`spot_audit_pass`]); it appends no event and changes no
+    /// state, so it can never gate `merge_ready`.
+    fn spot_audit_merged(&self, out: &mut impl Write) -> Result<(), WorkerError> {
+        for row in self.store.all_tasks()? {
+            let id = row.id;
+            if self.store.project(id)?.state != TaskState::Merged {
+                continue;
+            }
+            let Some(cfg) = find(&self.repos, &row.repo) else {
+                // Unregistered repo: no audit policy owns it.
+                continue;
+            };
+            let every = cfg.spot_audit_every();
+            if every == 0 {
+                continue; // explicit opt-out
+            }
+            if self.spot_audited.borrow().contains(&id) {
+                continue; // seen merged before: not a new observation
+            }
+            self.spot_audited.borrow_mut().insert(id);
+            self.spot_merge_count.set(self.spot_merge_count.get() + 1);
+            let observed = self.spot_merge_count.get();
+            if !observed.is_multiple_of(every) {
+                continue;
+            }
+            let replay = self.store.replay(id)?;
+            let Some(sha) = replay.iter().rev().find_map(|r| match &r.event {
+                TaskEvent::Merged { sha } => Some(sha.clone()),
+                _ => None,
+            }) else {
+                // Defensive: the projection says merged, so the log
+                // normally carries the observed SHA; a log that cannot
+                // show its own merge stays unaudited rather than audited
+                // on a guess.
+                continue;
+            };
+            let sha7 = &sha[..7.min(sha.len())];
+            let mut findings = 0usize;
+            let mut approvals = 0usize;
+            for name in &cfg.reviewers {
+                if AgentRole::from_name(name).is_none() {
+                    writeln!(
+                        out,
+                        "task registry: reviewer {name:?} is not a known role; skipped"
+                    )?;
+                    continue;
+                }
+                // One run id per role: `review_verdicts.run_id` is UNIQUE
+                // one-row-per-run, so the stem
+                // `spot-audit-{task}-{sha7}` carries the role as its tail
+                // — the audit's rows are identifiable and can never
+                // collide with a round's `factory-task{id}-{role}-{n}`.
+                let run_id = format!("spot-audit-{id}-{sha7}-{name}");
+                let env = SpotAuditEnv {
+                    cfg,
+                    store: &self.store,
+                    ssh_key: &self.ssh_key,
+                    known_hosts: &self.known_hosts,
+                };
+                match self.spot_audit.audit(&env, id, &run_id, name, &sha, out) {
+                    Ok((approved, n)) => {
+                        findings += n;
+                        approvals += usize::from(approved);
+                    }
+                    Err(e) => {
+                        writeln!(
+                            out,
+                            "task {id}: spot audit {name} failed ({e}); infra fault"
+                        )?;
+                        record_infra_fault(&self.store, &Regulator::default(), id, out)?;
+                    }
+                }
+            }
+            writeln!(
+                out,
+                "SPOT-AUDIT task {id} sha {sha7}: {findings} findings, {approvals} approvals"
+            )?;
+        }
+        Ok(())
+    }
+
+    /// A8 verification-overhead gate: once per calendar day (process-local
+    /// stamp, stamped BEFORE the reads like every other throttle here),
+    /// read [`Store::overhead_stats`] and compare each tier's
+    /// `verification_tokens / implementation_tokens` against a threshold.
+    /// The threshold is the MAXIMUM across the registry's
+    /// `verification_overhead_ratio_max` knobs — the ratio aggregates are
+    /// per TIER, not per repo, so one global print needs one global line;
+    /// the MAX is the deliberate choice: the loosest ceiling any repo
+    /// declared governs, so the alert fires only when no repo could
+    /// still call the overhead affordable. Tiers with zero implementation
+    /// tokens cannot form a ratio (verification against nothing is not
+    /// overhead) and pass. An exceeded tier prints the loud
+    /// `OVERHEAD-ALERT` line and, best-effort, writes one escalation
+    /// packet — `escalations.task_id` names a task row, and a daemon-wide
+    /// alert has none of its own, so the packet anchors to the NEWEST
+    /// merged task (latest `Merged` event time); with no merged task
+    /// there is nothing honest to anchor to and the alert stays
+    /// print-only. A packet write failure prints and never aborts the
+    /// gate: the print IS the signal. Dedup: the daily stamp runs the
+    /// gate once a day; the per-tier stamp keeps any same-day re-check
+    /// silent per tier.
+    fn observe_verification_overhead(
+        &self,
+        now: DateTime<Utc>,
+        out: &mut impl Write,
+    ) -> Result<(), WorkerError> {
+        let today = now.date_naive();
+        if *self.overhead_seen.borrow() == Some(today) {
+            return Ok(());
+        }
+        *self.overhead_seen.borrow_mut() = Some(today);
+        let stats = self.store.overhead_stats()?;
+        let Some(max) = self
+            .repos
+            .iter()
+            .map(|r| r.verification_overhead_ratio_max())
+            .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |a: f64| a.max(v))))
+        else {
+            return Ok(()); // no repos = no declared ceiling, nothing to judge
+        };
+        let mut crossed: Vec<(String, f64)> = Vec::new();
+        for (tier, verification, implementation) in stats {
+            if implementation <= 0 {
+                continue;
+            }
+            let ratio = verification as f64 / implementation as f64;
+            if ratio > max {
+                crossed.push((tier, ratio));
+            }
+        }
+        if crossed.is_empty() {
+            return Ok(());
+        }
+        let anchor = self.newest_merged_task()?;
+        for (tier, ratio) in crossed {
+            if self.overhead_alerted.borrow().get(&tier) == Some(&today) {
+                continue;
+            }
+            self.overhead_alerted
+                .borrow_mut()
+                .insert(tier.clone(), today);
+            writeln!(
+                out,
+                "OVERHEAD-ALERT tier {tier}: ratio {ratio:.1} > {max} (see docs/ops-quarterly.md)"
+            )?;
+            match anchor {
+                Some(task_id) => {
+                    let summary = overhead_alert_summary(&tier, ratio, max, task_id);
+                    if let Err(e) = self
+                        .store
+                        .write_escalation(task_id, "overhead_alert", &summary)
+                    {
+                        writeln!(
+                            out,
+                            "overhead packet tier {tier} failed ({e}); alert stands as printed"
+                        )?;
+                    }
+                }
+                None => writeln!(
+                    out,
+                    "overhead packet tier {tier}: no merged task to anchor to; print-only"
+                )?,
+            }
+        }
+        Ok(())
+    }
+
+    /// The newest task whose replay projects `Merged`, judged by the
+    /// `Merged` event's recorded time (ties: higher id wins). `None` when
+    /// no closed-merged row exists.
+    fn newest_merged_task(&self) -> Result<Option<u64>, WorkerError> {
+        let mut best: Option<(String, u64)> = None; // (merged_at, id)
+        for row in self.store.all_tasks()? {
+            if self.store.project(row.id)?.state != TaskState::Merged {
+                continue;
+            }
+            let Some(at) = self
+                .store
+                .replay(row.id)?
+                .iter()
+                .rev()
+                .find_map(|r| matches!(r.event, TaskEvent::Merged { .. }).then_some(r.at))
+            else {
+                continue;
+            };
+            let at = at.to_rfc3339();
+            if best.as_ref().is_none_or(|(b, _)| *b <= at) {
+                best = Some((at, row.id));
+            }
+        }
+        Ok(best.map(|(_, id)| id))
     }
 
     /// `factory stop` handling (12A §9): graceful finishes what it runs and
@@ -1378,12 +2169,16 @@ impl Worker {
 }
 
 /// Append one worker event; an illegal transition is an anomaly print (the
-/// human or another worker already moved the task), never a tick abort.
+/// human or another worker already moved the task), never a tick abort —
+/// and it trips the regulator latch (A3 actuator): a transition the
+/// daemon's own `apply` refuses means its state machine can no longer be
+/// trusted to take on new claims. `reg` is the calling worker's latch.
 /// `Ok(true)` = the event was appended; `Ok(false)` = deduped or rejected,
 /// nothing changed (round-2 item 4: consequences like packets and log
 /// verdicts must fire on the append, never on a collided no-op).
 fn append_event(
     store: &Store,
+    reg: &Regulator,
     task_id: u64,
     event: TaskEvent,
     dedup_key: &str,
@@ -1395,6 +2190,15 @@ fn append_event(
             writeln!(
                 out,
                 "task {task_id}: anomaly, event {dedup_key} rejected — {t}"
+            )?;
+            // The print above stays byte-identical (tests match it); the
+            // latch print and packet ride on top of it.
+            regulator_trip(
+                store,
+                reg,
+                task_id,
+                format!("task {task_id}: anomaly, event {dedup_key} rejected — {t}"),
+                out,
             )?;
             Ok(false)
         }
@@ -1478,6 +2282,7 @@ fn registry_settings(path: &Path) -> Settings {
         .map(|text| load_settings(&text))
         .unwrap_or(Settings {
             self_modification: false,
+            max_parallel_tasks: None,
         })
 }
 
@@ -1918,6 +2723,7 @@ mod tests {
         let mut out = Vec::new();
         append_event(
             store,
+            &Regulator::default(),
             id,
             TaskEvent::AgentRunInterrupted {
                 run_id: run_id.to_string(),
@@ -2290,7 +3096,7 @@ is_factory = true
                     &format!("infra:{i}"),
                 )
                 .expect("record infra fault");
-            enforce_infra_bound(&store, id, &mut out).expect("bound");
+            enforce_infra_bound(&store, &Regulator::default(), id, &mut out).expect("bound");
             assert_eq!(
                 store.project(id).unwrap().state,
                 TaskState::Implementing,
@@ -2307,7 +3113,7 @@ is_factory = true
                 "infra:bound",
             )
             .expect("record the bounded fault");
-        enforce_infra_bound(&store, id, &mut out).expect("bound");
+        enforce_infra_bound(&store, &Regulator::default(), id, &mut out).expect("bound");
         assert_eq!(
             store.project(id).unwrap().state,
             TaskState::Escalated,
@@ -2353,7 +3159,8 @@ is_factory = true
                 "infra:resume:1",
             )
             .expect("first fault of the new streak");
-        enforce_infra_bound(&store, id, &mut std::io::sink()).expect("below bound");
+        enforce_infra_bound(&store, &Regulator::default(), id, &mut std::io::sink())
+            .expect("below bound");
         assert_eq!(
             store.project(id).unwrap().state,
             TaskState::Implementing,
@@ -2368,7 +3175,8 @@ is_factory = true
             .expect("forge");
         let replay = store.replay(id).unwrap();
         assert_eq!(infra_fail_streak(&replay), 1);
-        enforce_infra_bound(&store, id, &mut std::io::sink()).expect("guard silent");
+        enforce_infra_bound(&store, &Regulator::default(), id, &mut std::io::sink())
+            .expect("guard silent");
         assert_eq!(
             store.project(id).unwrap().state,
             TaskState::AwaitingMerge,
@@ -2389,7 +3197,7 @@ is_factory = true
         let id = implementing_task(&store);
         let mut out = Vec::new();
         for tick in 1..INFRA_FAULT_BOUND {
-            record_infra_fault(&store, id, &mut out).expect("fault tick");
+            record_infra_fault(&store, &Regulator::default(), id, &mut out).expect("fault tick");
             assert_eq!(
                 store.project(id).unwrap().state,
                 TaskState::Implementing,
@@ -2410,7 +3218,7 @@ is_factory = true
             String::from_utf8(out.clone()).expect("utf8").is_empty(),
             "below the bound nothing is printed"
         );
-        record_infra_fault(&store, id, &mut out).expect("bounded tick");
+        record_infra_fault(&store, &Regulator::default(), id, &mut out).expect("bounded tick");
         assert_eq!(
             store.project(id).unwrap().state,
             TaskState::Escalated,
@@ -2437,7 +3245,7 @@ is_factory = true
         let id = implementing_task(&store);
         let mut out = Vec::new();
         for _ in 0..INFRA_FAULT_BOUND {
-            record_infra_fault(&store, id, &mut out).expect("cycle-1 fault");
+            record_infra_fault(&store, &Regulator::default(), id, &mut out).expect("cycle-1 fault");
         }
         assert_eq!(store.project(id).unwrap().state, TaskState::Escalated);
         store
@@ -2445,14 +3253,14 @@ is_factory = true
             .expect("resume");
         assert_eq!(store.project(id).unwrap().state, TaskState::Implementing);
         for tick in 1..INFRA_FAULT_BOUND {
-            record_infra_fault(&store, id, &mut out).expect("cycle-2 fault");
+            record_infra_fault(&store, &Regulator::default(), id, &mut out).expect("cycle-2 fault");
             assert_eq!(
                 store.project(id).unwrap().state,
                 TaskState::Implementing,
                 "cycle 2 tick {tick} retries in place"
             );
         }
-        record_infra_fault(&store, id, &mut out).expect("cycle-2 bounded");
+        record_infra_fault(&store, &Regulator::default(), id, &mut out).expect("cycle-2 bounded");
         assert_eq!(
             store.project(id).unwrap().state,
             TaskState::Escalated,
@@ -2466,7 +3274,7 @@ is_factory = true
         );
         // A replayed bound check with no new fault dedups: no third verdict
         // over an already-parked row, and no packet rewrite.
-        enforce_infra_bound(&store, id, &mut out).expect("idempotent");
+        enforce_infra_bound(&store, &Regulator::default(), id, &mut out).expect("idempotent");
         let log = String::from_utf8(out).expect("utf8");
         assert_eq!(
             log.matches("parked Escalated (infra_fault)").count(),
@@ -2745,5 +3553,1463 @@ is_factory = true
         assert_eq!(report.failed + report.claimed, 0, "nothing dispatched");
         let _ = std::fs::remove_dir_all(&dir);
         clean(&db_path);
+    }
+
+    /// A worker on the same db file as `store`, with the standard knob
+    /// ladder (same construction as the anomaly test above).
+    fn worker_on(db_path: &std::path::Path, tag: &str) -> (Worker, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("factory-worker-test-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::env::set_var("FACTORY_TRACES_DIR", dir.join("traces"));
+        std::env::set_var("FACTORY_PROMPTS_DIR", dir.join("prompts"));
+        std::env::set_var("FACTORY_TOKENS_DIR", dir.join("tokens"));
+        std::env::set_var("FACTORY_CONFIG", dir.join("repos.toml"));
+        let worker = Worker::new(
+            Vec::new(),
+            Store::open(db_path).expect("second store"),
+            GitHub::from_token(String::new()),
+            dir.join("id_ed25519"),
+            dir.join("known_hosts"),
+        )
+        .expect("worker");
+        (worker, dir)
+    }
+
+    #[test]
+    fn a_rejected_append_latches_the_regulator_and_parks_claiming() {
+        // A3 actuator: the append-rejection anomaly surface has teeth —
+        // a rejected append latches the worker's regulator, and the NEXT
+        // tick refuses to claim: the seeded open task stays unclaimed
+        // (no lease stamped, no dispatch walk). The store itself stays
+        // claimable — only THIS daemon process parks, and a restart is
+        // the human-clear path.
+        let (store, db_path) = temp_store("reg-latch-claim");
+        let id = implementing_task(&store);
+        let (worker, dir) = worker_on(&db_path, "reg-latch-claim");
+        assert!(
+            !worker.regulator.latched(),
+            "a fresh daemon boot is unlatched"
+        );
+        // The trip: `PlanApproved` is legal only from
+        // `AwaitingPlanApproval`; the row projects `Implementing`, so
+        // `apply` refuses and the append helper prints the anomaly.
+        let mut trip_out = Vec::new();
+        let appended = append_event(
+            &worker.store,
+            &worker.regulator,
+            id,
+            TaskEvent::PlanApproved {
+                plan_version_id: 9,
+                actor: "human".into(),
+            },
+            "reg-latch:approve:9",
+            &mut trip_out,
+        )
+        .expect("append");
+        let trip = String::from_utf8(trip_out).expect("utf8");
+        assert!(!appended, "the rejected append changed nothing");
+        assert!(
+            trip.contains(&format!(
+                "task {id}: anomaly, event reg-latch:approve:9 rejected"
+            )),
+            "the anomaly print format is unchanged: {trip}"
+        );
+        assert!(
+            trip.contains("REGULATOR-FAULT:"),
+            "the loud latch line fires: {trip}"
+        );
+        assert!(worker.regulator.latched(), "the rejection latches");
+        // The next tick: claiming is parked.
+        let mut out = Vec::new();
+        let report = worker.tick(&mut out).expect("tick");
+        let log = String::from_utf8(out).expect("utf8");
+        assert_eq!(
+            report.claimed, 0,
+            "a latched regulator claims nothing: {log}"
+        );
+        assert!(
+            !log.contains(&format!("task {id}: repo")),
+            "the claim/dispatch walk never ran for the open task: {log}"
+        );
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::Implementing
+        );
+        let row = store
+            .all_tasks()
+            .expect("rows")
+            .into_iter()
+            .find(|r| r.id == id)
+            .expect("row");
+        assert!(
+            row.lease_owner.is_none(),
+            "no lease was ever stamped while latched"
+        );
+        assert!(
+            store.claim(id, "someone-else", 60).expect("claim"),
+            "the task stays claimable — the latch parks only this daemon process"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn the_regulator_packet_is_written_exactly_once_across_latched_ticks() {
+        // A3 actuator: one latch, ONE escalation packet — never one per
+        // tick. Trip the latch, tick twice, and the escalations table
+        // holds exactly one `regulator_fault` row for the trigger task,
+        // the loud `REGULATOR-FAULT:` line printed exactly once across
+        // trip + both latched ticks, and the packet names the first
+        // triggering task and dedup key.
+        let (store, db_path) = temp_store("reg-packet-once");
+        let id = implementing_task(&store);
+        let (worker, dir) = worker_on(&db_path, "reg-packet-once");
+        let mut trip_out = Vec::new();
+        append_event(
+            &worker.store,
+            &worker.regulator,
+            id,
+            TaskEvent::PlanApproved {
+                plan_version_id: 7,
+                actor: "human".into(),
+            },
+            "reg-packet:approve:7",
+            &mut trip_out,
+        )
+        .expect("trip");
+        let mut o1 = Vec::new();
+        worker.tick(&mut o1).expect("latched tick 1");
+        let mut o2 = Vec::new();
+        worker.tick(&mut o2).expect("latched tick 2");
+        let mut log = String::from_utf8(trip_out).expect("utf8");
+        log.push_str(&String::from_utf8(o1).expect("utf8"));
+        log.push_str(&String::from_utf8(o2).expect("utf8"));
+        assert_eq!(
+            log.matches("REGULATOR-FAULT:").count(),
+            1,
+            "the latch prints once, never per tick: {log}"
+        );
+        // Exactly one escalations row for the latch (rusqlite is a
+        // dev-dep; a WAL reader sees the committed write).
+        let conn = rusqlite::Connection::open(&db_path).expect("read conn");
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM escalations WHERE reason = 'regulator_fault'",
+                rusqlite::params![],
+                |r| r.get(0),
+            )
+            .expect("count");
+        assert_eq!(count, 1, "one packet per latch, two ticks later");
+        drop(conn);
+        let packet = store
+            .latest_escalation(id)
+            .expect("packet")
+            .expect("the latch wrote its packet");
+        assert!(
+            packet.contains(&format!("task {id}")) && packet.contains("reg-packet:approve:7"),
+            "the summary names the first triggering task and dedup key: {packet}"
+        );
+        assert!(
+            packet.contains("regulator_fault"),
+            "the recommendation carries the reason: {packet}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn a_fresh_daemon_boots_unlatched_and_claims_open_tasks() {
+        // A3 actuator, negative control: the park has a cost only when
+        // anomalies land. A fresh worker boots unlatched, a LEGAL append
+        // latches nothing, and the tick's claim/dispatch walk runs
+        // normally (here: the open task is claimed and stops at the
+        // registry check — no repos configured — which lives strictly
+        // PAST the claim, so its print proves claiming happened).
+        let (store, db_path) = temp_store("reg-healthy");
+        let id = implementing_task(&store);
+        let (worker, dir) = worker_on(&db_path, "reg-healthy");
+        let mut out = Vec::new();
+        let run_id = format!("factory-task{id}-implementer-1");
+        let appended = append_event(
+            &worker.store,
+            &worker.regulator,
+            id,
+            TaskEvent::AgentRunInterrupted {
+                run_id: run_id.clone(),
+                reason: InterruptReason::ProcessExit { code: None },
+            },
+            &format!("interrupt:{run_id}"),
+            &mut out,
+        )
+        .expect("healthy append");
+        assert!(appended, "a legal transition appends");
+        assert!(
+            !worker.regulator.latched(),
+            "a healthy append latches nothing"
+        );
+        let report = worker.tick(&mut out).expect("tick");
+        let log = String::from_utf8(out).expect("utf8");
+        assert_eq!(report.anomalous, 0, "nothing anomalous: {log}");
+        assert!(
+            !log.contains("REGULATOR-FAULT"),
+            "no latch, no latch line: {log}"
+        );
+        assert_eq!(report.skipped, 1, "the open task was walked: {log}");
+        assert!(
+            log.contains(&format!("task {id}: repo")),
+            "the walk reached the registry refusal, which lives past the claim: {log}"
+        );
+        assert!(!worker.regulator.latched());
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::Implementing
+        );
+        assert!(
+            store.claim(id, "someone-else", 60).expect("claim"),
+            "the walk released its lease for the next holder"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    // ---- M5 P2: post-merge outcome observer ----
+
+    /// Two repos: `watched` carries the explicit 7-day window, `unwatched`
+    /// opts out with `outcome_watch_days = 0`.
+    const OUTCOME_REGISTRY: &str = r#"
+[[repos]]
+name = "watched"
+github = { owner = "octo", repo = "watched" }
+checkout = "/c"
+base_branch = "master"
+runner_image = "img"
+checks = []
+protected_paths = []
+env_allowlist = []
+worktrees_root = "/w"
+required_checks = []
+reviewers = ["correctness"]
+registries = []
+egress_allow = []
+secrets = []
+outcome_watch_days = 7
+
+[[repos]]
+name = "unwatched"
+github = { owner = "octo", repo = "unwatched" }
+checkout = "/c"
+base_branch = "master"
+runner_image = "img"
+checks = []
+protected_paths = []
+env_allowlist = []
+worktrees_root = "/w"
+required_checks = []
+reviewers = ["correctness"]
+registries = []
+egress_allow = []
+secrets = []
+outcome_watch_days = 0
+"#;
+
+    /// Scripted seam answer: fixed result + call count + the args of the
+    /// latest call. `Clone` shares one state cell, so the Box in the
+    /// worker and the test handle see the same truth.
+    #[derive(Clone)]
+    struct ScriptedProbe {
+        state: Arc<Mutex<ProbeState>>,
+    }
+    struct ProbeState {
+        calls: u32,
+        last: Option<(u64, DateTime<Utc>, i64)>,
+        answer: Result<Option<(String, String)>, String>,
+    }
+    impl ScriptedProbe {
+        fn new(answer: Result<Option<(String, String)>, String>) -> Self {
+            Self {
+                state: Arc::new(Mutex::new(ProbeState {
+                    calls: 0,
+                    last: None,
+                    answer,
+                })),
+            }
+        }
+        fn calls(&self) -> u32 {
+            self.state.lock().unwrap().calls
+        }
+        fn last_call(&self) -> Option<(u64, DateTime<Utc>, i64)> {
+            self.state.lock().unwrap().last
+        }
+    }
+    impl OutcomeProbe for ScriptedProbe {
+        fn observe(
+            &self,
+            _owner: &str,
+            _repo: &str,
+            pr_number: u64,
+            merged_at: DateTime<Utc>,
+            watch_days: i64,
+            _now: DateTime<Utc>,
+        ) -> Result<Option<(String, String)>, String> {
+            let mut st = self.state.lock().unwrap();
+            st.calls += 1;
+            st.last = Some((pr_number, merged_at, watch_days));
+            st.answer.clone()
+        }
+    }
+
+    /// A task walked to `Merged` (PR #25), with the `Merged` event's
+    /// recorded time PINNED to `merged_at` — the observer reads `recorded
+    /// .at` as `merged_at`, so the window and throttle math must be
+    /// deterministic, not wall-clock-relative.
+    fn merged_task_at(
+        store: &Store,
+        db_path: &std::path::Path,
+        repo: &str,
+        merged_at: DateTime<Utc>,
+    ) -> u64 {
+        let id = store.create_task("merged thing", repo).expect("create");
+        let sha = "f".repeat(40);
+        let evs: Vec<(TaskEvent, String)> = vec![
+            (
+                TaskEvent::PlanningStarted {
+                    run_id: format!("factory-task{id}-planner-1"),
+                },
+                format!("m5t:plan:{id}"),
+            ),
+            (
+                TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h".into(),
+                    tier: RiskTier::Tier2,
+                },
+                format!("m5t:gen:{id}:1"),
+            ),
+            (
+                TaskEvent::PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+                format!("m5t:appr:{id}:1"),
+            ),
+            (
+                TaskEvent::ImplementationStarted {
+                    run_id: format!("factory-task{id}-implementer-1"),
+                },
+                format!("m5t:impl:{id}"),
+            ),
+            (
+                TaskEvent::PrCreated {
+                    pr_number: 25,
+                    head_sha: sha.clone(),
+                },
+                format!("pr:{id}:25"),
+            ),
+            (
+                TaskEvent::CiStarted {
+                    head_sha: sha.clone(),
+                },
+                format!("m5t:ci:{id}:{sha}"),
+            ),
+            (
+                TaskEvent::ReviewStarted {
+                    head_sha: sha.clone(),
+                },
+                format!("m5t:rev:{id}:{sha}"),
+            ),
+            (
+                TaskEvent::FindingsConsolidated {
+                    head_sha: sha.clone(),
+                    blocking: 0,
+                },
+                format!("m5t:cons:{id}:{sha}"),
+            ),
+            (TaskEvent::Merged { sha }, format!("m5t:merged:{id}")),
+        ];
+        for (e, k) in &evs {
+            store.record(id, e, k).expect("walk");
+        }
+        assert_eq!(store.project(id).expect("project").state, TaskState::Merged);
+        // Pin the merge's recorded time (the column is what `replay`
+        // returns as `Recorded::at`).
+        let conn = rusqlite::Connection::open(db_path).expect("read conn");
+        conn.execute(
+            "UPDATE task_events SET at = ?1 WHERE task_id = ?2 AND dedup_key = ?3",
+            rusqlite::params![
+                merged_at.to_rfc3339(),
+                id as i64,
+                format!("m5t:merged:{id}")
+            ],
+        )
+        .expect("pin merged_at");
+        drop(conn);
+        let seen = store
+            .replay(id)
+            .expect("replay")
+            .into_iter()
+            .rev()
+            .find(|r| matches!(r.event, TaskEvent::Merged { .. }))
+            .expect("merged event")
+            .at;
+        assert_eq!(seen, merged_at, "the pinned time is what the replay shows");
+        id
+    }
+
+    /// A worker over the outcome registry; tests swap `outcome_probe`.
+    fn outcome_worker(db_path: &std::path::Path, tag: &str) -> (Worker, std::path::PathBuf) {
+        let (mut worker, dir) = worker_on(db_path, tag);
+        worker.repos = parse_registry(OUTCOME_REGISTRY).expect("outcome registry");
+        (worker, dir)
+    }
+
+    fn count_escalations(db_path: &std::path::Path, reason: &str) -> i64 {
+        let conn = rusqlite::Connection::open(db_path).expect("read conn");
+        conn.query_row(
+            "SELECT COUNT(*) FROM escalations WHERE reason = ?1",
+            rusqlite::params![reason],
+            |r| r.get(0),
+        )
+        .expect("count")
+    }
+
+    fn outcome_events(store: &Store, id: u64) -> usize {
+        store
+            .replay(id)
+            .expect("replay")
+            .iter()
+            .filter(|r| matches!(r.event, TaskEvent::OutcomeRegression { .. }))
+            .count()
+    }
+
+    /// The deterministic anchor: a fixed noon UTC instant so `+1h` / `+2h`
+    /// are always the same calendar day and `+25h` always the next.
+    fn outcome_now() -> DateTime<Utc> {
+        chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 1, 12, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn outcome_regression_records_once_and_packets_once() {
+        // (a) Some ⇒ event recorded once; next day the same-sha probe hits
+        // the dedup key ⇒ record false ⇒ EXACTLY one packet row and one
+        // loud print across both ticks (the packet-once rule).
+        let (store, db_path) = temp_store("outcome-record");
+        let merged_at = outcome_now();
+        let id = merged_task_at(&store, &db_path, "watched", merged_at);
+        let (mut worker, dir) = outcome_worker(&db_path, "outcome-record");
+        let sha = "b".repeat(40);
+        let summary = format!(
+            "revert {}: one fixup commit touching 2 of the PR's files",
+            &sha[..7]
+        );
+        let probe = ScriptedProbe::new(Ok(Some((sha.clone(), summary.clone()))));
+        worker.outcome_probe = Box::new(probe.clone());
+        let mut o1 = Vec::new();
+        worker
+            .observe_merged_outcomes(merged_at + TimeDelta::hours(1), &mut o1)
+            .expect("observe 1");
+        let log1 = String::from_utf8(o1).expect("utf8");
+        assert_eq!(probe.calls(), 1, "in window, first day probes once: {log1}");
+        assert_eq!(
+            probe.last_call(),
+            Some((25, merged_at, 7)),
+            "the probe saw the PrCreated number, the pinned merged_at, the repo window"
+        );
+        assert_eq!(outcome_events(&store, id), 1, "one observation event");
+        assert_eq!(
+            count_escalations(&db_path, "outcome_regression"),
+            1,
+            "packet on the append"
+        );
+        assert_eq!(
+            log1.matches("OUTCOME-REGRESSION").count(),
+            1,
+            "the loud print fires once: {log1}"
+        );
+        assert!(
+            log1.contains(&format!("OUTCOME-REGRESSION task {id}: {summary}")),
+            "the print carries the summary verbatim: {log1}"
+        );
+        // Next calendar day: throttle releases, the probe runs again, the
+        // SAME sha dedups ⇒ record false ⇒ silent — no second packet, no
+        // second print.
+        let mut o2 = Vec::new();
+        worker
+            .observe_merged_outcomes(merged_at + TimeDelta::hours(25), &mut o2)
+            .expect("observe 2");
+        let log2 = String::from_utf8(o2).expect("utf8");
+        assert_eq!(probe.calls(), 2, "the next day probes again");
+        assert_eq!(
+            log2.matches("OUTCOME-REGRESSION").count(),
+            0,
+            "dedup-false records no packet and prints nothing: {log2}"
+        );
+        assert_eq!(
+            count_escalations(&db_path, "outcome_regression"),
+            1,
+            "exactly ONE packet row across both ticks"
+        );
+        assert_eq!(outcome_events(&store, id), 1, "still one event");
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::Merged,
+            "the no-op self-loop never un-closes the row"
+        );
+        assert!(
+            !worker.regulator.latched(),
+            "a legal outcome append latches nothing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn outcome_throttle_probes_once_per_calendar_day() {
+        // (b) Two observations on one calendar day ⇒ ONE probe call; the
+        // next day releases the throttle.
+        let (store, db_path) = temp_store("outcome-throttle");
+        let merged_at = outcome_now();
+        let id = merged_task_at(&store, &db_path, "watched", merged_at);
+        let (mut worker, dir) = outcome_worker(&db_path, "outcome-throttle");
+        let probe = ScriptedProbe::new(Ok(None));
+        worker.outcome_probe = Box::new(probe.clone());
+        worker
+            .observe_merged_outcomes(merged_at + TimeDelta::hours(1), &mut Vec::new())
+            .expect("first");
+        worker
+            .observe_merged_outcomes(merged_at + TimeDelta::hours(2), &mut Vec::new())
+            .expect("same day");
+        assert_eq!(probe.calls(), 1, "one call per task per calendar day");
+        assert_eq!(
+            *worker.outcome_seen.borrow().get(&id).expect("stamp"),
+            (merged_at + TimeDelta::hours(1)).date_naive(),
+            "the stamp carries the calendar day of the call (both calls are the pinned day)"
+        );
+        worker
+            .observe_merged_outcomes(merged_at + TimeDelta::hours(25), &mut Vec::new())
+            .expect("next day");
+        assert_eq!(probe.calls(), 2, "a new calendar day gets its one call");
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn outcome_window_expiry_never_probes_and_evicts_the_throttle() {
+        // (c) Past `merged_at + watch_days` the observer stops calling
+        // GitHub entirely and drops the throttle entry; an
+        // `outcome_watch_days = 0` repo never probes at all.
+        let (store, db_path) = temp_store("outcome-expiry");
+        let merged_at = outcome_now();
+        let expired = merged_task_at(&store, &db_path, "watched", merged_at);
+        let opted_out = merged_task_at(&store, &db_path, "unwatched", merged_at);
+        let (mut worker, dir) = outcome_worker(&db_path, "outcome-expiry");
+        let probe = ScriptedProbe::new(Ok(Some(("a".repeat(40), "would have fired".into()))));
+        worker.outcome_probe = Box::new(probe.clone());
+        // Pre-seeded stamps: the expiry leg must EVICT, not just skip.
+        let now = merged_at + TimeDelta::days(8);
+        worker
+            .outcome_seen
+            .borrow_mut()
+            .insert(expired, now.date_naive());
+        worker
+            .outcome_seen
+            .borrow_mut()
+            .insert(opted_out, now.date_naive());
+        let mut out = Vec::new();
+        worker
+            .observe_merged_outcomes(now, &mut out)
+            .expect("observe");
+        assert_eq!(
+            probe.calls(),
+            0,
+            "expired window and watch_days=0 never hit the API"
+        );
+        assert!(
+            !worker.outcome_seen.borrow().contains_key(&expired),
+            "window expiry evicts the throttle entry"
+        );
+        assert_eq!(outcome_events(&store, expired), 0, "nothing recorded");
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn outcome_probe_fault_is_infra_path_not_a_regulator_trip() {
+        // (d) `Err` from the seam takes the record_infra_fault shape
+        // (anomaly print surface, below-bound silent retry) and MUST NOT
+        // latch the worker's regulator: a GitHub blip on a closed row is
+        // a fault, not a state-machine anomaly — same split as tick's
+        // verify-fault arm. The failed call still consumed the day.
+        let (store, db_path) = temp_store("outcome-fault");
+        let merged_at = outcome_now();
+        let id = merged_task_at(&store, &db_path, "watched", merged_at);
+        let (mut worker, dir) = outcome_worker(&db_path, "outcome-fault");
+        let probe = ScriptedProbe::new(Err("gh: api boom".into()));
+        worker.outcome_probe = Box::new(probe.clone());
+        let mut o1 = Vec::new();
+        worker
+            .observe_merged_outcomes(merged_at + TimeDelta::hours(1), &mut o1)
+            .expect("observe");
+        let log = String::from_utf8(o1).expect("utf8");
+        assert_eq!(probe.calls(), 1);
+        assert!(log.contains("outcome probe failed (gh: api boom)"), "{log}");
+        // The infra path ran: `AgentRunFailed { Infrastructure }` is
+        // illegal from terminal `Merged`, so it lands on append_event's
+        // anomaly print — and `enforce_infra_bound`'s state gate never
+        // parks the merged row (no packet below/above any bound).
+        assert!(
+            log.contains(&format!("task {id}: anomaly, event infra_failed:")),
+            "the fault routed through the anomaly surface, not a panic: {log}"
+        );
+        assert!(!log.contains("REGULATOR-FAULT"), "{log}");
+        assert!(
+            !worker.regulator.latched(),
+            "a probe fault must not park claiming"
+        );
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::Merged,
+            "the bound never parks a merged row"
+        );
+        assert_eq!(
+            count_escalations(&db_path, "infra_fault"),
+            0,
+            "below bound: silent"
+        );
+        assert_eq!(count_escalations(&db_path, "outcome_regression"), 0);
+        assert_eq!(outcome_events(&store, id), 0);
+        // The Err leg consumed the throttle day: no retry until tomorrow.
+        worker
+            .observe_merged_outcomes(merged_at + TimeDelta::hours(2), &mut Vec::new())
+            .expect("same day");
+        assert_eq!(probe.calls(), 1, "the fault day is spent, retried next day");
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn outcome_observer_ignores_rows_that_are_not_merged() {
+        // (e) A probe verdict is only ever produced for rows whose replay
+        // projects `Merged`; an open row is invisible to the observer.
+        let (store, db_path) = temp_store("outcome-unmerged");
+        let id = store.create_task("still open", "watched").expect("create");
+        store
+            .record(
+                id,
+                &TaskEvent::PlanningStarted {
+                    run_id: format!("factory-task{id}-planner-1"),
+                },
+                &format!("m5u:plan:{id}"),
+            )
+            .expect("planning");
+        let (mut worker, dir) = outcome_worker(&db_path, "outcome-unmerged");
+        let probe = ScriptedProbe::new(Ok(Some(("a".repeat(40), "unused".into()))));
+        worker.outcome_probe = Box::new(probe.clone());
+        worker
+            .observe_merged_outcomes(outcome_now() + TimeDelta::hours(1), &mut Vec::new())
+            .expect("observe");
+        assert_eq!(probe.calls(), 0, "no merged row, no probe call");
+        assert_eq!(outcome_events(&store, id), 0, "nothing recorded");
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::Planning,
+            "the row is untouched"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn outcome_observer_skips_the_historical_zero_pr_number() {
+        // Task 9's real log carries a second, synthetic `PrCreated` with
+        // `pr_number: 0` (Dec-1 closeout bug, M4-review finding 7 — fixed
+        // going forward, but the LOG is immutable history). The observer
+        // must probe the last NONZERO number: probing `/pulls/0` returns
+        // 404 every day forever, which is exactly what the live daemon
+        // printed for task 9 before this read fix.
+        let (store, db_path) = temp_store("outcome-zero");
+        let merged_at = outcome_now();
+        let id = store
+            .create_task("poisoned log", "watched")
+            .expect("create");
+        let sha = "f".repeat(40);
+        // Legal chain carrying BOTH numbers: the real `PrCreated(25)`, a
+        // blocking round that returns the row to `Implementing`, then the
+        // synthetic `PrCreated(0)` a pre-fix merged closeout appended —
+        // exactly task 9's shape (its 0 landed in a recovery replay out of
+        // `Implementing`, keys `m3:prcreated:9:<new head>`).
+        let evs: Vec<(TaskEvent, String)> = vec![
+            (
+                TaskEvent::PlanningStarted {
+                    run_id: format!("factory-task{id}-planner-1"),
+                },
+                format!("m5z:plan:{id}"),
+            ),
+            (
+                TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h".into(),
+                    tier: RiskTier::Tier2,
+                },
+                format!("m5z:gen:{id}:1"),
+            ),
+            (
+                TaskEvent::PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+                format!("m5z:appr:{id}:1"),
+            ),
+            (
+                TaskEvent::ImplementationStarted {
+                    run_id: format!("factory-task{id}-implementer-1"),
+                },
+                format!("m5z:impl:{id}"),
+            ),
+            (
+                TaskEvent::PrCreated {
+                    pr_number: 25,
+                    head_sha: sha.clone(),
+                },
+                format!("pr:{id}:25"),
+            ),
+            (
+                TaskEvent::CiStarted {
+                    head_sha: sha.clone(),
+                },
+                format!("m5z:ci1:{id}:{sha}"),
+            ),
+            (
+                TaskEvent::FindingsConsolidated {
+                    head_sha: sha.clone(),
+                    blocking: 1,
+                },
+                format!("m5z:cons1:{id}:{sha}"),
+            ),
+            (
+                TaskEvent::PrCreated {
+                    pr_number: 0,
+                    head_sha: sha.clone(),
+                },
+                format!("m5z:poison:{id}"),
+            ),
+            (
+                TaskEvent::CiStarted {
+                    head_sha: sha.clone(),
+                },
+                format!("m5z:ci2:{id}:{sha}"),
+            ),
+            (
+                TaskEvent::ReviewStarted {
+                    head_sha: sha.clone(),
+                },
+                format!("m5z:rev:{id}:{sha}"),
+            ),
+            (
+                TaskEvent::FindingsConsolidated {
+                    head_sha: sha.clone(),
+                    blocking: 0,
+                },
+                format!("m5z:cons2:{id}:{sha}"),
+            ),
+            (TaskEvent::Merged { sha }, format!("m5z:merged:{id}")),
+        ];
+        for (e, k) in &evs {
+            store.record(id, e, k).expect("seed");
+        }
+        let (mut worker, dir) = outcome_worker(&db_path, "outcome-zero");
+        let probe = ScriptedProbe::new(Ok(None));
+        worker.outcome_probe = Box::new(probe.clone());
+        worker
+            .observe_merged_outcomes(merged_at + TimeDelta::hours(1), &mut Vec::new())
+            .expect("observe");
+        assert_eq!(probe.calls(), 1, "the poisoned log is still watchable");
+        assert_eq!(
+            probe.last_call().map(|c| c.0),
+            Some(25),
+            "the probe sees the real PR number, not the synthetic zero"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    // ---- A4: spot auditor + A8: verification-overhead gate + C5: claim cap ----
+
+    /// One repo, cadence `spot_audit_every = 1`: every newly observed
+    /// merge is audited. The cadence test substitutes `2` with the same
+    /// replace-the-line convention as the registry parse tests.
+    const AUDIT_REGISTRY: &str = r#"
+[[repos]]
+name = "audit"
+github = { owner = "octo", repo = "audit" }
+checkout = "/c"
+base_branch = "master"
+runner_image = "img"
+checks = []
+protected_paths = []
+env_allowlist = []
+worktrees_root = "/w"
+required_checks = []
+reviewers = ["correctness"]
+registries = []
+egress_allow = []
+secrets = []
+outcome_watch_days = 0
+spot_audit_every = 1
+"#;
+
+    /// Scripted spot-audit pass: fixed answer + the finding rows a
+    /// completed pass writes (verdict + findings, under the run id the
+    /// worker handed in — the same write set `spot_audit_pass` produces),
+    /// call count + the args of the latest call. `Clone` shares one state
+    /// cell, so the Box in the worker and the test handle see the same
+    /// truth (same construction as [`ScriptedProbe`]).
+    #[derive(Clone)]
+    struct ScriptedAudit {
+        store: Store,
+        state: Arc<Mutex<AuditState>>,
+    }
+    struct AuditState {
+        calls: u32,
+        last: Option<(u64, String, String)>,
+        answer: Result<(bool, usize), String>,
+        findings: Vec<factory_core::finding::Finding>,
+    }
+    impl ScriptedAudit {
+        fn new(
+            store: &Store,
+            answer: Result<(bool, usize), String>,
+            findings: Vec<factory_core::finding::Finding>,
+        ) -> Self {
+            Self {
+                store: store.clone(),
+                state: Arc::new(Mutex::new(AuditState {
+                    calls: 0,
+                    last: None,
+                    answer,
+                    findings,
+                })),
+            }
+        }
+        fn calls(&self) -> u32 {
+            self.state.lock().unwrap().calls
+        }
+        fn last_call(&self) -> Option<(u64, String, String)> {
+            self.state.lock().unwrap().last.clone()
+        }
+    }
+    impl SpotAuditProbe for ScriptedAudit {
+        fn audit(
+            &self,
+            _env: &SpotAuditEnv<'_>,
+            task_id: u64,
+            run_id: &str,
+            role: &str,
+            sha: &str,
+            _out: &mut dyn Write,
+        ) -> Result<(bool, usize), String> {
+            // Stamp BEFORE the writes, like every probe here: an Err was
+            // a pass too.
+            let (answer, findings) = {
+                let mut st = self.state.lock().unwrap();
+                st.calls += 1;
+                st.last = Some((task_id, run_id.to_string(), role.to_string()));
+                (st.answer.clone(), st.findings.clone())
+            };
+            let (approved, n) = answer?;
+            // The production pass's exact write set: finding rows keyed
+            // UNIQUE by (task, sha, file, line, class) (8A §2)…
+            for f in &findings {
+                self.store
+                    .insert_finding(task_id, run_id, f)
+                    .map_err(|e| e.to_string())?;
+            }
+            // …and one verdict row per run id (8A §3).
+            self.store
+                .record_verdict(task_id, run_id, role, sha, approved)
+                .map_err(|e| e.to_string())?;
+            Ok((approved, n))
+        }
+    }
+
+    /// The run ids the audit wrote into `findings` / `review_verdicts`.
+    fn audit_run_ids(db_path: &std::path::Path, table: &str, task_id: u64) -> Vec<String> {
+        let conn = rusqlite::Connection::open(db_path).expect("read conn");
+        let mut stmt = conn
+            .prepare(&format!("SELECT run_id FROM {table} WHERE task_id = ?1"))
+            .expect("stmt");
+        stmt.query_map(rusqlite::params![task_id as i64], |r| r.get::<_, String>(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows")
+    }
+
+    fn escalation_anchor(db_path: &std::path::Path, reason: &str) -> Option<i64> {
+        let conn = rusqlite::Connection::open(db_path).expect("read conn");
+        conn.query_row(
+            "SELECT task_id FROM escalations WHERE reason = ?1 ORDER BY id DESC LIMIT 1",
+            rusqlite::params![reason],
+            |r| r.get(0),
+        )
+        .ok()
+    }
+
+    /// Seed `start_run` + `finish_run` with a token sum.
+    fn seeded_run(store: &Store, task_id: u64, run_id: &str, role: &str, tokens: i64) {
+        store.start_run(task_id, run_id, 1, role).expect("start");
+        store
+            .finish_run(
+                run_id,
+                RunStatusName::Completed,
+                None,
+                None,
+                Some(tokens),
+                Some(0),
+            )
+            .expect("finish");
+    }
+
+    #[test]
+    fn spot_audit_fires_on_every_kth_new_merge_and_never_again() {
+        // (a) Cadence 2: observation #1 silent, #2 audits ITS task, later
+        // ticks re-see the same rows without a re-audit, and observation
+        // #4 audits again (the counter advances once per NEWLY observed
+        // merged row, across tasks).
+        let (store, db_path) = temp_store("spot-cadence");
+        let every2 = AUDIT_REGISTRY.replace("spot_audit_every = 1", "spot_audit_every = 2");
+        assert_ne!(every2, AUDIT_REGISTRY, "fixture replacement applied");
+        let m1 = merged_task_at(&store, &db_path, "audit", outcome_now());
+        let m2 = merged_task_at(&store, &db_path, "audit", outcome_now());
+        let (mut worker, dir) = worker_on(&db_path, "spot-cadence");
+        worker.repos = parse_registry(&every2).expect("audit registry");
+        let audit = ScriptedAudit::new(&store, Ok((true, 0)), vec![]);
+        worker.spot_audit = Box::new(audit.clone());
+        let mut out = Vec::new();
+        worker.spot_audit_merged(&mut out).expect("pass 1");
+        let log = String::from_utf8(out).expect("utf8");
+        assert_eq!(audit.calls(), 1, "the 2nd new merge is the k-th: {log}");
+        assert!(
+            !log.contains(&format!("SPOT-AUDIT task {m1}")),
+            "the 1st new merge stays unaudited at cadence 2: {log}"
+        );
+        assert_eq!(
+            audit.last_call().expect("call").0,
+            m2,
+            "the audit hit the k-th task, not the first"
+        );
+        assert_eq!(
+            audit.last_call().expect("call").1,
+            format!("spot-audit-{m2}-fffffff-correctness"),
+            "the run id is the spot-audit stem with the role tail"
+        );
+        assert_eq!(audit.last_call().expect("call").2, "correctness");
+        assert!(
+            log.contains(&format!(
+                "SPOT-AUDIT task {m2} sha fffffff: 0 findings, 1 approvals"
+            )),
+            "the loud print fired for m2: {log}"
+        );
+        assert_eq!(
+            worker.spot_merge_count.get(),
+            2,
+            "the counter counts observations, not audits"
+        );
+        // Same daemon, steady state: both rows re-observed, nothing new.
+        worker.spot_audit_merged(&mut Vec::new()).expect("pass 2");
+        assert_eq!(audit.calls(), 1, "a re-seen merged row never re-audits");
+        assert_eq!(worker.spot_merge_count.get(), 2, "no re-count either");
+        // Two more merges: observation #3 passes, #4 fires the cadence.
+        let _m3 = merged_task_at(&store, &db_path, "audit", outcome_now());
+        let m4 = merged_task_at(&store, &db_path, "audit", outcome_now());
+        worker.spot_audit_merged(&mut Vec::new()).expect("pass 3");
+        assert_eq!(audit.calls(), 2, "the 4th new merge is the k-th again");
+        assert_eq!(audit.last_call().expect("call").0, m4);
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn spot_audit_rows_are_informational_never_a_gate() {
+        // (b) The scripted pass writes its findings + verdict under the
+        // spot-audit run id (the production write set), while a task
+        // STILL IN REVIEW on the same sha sees nothing: its readiness
+        // predicates (verdict bound to THIS head, blocking findings) are
+        // unchanged across the audit, the audited row gains no events,
+        // and nothing latches.
+        let (store, db_path) = temp_store("spot-informational");
+        let merged = merged_task_at(&store, &db_path, "audit", outcome_now());
+        let sha = "f".repeat(40);
+        // A second task walked to `ChecksAndReview` on the SAME sha, with
+        // one blocking finding and one approval already on that head.
+        let watch = store
+            .create_task("still reviewing", "audit")
+            .expect("create");
+        let evs: Vec<(TaskEvent, String)> = vec![
+            (
+                TaskEvent::PlanningStarted {
+                    run_id: format!("factory-task{watch}-planner-1"),
+                },
+                format!("sbi:plan:{watch}"),
+            ),
+            (
+                TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h".into(),
+                    tier: RiskTier::Tier2,
+                },
+                format!("sbi:gen:{watch}"),
+            ),
+            (
+                TaskEvent::PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+                format!("sbi:appr:{watch}"),
+            ),
+            (
+                TaskEvent::ImplementationStarted {
+                    run_id: format!("factory-task{watch}-implementer-1"),
+                },
+                format!("sbi:impl:{watch}"),
+            ),
+            (
+                TaskEvent::PrCreated {
+                    pr_number: 30,
+                    head_sha: sha.clone(),
+                },
+                format!("pr:{watch}:30"),
+            ),
+            (
+                TaskEvent::CiStarted {
+                    head_sha: sha.clone(),
+                },
+                format!("sbi:ci:{watch}"),
+            ),
+        ];
+        for (e, k) in &evs {
+            store.record(watch, e, k).expect("walk watch");
+        }
+        assert_eq!(
+            store.project(watch).expect("project").state,
+            TaskState::ChecksAndReview
+        );
+        store
+            .insert_finding(
+                watch,
+                "round-run-c",
+                &factory_core::finding::Finding {
+                    reviewer: "correctness".into(),
+                    head_sha: sha.clone(),
+                    file: "src/a.rs".into(),
+                    line: 10,
+                    severity: factory_core::finding::Severity::Blocking,
+                    class: factory_core::finding::FindingClass::BlockingDefect,
+                    rationale: "blocking on the live head".into(),
+                    suggested_fix: None,
+                },
+            )
+            .expect("seed finding");
+        store
+            .record_verdict(watch, "round-run-c", "correctness", &sha, true)
+            .expect("seed verdict");
+        let required = || vec!["correctness".to_string()];
+        let ready_before = factory_verify::readiness(
+            sha.clone(),
+            true,
+            true,
+            store
+                .reviewers_approved(watch, &sha, &required())
+                .expect("approved"),
+            store.open_blocking_count(watch, &sha).expect("blocking"),
+            store
+                .pending_security_escalations(watch)
+                .expect("escalations"),
+        )
+        .ready();
+        assert!(store
+            .reviewers_approved(watch, &sha, &required())
+            .expect("appr"));
+        assert_eq!(
+            store.open_blocking_count(watch, &sha).expect("blocking"),
+            1,
+            "the round is held open by one blocking finding"
+        );
+        let events_before = store.replay(merged).expect("replay").len();
+        // Run the audit (cadence 1: the single new merge fires).
+        let (mut worker, dir) = worker_on(&db_path, "spot-informational");
+        worker.repos = parse_registry(AUDIT_REGISTRY).expect("audit registry");
+        let audit = ScriptedAudit::new(
+            &store,
+            Ok((true, 1)),
+            vec![factory_core::finding::Finding {
+                reviewer: "correctness".into(),
+                head_sha: sha.clone(),
+                file: "src/audit.rs".into(),
+                line: 3,
+                severity: factory_core::finding::Severity::Minor,
+                class: factory_core::finding::FindingClass::NonBlockingSuggestion,
+                rationale: "spot finding on the merged sha".into(),
+                suggested_fix: None,
+            }],
+        );
+        worker.spot_audit = Box::new(audit.clone());
+        let mut out = Vec::new();
+        worker.spot_audit_merged(&mut out).expect("audit");
+        let log = String::from_utf8(out).expect("utf8");
+        assert_eq!(audit.calls(), 1);
+        assert!(
+            log.contains(&format!(
+                "SPOT-AUDIT task {merged} sha fffffff: 1 findings, 1 approvals"
+            )),
+            "the loud print carries the counts: {log}"
+        );
+        // The audit's rows landed, all under the spot-audit run id.
+        let spot_run = format!("spot-audit-{merged}-fffffff-correctness");
+        assert_eq!(
+            audit_run_ids(&db_path, "findings", merged),
+            vec![spot_run.clone()],
+            "the spot finding is bound to the spot run id"
+        );
+        assert_eq!(
+            audit_run_ids(&db_path, "review_verdicts", merged),
+            vec![spot_run],
+            "the spot verdict is bound to the spot run id"
+        );
+        // The informational invariant: the still-reviewing task sees no
+        // change in ANY readiness predicate — verdicts and findings are
+        // task-scoped and head-bound; the audit wrote the OTHER (merged)
+        // task's rows.
+        assert!(
+            store
+                .reviewers_approved(watch, &sha, &required())
+                .expect("approved after"),
+            "the watching task's approvals unchanged"
+        );
+        assert_eq!(
+            store
+                .open_blocking_count(watch, &sha)
+                .expect("blocking after"),
+            1,
+            "the watching task's blocking findings unchanged"
+        );
+        let ready_after = factory_verify::readiness(
+            sha.clone(),
+            true,
+            true,
+            store
+                .reviewers_approved(watch, &sha, &required())
+                .expect("approved"),
+            store
+                .open_blocking_count(watch, &sha)
+                .expect("blocking after"),
+            store
+                .pending_security_escalations(watch)
+                .expect("escalations"),
+        )
+        .ready();
+        assert_eq!(
+            ready_before, ready_after,
+            "merge_ready (the readiness predicate over those two) is untouched"
+        );
+        assert_eq!(
+            store.project(watch).expect("watch state").state,
+            TaskState::ChecksAndReview,
+            "the watching task was never dispatched"
+        );
+        // And the audited row: informational means the event log is a
+        // byte-for-byte no-op — no new events, state still `Merged`.
+        assert_eq!(
+            store.replay(merged).expect("replay").len(),
+            events_before,
+            "an audit appends NO event — there is nothing for a gate to read"
+        );
+        assert_eq!(
+            store.project(merged).expect("merged state").state,
+            TaskState::Merged
+        );
+        assert!(!worker.regulator.latched(), "a clean audit latches nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn spot_audit_probe_fault_is_infra_not_a_gate_or_a_latch() {
+        // The Err leg of the seam: outcome-probe-style infra treatment —
+        // loud print + the `record_infra_fault` anomaly surface, NO
+        // regulator latch, merged row untouched, summary still printed.
+        let (store, db_path) = temp_store("spot-fault");
+        let merged = merged_task_at(&store, &db_path, "audit", outcome_now());
+        let (mut worker, dir) = worker_on(&db_path, "spot-fault");
+        worker.repos = parse_registry(AUDIT_REGISTRY).expect("audit registry");
+        let audit = ScriptedAudit::new(&store, Err("launch boom".into()), vec![]);
+        worker.spot_audit = Box::new(audit.clone());
+        let mut out = Vec::new();
+        worker.spot_audit_merged(&mut out).expect("audit attempt");
+        let log = String::from_utf8(out).expect("utf8");
+        assert_eq!(audit.calls(), 1);
+        assert!(
+            log.contains("spot audit correctness failed (launch boom); infra fault"),
+            "{log}"
+        );
+        assert!(
+            log.contains(&format!("task {merged}: anomaly, event infra_failed:")),
+            "the fault routed through the anomaly surface: {log}"
+        );
+        assert!(!log.contains("REGULATOR-FAULT"), "{log}");
+        assert!(
+            !worker.regulator.latched(),
+            "infra blips do not park claiming"
+        );
+        assert_eq!(
+            store.project(merged).expect("state").state,
+            TaskState::Merged,
+            "the bound never parks a merged row"
+        );
+        assert_eq!(
+            count_escalations(&db_path, "infra_fault"),
+            0,
+            "below bound: silent"
+        );
+        // The row stays seen-audited: one audit attempt per process, faults included.
+        worker.spot_audit_merged(&mut Vec::new()).expect("pass 2");
+        assert_eq!(
+            audit.calls(),
+            1,
+            "the attempt is consumed; no re-audit loop"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn overhead_alert_fires_once_and_anchors_at_the_newest_merge() {
+        // (c) Tier2 with 9000 verification / 1000 implementation tokens
+        // crosses the default 3.0 ceiling ⇒ EXACTLY one OVERHEAD-ALERT
+        // print + one packet anchored to the NEWEST merged task (newest
+        // by `Merged` event time — the LOWER-id task merged later here,
+        // and wins the anchor). The quiet 1.5-ratio leg is covered by the
+        // sibling test below.
+        let (store, db_path) = temp_store("overhead-fire");
+        // Newest first by id: "newest" must be judged by merged_at, not id.
+        let m_new = merged_task_at(
+            &store,
+            &db_path,
+            "watched",
+            outcome_now() - TimeDelta::hours(1),
+        );
+        let m_old = merged_task_at(
+            &store,
+            &db_path,
+            "watched",
+            outcome_now() - TimeDelta::hours(5),
+        );
+        seeded_run(&store, m_new, "ov:rev", "correctness", 9_000);
+        seeded_run(&store, m_new, "ov:impl", "implementer", 1_000);
+        let (worker, dir) = outcome_worker(&db_path, "overhead-fire");
+        // Default ceilings: OUTCOME_REGISTRY carries no
+        // `verification_overhead_ratio_max`, so both repos answer 3.0 and
+        // the MAX across them is 3.0.
+        assert!(worker
+            .repos
+            .iter()
+            .all(|r| r.verification_overhead_ratio_max() == 3.0));
+        let mut out = Vec::new();
+        worker
+            .observe_verification_overhead(outcome_now(), &mut out)
+            .expect("gate");
+        let log = String::from_utf8(out).expect("utf8");
+        assert_eq!(
+            log.matches("OVERHEAD-ALERT").count(),
+            1,
+            "one alert line for the one crossed tier: {log}"
+        );
+        assert!(
+            log.contains("OVERHEAD-ALERT tier Tier2: ratio 9.0 > 3 (see docs/ops-quarterly.md)"),
+            "{log}"
+        );
+        assert_eq!(
+            count_escalations(&db_path, "overhead_alert"),
+            1,
+            "one packet"
+        );
+        assert_eq!(
+            escalation_anchor(&db_path, "overhead_alert"),
+            Some(m_new as i64),
+            "the packet anchors to the NEWEST merged task, not the first"
+        );
+        assert!(
+            m_old > m_new,
+            "id order and time order differ (the point of the test)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn overhead_under_ceiling_is_quiet_and_without_a_merge_the_alert_is_print_only() {
+        // (c, second half) A 1.5 ratio never alerts. And a crossing with
+        // NO merged row to anchor to keeps the alert loud but writes no
+        // packet (the escalations row must name a real task).
+        let (store, db_path) = temp_store("overhead-quiet");
+        let quiet = merged_task_at(&store, &db_path, "watched", outcome_now());
+        seeded_run(&store, quiet, "ovq:rev", "correctness", 3_000);
+        seeded_run(&store, quiet, "ovq:impl", "implementer", 2_000);
+        let (worker, dir) = outcome_worker(&db_path, "overhead-quiet");
+        let mut out = Vec::new();
+        worker
+            .observe_verification_overhead(outcome_now(), &mut out)
+            .expect("gate");
+        let log = String::from_utf8(out).expect("utf8");
+        assert!(log.is_empty(), "1.5 < 3.0 stays silent: {log}");
+        assert_eq!(count_escalations(&db_path, "overhead_alert"), 0);
+        // No merged row anywhere: the crossing still prints, never a packet.
+        let (store2, db2) = temp_store("overhead-noanchor");
+        let open = implementing_task(&store2); // `Implementing`, Tier2 via PlanGenerated
+        seeded_run(&store2, open, "ovp:rev", "planner", 9_000);
+        seeded_run(&store2, open, "ovp:impl", "implementer", 100);
+        let (worker2, dir2) = outcome_worker(&db2, "overhead-noanchor");
+        let mut out2 = Vec::new();
+        worker2
+            .observe_verification_overhead(outcome_now(), &mut out2)
+            .expect("gate 2");
+        let log2 = String::from_utf8(out2).expect("utf8");
+        assert!(
+            log2.contains("OVERHEAD-ALERT tier Tier2: ratio 90.0 > 3"),
+            "the alert prints with no anchor: {log2}"
+        );
+        assert!(
+            log2.contains("no merged task to anchor to; print-only"),
+            "{log2}"
+        );
+        assert_eq!(count_escalations(&db2, "overhead_alert"), 0, "print-only");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+        clean(&db_path);
+        clean(&db2);
+    }
+
+    #[test]
+    fn overhead_gate_is_once_per_calendar_day() {
+        // (d) Same calendar day, second pass: NO second alert, no second
+        // packet. Next day: the cycle re-arms (one more alert + packet).
+        let (store, db_path) = temp_store("overhead-daily");
+        let m = merged_task_at(
+            &store,
+            &db_path,
+            "watched",
+            outcome_now() - TimeDelta::hours(1),
+        );
+        seeded_run(&store, m, "ovd:rev", "security", 9_000);
+        seeded_run(&store, m, "ovd:impl", "implementer", 100);
+        let (worker, dir) = outcome_worker(&db_path, "overhead-daily");
+        worker
+            .observe_verification_overhead(outcome_now(), &mut Vec::new())
+            .expect("morning");
+        let mut noon = Vec::new();
+        worker
+            .observe_verification_overhead(outcome_now() + TimeDelta::hours(4), &mut noon)
+            .expect("noon");
+        let log = String::from_utf8(noon).expect("utf8");
+        assert_eq!(
+            log.matches("OVERHEAD-ALERT").count(),
+            0,
+            "the same day never alerts twice: {log}"
+        );
+        assert_eq!(
+            count_escalations(&db_path, "overhead_alert"),
+            1,
+            "still one packet"
+        );
+        assert_eq!(count_escalations(&db_path, "infra_fault"), 0);
+        worker
+            .observe_verification_overhead(outcome_now() + TimeDelta::hours(25), &mut Vec::new())
+            .expect("tomorrow");
+        assert_eq!(
+            count_escalations(&db_path, "overhead_alert"),
+            2,
+            "a new day re-arms the gate"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn claim_cap_gates_launches_and_human_parked_rows_never_spend_credit() {
+        // C5: `[settings] max_parallel_tasks = 1` bounds LAUNCHING claims.
+        // Two human-parked (Received) rows in the open set are both walked
+        // in ONE pass with cap 1 — their claims never redeem a launch, so
+        // they must not starve the queue (the pre-fix shape: the first
+        // skip-claim ate the cap and every later row waited a tick each,
+        // and an indefinitely-parked AwaitingMerge row starved Approved
+        // rows forever). The cap predicate itself is pinned separately.
+        let (store, db_path) = temp_store("claim-cap");
+        let a = store.create_task("first", "r").expect("create");
+        let b = store.create_task("second", "r").expect("create");
+        let (worker, dir) = worker_on(&db_path, "claim-cap");
+        std::fs::write(
+            &worker.config_path,
+            "[settings]\nself_modification = false\nmax_parallel_tasks = 1\n",
+        )
+        .expect("registry settings");
+        let mut out = Vec::new();
+        let report = worker.tick(&mut out).expect("tick");
+        let log = String::from_utf8(out).expect("utf8");
+        assert_eq!(report.skipped, 2, "both rows walked: {log}");
+        assert!(
+            log.contains(&format!("task {a}: skip (")),
+            "the first row was claimed and walked: {log}"
+        );
+        assert!(
+            log.contains(&format!("task {b}: skip (")),
+            "the second row was claimed and walked, not capped: {log}"
+        );
+        assert!(
+            !log.contains("launch cap"),
+            "no launch-capable claim spent credit: {log}"
+        );
+        for id in [a, b] {
+            assert_eq!(
+                store
+                    .all_tasks()
+                    .expect("rows")
+                    .into_iter()
+                    .find(|r| r.id == id)
+                    .expect("row")
+                    .lease_owner,
+                None,
+                "task {id}: walked claims release their lease"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn launch_eligible_credits_only_container_launches() {
+        // The C5 credit predicate: implementation drives and review-cycle
+        // watch launch containers and spend credit; the AwaitingMerge
+        // merge-poll and every human-parked state do not.
+        for s in [
+            TaskState::Approved,
+            TaskState::Implementing,
+            TaskState::PrOpen,
+            TaskState::ChecksAndReview,
+        ] {
+            assert!(launch_eligible(s), "{s:?} claims may launch");
+        }
+        for s in [
+            TaskState::Received,
+            TaskState::Planning,
+            TaskState::AwaitingAnswer,
+            TaskState::AwaitingPlanApproval,
+            TaskState::AwaitingMerge,
+            TaskState::Escalated,
+            TaskState::HumanTakeover,
+            TaskState::Merged,
+            TaskState::Cancelled,
+            TaskState::Rejected,
+        ] {
+            assert!(!launch_eligible(s), "{s:?} claims never launch");
+        }
     }
 }

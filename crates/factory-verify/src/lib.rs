@@ -560,6 +560,147 @@ mod tests {
     }
 
     #[test]
+    fn maintainability_severity_blocks_class_alone_never_blocks() {
+        // Same rule as every sibling class: only the blocking severities
+        // (`Blocking`/`Security`) gate the round; the `Maintainability`
+        // class itself routes to the fix batch, never blocks.
+        let blocking_by_severity = f(
+            "maintainability",
+            "abc",
+            "src/a.rs",
+            1,
+            Severity::Blocking,
+            FindingClass::Maintainability,
+        );
+        let found = consolidate(std::slice::from_ref(&blocking_by_severity));
+        assert_eq!(found.unique.len(), 1);
+        assert_eq!(found.blocking, 1, "Blocking severity must count");
+        assert!(found.suggestions.is_empty());
+        let security_sev = f(
+            "maintainability",
+            "abc",
+            "src/b.rs",
+            2,
+            Severity::Security,
+            FindingClass::Maintainability,
+        );
+        assert_eq!(consolidate(&[security_sev]).blocking, 1);
+        let same_site_major = f(
+            "maintainability",
+            "abc",
+            "src/a.rs",
+            1,
+            Severity::Major,
+            FindingClass::Maintainability,
+        );
+        let found = consolidate(&[same_site_major]);
+        assert_eq!(found.blocking, 0, "class alone must never block");
+        assert_eq!(
+            found.suggestions.len(),
+            1,
+            "non-blocking maintainability is a fix-batch suggestion"
+        );
+    }
+
+    #[test]
+    fn maintainability_finding_stays_distinct_from_defect_at_same_site() {
+        // Dedup key is `head_sha:file:class:line`: the SAME site reported by
+        // three reviewers in TWO classes stays two work items; only the
+        // same-class repeats collapse.
+        let found = consolidate(&[
+            f(
+                "correctness",
+                "abc",
+                "src/a.rs",
+                10,
+                Severity::Major,
+                FindingClass::BlockingDefect,
+            ),
+            f(
+                "maintainability",
+                "abc",
+                "src/a.rs",
+                10,
+                Severity::Major,
+                FindingClass::Maintainability,
+            ),
+            f(
+                "security",
+                "abc",
+                "src/a.rs",
+                10,
+                Severity::Minor,
+                FindingClass::BlockingDefect,
+            ),
+        ]);
+        assert_eq!(
+            found.unique.len(),
+            2,
+            "different classes at one site are distinct items"
+        );
+        assert!(found
+            .unique
+            .iter()
+            .any(|x| x.class == FindingClass::Maintainability && x.reviewer == "maintainability"));
+        assert!(found
+            .unique
+            .iter()
+            .any(|x| x.class == FindingClass::BlockingDefect && x.reviewer == "correctness"));
+        assert_eq!(found.blocking, 1, "only the defect class blocks here");
+    }
+
+    /// The store-side `reviewers_approved(task, head, required)` predicate,
+    /// modeled at verify level: reviewers are plain registry strings and a
+    /// MISSING verdict is never approval.
+    fn reviewers_approved_for(
+        required: &[&str],
+        head: &str,
+        verdicts: &[(&str, &str, bool)],
+    ) -> bool {
+        required.iter().all(|name| {
+            verdicts
+                .iter()
+                .rev()
+                .find(|(r, sha, _)| r == name && *sha == head)
+                .is_some_and(|(_, _, approved)| *approved)
+        })
+    }
+
+    #[test]
+    fn tier2_required_set_with_maintainability_waits_for_its_verdict() {
+        // Tier-2-style registry-driven required set including the
+        // maintainability reviewer; the frozen head is "abc".
+        let required = ["correctness", "security", "maintainability"];
+        let complete = [("correctness", "abc", true), ("security", "abc", true)];
+        let mut r = ready_all();
+        r.head_sha = "abc".into();
+        r.reviewers_approved_head = reviewers_approved_for(&required, "abc", &complete);
+        assert!(!r.ready(), "missing maintainability verdict blocks");
+        let with_maint = [
+            ("correctness", "abc", true),
+            ("security", "abc", true),
+            ("maintainability", "abc", true),
+        ];
+        r.reviewers_approved_head = reviewers_approved_for(&required, "abc", &with_maint);
+        assert!(r.ready(), "verdict for the exact frozen SHA flips it");
+        // Maintainability approved for a STALE head never counts.
+        let stale = [
+            ("correctness", "abc", true),
+            ("security", "abc", true),
+            ("maintainability", "old", true),
+        ];
+        r.reviewers_approved_head = reviewers_approved_for(&required, "abc", &stale);
+        assert!(!r.ready(), "approvals are bound to the exact head SHA");
+        // An explicit maintainability REJECTION on the frozen head blocks.
+        let rejected = [
+            ("correctness", "abc", true),
+            ("security", "abc", true),
+            ("maintainability", "abc", false),
+        ];
+        assert!(!reviewers_approved_for(&required, "abc", &rejected));
+    }
+
+    #[test]
     fn secret_in_diff_fires_only_on_added_lines() {
         let added = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n- token = \"old00000000\"\n+ token = \"abc12345678\"\n context stays\n";
         let hits = security_triggers(added, &[], &[]);

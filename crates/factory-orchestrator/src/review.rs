@@ -1135,6 +1135,113 @@ fn reviewer_run(
     }
 }
 
+/// A4 spot-audit reviewer pass: ONE registry reviewer role against a
+/// frozen (already-merged) sha, dispatched OUTSIDE the round machinery.
+/// Same freeze (`prepare_worktree`), launch shape, prompt, run-row
+/// bookkeeping and finding/verdict binding as a gating round (8A §1/§4)
+/// — and the SAME writes, nothing more: `agent_runs`, `findings`,
+/// `review_verdicts`, all bound to this task + this sha. The event log
+/// and the task state are untouched, which is what makes the audit
+/// informational: `merge_ready` reads verdict/findings rows bound to the
+/// LIVE head of the task under review, and this pass writes only to the
+/// audited (merged, terminal) row under the merged sha — it can never
+/// flip any readiness predicate. `run_id` is the caller's
+/// (`spot-audit-{task}-{sha7}-{role}`), so the audit's rows are
+/// identifiable and never collide with a round's run ids. A reviewer
+/// that ends without a verdict (launch died, unusable output) is an
+/// infrastructure fault for the caller's treatment, not an anomaly.
+/// Returns `(approved, recorded findings)`.
+#[allow(clippy::too_many_arguments)]
+pub fn spot_audit_pass(
+    cfg: &RepoConfig,
+    store: &Store,
+    ssh_key: &std::path::Path,
+    known_hosts: &std::path::Path,
+    prompts_dir: &std::path::Path,
+    traces_dir: &std::path::Path,
+    llm_endpoint: Option<&str>,
+    gh_credential: &str,
+    task_id: u64,
+    run_id: &str,
+    role_name: &str,
+    sha: &str,
+) -> Result<(bool, usize), FlowError> {
+    let role = AgentRole::from_name(role_name).ok_or_else(|| {
+        FlowError::Plan(format!(
+            "spot audit: reviewer {role_name:?} is not a known role"
+        ))
+    })?;
+    let worktree = prepare_worktree(cfg, ssh_key, known_hosts, task_id, sha)?;
+    let attempt = store.next_attempt(task_id, role_name)?;
+    store.start_run(task_id, run_id, attempt, role_name)?;
+    // Prompt context: the task's latest plan version. A merged row always
+    // has one in production (the flow inserts it at `PlanGenerated`); a
+    // row without one still gets a full diff-based audit — the empty-plan
+    // fallback only drops the plan section from the prompt, never the
+    // review itself.
+    let plan = store.latest_plan_version(task_id)?.unwrap_or(PlanRow {
+        id: 0,
+        hash: hash_body(""),
+        body: String::new(),
+        tier: "Tier2".into(),
+        scope_paths: vec![],
+        protected_path_decls: vec![],
+    });
+    let tier = crate::flow::plan_tier(&plan);
+    let launch = reviewer_launch(
+        cfg,
+        traces_dir,
+        task_id,
+        &worktree,
+        role_name,
+        attempt,
+        llm_endpoint,
+    )?;
+    let prompt = reviewer_prompt(cfg, prompts_dir, role, &plan, sha, tier)?;
+    let interrupt_detail = serde_json::to_string(&InterruptReason::ProcessExit { code: None })?;
+    let failure_detail = serde_json::to_string(&FailureKind::Agent)?;
+    // Trace-redaction inventory: the repo's declared secret NAMES against
+    // this process's env, plus the daemon's GitHub credential — the same
+    // inventory the claim walk hands its drives (11A §6).
+    let redactions: Vec<(String, String)> = cfg
+        .secrets
+        .iter()
+        .map(|name| (name.clone(), std::env::var(name).unwrap_or_default()))
+        .chain(std::iter::once((
+            "GITHUB_TOKEN".to_string(),
+            gh_credential.to_string(),
+        )))
+        .collect();
+    match reviewer_run(
+        store,
+        traces_dir,
+        task_id,
+        role_name,
+        run_id,
+        &launch,
+        &prompt,
+        sha,
+        &interrupt_detail,
+        &failure_detail,
+        redactions,
+    )? {
+        RoleEnd::Verdict { .. } => {
+            // The verdict row reviewer_run just wrote is the answer; the
+            // finding count is this reviewer's rows on the audited sha.
+            let approved = store.reviewers_approved(task_id, sha, &[role_name.to_string()])?;
+            let n = store
+                .findings_for(task_id, sha)?
+                .into_iter()
+                .filter(|f| f.reviewer == role_name)
+                .count();
+            Ok((approved, n))
+        }
+        RoleEnd::Interrupted(_) | RoleEnd::Failed(_) => Err(FlowError::Plan(format!(
+            "spot audit {run_id}: reviewer {role_name} ended without a verdict"
+        ))),
+    }
+}
+
 /// Reviewer launch: the worktree READ-ONLY at `/work` (reviewers inspect,
 /// change nothing), the primary checkout mounted read-only AT ITS HOST PATH
 /// — the same gitdir-identity invariant as `implementer_launch`'s comment
@@ -1998,5 +2105,237 @@ mod tests {
         let replay = store.replay(id2).expect("replay");
         assert_eq!(merge_guard_phase(&replay, id2, 25), GuardPhase::Parked);
         clean(&path);
+    }
+
+    // ---- M5 P1: the maintainability reviewer drives the same round ----
+
+    /// The shipped reviewer list, plus maintainability as the third entry.
+    const TRI_REVIEWER_REGISTRY: &str = r#"
+[[repos]]
+name = "demo"
+github = { owner = "octo", repo = "demo" }
+checkout = "/c"
+base_branch = "master"
+runner_image = "img"
+checks = []
+protected_paths = []
+env_allowlist = []
+worktrees_root = "/w"
+required_checks = []
+reviewers = ["correctness", "security", "maintainability"]
+registries = []
+egress_allow = []
+secrets = []
+"#;
+
+    fn tri_store(tag: &str) -> (Store, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "factory-review-m5-{}-{}.sqlite3",
+            std::process::id(),
+            tag
+        ));
+        let _ = std::fs::remove_file(&path);
+        (Store::open(&path).expect("open"), path)
+    }
+
+    fn tri_clean(path: &std::path::Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn the_maintainability_reviewer_drives_the_same_concurrent_round() {
+        // M5 P1: `required_roles` + `role_verdict_recorded` are the EXACT
+        // predicates `dispatch_round` runs (registry list ->
+        // `AgentRole::from_name` -> one `thread::spawn` per role still
+        // without a verdict row, all against the SAME frozen sha; a
+        // half-closed round redispatches only the missing verdicts). A
+        // three-reviewer registry therefore dispatches three concurrent
+        // roles, and Tier-1 truncation must keep correctness-FIRST
+        // semantics — `truncate(1)` takes the first entry, not an
+        // arbitrary one. No glue needed: the test runs the production
+        // functions the dispatch itself calls.
+        use factory_core::repo::parse_registry;
+        let repos = parse_registry(TRI_REVIEWER_REGISTRY).expect("registry parses");
+        let cfg = repos.iter().find(|r| r.name == "demo").expect("demo entry");
+        let (store, path) = tri_store("dispatch");
+        let id = store.create_task("tri review", "demo").expect("create");
+        let sha = "a".repeat(40);
+        let mut sink = std::io::sink();
+        let roles = required_roles(cfg, RiskTier::Tier2, &mut sink).expect("roles");
+        assert_eq!(
+            roles.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            ["correctness", "security", "maintainability"],
+            "the registry list drives the round, in order"
+        );
+        assert_eq!(roles[2].1, AgentRole::MaintainabilityReviewer);
+        // The dispatch list = roles without a verdict row for THIS head.
+        let pending = |store: &Store, sha: &str| -> Vec<String> {
+            roles
+                .iter()
+                .filter(|(n, _)| !role_verdict_recorded(store, id, sha, n).expect("verdict read"))
+                .map(|(n, _)| n.clone())
+                .collect()
+        };
+        assert_eq!(
+            pending(&store, &sha),
+            vec![
+                "correctness".to_string(),
+                "security".to_string(),
+                "maintainability".to_string()
+            ],
+            "a fresh round dispatches all three concurrently"
+        );
+        // One verdict lands: redispatch is exactly the two still missing.
+        store
+            .record_verdict(id, "run-c", "correctness", &sha, true)
+            .expect("verdict");
+        assert_eq!(
+            pending(&store, &sha),
+            vec!["security".to_string(), "maintainability".to_string()],
+            "the half-closed round redispatches only the missing verdicts"
+        );
+        // Tier 1: the FIRST registry entry only.
+        let t1: Vec<String> = required_roles(cfg, RiskTier::Tier1, &mut sink)
+            .expect("tier1")
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(
+            t1,
+            vec!["correctness".to_string()],
+            "tier 1 truncates to the first reviewer, not an arbitrary one"
+        );
+        tri_clean(&path);
+    }
+
+    #[test]
+    fn merge_ready_waits_for_the_maintainability_approval() {
+        // `present_ready` gates merge-readiness on `readiness(..,
+        // reviewers_approved(task, sha, required), ..)` with the SAME
+        // `required_roles` list the round dispatched: correctness AND
+        // security approvals are NOT enough — the missing maintainability
+        // verdict keeps the head un-presentable, and the approval recorded
+        // for THIS sha is what flips the gate.
+        use factory_core::repo::parse_registry;
+        let repos = parse_registry(TRI_REVIEWER_REGISTRY).expect("registry parses");
+        let cfg = repos.iter().find(|r| r.name == "demo").expect("demo entry");
+        let (store, path) = tri_store("ready");
+        let id = store.create_task("ready", "demo").expect("create");
+        let sha = "d".repeat(40);
+        let evs: Vec<(TaskEvent, String)> = vec![
+            (
+                TaskEvent::PlanningStarted {
+                    run_id: "r1".into(),
+                },
+                format!("m5r:plan:{id}"),
+            ),
+            (
+                TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h".into(),
+                    tier: RiskTier::Tier2,
+                },
+                format!("m5r:gen:{id}:1"),
+            ),
+            (
+                TaskEvent::PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+                format!("m5r:appr:{id}:1"),
+            ),
+            (
+                TaskEvent::ImplementationStarted {
+                    run_id: format!("factory-task{id}-implementer-1"),
+                },
+                format!("m5r:impl:{id}"),
+            ),
+            (
+                TaskEvent::PrCreated {
+                    pr_number: 25,
+                    head_sha: sha.clone(),
+                },
+                format!("pr:{id}:25"),
+            ),
+            (
+                TaskEvent::CiStarted {
+                    head_sha: sha.clone(),
+                },
+                format!("m5r:ci:{id}:{sha}"),
+            ),
+            (
+                TaskEvent::ReviewStarted {
+                    head_sha: sha.clone(),
+                },
+                format!("m5r:rev:{id}:{sha}"),
+            ),
+            (
+                TaskEvent::FindingsConsolidated {
+                    head_sha: sha.clone(),
+                    blocking: 0,
+                },
+                format!("m5r:cons:{id}:{sha}"),
+            ),
+        ];
+        for (e, k) in &evs {
+            store.record(id, e, k).expect("walk");
+        }
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::AwaitingMerge
+        );
+        let mut sink = std::io::sink();
+        let required: Vec<String> = required_roles(cfg, RiskTier::Tier2, &mut sink)
+            .expect("roles")
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        store
+            .record_verdict(id, "run-c", "correctness", &sha, true)
+            .expect("c");
+        store
+            .record_verdict(id, "run-s", "security", &sha, true)
+            .expect("s");
+        // The old pair is satisfied; the gate is not — a missing verdict
+        // is not an approval (8A §3).
+        let pair = store.reviewers_approved(
+            id,
+            &sha,
+            &["correctness".to_string(), "security".to_string()],
+        );
+        assert!(pair.expect("pair"), "the two incumbent approvals landed");
+        let trio = || store.reviewers_approved(id, &sha, &required).expect("trio");
+        assert!(
+            !trio(),
+            "the missing maintainability verdict holds the gate"
+        );
+        // merge_ready, exactly the `present_ready` predicate over those
+        // booleans (green CI, no blocking findings, no escalations).
+        let ready = |approved: bool| {
+            readiness(
+                sha.clone(),
+                true,
+                true,
+                approved,
+                store.open_blocking_count(id, &sha).expect("blocking"),
+                store.pending_security_escalations(id).expect("escalations"),
+            )
+            .ready()
+        };
+        assert!(
+            !ready(trio()),
+            "merge_ready stays false while the maintainability verdict is missing"
+        );
+        store
+            .record_verdict(id, "run-m", "maintainability", &sha, true)
+            .expect("m");
+        assert!(trio(), "ALL required approved THIS sha now holds");
+        assert!(
+            ready(trio()),
+            "the maintainability approval for THIS sha flips merge_ready"
+        );
+        tri_clean(&path);
     }
 }

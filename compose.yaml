@@ -63,5 +63,45 @@ services:
     # omp auth files default to their host paths (factory-agent launch); the
     # deploy key is read by the daemon only (/run/secrets), never mounted
     # into a task container (11A §2).
+
+  # M5 S4 standing capacity (cybernetic plan A5): the scheduled eval + drift
+  # scan, on the same host-docker pattern as the daemon — a container that
+  # talks to dockerd through the mounted socket. Weekly loop: `make eval`,
+  # with the recipe inlined because the factory:local image ships the docker
+  # CLI but no `make` binary; the scan itself runs as a one-shot sibling in
+  # the runner image (python3), host network so the 127.0.0.1:8788 laya
+  # sidecar is reached. set +e + the loud FAIL marker: a scan FAIL must NOT
+  # kill the loop, but must be greppable in `docker compose logs
+  # factory-eval`. No secrets, no PAT: every scan mode is local-files +
+  # sidecar + socket only (11A §2). Drill schedule in docs/drills.md.
+  factory-eval:
+    image: factory:local
+    restart: unless-stopped
+    network_mode: host
+    entrypoint: ["/bin/bash", "-c"]
+    # command is ONE list element: bash -c takes argv[1] as the script and
+    # a block scalar would be split on whitespace into argv words.
+    command:
+      - |
+        set +e
+        while :; do
+          echo "factory-eval: scan start $$(date -u +%FT%TZ)"
+          # == make eval (recipe inlined; image ships docker CLI, not make) ==
+          docker run --rm --network=host \
+            -v ${HOME}/factory:${HOME}/factory \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            --entrypoint python3 factory-runner-rust:local \
+            ${HOME}/factory/scripts/run_eval.py all
+          rc=$$?
+          if [ $$rc -eq 0 ]; then
+            echo "factory-eval: scan PASS $$(date -u +%FT%TZ)"
+          else
+            echo "FACTORY-EVAL FAIL $$(date -u +%FT%TZ): scan exited $$rc — JUDGE drift, API-shape break, or env drift; see docs/drills.md and the lines above" >&2
+          fi
+          sleep 86400
+        done
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${HOME}/factory:${HOME}/factory
 volumes:
   factory-home:

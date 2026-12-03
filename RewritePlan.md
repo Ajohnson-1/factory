@@ -239,6 +239,40 @@ job green on its own protected `ci.yml` diff — declared in the body), factory
 through the loop as #21 → trunk `9a12769`. `[settings] self_modification`
 flipped in the exit-run commit.
 
+Status 2026-12-03: **M5 exit met** — a factory PR to the factory repo
+went through the factory itself end-to-end, and deploy ownership returned.
+Maintainability reviewer shipped as a third review domain (`FindingClass`
+→ tier gating in `factory-verify`; Tier-2/3 gate on it, Tier-1 runs
+correctness-only — the dispatch set is `DispatchReviewers { roles: [...] }`
+from the registry's `[[repos.reviewers]]`). Self-modification closed the
+loop live: task 10 ("document `factory deploy` in README.md", Tier 1)
+planned, implemented, hit every guard on the way, and landed as factory#4
+(merged as `2819b0c`) with `policy-recheck` green on its head; 13A §5 held
+— the merge itself stayed human-triggered, the daemon transcribed it via
+`merged_closeout` after `factory escalate`. The run's six live incidents
+(disk-full host burning docker-125 launches as agent failures, budget
+re-escalation dedup collision, post-run budget gate stranding finished
+work, octocrab swallowing API error causes, planner tokens absent from
+`usage`, reviewer dispatch counted against a lifecycle-blind invocation
+cap) each got a fix or a recorded follow-up; budget caps were recalibrated
+twice against measured spend (5/10/20M tokens, 12/24/36 invocations — the
+local endpoint measures ~1.2M tokens for one clean docs run including
+re-sent context). Outcome watching: merged PRs are probed daily for 7 days
+(`OutcomeRegression` event, `detect_outcome_regression` over post-merge
+commits vs changed files; the observer now skips the historical synthetic
+`pr_number: 0` that poisoned task 9's log). Deploy ownership:
+`factory-deploy` crate + `factory deploy <repo> <stage>`
+(build/deploy/rollback/verify/self; docker-ssh + self drivers,
+fail-closed `DEPLOY_HOST`, append-only `.deploy-history`). Laya:
+`factory export laya` → per-task JSONL dataset; `scripts/judge_laya.py`
+scored 10/10 live tasks against the sidecar (typed risk decisions, all
+`borderline`, 1.65–2.00/4; `quality`/`plan_accuracy` blank — no external
+chat judge on this host, recorded, not faked). Cybernetic carry-overs
+A2–A8/C2–C6 landed with the `factory-eval` service running bad-tide
+cases. Workspace gates: 425 tests green, clippy `-D warnings` clean. The
+exit runs are recorded verbatim in `docs/m5-exit-runs.md`; the branch
+shipped as factory#3.
+
 ## 7. Cutover order
 
 1. M0–M1 in this checkout on a fresh `master` (history kept; Node tree removed in one commit at M0 exit).

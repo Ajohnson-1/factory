@@ -115,6 +115,16 @@ pub enum TaskEvent {
     Merged {
         sha: String,
     },
+    /// Post-merge outcome sensing (docs/specs/12A §2, M5 P2): a revert,
+    /// follow-up fix, or CI regression on the PR's touched files, observed
+    /// within the repo's `outcome_watch_days` window. The only event legal
+    /// on a terminal state: a no-op self-transition from `Merged` — it
+    /// feeds the Laya outcome labels and never un-closes the task.
+    /// Dedup: [`outcome_dedup_key`], one observation per observed SHA.
+    OutcomeRegression {
+        observed_sha: String,
+        summary: String,
+    },
     /// Legal from every non-terminal state.
     CancelRequested,
 }
@@ -166,4 +176,36 @@ pub struct Recorded {
     pub dedup_key: String,
     pub at: DateTime<Utc>,
     pub event: TaskEvent,
+}
+
+/// Dedup key for outcome observations: task-scoped, one observation per
+/// observed SHA, so the UNIQUE index drops redelivered polls at insert
+/// (docs/specs/12A §6) — the same discipline as the `m3:`/`infra_failed:`
+/// watcher keys. The outcome observer calls this at record time.
+pub fn outcome_dedup_key(task_id: u64, observed_sha: &str) -> String {
+    format!("outcome:{task_id}:{observed_sha}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outcome_regression_serde_roundtrip() {
+        let e = TaskEvent::OutcomeRegression {
+            observed_sha: "cafe1234".into(),
+            summary: "reverted by follow-up commit".into(),
+        };
+        let json = serde_json::to_value(&e).expect("serializes");
+        assert_eq!(json["type"], "outcome_regression");
+        assert_eq!(json["observed_sha"], "cafe1234");
+        assert_eq!(json["summary"], "reverted by follow-up commit");
+        let back: TaskEvent = serde_json::from_value(json).expect("deserializes");
+        assert_eq!(back, e);
+    }
+
+    #[test]
+    fn outcome_dedup_key_is_task_scoped_per_observed_sha() {
+        assert_eq!(outcome_dedup_key(42, "cafe1234"), "outcome:42:cafe1234");
+    }
 }

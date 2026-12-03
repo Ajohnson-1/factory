@@ -111,11 +111,22 @@ fn event_name(event: &TaskEvent) -> &'static str {
         HumanTakeover => "HumanTakeover",
         AgentResume => "AgentResume",
         Merged { .. } => "Merged",
+        OutcomeRegression { .. } => "OutcomeRegression",
         CancelRequested => "CancelRequested",
     }
 }
 
 pub fn apply(task: &Task, event: &TaskEvent) -> Result<Task, TransitionError> {
+    // `Merged` is closed but not deaf: post-merge outcome sensing appends
+    // the observation as a no-op self-transition (12A §2 outcome_regression
+    // row) — the task stays closed, it is never un-closed. This guard is
+    // the single legal transition out of a terminal state; every other
+    // event from any terminal state still hits the terminal guard below,
+    // and every non-terminal state rejects it through the matrix's
+    // catch-all `Invalid` arm.
+    if matches!(event, TaskEvent::OutcomeRegression { .. }) && task.state == TaskState::Merged {
+        return Ok(task.clone());
+    }
     if task.state.is_terminal() {
         return Err(TransitionError::Terminal(task.state));
     }
@@ -869,6 +880,64 @@ mod tests {
         // Resume still works: the identity append consumed nothing.
         let t = ev(&t, &EscalationResume);
         assert_eq!(t.state, TaskState::ChecksAndReview);
+    }
+
+    #[test]
+    fn outcome_regression_is_a_merged_self_loop_only() {
+        // M5 P2 (12A §2): post-merge outcome sensing is legal ONLY from
+        // `Merged`, as a no-op self-transition — the observation feeds the
+        // Laya outcome labels, it never un-closes the task.
+        let merged = through(
+            to_pr_open(),
+            &[
+                CiStarted {
+                    head_sha: "sha1".into(),
+                },
+                ReviewStarted {
+                    head_sha: "sha1".into(),
+                },
+                FindingsConsolidated {
+                    head_sha: "sha1".into(),
+                    blocking: 0,
+                },
+                Merged { sha: "sha1".into() },
+            ],
+        );
+        let observation = || OutcomeRegression {
+            observed_sha: "deadbeef".into(),
+            summary: "reverted by follow-up commit".into(),
+        };
+        let t = ev(&merged, &observation());
+        assert_eq!(t, merged, "self-transition: nothing moves");
+        // Repeated observations stay a no-op (each carries its own dedup
+        // key at record time; apply is pure).
+        let t = ev(&t, &observation());
+        assert_eq!(t.state, TaskState::Merged);
+        assert!(t.state.is_terminal(), "the task stays closed");
+        // Every other non-terminal state rejects it as a matrix violation.
+        let open = to_pr_open();
+        for t in [
+            Task::new(),
+            to_plan_approval(),
+            open.clone(),
+            ev(
+                &open,
+                &CiStarted {
+                    head_sha: "sha1".into(),
+                },
+            ),
+        ] {
+            let err = apply(&t, &observation()).unwrap_err();
+            assert!(
+                matches!(err, TransitionError::Invalid(s, "OutcomeRegression") if s == t.state),
+                "legal from {:?}",
+                t.state
+            );
+        }
+        // The other terminal states stay frozen: only `Merged` listens.
+        let cancelled = ev(&open, &CancelRequested);
+        let err = apply(&cancelled, &observation()).unwrap_err();
+        assert_eq!(err, TransitionError::Terminal(TaskState::Cancelled));
     }
 
     #[test]

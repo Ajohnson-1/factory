@@ -69,6 +69,7 @@ One line of operational semantics each; the state effect is exactly what `apply`
 | `HumanTakeover` | First-class takeover (8A §7, §9 below); legal from `Planning`/`AwaitingAnswer`/`Implementing`/`ChecksAndReview`/`AwaitingMerge`; origin saved in `pre_takeover`. |
 | `AgentResume` | Hand back after takeover: `HumanTakeover → pre_takeover`; the new head SHA (if the human pushed) starts the next verification round (8A §1). |
 | `Merged { sha }` | Human merged; `AwaitingMerge → Merged` (terminal); token revoked (11A §5), container removed. |
+| `OutcomeRegression { observed_sha, summary }` | Post-merge outcome sensing (M5): a revert / follow-up fix / CI regression on the PR's touched files, observed within the repo's `outcome_watch_days` window (registry knob, default 7). The only event legal from a terminal state: a **no-op self-transition from `Merged`** — state unchanged, the task stays closed, never un-closed; illegal everywhere else. Feeds the Laya outcome labels (§1 exports the log). Dedup key `outcome:{task_id}:{observed_sha}` (§6). |
 | `CancelRequested` | Legal from **every** non-terminal state ⇒ `Cancelled` (terminal), bookkeeping fields cleared (§8). |
 
 Invalid combinations (e.g. `PlanApproved` while `Implementing`) return `TransitionError::Invalid` and are recorded

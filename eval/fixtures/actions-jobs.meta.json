@@ -1,0 +1,5 @@
+{
+  "fixture": "GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs response",
+  "source": "crates/factory-github/src/lib.rs map_jobs_maps_valid_two_job_payload",
+  "required_key_paths": ["jobs", "jobs[].id", "jobs[].name", "jobs[].status", "jobs[].conclusion", "jobs[0].html_url"]
+}
