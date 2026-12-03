@@ -115,6 +115,13 @@ enum Command {
     /// restored state and a human-pushed head is picked up by the head
     /// reconciler on the next watch (12A §9).
     Resume { task: u64 },
+    /// Cancel a task no other verb can resolve: `factory escalate` needs
+    /// an `Escalated` row and `takeover` needs a running branch, but a
+    /// half-submitted `Received`/`Planning` row has neither. Appends
+    /// `CancelRequested` (12A §2: legal from every non-terminal state) —
+    /// the row lands `Cancelled`, terminal; a terminal row is rejected and
+    /// the projection never moves.
+    Cancel { task: u64 },
     /// Run the orchestrator worker loop (what the daemon container runs).
     Daemon,
     /// `factory deploy <repo> <stage>` (M5 deploy ownership): the factory,
@@ -693,7 +700,7 @@ fn cmd_status(db: Option<PathBuf>, out: &mut impl Write) {
     };
     let _ = writeln!(
         out,
-        "outcome: {regressed}/{merged} merged tasks regressed (watched {watched_days}d; each carries an outcome_regression packet — factory status <task>)"
+        "outcome: {regressed}/{merged} merged tasks regressed (watched {watched_days}d; each carries an outcome_regression packet — the labels ride `factory export laya`; a Merged row is terminal and no verb reopens it)"
     );
     // A2: per-repo scope-drift rate, one line per repo with tasks (the
     // planner-quality lever — each drifted task is a re-plan cycle the
@@ -1079,6 +1086,22 @@ fn cmd_resume(db: Option<PathBuf>, task: u64) {
     }
 }
 
+/// `factory cancel <task>`: append `CancelRequested` through the same
+/// transactional apply as takeover/resume. The event is the state
+/// machine's one cancellation (12A §2, `apply`: legal from every
+/// non-terminal state, terminal rows error out); this verb is its only
+/// human actuator — rows like `Received`/`Planning` that never reached an
+/// escalation or a branch have no other way out short of the DB. The
+/// dedup key is task-pinned, so a double invocation records one event.
+fn cmd_cancel(db: Option<PathBuf>, task: u64) {
+    let store = open_store(db);
+    match store.record(task, &TaskEvent::CancelRequested, &format!("cancel:{task}")) {
+        Ok(true) => println!("task {task}: cancelled — row is terminal (`Cancelled`)"),
+        Ok(false) => println!("task {task}: cancellation already recorded"),
+        Err(e) => die(format!("task {task}: {e}")),
+    }
+}
+
 fn cmd_daemon(db: Option<PathBuf>) {
     let repos = load_registry(None);
     let (gh, _credential) = resolve_gh(None);
@@ -1429,6 +1452,7 @@ fn main() {
         Command::Stop { force } => cmd_stop(cli.db, force),
         Command::Takeover { task } => cmd_takeover(cli.db, task),
         Command::Resume { task } => cmd_resume(cli.db, task),
+        Command::Cancel { task } => cmd_cancel(cli.db, task),
         Command::Daemon => cmd_daemon(cli.db),
         Command::Deploy {
             repo,
@@ -1669,6 +1693,13 @@ mod tests {
         // The task number is required on both.
         assert!(<Cli as clap::Parser>::try_parse_from(["factory", "takeover"]).is_err());
         assert!(<Cli as clap::Parser>::try_parse_from(["factory", "resume"]).is_err());
+        // `cancel` parses like its siblings: one required task number.
+        let c =
+            <Cli as clap::Parser>::try_parse_from(["factory", "--db", "/y.sqlite3", "cancel", "2"])
+                .expect("parses");
+        assert!(matches!(c.cmd, Command::Cancel { task: 2 }));
+        assert_eq!(c.db, Some(PathBuf::from("/y.sqlite3")));
+        assert!(<Cli as clap::Parser>::try_parse_from(["factory", "cancel"]).is_err());
     }
 
     /// The `cmd_run` self-modification refusal, composed from the same
