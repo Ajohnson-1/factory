@@ -110,6 +110,25 @@ plan row. `is_factory` + `[settings] self_modification` cannot be
 self-raised: both are protected (`config/repos.toml`), and the worker
 gate refuses factory tasks while the flag is down.
 
+**Live substrate note (2026-12-03, owner decision).** The self lane
+(`deploy factory self` fast-forward + detached restart arm, `deploy
+factory rollback`, and `deploy factory verify`'s restart-landed/self
+checks) assumes the daemon runs on its host under the
+`factory-daemon.service` *user* systemd unit — the unit the self driver
+arms and idempotence-probes (`SELF_UNIT`). The live host runs the daemon
+instead as a compose container (`factory-factory-1`, compose.yaml) and has
+no such user unit. The self lane is therefore **bootstrap-only while the
+daemon runs under compose**: `deploy factory self`/`rollback` never
+round-trips here, and self-lane `deploy factory verify` fails closed on
+the unit probe — expected behavior, not a fault. Owner decision of the
+same day: do not install the user unit; the daemon stays under compose and
+any additional long-lived service ships as a container, not a host unit.
+The docker-ssh lane is LIVE: the first full discordmod round-trip
+(build → deploy → verify → rollback → verify, two `.deploy-history`
+appends, exit codes logged) ran against the real deploy host on
+2026-12-03. The self driver's semantics stay pinned in-crate by unit
+tests, including the C2 crash-window test.
+
 ## 4. The test contract is unchanged and enforced twice
 
 `make fmt` / `make clippy -- -D warnings` / `make test` run as the entry's
