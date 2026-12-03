@@ -396,6 +396,7 @@ dependencies = [
  "clap",
  "factory-agent",
  "factory-core",
+ "factory-deploy",
  "factory-exec",
  "factory-github",
  "factory-orchestrator",
@@ -410,9 +411,20 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "serde",
+ "serde_json",
  "sha2",
  "thiserror",
  "toml",
+]
+
+[[package]]
+name = "factory-deploy"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

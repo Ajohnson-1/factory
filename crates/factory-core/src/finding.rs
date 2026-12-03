@@ -38,6 +38,11 @@ pub enum FindingClass {
     HumanQuestion,
     /// Marked by the human after the fact; feeds the reviewer-accuracy dataset.
     FalsePositive,
+    /// Filed by the maintainability reviewer (8A §6). Never blocks by class
+    /// — like the sibling non-`BlockingDefect` classes it can only keep the
+    /// round open through `Blocking`/`Security` severity (`blocks()`); the
+    /// class itself routes items to the fix batch at its discretion.
+    Maintainability,
 }
 
 impl Finding {
@@ -107,5 +112,41 @@ mod tests {
         );
         assert_ne!(a.dedup_key(), b.dedup_key());
         assert_ne!(a.dedup_key(), c.dedup_key());
+    }
+
+    #[test]
+    fn maintainability_findings_dedupe_and_do_not_auto_block() {
+        // M5 P1: the maintainability class participates in consolidation
+        // dedup exactly like the siblings — same site + same class from two
+        // reviewers is one work item — and blocks only on severity, never
+        // on class alone (8A §2's single rule covers it unchanged).
+        let a = f(
+            "maintainability",
+            "src/lib.rs",
+            12,
+            FindingClass::Maintainability,
+        );
+        let b = f(
+            "correctness",
+            "src/lib.rs",
+            12,
+            FindingClass::Maintainability,
+        );
+        assert_eq!(a.dedup_key(), b.dedup_key());
+        assert_ne!(
+            a.dedup_key(),
+            f(
+                "maintainability",
+                "src/lib.rs",
+                12,
+                FindingClass::NonBlockingSuggestion
+            )
+            .dedup_key(),
+            "class is part of the key"
+        );
+        assert!(!a.blocks(), "class alone never blocks");
+        let mut escalated = a.clone();
+        escalated.severity = Severity::Blocking;
+        assert!(escalated.blocks(), "severity rules treat it like siblings");
     }
 }

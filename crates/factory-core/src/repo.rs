@@ -43,7 +43,11 @@ pub struct CheckRepro {
 
 /// Everything the factory knows about one repo. Field names are the TOML
 /// wire format of `config/repos.toml`; renaming one is a config migration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `Eq` is intentionally NOT derived: the A8
+/// `verification_overhead_ratio_max` ratio is an `f64` (no reflexive
+/// equality across NaN), and nothing hashes or sorts configs by identity —
+/// `PartialEq` is the only equality ever consulted (assertions, roundtrip).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepoConfig {
     /// CLI handle (`--repo discordmod`); unique within a registry.
@@ -71,8 +75,8 @@ pub struct RepoConfig {
     #[serde(default)]
     pub ci_repro: Vec<CheckRepro>,
     /// Required reviewer roles, in tier priority order: names
-    /// "correctness" | "security". Tier 1 runs only the first; tier 2/3
-    /// run all (8A §6 gates).
+    /// "correctness" | "security" | "maintainability". Tier 1 runs only the
+    /// first; tier 2/3 run all (8A §6 gates).
     pub reviewers: Vec<String>,
     /// Declared build registries, `host[:port]`: the egress firewall opens
     /// exactly these for cargo fetches under a networked policy (11A §2
@@ -110,7 +114,100 @@ pub struct RepoConfig {
     /// is not the factory), never enforcement.
     #[serde(default)]
     pub is_factory: bool,
+    /// Post-merge outcome-watch window in days (M5 P2, docs/specs/12A):
+    /// within N days of `Merged` the outcome observer watches the base
+    /// branch for reverts / follow-up fixes / CI regressions on the PR's
+    /// touched files
+    /// and records `OutcomeRegression { observed_sha, summary }`.
+    /// `#[serde(default)]` IS permitted: absence removes nothing — the
+    /// getter answers with [`DEFAULT_OUTCOME_WATCH_DAYS`], so the watch
+    /// stays enabled and pre-M5 registry files stay byte-compatible.
+    #[serde(default)]
+    pub outcome_watch_days: Option<u32>,
+    /// Verification-overhead ratio ceiling per tier (A8):
+    /// `verification_tokens / implementation_tokens` above this value makes
+    /// `factory status` print an `OVERHEAD-ALERT` line — regulation must
+    /// stay affordable BY DESIGN (M3 burned 2.5M tokens on one Tier 2
+    /// before the budget gate caught it; this knob is the standing gate
+    /// the budget gate should have been).
+    /// `#[serde(default)]` IS permitted: absence removes nothing — the
+    /// getter answers with [`DEFAULT_VERIFICATION_OVERHEAD_RATIO_MAX`], so
+    /// every tier carries a threshold and pre-M5 registry files stay
+    /// byte-compatible.
+    #[serde(default)]
+    pub verification_overhead_ratio_max: Option<f64>,
+    /// Spot-audit cadence (A4): every N-th newly-observed `Merged` task
+    /// across this daemon gets a fresh, unpredictable out-of-round spot
+    /// audit of the merged sha. `#[serde(default)]` IS permitted: absence
+    /// removes nothing — the getter answers with
+    /// [`DEFAULT_SPOT_AUDIT_EVERY`], so every repo keeps an audit rhythm
+    /// and pre-M5 registry files stay byte-compatible.
+    #[serde(default)]
+    pub spot_audit_every: Option<u64>,
+    /// M5 deploy ownership: this repo's deploy target, the optional
+    /// `[repos.deploy]` sub-table. `None` = the repo has no factory-owned
+    /// deploy path — `factory deploy` for it dies loudly (exit 2), it never
+    /// guesses a target. `#[serde(default)]` keeps pre-M5 registry files
+    /// byte-compatible.
+    #[serde(default)]
+    pub deploy: Option<DeployCfg>,
 }
+
+/// The `[repos.deploy]` sub-table: the registry-owned facts of a deploy
+/// target (M5 deploy ownership). PLAIN STRINGS on purpose — factory-core
+/// does not depend on factory-deploy, so the driver name is carried
+/// verbatim and validated at the CLI seam (`factory_deploy::Driver` parse,
+/// exit 2 on a typo); `host` and `deploy_actor` deliberately have NO keys
+/// here: a machine address and an identity are env, not public policy.
+/// Every key is optional so a sub-table can pin only what the repo deviates
+/// from the crate defaults (unpinned keys fall through to env, then
+/// defaults — the resolution chain lives in factory-cli). Strict like the
+/// rest of the registry: an invented key is a parse failure, never a
+/// silently ignored knob.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeployCfg {
+    /// Driver name as spelled in the registry: "docker-ssh" | "self";
+    /// parsed (and refused on typo) by the CLI.
+    #[serde(default)]
+    pub driver: Option<String>,
+    /// Target directory on the deploy host (docker-ssh: compose dir;
+    /// self: the runtime clone), as the deploy commands see it.
+    #[serde(default)]
+    pub dir: Option<String>,
+    /// Upstream git remote the deploy fetches from.
+    #[serde(default)]
+    pub repo_url: Option<String>,
+    /// Image repository the tag is built under (docker-ssh only).
+    #[serde(default)]
+    pub image_repo: Option<String>,
+    /// The deploy's default ref (usually the repo's base branch).
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    /// ssh user on the target host.
+    #[serde(default)]
+    pub user: Option<String>,
+    /// ssh identity file the deploy authenticates with (tilde allowed;
+    /// expanded CLI-side).
+    #[serde(default)]
+    pub key_path: Option<String>,
+}
+
+/// The post-merge outcome-watch window when the registry omits
+/// `outcome_watch_days` (M5 P2): one week of watching every merged PR.
+pub const DEFAULT_OUTCOME_WATCH_DAYS: u32 = 7;
+
+/// The verification-overhead ceiling when the registry omits
+/// `verification_overhead_ratio_max` (A8): review + planner + CI-advisory
+/// runs may cost at most 3x what the implementation runs cost — past that,
+/// verification is a tax, not a guardrail.
+pub const DEFAULT_VERIFICATION_OVERHEAD_RATIO_MAX: f64 = 3.0;
+
+/// The spot-audit cadence when the registry omits `spot_audit_every`
+/// (A4): one out-of-round spot audit per ten merged tasks — enough that
+/// S3* cannot predict which merge gets audited, few enough that the
+/// audits stay cheap.
+pub const DEFAULT_SPOT_AUDIT_EVERY: u64 = 10;
 
 impl RepoConfig {
     /// The deploy key this repo's git-over-ssh traffic authenticates with:
@@ -120,6 +217,31 @@ impl RepoConfig {
     /// per fetch/push, so this is the only choice point).
     pub fn deploy_key_or<'a>(&'a self, default_key: &'a Path) -> &'a Path {
         self.deploy_key.as_deref().unwrap_or(default_key)
+    }
+
+    /// The post-merge outcome-watch window in days: the registry's
+    /// `outcome_watch_days` when present, [`DEFAULT_OUTCOME_WATCH_DAYS`]
+    /// when absent (M5 P2: absence is a default window, never a silent
+    /// unwatched merge — the caller always gets a positive number of days).
+    pub fn outcome_watch_days(&self) -> u32 {
+        self.outcome_watch_days
+            .unwrap_or(DEFAULT_OUTCOME_WATCH_DAYS)
+    }
+
+    /// The verification-overhead ratio ceiling: the registry's
+    /// `verification_overhead_ratio_max` when present,
+    /// [`DEFAULT_VERIFICATION_OVERHEAD_RATIO_MAX`] when absent (A8:
+    /// absence is a default ceiling, never a silently unguarded tier).
+    pub fn verification_overhead_ratio_max(&self) -> f64 {
+        self.verification_overhead_ratio_max
+            .unwrap_or(DEFAULT_VERIFICATION_OVERHEAD_RATIO_MAX)
+    }
+
+    /// The spot-audit cadence: the registry's `spot_audit_every` when
+    /// present, [`DEFAULT_SPOT_AUDIT_EVERY`] when absent (A4: absence is a
+    /// default rhythm, never a silently unaudited repo).
+    pub fn spot_audit_every(&self) -> u64 {
+        self.spot_audit_every.unwrap_or(DEFAULT_SPOT_AUDIT_EVERY)
     }
 
     /// The PR-body pre-merge checklist (round-2 item 10): the repo's own
@@ -152,6 +274,33 @@ pub struct Settings {
     /// flipped to true only by the human-approved exit-run commit that
     /// proves the factory end-to-end, never by a task itself.
     pub self_modification: bool,
+    /// The claim cap per tick (C5 cybernetic float): a daemon claims at
+    /// most N open tasks in one `tick` pass, deliberately BELOW host
+    /// capacity, so a crashed or anomalous drive cannot serialize the
+    /// whole queue behind one diagnosis — with a suspect row parked, the
+    /// surviving idle slots stay for the next tick instead of burning
+    /// leases on tasks that share its suspicion. Bump deliberately, in
+    /// lockstep with real diagnostic bandwidth. `#[serde(default)]` IS
+    /// permitted: absence removes nothing — the getter answers with
+    /// [`DEFAULT_MAX_PARALLEL_TASKS`], keeping pre-C5 registries
+    /// byte-compatible.
+    #[serde(default)]
+    pub max_parallel_tasks: Option<u64>,
+}
+
+/// The claim cap per tick when the registry omits `max_parallel_tasks`
+/// (C5): one task per tick — the conservative floor. A daemon that wants
+/// more throughput raises the knob; the default never oversubscribes.
+pub const DEFAULT_MAX_PARALLEL_TASKS: u64 = 1;
+
+impl Settings {
+    /// The claim cap per tick: the registry's `max_parallel_tasks` when
+    /// present, [`DEFAULT_MAX_PARALLEL_TASKS`] when absent (C5: absence
+    /// is the conservative default cap, never an unbounded claim walk).
+    pub fn max_parallel_tasks(&self) -> u64 {
+        self.max_parallel_tasks
+            .unwrap_or(DEFAULT_MAX_PARALLEL_TASKS)
+    }
 }
 
 /// The document shape: `{ repos = [ ... ], settings = {...}? }`, written as
@@ -203,6 +352,7 @@ pub fn load_settings(text: &str) -> Settings {
         .and_then(|doc| doc.settings)
         .unwrap_or(Settings {
             self_modification: false,
+            max_parallel_tasks: None,
         })
 }
 
@@ -326,6 +476,10 @@ secrets = ["DISCORD_BOT_TOKEN", "DISCORD_LOGIN_CLIENT_SECRET", "PROVIDER_OPENAI_
             .collect(),
             deploy_key: None,
             is_factory: false,
+            outcome_watch_days: None,
+            verification_overhead_ratio_max: None,
+            spot_audit_every: None,
+            deploy: None,
         }
     }
 
@@ -392,7 +546,7 @@ required_checks = [
 ci_repro = [
   { name = "floorplan matches the code (AGENT.MD §10)", command = "python3 scripts/check_floorplan.py" },
 ]
-reviewers = ["correctness", "security"]
+reviewers = ["correctness", "security", "maintainability"]
 # M4 egress + redaction inventory (11A §2/§6): the build registries the
 # firewall opens for cargo, extra Allowlisted destinations (none today), and
 # the secret NAMES whose values are redacted from traces (values stay
@@ -426,7 +580,11 @@ repo = "DiscordMod"
                 command: "python3 scripts/check_floorplan.py".into(),
             }]
         );
-        assert_eq!(cfg.reviewers, vec!["correctness", "security"]);
+        // M5: maintainability joined every repo's required set.
+        assert_eq!(
+            cfg.reviewers,
+            vec!["correctness", "security", "maintainability"]
+        );
         assert_eq!(
             cfg.worktrees_root,
             PathBuf::from("/home/factory/factory-worktrees")
@@ -452,6 +610,11 @@ repo = "DiscordMod"
         // enforcement stack was proven live).
         assert!(!cfg.is_factory);
         assert!(load_settings(SHIPPED).self_modification);
+        // M5 P2: the shipped file carries no `outcome_watch_days` knob; the
+        // getter answers the default window — an absent key is never a
+        // silently unwatched merge.
+        assert_eq!(cfg.outcome_watch_days, None);
+        assert_eq!(cfg.outcome_watch_days(), DEFAULT_OUTCOME_WATCH_DAYS);
     }
 
     #[test]
@@ -489,7 +652,13 @@ repo = "DiscordMod"
             "the CI judge workflow is protected",
         );
         assert_eq!(cfg.required_checks, vec!["policy-recheck".to_string()]);
-        assert_eq!(cfg.reviewers, vec!["correctness", "security"]);
+        // M5: the maintainability reviewer joined the required set; the
+        // correctness-first order is load-bearing (Tier 1 truncates to the
+        // first entry, 8A §6).
+        assert_eq!(
+            cfg.reviewers,
+            vec!["correctness", "security", "maintainability"]
+        );
         // Round-2 item 9: the factory protects the file that DEFINES the
         // gate commands and the image the sandbox is built from, and the
         // self-modification targets stay deliberately unprotected.
@@ -525,12 +694,18 @@ repo = "DiscordMod"
             Path::new("/run/secrets/discordmod_deploy_key"),
             "entries without the field keep the daemon default"
         );
+        // M5 P2: outcome watching is on for both entries — explicit window
+        // or default, `outcome_watch_days()` never answers zero, so a merge
+        // is never silently unwatched whichever way the file spells it.
+        assert!(cfg.outcome_watch_days() > 0, "factory merges are watched");
+        assert!(dm.outcome_watch_days() > 0, "discordmod merges are watched");
         // The gate: schedulability follows [settings].
         let settings = load_settings(&text);
         assert!(settings.self_modification);
         assert!(schedulable(&settings, cfg).is_ok());
         let closed = Settings {
             self_modification: false,
+            max_parallel_tasks: None,
         };
         assert!(schedulable(&closed, cfg).is_err());
         assert!(schedulable(&closed, dm).is_ok());
@@ -623,6 +798,110 @@ repo = "DiscordMod"
     }
 
     #[test]
+    fn outcome_watch_days_defaults_to_seven_and_parses_explicit() {
+        // Absence is not a disabled watch (M5 P2): the getter answers the
+        // default window; a present key is the window itself.
+        let repos = parse_registry(EXAMPLE).expect("registry parses");
+        assert_eq!(repos[0].outcome_watch_days, None);
+        assert_eq!(repos[0].outcome_watch_days(), DEFAULT_OUTCOME_WATCH_DAYS);
+        let text = EXAMPLE.replace(
+            "egress_allow = []\n",
+            "egress_allow = []\noutcome_watch_days = 14\n",
+        );
+        assert_ne!(text, EXAMPLE, "fixture replacement applied");
+        let repos = parse_registry(&text).expect("explicit outcome_watch_days parses");
+        assert_eq!(repos[0].outcome_watch_days, Some(14));
+        assert_eq!(repos[0].outcome_watch_days(), 14);
+    }
+
+    #[test]
+    fn verification_overhead_ratio_max_defaults_to_three_and_parses_explicit() {
+        // Absence is not an unguarded tier (A8): the getter answers the
+        // default ceiling; a present key is the ceiling itself.
+        let repos = parse_registry(EXAMPLE).expect("registry parses");
+        assert_eq!(repos[0].verification_overhead_ratio_max, None);
+        assert_eq!(
+            repos[0].verification_overhead_ratio_max(),
+            DEFAULT_VERIFICATION_OVERHEAD_RATIO_MAX
+        );
+        let text = EXAMPLE.replace(
+            "egress_allow = []\n",
+            "egress_allow = []\nverification_overhead_ratio_max = 1.5\n",
+        );
+        assert_ne!(text, EXAMPLE, "fixture replacement applied");
+        let repos = parse_registry(&text).expect("explicit verification_overhead_ratio_max parses");
+        assert_eq!(repos[0].verification_overhead_ratio_max, Some(1.5));
+        assert_eq!(repos[0].verification_overhead_ratio_max(), 1.5);
+    }
+
+    #[test]
+    fn spot_audit_every_defaults_to_ten_and_parses_explicit() {
+        // Absence is not an unaudited repo (A4): the getter answers the
+        // default cadence; a present key is the cadence itself.
+        let repos = parse_registry(EXAMPLE).expect("registry parses");
+        assert_eq!(repos[0].spot_audit_every, None);
+        assert_eq!(repos[0].spot_audit_every(), DEFAULT_SPOT_AUDIT_EVERY);
+        let text = EXAMPLE.replace(
+            "egress_allow = []\n",
+            "egress_allow = []\nspot_audit_every = 4\n",
+        );
+        assert_ne!(text, EXAMPLE, "fixture replacement applied");
+        let repos = parse_registry(&text).expect("explicit spot_audit_every parses");
+        assert_eq!(repos[0].spot_audit_every, Some(4));
+        assert_eq!(repos[0].spot_audit_every(), 4);
+    }
+
+    #[test]
+    fn deploy_subtable_defaults_absent_and_parses_full() {
+        // M5 deploy ownership: absence of `[repos.deploy]` means NO
+        // factory-owned deploy path (the CLI dies exit 2 on it, never a
+        // guessed target); a present sub-table pins what the repo deviates
+        // from the crate defaults, and unpinned keys fall through to
+        // env/defaults at the CLI seam.
+        let repos = parse_registry(EXAMPLE).expect("registry parses");
+        assert_eq!(repos[0].deploy, None);
+        let text = EXAMPLE.replace(
+            "egress_allow = []\n",
+            "egress_allow = []\ndeploy = { driver = \"docker-ssh\", dir = \"/opt/discord-bot\", repo_url = \"git@github.com:Ajohnson-1/discord-bot.git\", image_repo = \"ghcr.io/ajohnson-1/discord-bot\", base_branch = \"master\" }\n",
+        );
+        assert_ne!(text, EXAMPLE, "fixture replacement applied");
+        let repos = parse_registry(&text).expect("[repos.deploy] sub-table parses");
+        let d = repos[0].deploy.as_ref().expect("deploy sub-table present");
+        assert_eq!(d.driver.as_deref(), Some("docker-ssh"));
+        assert_eq!(d.dir.as_deref(), Some("/opt/discord-bot"));
+        assert_eq!(
+            d.repo_url.as_deref(),
+            Some("git@github.com:Ajohnson-1/discord-bot.git")
+        );
+        assert_eq!(
+            d.image_repo.as_deref(),
+            Some("ghcr.io/ajohnson-1/discord-bot")
+        );
+        assert_eq!(d.base_branch.as_deref(), Some("master"));
+        // Every key is optional: unpinned ones fall through, not empty.
+        assert_eq!(d.user, None);
+        assert_eq!(d.key_path, None);
+        // The sub-table is strict like everything else: an invented key is
+        // a hard parse failure, never a silently dropped knob.
+        let bad = text.replace(
+            "driver = \"docker-ssh\"",
+            "driver = \"docker-ssh\", port = 22",
+        );
+        assert!(
+            parse_registry(&bad).is_err(),
+            "an invented deploy key must fail the load, not default away"
+        );
+        // A driver typo is CARRIED verbatim by core (no factory-deploy
+        // dependency here); the CLI's parse is what refuses it.
+        let typo = text.replace("docker-ssh", "kubernetes");
+        let repos = parse_registry(&typo).expect("core carries the raw name");
+        assert_eq!(
+            repos[0].deploy.as_ref().unwrap().driver.as_deref(),
+            Some("kubernetes")
+        );
+    }
+
+    #[test]
     fn missing_settings_table_means_gate_closed() {
         // No [settings] at all, and a malformed one, both read as
         // self_modification = false: absence is never permission (11A §2).
@@ -644,12 +923,35 @@ repo = "DiscordMod"
     }
 
     #[test]
+    fn max_parallel_tasks_defaults_to_one_and_parses_explicit() {
+        // Absence is the conservative cap (C5): the getter answers 1; a
+        // present key is the cap itself. A malformed `[settings]` still
+        // reads every gate closed AND the cap at its default — a broken
+        // table never opens throughput either.
+        let s = load_settings("[settings]\nself_modification = true\n");
+        assert_eq!(s.max_parallel_tasks, None);
+        assert_eq!(s.max_parallel_tasks(), DEFAULT_MAX_PARALLEL_TASKS);
+        let s = load_settings("[settings]\nself_modification = true\nmax_parallel_tasks = 4\n");
+        assert_eq!(s.max_parallel_tasks, Some(4));
+        assert_eq!(s.max_parallel_tasks(), 4);
+        let s = load_settings("[settings]\nself_modification = \"yes\"\nmax_parallel_tasks = 4\n");
+        assert!(!s.self_modification, "malformed gate still reads closed");
+        assert_eq!(
+            s.max_parallel_tasks(),
+            DEFAULT_MAX_PARALLEL_TASKS,
+            "malformed table falls back to the whole default shape"
+        );
+    }
+
+    #[test]
     fn schedulable_refuses_self_modification_while_flagged_off() {
         let closed = Settings {
             self_modification: false,
+            max_parallel_tasks: None,
         };
         let open = Settings {
             self_modification: true,
+            max_parallel_tasks: None,
         };
         let mut cfg = example();
         // Non-factory repos schedule regardless of the gate.

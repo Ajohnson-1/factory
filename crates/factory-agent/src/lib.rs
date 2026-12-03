@@ -31,6 +31,7 @@ pub enum AgentRole {
     Implementer,
     CorrectnessReviewer,
     SecurityReviewer,
+    MaintainabilityReviewer,
 }
 
 impl AgentRole {
@@ -43,6 +44,7 @@ impl AgentRole {
             "implementer" => Some(AgentRole::Implementer),
             "correctness" => Some(AgentRole::CorrectnessReviewer),
             "security" => Some(AgentRole::SecurityReviewer),
+            "maintainability" => Some(AgentRole::MaintainabilityReviewer),
             _ => None,
         }
     }
@@ -54,6 +56,7 @@ impl AgentRole {
             AgentRole::Implementer => "implementer.md",
             AgentRole::CorrectnessReviewer => "correctness.md",
             AgentRole::SecurityReviewer => "security.md",
+            AgentRole::MaintainabilityReviewer => "maintainability.md",
         }
     }
 }
@@ -694,6 +697,7 @@ fn parse_finding_class(s: &str) -> Option<FindingClass> {
         "non_blocking_suggestion" => Some(FindingClass::NonBlockingSuggestion),
         "human_question" => Some(FindingClass::HumanQuestion),
         "false_positive" => Some(FindingClass::FalsePositive),
+        "maintainability" => Some(FindingClass::Maintainability),
         _ => None,
     }
 }
@@ -723,7 +727,7 @@ pub fn parse_reviewer(
         }
         if parse_finding_class(&f.class).is_none() {
             return Err(RuntimeError::Parse(format!(
-                "{reviewer} finding class {:?} is not blocking_defect|non_blocking_suggestion|human_question|false_positive",
+                "{reviewer} finding class {:?} is not blocking_defect|non_blocking_suggestion|human_question|false_positive|maintainability",
                 f.class
             )));
         }
@@ -1006,6 +1010,24 @@ mod tests {
     }
 
     #[test]
+    fn parse_reviewer_maintainability_class_accepted() {
+        // M5 P1: the maintainability reviewer files against the shared
+        // finding vocabulary; its class parses and never blocks by class.
+        let text = "```json\n{\"status\":\"changes\",\"findings\":[\
+            {\"file\":\"src/lib.rs\",\"line\":12,\"severity\":\"major\",\
+            \"class\":\"maintainability\",\"rationale\":\"duplicated gate logic\"}]}\n```";
+        let v = parse_reviewer(text, "maintainability", FROZEN_SHA).unwrap();
+        let rows = reviewer_findings(&v, "maintainability", FROZEN_SHA);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].class,
+            factory_core::finding::FindingClass::Maintainability
+        );
+        assert_eq!(rows[0].reviewer, "maintainability");
+        assert!(!rows[0].blocks(), "class alone never blocks (8A §2)");
+    }
+
+    #[test]
     fn parse_reviewer_sha_mismatch_rejected() {
         // absent echo is allowed (lenient); a present one MUST match the
         // frozen round SHA (8A §1.4)
@@ -1074,6 +1096,10 @@ mod tests {
             AgentRole::from_name("security"),
             Some(AgentRole::SecurityReviewer)
         );
+        assert_eq!(
+            AgentRole::from_name("maintainability"),
+            Some(AgentRole::MaintainabilityReviewer)
+        );
         assert_eq!(AgentRole::from_name("qa"), None);
         assert_eq!(AgentRole::Planner.prompt_file(), "planner.md");
         assert_eq!(AgentRole::Implementer.prompt_file(), "implementer.md");
@@ -1082,6 +1108,10 @@ mod tests {
             "correctness.md"
         );
         assert_eq!(AgentRole::SecurityReviewer.prompt_file(), "security.md");
+        assert_eq!(
+            AgentRole::MaintainabilityReviewer.prompt_file(),
+            "maintainability.md"
+        );
     }
 
     #[test]
