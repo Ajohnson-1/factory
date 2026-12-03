@@ -1822,7 +1822,13 @@ impl Worker {
                 .rev()
                 .find_map(|r| matches!(r.event, TaskEvent::Merged { .. }).then_some(r.at));
             let pr_number = replay.iter().rev().find_map(|r| match &r.event {
-                TaskEvent::PrCreated { pr_number, .. } => Some(*pr_number),
+                // The Dec-1 closeout bug (M4-review finding 7) appended a
+                // synthetic `PrCreated` with `pr_number: 0` under a
+                // distinct key; that fact is history now and the log is
+                // immutable, so the read skips zeros and takes the last
+                // REAL number. A log whose only number is 0 stays
+                // unwatchable rather than probing `/pulls/0` forever.
+                TaskEvent::PrCreated { pr_number, .. } if *pr_number != 0 => Some(*pr_number),
                 _ => None,
             });
             let (Some(merged_at), Some(pr_number)) = (merged_at, pr_number) else {
@@ -4208,6 +4214,122 @@ outcome_watch_days = 0
             store.project(id).expect("project").state,
             TaskState::Planning,
             "the row is untouched"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn outcome_observer_skips_the_historical_zero_pr_number() {
+        // Task 9's real log carries a second, synthetic `PrCreated` with
+        // `pr_number: 0` (Dec-1 closeout bug, M4-review finding 7 — fixed
+        // going forward, but the LOG is immutable history). The observer
+        // must probe the last NONZERO number: probing `/pulls/0` returns
+        // 404 every day forever, which is exactly what the live daemon
+        // printed for task 9 before this read fix.
+        let (store, db_path) = temp_store("outcome-zero");
+        let merged_at = outcome_now();
+        let (store, db_path) = temp_store("outcome-zero");
+        let merged_at = outcome_now();
+        let id = store
+            .create_task("poisoned log", "watched")
+            .expect("create");
+        let sha = "f".repeat(40);
+        // Legal chain carrying BOTH numbers: the real `PrCreated(25)`, a
+        // blocking round that returns the row to `Implementing`, then the
+        // synthetic `PrCreated(0)` a pre-fix merged closeout appended —
+        // exactly task 9's shape (its 0 landed in a recovery replay out of
+        // `Implementing`, keys `m3:prcreated:9:<new head>`).
+        let evs: Vec<(TaskEvent, String)> = vec![
+            (
+                TaskEvent::PlanningStarted {
+                    run_id: format!("factory-task{id}-planner-1"),
+                },
+                format!("m5z:plan:{id}"),
+            ),
+            (
+                TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h".into(),
+                    tier: RiskTier::Tier2,
+                },
+                format!("m5z:gen:{id}:1"),
+            ),
+            (
+                TaskEvent::PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+                format!("m5z:appr:{id}:1"),
+            ),
+            (
+                TaskEvent::ImplementationStarted {
+                    run_id: format!("factory-task{id}-implementer-1"),
+                },
+                format!("m5z:impl:{id}"),
+            ),
+            (
+                TaskEvent::PrCreated {
+                    pr_number: 25,
+                    head_sha: sha.clone(),
+                },
+                format!("pr:{id}:25"),
+            ),
+            (
+                TaskEvent::CiStarted {
+                    head_sha: sha.clone(),
+                },
+                format!("m5z:ci1:{id}:{sha}"),
+            ),
+            (
+                TaskEvent::FindingsConsolidated {
+                    head_sha: sha.clone(),
+                    blocking: 1,
+                },
+                format!("m5z:cons1:{id}:{sha}"),
+            ),
+            (
+                TaskEvent::PrCreated {
+                    pr_number: 0,
+                    head_sha: sha.clone(),
+                },
+                format!("m5z:poison:{id}"),
+            ),
+            (
+                TaskEvent::CiStarted {
+                    head_sha: sha.clone(),
+                },
+                format!("m5z:ci2:{id}:{sha}"),
+            ),
+            (
+                TaskEvent::ReviewStarted {
+                    head_sha: sha.clone(),
+                },
+                format!("m5z:rev:{id}:{sha}"),
+            ),
+            (
+                TaskEvent::FindingsConsolidated {
+                    head_sha: sha.clone(),
+                    blocking: 0,
+                },
+                format!("m5z:cons2:{id}:{sha}"),
+            ),
+            (TaskEvent::Merged { sha }, format!("m5z:merged:{id}")),
+        ];
+        for (e, k) in &evs {
+            store.record(id, e, k).expect("seed");
+        }
+        let (mut worker, dir) = outcome_worker(&db_path, "outcome-zero");
+        let probe = ScriptedProbe::new(Ok(None));
+        worker.outcome_probe = Box::new(probe.clone());
+        worker
+            .observe_merged_outcomes(merged_at + TimeDelta::hours(1), &mut Vec::new())
+            .expect("observe");
+        assert_eq!(probe.calls(), 1, "the poisoned log is still watchable");
+        assert_eq!(
+            probe.last_call().map(|c| c.0),
+            Some(25),
+            "the probe sees the real PR number, not the synthetic zero"
         );
         let _ = std::fs::remove_dir_all(&dir);
         clean(&db_path);
