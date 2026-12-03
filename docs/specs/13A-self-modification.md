@@ -129,6 +129,53 @@ appends, exit codes logged) ran against the real deploy host on
 2026-12-03. The self driver's semantics stay pinned in-crate by unit
 tests, including the C2 crash-window test.
 
+**Restart signal (M6 P1, 2026-12-03; liveness corrected by review round 2,
+finding 1, owner decision A).** Under the directive above the daemon owns
+neither its image build nor its container recreate, so a merged factory PR
+is not deployable by the daemon. What the daemon DOES own is the timing of
+its own unavailability, so P1 shipped the part that is true: the merged hook
+(`worker::finish_drive_outcome`, factory-repo `Merged` only) arms a sentinel
+at `/var/lib/factory/restart-requested` (`FACTORY_RESTART_SENTINEL`
+override; inside the `factory-home` volume, so it survives the container
+that wrote it). The poll loop honors it at the first tick where NO task
+holds a live lease (`worker::restart_is_due`/`any_live_lease` — a sibling
+discordmod implementer is never cut mid-run; the request is deferred, never
+dropped, so liveness is bounded by the longest running sibling task, not by
+a fixed cycle time), prints the restart voice, and exits
+`DAEMON_RESTART_EXIT` = 75 (`EX_TEMPFAIL`). The restart MECHANISM is the
+existing `restart: unless-stopped` policy (`compose.yaml:11`), which restarts
+on any exit code — so `compose.yaml` is deliberately UNCHANGED (M6 review
+round 1 finding 2: a protected-path edit buying zero behavior). The boot
+consumes (deletes) the sentinel before its first lease claim, so a request
+is never lost and never replayed.
+
+**What the restart does NOT do (the correction, with its evidence).** A
+policy restart is a `docker restart`, which reuses the container's pinned
+image ID: on the live host `factory-factory-1` ran `sha256:34e8e44e…` while
+the `factory:local` tag already pointed at `sha256:23f66086a05f`, and
+`Dockerfile:16` bakes the binary in (`COPY .docker-bin/factory`). So a
+sentinel restart re-runs the OLD binary — it does not deploy the merge.
+Recreate, which would pick the new image, is not available to the daemon
+from inside: `docker exec factory-factory-1 docker compose version` → "'compose' is not a docker command"
+(the daemon image carries the docker CLI, not the compose plugin). The
+liveness statement is therefore: **the sentinel guarantees a safe,
+orchestrator-scheduled restart point at a lease-idle tick; the merged change
+is live only at the next image fold-forward (`make daemon`), which stays a
+human act alongside the merge trigger (13A §5).** The alternatives that would
+close the remaining gap — bind-mounting the binary over the image copy (one
+protected `compose.yaml` line plus a daemon-run release build), or a
+daemon-built image with a sibling-driven recreate (a stop/start crash window
+owned by nobody, and no compose-carrying image today) — were measured and
+declined for this milestone; the daemon's voice and this note carry the
+pending-deploy fact until they are not.
+
+## 3b. What is NOT changed by M6 P1
+
+`compose.yaml` (restart policy already correct), `factory-cli` verbs (no new
+human command; `daemon` only gained an exit code), and the event/state
+machine (the sentinel is a file, not an event — a merge that already landed
+needs no second fact in the log).
+
 ## 4. The test contract is unchanged and enforced twice
 
 `make fmt` / `make clippy -- -D warnings` / `make test` run as the entry's
