@@ -1330,7 +1330,11 @@ impl Worker {
                 continue;
             }
             let claimed = self.store.claim(id, &self.owner, self.lease_ttl_secs)?;
-            if claimed {
+            if claimed && launch_eligible(row.state) {
+                // Credit is spent only by claims that CAN launch (see the
+                // cap comment above): a walked human-parked row or an
+                // `AwaitingMerge` poll releases at the bottom of the
+                // iteration having launched nothing and consumed nothing.
                 claims_this_tick += 1;
             }
             let unfinished = self.store.unfinished_runs(id)?;
