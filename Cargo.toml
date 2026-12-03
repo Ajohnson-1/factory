@@ -9,6 +9,7 @@ members = [
     "crates/factory-git",
     "crates/factory-github",
     "crates/factory-verify",
+    "crates/factory-deploy",
     "crates/factory-cli",
 ]
 
