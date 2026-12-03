@@ -136,6 +136,21 @@ pub struct RepoConfig {
     /// byte-compatible.
     #[serde(default)]
     pub verification_overhead_ratio_max: Option<f64>,
+    /// Scope-drift warning threshold as a ratio of drifted tasks to this
+    /// repo's tasks (M6 P2, cybernetic A2): at or above it, `factory approve`
+    /// prints the repo's drift rate beside the plan hash at the human's
+    /// decision point, and the implementer prompt gains the scope-discipline
+    /// sentence. Informational only — the sensor NEVER gates (S3*, same rule
+    /// as the reviewer miss-rates): a drifted task already parks itself for a
+    /// human, and warning about a task that re-parks on its own buys nothing.
+    /// Default 0.4 is deliberate (round-1 finding 7): today's DiscordMod rate
+    /// (4/9 = 44%) warns on the day this ships, so the 30% exit target is the
+    /// measured human response downstream of the warning — the chain is
+    /// warning → tighter scope at approve → less drift next round, stated not
+    /// assumed. `#[serde(default)]` IS permitted: absence removes nothing —
+    /// the getter answers with [`DEFAULT_DRIFT_WARN_THRESHOLD`].
+    #[serde(default)]
+    pub drift_warn_threshold: Option<f64>,
     /// Spot-audit cadence (A4): every N-th newly-observed `Merged` task
     /// across this daemon gets a fresh, unpredictable out-of-round spot
     /// audit of the merged sha. `#[serde(default)]` IS permitted: absence
@@ -203,6 +218,13 @@ pub const DEFAULT_OUTCOME_WATCH_DAYS: u32 = 7;
 /// verification is a tax, not a guardrail.
 pub const DEFAULT_VERIFICATION_OVERHEAD_RATIO_MAX: f64 = 3.0;
 
+/// The scope-drift warning threshold when the registry omits
+/// `drift_warn_threshold` (M6 P2): 40%, set above the exit target (30%) on
+/// purpose — the warning is the human's lever at `approve`, and the target is
+/// the response it produces (round-1 finding 7). Absence is a default
+/// threshold, never a silently unmonitored repo.
+pub const DEFAULT_DRIFT_WARN_THRESHOLD: f64 = 0.4;
+
 /// The spot-audit cadence when the registry omits `spot_audit_every`
 /// (A4): one out-of-round spot audit per ten merged tasks — enough that
 /// S3* cannot predict which merge gets audited, few enough that the
@@ -235,6 +257,30 @@ impl RepoConfig {
     pub fn verification_overhead_ratio_max(&self) -> f64 {
         self.verification_overhead_ratio_max
             .unwrap_or(DEFAULT_VERIFICATION_OVERHEAD_RATIO_MAX)
+    }
+
+    /// The scope-drift warn decision (M6 P2, cybernetic A2): the one rule
+    /// both surfaces call — `factory approve` prints what this answers, the
+    /// implementer prompt prepends what this answers. `None` when the repo has
+    /// no tasks (no denominator, so no rate to claim) or when its rate sits
+    /// below its threshold; `Some((rate, threshold))` at or above it. The
+    /// caller renders the sentence; this never prints and never gates.
+    pub fn drift_warns(&self, drifted: usize, total: usize) -> Option<(f64, f64)> {
+        if total == 0 {
+            return None;
+        }
+        let threshold = self.drift_warn_threshold();
+        let rate = drifted as f64 / total as f64;
+        (rate >= threshold).then_some((rate, threshold))
+    }
+
+    /// The scope-drift warning threshold: the registry's
+    /// `drift_warn_threshold` when present,
+    /// [`DEFAULT_DRIFT_WARN_THRESHOLD`] when absent (M6 P2: absence is the
+    /// shipped threshold, never a repo that drifts unremarked).
+    pub fn drift_warn_threshold(&self) -> f64 {
+        self.drift_warn_threshold
+            .unwrap_or(DEFAULT_DRIFT_WARN_THRESHOLD)
     }
 
     /// The spot-audit cadence: the registry's `spot_audit_every` when
@@ -485,6 +531,7 @@ secrets = ["DISCORD_BOT_TOKEN", "DISCORD_LOGIN_CLIENT_SECRET", "PROVIDER_OPENAI_
             is_factory: false,
             outcome_watch_days: None,
             verification_overhead_ratio_max: None,
+            drift_warn_threshold: None,
             spot_audit_every: None,
             deploy: None,
         }
@@ -819,6 +866,72 @@ secrets = ["DISCORD_BOT_TOKEN", "DISCORD_LOGIN_CLIENT_SECRET", "PROVIDER_OPENAI_
         let repos = parse_registry(&text).expect("explicit verification_overhead_ratio_max parses");
         assert_eq!(repos[0].verification_overhead_ratio_max, Some(1.5));
         assert_eq!(repos[0].verification_overhead_ratio_max(), 1.5);
+    }
+
+    #[test]
+    fn drift_warn_threshold_defaults_to_point_four_and_parses_explicit() {
+        // Absence is not an unmonitored repo (M6 P2): the getter answers the
+        // shipped threshold; a present key is the threshold itself. 0.4 sits
+        // ABOVE the review's < 30% exit target on purpose — the warn marks
+        // "act on it now", the target marks "the loop is healthy" — and it is
+        // chosen so today's DiscordMod board (4 drifted of 9) warns on day one.
+        let repos = parse_registry(EXAMPLE).expect("registry parses");
+        assert_eq!(repos[0].drift_warn_threshold, None);
+        assert_eq!(
+            repos[0].drift_warn_threshold(),
+            DEFAULT_DRIFT_WARN_THRESHOLD
+        );
+        assert_eq!(DEFAULT_DRIFT_WARN_THRESHOLD, 0.4);
+        let text = EXAMPLE.replace(
+            "egress_allow = []\n",
+            "egress_allow = []\ndrift_warn_threshold = 0.9\n",
+        );
+        assert_ne!(text, EXAMPLE, "fixture replacement applied");
+        let repos = parse_registry(&text).expect("explicit drift_warn_threshold parses");
+        assert_eq!(repos[0].drift_warn_threshold, Some(0.9));
+        assert_eq!(repos[0].drift_warn_threshold(), 0.9);
+    }
+
+    #[test]
+    fn drift_warns_answers_at_the_threshold_and_never_without_a_denominator() {
+        // One predicate behind both surfaces (approve voice + implementer
+        // prompt), so its edges belong to the core that owns it: a repo with
+        // no tasks has no rate to claim; a rate under its knob stays quiet;
+        // at or above it the caller gets both numbers to print.
+        let repos = parse_registry(EXAMPLE).expect("registry parses");
+        let cfg = &repos[0];
+        assert_eq!(cfg.drift_warns(0, 0), None, "no denominator, no claim");
+        assert_eq!(cfg.drift_warns(3, 9), None, "0.33 under the 0.4 knob");
+        assert_eq!(
+            cfg.drift_warns(4, 9),
+            Some((4.0 / 9.0, 0.4)),
+            "today's DiscordMod board warns"
+        );
+        assert_eq!(
+            cfg.drift_warns(2, 5),
+            Some((0.4, 0.4)),
+            "the boundary belongs to the warn"
+        );
+        // The registry-raised knob silences the same board.
+        let text = EXAMPLE.replace(
+            "egress_allow = []\n",
+            "egress_allow = []\ndrift_warn_threshold = 0.9\n",
+        );
+        let raised = parse_registry(&text).expect("raised knob parses");
+        assert_eq!(raised[0].drift_warns(4, 9), None);
+        assert_eq!(
+            raised[0].drift_warns(9, 9),
+            Some((1.0, 0.9)),
+            "a fully drifted repo clears any knob"
+        );
+        // A knob of 0 warns on a clean board: the rate is 0.0 and the
+        // threshold 0.0, and the caller prints the measurement either way.
+        let always = EXAMPLE.replace(
+            "egress_allow = []\n",
+            "egress_allow = []\ndrift_warn_threshold = 0.0\n",
+        );
+        let always = parse_registry(&always).expect("zero knob parses");
+        assert_eq!(always[0].drift_warns(0, 5), Some((0.0, 0.0)));
     }
 
     #[test]

@@ -1278,9 +1278,20 @@ pub fn drive_implementation(
 
     // 2.-4. implementer attempt(s) behind the dispatch budget gate.
     let base_prompt = read_prompt_file(prompts_dir, "implementer.md")?;
-    let impl_prompt = format!(
-        "{base_prompt}\n\n## Approved plan (hash `{}`)\n\n{}\n\n## Task\n\n{}\n{fix_packet}",
-        plan.hash, plan.body, prompt
+    // M6 P2 (cybernetic A2): the same repo drift rate the approve voice
+    // printed, arriving beside the declared scope at the moment the delta is
+    // written. Advisory by construction: an aggregate-read failure removes
+    // the sentence, never the drive (the scope gate itself is `plan::scope_drift`
+    // downstream and does not consult this number).
+    let drift_note = repo_drift(store, &cfg.name)
+        .and_then(|(drifted, total)| scope_discipline_note(cfg, drifted, total));
+    let impl_prompt = implementer_prompt(
+        &base_prompt,
+        &plan.hash,
+        &plan.body,
+        &prompt,
+        &fix_packet,
+        drift_note.as_deref(),
     );
     let verdict = match run_implementer_attempt(
         store,
@@ -2236,6 +2247,56 @@ pub(crate) fn read_prompt_file(prompts_dir: &Path, name: &str) -> Result<String,
     })
 }
 
+/// This repo's A2 drift observation from the aggregate `factory status`
+/// prints: `Some((drifted, total))` when the repo carries tasks, `None` when
+/// it has none (no denominator) or the aggregate could not be read. `None`
+/// removes the drift sentence; it never touches the drive.
+fn repo_drift(store: &Store, repo: &str) -> Option<(usize, usize)> {
+    store
+        .drift_stats()
+        .ok()?
+        .into_iter()
+        .find(|(name, _, _)| name == repo)
+        .map(|(_, drifted, total)| (drifted, total))
+}
+
+/// The M6 P2 scope-tightening sentence, keyed to the same registry knob
+/// (`drift_warn_threshold`) the approve voice reads, through the same core
+/// predicate ([`RepoConfig::drift_warns`]) — one rule, two surfaces. Placed
+/// immediately BEFORE the approved-plan block (so it reads as a rule about
+/// the scope below it, not as part of the role text), and worded as the
+/// mechanical fact it is: touching a path outside the declaration parks the
+/// task, which is the round this sentence is trying to save.
+fn scope_discipline_note(cfg: &RepoConfig, drifted: usize, total: usize) -> Option<String> {
+    let (rate, threshold) = cfg.drift_warns(drifted, total)?;
+    Some(format!(
+        "## Scope discipline (read before you touch anything)\n\n\
+         This repo has drifted on {drifted} of {total} tasks (rate {rate:.2}, threshold {threshold} \
+         in `config/repos.toml`). Touch ONLY the paths the approved plan declares: a single path \
+         outside them revokes the approval and parks the task for a fresh plan, approve and review \
+         round. If the work genuinely needs another file, do not touch it — say so in your summary \
+         and let the human widen the scope.\n\n"
+    ))
+}
+
+/// The implementer prompt assembly, extracted so the drift sentence's
+/// position is pinned by a test rather than asserted by eye: role text, then
+/// the optional drift rule, then the approved plan, the task, and the fix
+/// packet. Byte-identical to the pre-M6 format when no note is given.
+fn implementer_prompt(
+    base_prompt: &str,
+    plan_hash: &str,
+    plan_body: &str,
+    task_prompt: &str,
+    fix_packet: &str,
+    drift_note: Option<&str>,
+) -> String {
+    let note = drift_note.unwrap_or_default();
+    format!(
+        "{base_prompt}\n\n{note}## Approved plan (hash `{plan_hash}`)\n\n{plan_body}\n\n## Task\n\n{task_prompt}\n{fix_packet}"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2502,6 +2563,146 @@ mod tests {
             store.project(id).expect("project").state,
             TaskState::Implementing
         );
+    }
+
+    /// The M6 P2 registry fixture: `drifty` carries no threshold (the shipped
+    /// default 0.4 governs), `tidy` raises its own to 0.9, `clean` is default
+    /// with no drifted tasks.
+    const DRIFT_REGISTRY: &str = r#"
+[[repos]]
+name = "drifty"
+github = { owner = "tester", repo = "Drifty" }
+checkout = "/src/Drifty"
+base_branch = "master"
+runner_image = "factory-runner-rust:local"
+checks = ["cargo test --workspace"]
+protected_paths = []
+env_allowlist = ["PATH"]
+worktrees_root = "/worktrees"
+required_checks = []
+reviewers = ["correctness"]
+registries = ["crates.io"]
+egress_allow = []
+secrets = []
+
+[[repos]]
+name = "tidy"
+github = { owner = "tester", repo = "Tidy" }
+checkout = "/src/Tidy"
+base_branch = "master"
+runner_image = "factory-runner-rust:local"
+checks = ["cargo test --workspace"]
+protected_paths = []
+env_allowlist = ["PATH"]
+worktrees_root = "/worktrees"
+required_checks = []
+reviewers = ["correctness"]
+registries = ["crates.io"]
+egress_allow = []
+secrets = []
+drift_warn_threshold = 0.9
+
+[[repos]]
+name = "clean"
+github = { owner = "tester", repo = "Clean" }
+checkout = "/src/Clean"
+base_branch = "master"
+runner_image = "factory-runner-rust:local"
+checks = ["cargo test --workspace"]
+protected_paths = []
+env_allowlist = ["PATH"]
+worktrees_root = "/worktrees"
+required_checks = []
+reviewers = ["correctness"]
+registries = ["crates.io"]
+egress_allow = []
+secrets = []
+"#;
+
+    fn drift_repo(name: &str) -> RepoConfig {
+        factory_core::repo::parse_registry(DRIFT_REGISTRY)
+            .expect("drift fixture registry parses")
+            .into_iter()
+            .find(|c| c.name == name)
+            .expect("fixture entry")
+    }
+
+    /// Seed `total` tasks in `repo`, the first `drifted` of them with a real
+    /// `ScopeDriftDetected` event, so `drift_stats` answers from live rows.
+    fn seed_drift(store: &Store, repo: &str, drifted: usize, total: usize) {
+        for n in 0..total {
+            let id = store
+                .create_task(&format!("{repo} task {n}"), repo)
+                .expect("create");
+            to_implementing(store, id);
+            if n < drifted {
+                store
+                    .record(
+                        id,
+                        &TaskEvent::ScopeDriftDetected {
+                            paths: vec![format!("src/outside{n}.rs")],
+                        },
+                        &format!("drift-{repo}-{id}"),
+                    )
+                    .expect("drift");
+            }
+        }
+    }
+
+    #[test]
+    fn the_scope_note_rides_the_implementer_prompt_at_the_registry_rate() {
+        // M6 P2: the same `drift_warn_threshold` the approve voice reads,
+        // through the same core predicate. At/above it the implementer is
+        // told which paths are its contract; below it the prompt is what it
+        // was before this milestone, byte for byte. A repo with no tasks has
+        // no rate to claim, so it gets no sentence either.
+        let (store, path) = temp_store("drift-note");
+        seed_drift(&store, "drifty", 1, 2); // 0.50 ≥ default 0.4
+        seed_drift(&store, "tidy", 1, 2); // 0.50 < its own 0.9
+        seed_drift(&store, "clean", 0, 2); // 0.00 < default 0.4
+        let base = "ROLE TEXT";
+        let plain = implementer_prompt(base, "h1", "PLAN BODY", "TASK", "", None);
+        assert_eq!(
+            plain, "ROLE TEXT\n\n## Approved plan (hash `h1`)\n\nPLAN BODY\n\n## Task\n\nTASK\n",
+            "the no-note prompt is the pre-M6 format unchanged"
+        );
+        for (repo, want_note) in [("drifty", true), ("tidy", false), ("clean", false)] {
+            let cfg = drift_repo(repo);
+            let drift = repo_drift(&store, repo).expect("repo has tasks, so it has a rate");
+            let note = scope_discipline_note(&cfg, drift.0, drift.1);
+            assert_eq!(
+                note.is_some(),
+                want_note,
+                "{repo} at {drift:?} (threshold {}) must {} warn",
+                cfg.drift_warn_threshold(),
+                if want_note { "" } else { "not" }
+            );
+            let prompt = implementer_prompt(base, "h1", "PLAN BODY", "TASK", "", note.as_deref());
+            if want_note {
+                let note = note.expect("warned above");
+                assert!(
+                    note.contains("1 of 2 tasks") && note.contains("rate 0.50, threshold 0.4"),
+                    "the sentence names the measured rate and its knob: {note}"
+                );
+                assert!(
+                    prompt.find("Scope discipline").expect("note present")
+                        < prompt.find("## Approved plan").expect("plan block"),
+                    "the rule reads before the scope it governs: {prompt}"
+                );
+                assert!(
+                    prompt.starts_with("ROLE TEXT\n\n## Scope discipline"),
+                    "the role text keeps the head of the prompt: {prompt}"
+                );
+            } else {
+                assert_eq!(
+                    prompt, plain,
+                    "{repo} below its threshold gets the unchanged prompt"
+                );
+            }
+        }
+        // A repo the store knows nothing about: no row, no rate, no note.
+        assert!(repo_drift(&store, "unseen").is_none());
+        clean(&path);
     }
 
     #[test]

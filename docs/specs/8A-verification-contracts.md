@@ -128,6 +128,16 @@ Rule, always and with no exceptions:
   must list the paths in `protected_path_decls`, and requires the full Tier 3 gate: full plan with explicit rollback,
   all reviewers, mandatory human look at security findings (§5), human merge after reading the diff. Agents cannot
   approve protected-path changes.
+- **The drift rate is an instrument, not a second gate (M6 P2).** The bullet above is the only drift mechanism that
+  moves a task: a drifted task re-enters `AwaitingPlanApproval` by itself, so nothing here may gate on an *aggregate*
+  rate — a board-level number must not park a task that did nothing wrong. The aggregate is informational and appears
+  at the two points where scope is decided, both keyed to one predicate (`RepoConfig::drift_warns`) and one registry
+  field (`drift_warn_threshold`, default `DEFAULT_DRIFT_WARN_THRESHOLD` = 0.4): `factory approve` prints the repo's
+  rate as the approval is typed, and the implementer prompt gains a scope-discipline block naming the measured rate
+  and the paths it may touch. Neither print can change a state, a launch, or a verdict. The exit instrument is the
+  review's human-readable target — **below 30% of tasks drifting** — and the 0.4 warn line sits above it deliberately:
+  it marks "act on it now", while 30% marks "the loop is healthy". The measurement is `Store::drift_stats` (tasks with
+  ≥ 1 `ScopeDriftDetected` ÷ all tasks in the repo), reported by `factory status`.
 
 ## 5. Security escalation and Tier 3 acknowledgment
 
