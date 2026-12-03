@@ -22,6 +22,7 @@ says something different, this document wins.
 | Implement | [implementer.md](implementer.md) | active (M1) |
 | Correctness review | [correctness.md](correctness.md) | active (M3) |
 | Security review | [security.md](security.md) | active (M3) |
+| Maintainability review | [maintainability.md](maintainability.md) | active (M5) |
 | Test/QA | [qa.md](qa.md) | legacy-unused (board-era; no M3 role) |
 
 All active prompts speak the same contract: inputs are the spawn message

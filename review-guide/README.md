@@ -22,6 +22,7 @@ finding in that area must carry. The Review stage applies them per
 | memory/embeddings | `memory-embeddings.md` | `service/ai/memory/`, `scripts/migrateMemoryV1.js`, `scripts/backfillMemoryFromExport.js`, `scripts/calibrate*`, `scripts/fuzz*`, `scripts/memory*.mjs`, `tests/memory*` |
 | deploy/SSH | `deploy-ssh.md` | `scripts/deploy.js`, `scripts/verify-deploy.js`, `scripts/prod-watch.js`, `scripts/lib/deploy-`, `scripts/deploy-host-logs.sh`, `scripts/provision-deploy-host.sh`, `Dockerfile`, `docker-compose.yml`, `config/`, `docs/deploy-host.md` |
 | Trello/Discord I/O | `trello-discord-io.md` | `scripts/lib/trello.js`, `scripts/factory.js`, `scripts/factory-daemon.js`, `scripts/lib/factory-ask.js`, `scripts/lib/factory-done-ping.js`, `scripts/lib/factory-comment-resume.js`, `index.js`, `service/interactionAdapter.js`, `service/ai/requestLog.js`, `service/resilience.js`, `service/ai/multiBotRouting.js` |
+| maintainability | `maintainability.md` | `*` (every touched path — the maintainability reviewer's scoring guide) |
 
 Paths matching no row are judged on the general rules in
 `docs/factory-prompts/reviewer.md` alone.
