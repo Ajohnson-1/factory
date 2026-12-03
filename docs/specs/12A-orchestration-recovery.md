@@ -75,6 +75,22 @@ One line of operational semantics each; the state effect is exactly what `apply`
 Invalid combinations (e.g. `PlanApproved` while `Implementing`) return `TransitionError::Invalid` and are recorded
 as anomalies for `factory status`, never applied.
 
+### What `factory export laya` ships (M5; round-1 finding 18)
+
+One JSONL line per task: the full event log (the `Recorded` rows verbatim —
+`seq`/`dedup_key`/`at` envelope around the event payload), the projected
+state, plan versions, run rows, findings, verdicts, escalation summaries,
+and the outcome labels above. **Traces ship as REFERENCES, not bodies**: the
+run rows carry `trace_path` — the path of the redacted trace file on the
+daemon host (redacted at write time, 11A §6) — and the dataset itself
+embeds the path, never the trace content. That is the deliberate reading of
+the plan's "redacted traces" dataset member: a consumer that needs the raw
+agent stdio follows the path on the host; the dataset stays one line per
+task and never re-ships megabytes of scrubbed stdio. The line as a whole is
+additionally scrubbed through the store redactor at export (`cmd_export`),
+because event payloads, findings, and escalations reach the store raw even
+though traces do not.
+
 ## 3. Task leases
 
 `tasks.lease_owner` + `tasks.lease_expires_at` implement the execution lease. Claim is **one statement, no lock

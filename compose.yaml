@@ -105,7 +105,11 @@ services:
           else
             echo "FACTORY-EVAL FAIL $$(date -u +%FT%TZ): scan exited $$rc — JUDGE drift, API-shape break, or env drift; see docs/drills.md and the lines above" >&2
           fi
-          sleep 86400
+          # Weekly (round-1 finding 13: this sleep was 86400 — DAILY — while
+          # the comment above, Makefile's `make eval` note, and the plan's
+          # Decisions log all documented WEEKLY; the loop is now what the
+          # docs say).
+          sleep 604800
         done
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock

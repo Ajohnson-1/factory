@@ -1116,6 +1116,7 @@ impl Store {
     /// |---|---|---|
     /// | `correctness` / `security` / `maintainability` | verification | reviewer names flow into `start_run(task_id, run_id, attempt, &name)` (factory-orchestrator review.rs `dispatch_round`), names validated against `AgentRole::from_name` (factory-agent lib.rs) |
     /// | `pr-agent`                                   | verification | advisory PR-review pass, `start_run(task_id, run_id, 1, "pr-agent")` (review.rs) |
+    /// | `reviewer`                                   | verification | fallback identity when the registry's `reviewers` list is EMPTY: the watch arm dispatches `cfg.reviewers.first().unwrap_or("reviewer")` (flow.rs), so an unreviewable repo's poll-launched role string is this literal — SQL classifies it, the table owed the row (round-1 finding D3) |
     /// | `planner`                                    | verification | planning/re-plan identity: `run_id factory-task<id>-planner-<seq>` + spec role `"planner"` (flow.rs planning loop / `effective_spec`) — re-plans are what drift burns |
     /// | `implementer`                                | implementation | `start_run(task_id, run_id, attempt, "implementer")` (flow.rs). Fix batches run under the SAME role: red CI moves the task back to `Implementing` (review.rs) and the round is "exactly ONE implementer run" (flow.rs M3 §7) — CI-fix tokens are implementation tokens by grep, not a separate bucket |
     ///

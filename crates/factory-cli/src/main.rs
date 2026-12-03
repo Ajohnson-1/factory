@@ -675,7 +675,11 @@ fn cmd_status(db: Option<PathBuf>, out: &mut impl Write) {
     // is the registry's `outcome_watch_days` when every repo agrees (via
     // the core getter, so absence reports the default); one global line
     // cannot carry per-repo windows, so a disagreeing or absent registry
-    // shows the shipped default constant.
+    // shows the shipped default constant. Round-1 finding 14: the line
+    // names its actuator — every regression wrote an `outcome_regression`
+    // escalation packet on its task row, readable with
+    // `factory status <task>`; the row itself stays `Merged` (the event
+    // is a no-op self-loop), so the packet is the handle a human pulls.
     let (merged, regressed) = match store.outcome_stats() {
         Ok(s) => s,
         Err(e) => die(format!("cannot read outcome stats: {e}")),
@@ -689,7 +693,7 @@ fn cmd_status(db: Option<PathBuf>, out: &mut impl Write) {
     };
     let _ = writeln!(
         out,
-        "outcome: {regressed}/{merged} merged tasks regressed (watched {watched_days}d)"
+        "outcome: {regressed}/{merged} merged tasks regressed (watched {watched_days}d; each carries an outcome_regression packet — factory status <task>)"
     );
     // A2: per-repo scope-drift rate, one line per repo with tasks (the
     // planner-quality lever — each drifted task is a re-plan cycle the
@@ -2039,7 +2043,7 @@ secrets = ["SPEC_REPO_TOKEN"]
         // regressed in this store, and the fixture registry omits the
         // `outcome_watch_days` knob — the core getter answers the default.
         assert!(
-            text.contains("outcome: 0/0 merged tasks regressed (watched 7d)"),
+            text.contains("outcome: 0/0 merged tasks regressed (watched 7d; each carries an outcome_regression packet"),
             "outcome aggregate line missing: {text}"
         );
         // The A2 drift aggregate under the table: one task, nothing
