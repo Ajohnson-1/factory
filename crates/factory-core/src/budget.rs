@@ -68,11 +68,25 @@ impl Usage {
 /// a crash-and-resume cycle plus one human turnaround blows any cap that only
 /// fits a clean run). The caps now fit a clean run plus two crash-recoveries;
 /// everything else keeps the original shape until the next data says otherwise.
+///
+/// Second tuning (2026-12-03, M5 exit run): the same docs-only Tier-1 shape
+/// (README deploy section, 21 turns, 25 tool calls — no loop) cost a SINGLE
+/// implementer run 1,187,716 tokens against the 1M cap. The local endpoint
+/// re-sends the whole context every turn, so per-task token cost scales with
+/// turns×context, not with work done; the old numbers, calibrated on
+/// interrupted attempts of an earlier model/config mix, strangled one clean
+/// docs run — and once spent they starved the review dispatch behind them
+/// too. The token caps tripled (Tier 1 → 3M, keeping the 1:2:4 tier ratio);
+/// every other budget dimension — invocations, tool calls, CI reruns, PR
+/// updates, review rounds, wall clock — is untouched, because those measured
+/// behavior, not transport overhead. Planner runs are still not counted in
+/// `usage` (they run CLI-side; recorded as a known accounting gap, not a
+/// silent one).
 pub fn default_budgets() -> (Budget, Budget, Budget) {
     let review_rounds = crate::state::MAX_REVIEW_ROUNDS;
     (
         Budget {
-            tokens: 1_000_000,
+            tokens: 3_000_000,
             wall_clock_secs: 14_400,
             agent_invocations: 6,
             tool_calls: 400,
@@ -82,7 +96,7 @@ pub fn default_budgets() -> (Budget, Budget, Budget) {
             dollars_cents: 1_500,
         },
         Budget {
-            tokens: 2_000_000,
+            tokens: 6_000_000,
             wall_clock_secs: 28_800,
             agent_invocations: 16,
             tool_calls: 2_000,
@@ -92,7 +106,7 @@ pub fn default_budgets() -> (Budget, Budget, Budget) {
             dollars_cents: 6_000,
         },
         Budget {
-            tokens: 4_000_000,
+            tokens: 12_000_000,
             wall_clock_secs: 57_600,
             agent_invocations: 28,
             tool_calls: 4_000,

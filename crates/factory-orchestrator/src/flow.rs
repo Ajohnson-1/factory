@@ -1783,12 +1783,18 @@ fn run_implementer_attempt(
                 Some(tokens),
                 Some(tool_calls),
             )?;
-            // Usage-bearing event: re-check before the next dispatch (the
-            // fixer batch below or next tick's attempt).
-            if let Some(name) = budget_exhausted(store, task_id, tier)? {
-                escalate_budget(store, task_id, name, &run_id)?;
-                return Ok(AttemptOutcome::Escalated);
-            }
+            // Budget exhaustion fires ONLY before a launch. Every dispatch
+            // point re-reads the caps at its own gate: this function's
+            // pre-dispatch check above (the fixer batch and next tick's
+            // attempt both re-enter through it), and the review dispatch
+            // (`review.rs`, pre-round gate). The post-run check that used
+            // to sit here escalated BEFORE the drive reached its push+PR
+            // step, stranding the committed work in an `Implementing` row
+            // that resume could never move — observed live on the M5 exit
+            // run (task 10: commit sat unpushed; with the consumed static
+            // dedup key the repeated escalation was even silent). Push and
+            // PR creation launch no agent, so this attempt finishes its
+            // bookkeeping; the next launch pays the gate.
             let verdict = match parse_implementer(&result.output) {
                 Ok(v) => v,
                 Err(_) => {
@@ -1877,6 +1883,17 @@ pub(crate) fn escalate_budget(
     planned_run_id: &str,
 ) -> Result<(), FlowError> {
     let usage = store.usage(task_id)?;
+    // Replay first: the tail seq is the resume epoch this escalation must
+    // ride (round-2 item 4, same fix the infra-fault keys got). The bare
+    // `budget:{task}:{name}` key was consumed ONCE by the first
+    // escalation — after `factory escalate` resumed the task and the
+    // usage (cumulative across runs) still exceeded the cap, every later
+    // escalation collided silently: no event, no state change, no launch,
+    // and the task spun in `Implementing` forever (observed live on the
+    // M5 exit run, task 10). Keyed on the tail, each post-resume
+    // exhaustion appends fresh; a crashed tick re-run still collides.
+    let events = store.replay(task_id)?;
+    let tail = crate::worker::replay_tail_seq(&events);
     match store.project(task_id)?.state {
         TaskState::Implementing | TaskState::ChecksAndReview => {
             store.record(
@@ -1884,7 +1901,7 @@ pub(crate) fn escalate_budget(
                 &TaskEvent::BudgetExhausted {
                     budget: name.to_string(),
                 },
-                &format!("budget:{task_id}:{name}"),
+                &format!("budget:{task_id}:{name}:{tail}"),
             )?;
         }
         _ => {
@@ -1898,7 +1915,6 @@ pub(crate) fn escalate_budget(
             )?;
         }
     }
-    let events = store.replay(task_id)?;
     let summary = crate::worker::escalation_summary(
         EscalationReason::BudgetCap,
         &[format!(
@@ -2625,5 +2641,49 @@ mod tests {
             patterns.iter().any(|pat| !seg.contains(pat)),
             "path-only declarations must not satisfy the judge: {seg}"
         );
+    }
+
+    #[test]
+    fn budget_re_escalation_after_resume_parks_instead_of_spinning() {
+        // The live M5 exit-run defect: the static `budget:{task}:{name}`
+        // dedup key made the FIRST escalation consume the key forever.
+        // After `factory escalate` resumed the row and the cumulative
+        // usage still exceeded the cap, every later BudgetExhausted append
+        // collided — no event, no state change, no log line — and the
+        // task spun in `Implementing` unbounded. Keyed on the replay tail
+        // (round-2 item 4), the post-resume exhaustion parks again.
+        let (store, db_path) = temp_store("budget-resume");
+        let id = store.create_task("budget spin", "r").expect("create");
+        to_implementing(&store, id);
+        escalate_budget(&store, id, "tokens", "factory-task{id}-implementer-1").expect("e1");
+        assert_eq!(
+            store.project(id).expect("p1").state,
+            TaskState::Escalated,
+            "first exhaustion parks"
+        );
+        store
+            .record(id, &TaskEvent::EscalationResume, &format!("esc:{id}"))
+            .expect("resume");
+        assert_eq!(
+            store.project(id).expect("p2").state,
+            TaskState::Implementing,
+            "resume restores the parked state"
+        );
+        escalate_budget(&store, id, "tokens", "factory-task{id}-implementer-2").expect("e2");
+        assert_eq!(
+            store.project(id).expect("p3").state,
+            TaskState::Escalated,
+            "re-exhaustion after resume parks again — never a silent spin"
+        );
+        let events = store.replay(id).expect("replay");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|r| matches!(r.event, TaskEvent::BudgetExhausted { .. }))
+                .count(),
+            2,
+            "both escalations are log facts, not swallowed collisions"
+        );
+        clean(&db_path);
     }
 }

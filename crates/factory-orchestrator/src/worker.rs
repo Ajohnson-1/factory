@@ -447,7 +447,7 @@ pub const INFRA_FAULT_BOUND: usize = 5;
 /// ticks must produce a NEW event each time (otherwise the streak can never
 /// grow past the first), while a genuine duplicate replay of the same tick
 /// collides and stays quiet.
-fn replay_tail_seq(events: &[Recorded]) -> i64 {
+pub(crate) fn replay_tail_seq(events: &[Recorded]) -> i64 {
     events.last().map(|r| r.seq).unwrap_or(0)
 }
 
