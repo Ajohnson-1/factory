@@ -307,7 +307,10 @@ pub fn verify_deploy_with_pause(
     let mut checks: Vec<Check> = Vec::new();
 
     // ---- discovery ----------------------------------------------------------
-    let disc = run(runner, &format!("cd {dir} && docker compose --env-file {ENV_FILE} config --services"));
+    let disc = run(
+        runner,
+        &format!("cd {dir} && docker compose --env-file {ENV_FILE} config --services"),
+    );
     let services: Vec<String> = if let Some(0) = disc.code {
         disc.stdout
             .lines()
@@ -455,10 +458,9 @@ pub fn verify_deploy_with_pause(
 fn verify_self(runner: &dyn Runner) -> VerifyVerdict {
     let probe = run(runner, &format!("systemctl --user is-active {SELF_UNIT}"));
     let (pass, detail) = match probe.code {
-        Some(0) if probe.stdout.trim() == "active" => (
-            true,
-            format!("systemd user unit {SELF_UNIT}: active"),
-        ),
+        Some(0) if probe.stdout.trim() == "active" => {
+            (true, format!("systemd user unit {SELF_UNIT}: active"))
+        }
         Some(0) => (
             false,
             format!(
@@ -505,7 +507,12 @@ fn verify_self(runner: &dyn Runner) -> VerifyVerdict {
     checks.push(skipped("gateway-ready"));
     checks.push(skipped("logs-classifier"));
     VerifyVerdict {
-        verdict: if checks.iter().all(|c| c.pass) { "PASS" } else { "FAIL" }.into(),
+        verdict: if checks.iter().all(|c| c.pass) {
+            "PASS"
+        } else {
+            "FAIL"
+        }
+        .into(),
         checks,
         error: None,
     }
@@ -539,9 +546,17 @@ fn health_sample(runner: &dyn Runner, dir: &str, services: &[String]) -> Sample 
         started_at,
     };
     for svc in services {
-        let ps = run(runner, &format!("cd {dir} && docker compose --env-file {ENV_FILE} ps -q {svc}"));
+        let ps = run(
+            runner,
+            &format!("cd {dir} && docker compose --env-file {ENV_FILE} ps -q {svc}"),
+        );
         let cid = match ps.code {
-            None => return abort(format!("{svc}: ssh error: {}", clip(ps.stderr.trim(), 200)), started_at),
+            None => {
+                return abort(
+                    format!("{svc}: ssh error: {}", clip(ps.stderr.trim(), 200)),
+                    started_at,
+                )
+            }
             Some(0) => ps
                 .stdout
                 .lines()
@@ -550,7 +565,10 @@ fn health_sample(runner: &dyn Runner, dir: &str, services: &[String]) -> Sample 
                 .map(|s| s.to_string()),
             Some(code) => {
                 return abort(
-                    format!("{svc}: compose ps -q failed (exit {code}): {}", clip(ps.stderr.trim(), 200)),
+                    format!(
+                        "{svc}: compose ps -q failed (exit {code}): {}",
+                        clip(ps.stderr.trim(), 200)
+                    ),
                     started_at,
                 )
             }
@@ -562,13 +580,24 @@ fn health_sample(runner: &dyn Runner, dir: &str, services: &[String]) -> Sample 
             started_at.insert(svc.clone(), None);
             continue;
         };
-        let ins = run(runner, &format!("docker inspect --format '{{{{json .}}}}' {cid}"));
+        let ins = run(
+            runner,
+            &format!("docker inspect --format '{{{{json .}}}}' {cid}"),
+        );
         let doc = match ins.code {
-            None => return abort(format!("{svc}: ssh error: {}", clip(ins.stderr.trim(), 200)), started_at),
+            None => {
+                return abort(
+                    format!("{svc}: ssh error: {}", clip(ins.stderr.trim(), 200)),
+                    started_at,
+                )
+            }
             Some(0) => ins.stdout,
             Some(code) => {
                 return abort(
-                    format!("{svc}: docker inspect failed (exit {code}): {}", clip(ins.stderr.trim(), 200)),
+                    format!(
+                        "{svc}: docker inspect failed (exit {code}): {}",
+                        clip(ins.stderr.trim(), 200)
+                    ),
                     started_at,
                 )
             }
@@ -580,7 +609,11 @@ fn health_sample(runner: &dyn Runner, dir: &str, services: &[String]) -> Sample 
                     format!(
                         "{svc}: inspect output is not JSON: {}{}",
                         clip(doc.trim(), 120),
-                        if e.is_empty() { String::new() } else { format!(" ({e})") },
+                        if e.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({e})")
+                        },
                     ),
                     started_at,
                 )
@@ -592,7 +625,11 @@ fn health_sample(runner: &dyn Runner, dir: &str, services: &[String]) -> Sample 
         started_at.insert(svc.clone(), parsed.started_at);
         let mut part = format!("{svc}={}/{}", parsed.status, parsed.rc);
         if parsed.status != "running" {
-            part.push_str(&format!(" exit={}{}", parsed.exit_code, if parsed.oom { ",oom" } else { "" }));
+            part.push_str(&format!(
+                " exit={}{}",
+                parsed.exit_code,
+                if parsed.oom { ",oom" } else { "" }
+            ));
         }
         parts.push(part);
     }
@@ -625,8 +662,7 @@ struct Parsed {
 }
 
 fn parse_inspect(text: &str) -> Result<Parsed, String> {
-    let doc: serde_json::Value =
-        serde_json::from_str(text.trim()).map_err(|e| e.to_string())?;
+    let doc: serde_json::Value = serde_json::from_str(text.trim()).map_err(|e| e.to_string())?;
     let state = doc.get("State").cloned().unwrap_or(serde_json::Value::Null);
     let status = state
         .get("Status")
@@ -654,7 +690,10 @@ fn parse_inspect(text: &str) -> Result<Parsed, String> {
         .and_then(|v| v.as_i64())
         .map(|c| c.to_string())
         .unwrap_or_else(|| "unknown".into());
-    let oom = state.get("OOMKilled").and_then(|v| v.as_bool()).unwrap_or(false);
+    let oom = state
+        .get("OOMKilled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     Ok(Parsed {
         status,
         rc,
@@ -729,7 +768,10 @@ fn fmt_num(x: f64) -> String {
 /// `dim=<digits>` extraction from a memory-ready boot line.
 fn extract_dim(line: &str) -> Option<f64> {
     let idx = line.find("dim=")? + 4;
-    let digits: String = line[idx..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    let digits: String = line[idx..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
     if digits.is_empty() {
         None
     } else {
@@ -748,7 +790,10 @@ fn memory_gate(
 ) -> (bool, String, Option<f64>) {
     let logs = run(
         runner,
-        &format!("cd {dir} && docker compose --env-file {ENV_FILE} logs bot --since {}", log_since("bot", started)),
+        &format!(
+            "cd {dir} && docker compose --env-file {ENV_FILE} logs bot --since {}",
+            log_since("bot", started)
+        ),
     );
     let cfg = run(
         runner,
@@ -757,7 +802,10 @@ fn memory_gate(
     if logs.code.is_none() || cfg.code.is_none() {
         return (
             false,
-            format!("ssh error: {}", clip(trim2(logs.stderr.trim(), cfg.stderr.trim()), 300)),
+            format!(
+                "ssh error: {}",
+                clip(trim2(logs.stderr.trim(), cfg.stderr.trim()), 300)
+            ),
             None,
         );
     }
@@ -797,14 +845,21 @@ fn memory_gate(
         .as_deref()
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|n| n.is_finite());
-    let file_dim = host_cfg.get("memoryEmbeddingDimension").cloned().unwrap_or(serde_json::Value::Null);
+    let file_dim = host_cfg
+        .get("memoryEmbeddingDimension")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
     let expected_dim = {
         let raw = match (env_dim, file_dim.is_null()) {
             (Some(n), _) => n,
             (None, false) => js_number(&file_dim),
             (None, true) => 1024.0,
         };
-        if raw.is_finite() && raw != 0.0 { raw } else { 1024.0 }
+        if raw.is_finite() && raw != 0.0 {
+            raw
+        } else {
+            1024.0
+        }
     };
 
     let raw = host_cfg.get("aiMemoryEnabled");
@@ -824,7 +879,10 @@ fn memory_gate(
             Some(expected_dim),
         );
     }
-    let intent = env_enabled || raw.map(|v| v.is_boolean() && v.as_bool() == Some(true)).unwrap_or(false);
+    let intent = env_enabled
+        || raw
+            .map(|v| v.is_boolean() && v.as_bool() == Some(true))
+            .unwrap_or(false);
     let ready = last_line_with(&logs.stdout, "AI: memory ready");
     let disabled = last_line_with(&logs.stdout, "AI: memory disabled");
     let unavailable = last_line_with(&logs.stdout, "AI: memory unavailable");
@@ -847,13 +905,12 @@ fn memory_gate(
                     ),
                 ),
                 Some(dim) => {
-                    let env_note = if env_enabled
-                        && raw.map(|v| v.as_bool() != Some(true)).unwrap_or(true)
-                    {
-                        " (env AI_MEMORY_ENABLED=true)"
-                    } else {
-                        ""
-                    };
+                    let env_note =
+                        if env_enabled && raw.map(|v| v.as_bool() != Some(true)).unwrap_or(true) {
+                            " (env AI_MEMORY_ENABLED=true)"
+                        } else {
+                            ""
+                        };
                     (
                         true,
                         format!(
@@ -880,7 +937,10 @@ fn memory_gate(
                 ),
             )
         } else {
-            (false, "no memory boot line in the scanned log window".into())
+            (
+                false,
+                "no memory boot line in the scanned log window".into(),
+            )
         }
     } else if disabled.is_some() {
         (true, "intent=disabled observed=disabled".into())
@@ -893,7 +953,10 @@ fn memory_gate(
             ),
         )
     } else {
-        (false, "no memory boot line in the scanned log window".into())
+        (
+            false,
+            "no memory boot line in the scanned log window".into(),
+        )
     };
     (pass, detail, Some(expected_dim))
 }
@@ -978,7 +1041,10 @@ fn probe_field(stdout: &str, key: &str) -> Option<f64> {
     let mut from = 0;
     while let Some(rel) = stdout[from..].find(key) {
         let start = from + rel + key.len();
-        let digits: String = stdout[start..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        let digits: String = stdout[start..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
         if !digits.is_empty() {
             return digits.parse().ok();
         }
@@ -1018,7 +1084,10 @@ fn probe_outcome(
         _ => {
             return (
                 false,
-                format!("probe output unparseable: {}", clip(probe.stdout.trim(), 200)),
+                format!(
+                    "probe output unparseable: {}",
+                    clip(probe.stdout.trim(), 200)
+                ),
             )
         }
     };
@@ -1053,7 +1122,9 @@ fn probe_outcome(
         format!(
             "{base} — recovered after retry {retries} of {} (infra: {})",
             PROBE_RETRY_LADDER_MS.len(),
-            last_infra.map(infra_label).unwrap_or_else(|| "infra".into())
+            last_infra
+                .map(infra_label)
+                .unwrap_or_else(|| "infra".into())
         )
     };
     (true, detail)
@@ -1106,7 +1177,8 @@ fn probe_gate(
     // \`const EMBED_TARGET = ${JSON.stringify(embedTarget)};\n${PROBE_SRC}\``
     // — the target arrives baked-in as a const line so the probe mirrors
     // embedder.js hostUrl() EXACTLY without guessing.
-    let target_lit = serde_json::to_string(&embed_target).unwrap_or_else(|_| format!("\"{embed_target}\""));
+    let target_lit =
+        serde_json::to_string(&embed_target).unwrap_or_else(|_| format!("\"{embed_target}\""));
     let payload = format!("const EMBED_TARGET = {target_lit};\n{PROBE_SRC}");
     let cmd = format!("cd {dir} && docker compose --env-file {ENV_FILE} exec -T bot node -");
     let mut probe = runner.run(&cmd, Some(&payload), PROBE_TIMEOUT_MS);
@@ -1152,7 +1224,10 @@ fn scan_gateway(
     for svc in services {
         let r = run(
             runner,
-            &format!("cd {dir} && docker compose --env-file {ENV_FILE} logs {svc} --since {}", log_since(svc, started)),
+            &format!(
+                "cd {dir} && docker compose --env-file {ENV_FILE} logs {svc} --since {}",
+                log_since(svc, started)
+            ),
         );
         if r.code.is_none() {
             ok = false;
@@ -1162,7 +1237,14 @@ fn scan_gateway(
             if !hit {
                 ok = false;
             }
-            marks.push(format!("{svc} {}", if hit { GATEWAY_MARK_OK } else { GATEWAY_MARK_BAD }));
+            marks.push(format!(
+                "{svc} {}",
+                if hit {
+                    GATEWAY_MARK_OK
+                } else {
+                    GATEWAY_MARK_BAD
+                }
+            ));
         }
     }
     (marks, ok)
@@ -1175,7 +1257,9 @@ fn parse_verdict_line(stdout: &str) -> Option<String> {
         let Some(rest) = line.strip_prefix("VERDICT=") else {
             continue;
         };
-        let Some(sp) = rest.find(" count=") else { continue };
+        let Some(sp) = rest.find(" count=") else {
+            continue;
+        };
         let verdict = &rest[..sp];
         let count = &rest[sp + " count=".len()..];
         if !verdict.is_empty()
@@ -1197,7 +1281,10 @@ fn classifier_gate(runner: &dyn Runner, dir: &str, services: &[String]) -> (bool
     let mut parts = Vec::with_capacity(services.len());
     let mut ok = true;
     for svc in services {
-        let r = run(runner, &format!("cd {dir} && bash deploy-host-logs.sh {svc} --since 2m"));
+        let r = run(
+            runner,
+            &format!("cd {dir} && bash deploy-host-logs.sh {svc} --since 2m"),
+        );
         let vm = parse_verdict_line(&r.stdout);
         match (r.code, vm.as_deref()) {
             (None, _) => {
@@ -1265,13 +1352,18 @@ mod tests {
     use serde_json::Value;
     use std::cell::RefCell;
 
+    /// One scripted command reply: (exit code, stdout, stderr).
+    type Reply = (Option<i32>, String, String);
+    /// One scripted fake entry: (command needle, replies for repeat calls).
+    type ScriptEntry = (String, Vec<Reply>);
+
     /// Scripted in-process fake: the MOST RECENTLY registered needle whose
     /// substring matches the command answers (so tests override the happy
     /// baseline by registering later); a multi-reply script pops and repeats
     /// its last entry (the old DI seam). Unscripted commands FAIL as a
     /// transport error so a missing script entry never masquerades as success.
     struct FakeRunner {
-        script: RefCell<Vec<(String, Vec<(Option<i32>, String, String)>)>>,
+        script: RefCell<Vec<ScriptEntry>>,
         calls: RefCell<Vec<String>>,
         /// stdin payloads delivered, in call order (the probe is the only
         /// stdin-carrying gate — its verbatim source is contract).
@@ -1286,7 +1378,7 @@ mod tests {
                 stdins: RefCell::new(Vec::new()),
             }
         }
-        fn on(&self, needle: &str, replies: Vec<(Option<i32>, String, String)>) -> &Self {
+        fn on(&self, needle: &str, replies: Vec<Reply>) -> &Self {
             assert!(!replies.is_empty(), "empty script entry for {needle:?}");
             self.script.borrow_mut().push((needle.to_string(), replies));
             self
@@ -1295,7 +1387,11 @@ mod tests {
             self.calls.borrow().clone()
         }
         fn call_count_containing(&self, needle: &str) -> usize {
-            self.calls.borrow().iter().filter(|c| c.contains(needle)).count()
+            self.calls
+                .borrow()
+                .iter()
+                .filter(|c| c.contains(needle))
+                .count()
         }
         /// The stdin of the FIRST recorded call whose command contains
         /// `needle` (the probe payload assertion seam).
@@ -1321,7 +1417,11 @@ mod tests {
                     } else {
                         replies[0].clone()
                     };
-                    return Run { code, stdout, stderr };
+                    return Run {
+                        code,
+                        stdout,
+                        stderr,
+                    };
                 }
             }
             Run {
@@ -1332,17 +1432,22 @@ mod tests {
         }
     }
 
-    fn ok_line(stdout: &str) -> (Option<i32>, String, String) {
+    fn ok_line(stdout: &str) -> Reply {
         (Some(0), stdout.into(), String::new())
     }
-    fn exit(code: i32, stdout: &str, stderr: &str) -> (Option<i32>, String, String) {
+    fn exit(code: i32, stdout: &str, stderr: &str) -> Reply {
         (Some(code), stdout.into(), stderr.into())
     }
 
     /// Build an inspect JSON doc: `rc_top` = the v25+ top-level field,
     /// `rc_state` = the pre-v25 `.State.RestartCount` — None omits each field
     /// (both None models the docker v28 shape where neither carries it).
-    fn inspect_doc(status: &str, rc_top: Option<i64>, rc_state: Option<i64>, started_at: &str) -> String {
+    fn inspect_doc(
+        status: &str,
+        rc_top: Option<i64>,
+        rc_state: Option<i64>,
+        started_at: &str,
+    ) -> String {
         let mut state = serde_json::Map::new();
         state.insert("Status".into(), Value::String(status.into()));
         state.insert("StartedAt".into(), Value::String(started_at.into()));
@@ -1393,19 +1498,36 @@ mod tests {
         );
         f.on(
             "logs bot --since",
-            vec![ok_line("2026-12-01T10:00:05Z bot | AI: memory ready dim=1024\nReady!\n")],
+            vec![ok_line(
+                "2026-12-01T10:00:05Z bot | AI: memory ready dim=1024\nReady!\n",
+            )],
         );
-        f.on("exec -T bot cat", vec![ok_line("{\"aiMemoryEnabled\":true}")]);
+        f.on(
+            "exec -T bot cat",
+            vec![ok_line("{\"aiMemoryEnabled\":true}")],
+        );
         // printenv exit 1 for both env vars = unset = the NORMAL answer.
         f.on("printenv AI_MEMORY_ENABLED", vec![exit(1, "", "")]);
         f.on("printenv MEMORY_EMBEDDING_DIMENSION", vec![exit(1, "", "")]);
         // ai-hosts-probe discovery: sushi host set, embed host set (vmlx
         // unset = the NORMAL answer); probe prints its contract lines.
-        f.on("printenv SUSHI_HOST", vec![ok_line("http://192.168.0.145:12345/v1\n")]);
-        f.on("printenv MEMORY_EMBEDDING_HOST", vec![ok_line("http://192.168.0.145:8080/v1\n")]);
+        f.on(
+            "printenv SUSHI_HOST",
+            vec![ok_line("http://192.168.0.145:12345/v1\n")],
+        );
+        f.on(
+            "printenv MEMORY_EMBEDDING_HOST",
+            vec![ok_line("http://192.168.0.145:8080/v1\n")],
+        );
         f.on("printenv VMLX_HOST", vec![exit(1, "", "")]);
-        f.on("exec -T bot node -", vec![ok_line("MODELS=3\nEMBED_DIM=1024\n")]);
-        f.on("deploy-host-logs.sh", vec![ok_line("VERDICT=clean count=0\n")]);
+        f.on(
+            "exec -T bot node -",
+            vec![ok_line("MODELS=3\nEMBED_DIM=1024\n")],
+        );
+        f.on(
+            "deploy-host-logs.sh",
+            vec![ok_line("VERDICT=clean count=0\n")],
+        );
         f
     }
 
@@ -1475,7 +1597,9 @@ mod tests {
         );
         let v = verify_deploy_with_pause(&f, &spec_docker(), &noop);
         assert!(!find(&v, "health-running-s1").pass);
-        assert!(find(&v, "health-running-s1").detail.contains("bot=running/2"));
+        assert!(find(&v, "health-running-s1")
+            .detail
+            .contains("bot=running/2"));
     }
 
     #[test]
@@ -1490,7 +1614,8 @@ mod tests {
         let s1 = find(&v, "health-running-s1");
         assert!(s1.pass, "{}", s1.detail);
         assert!(
-            s1.detail.contains("RestartCount absent for: bot (treated 0)"),
+            s1.detail
+                .contains("RestartCount absent for: bot (treated 0)"),
             "{}",
             s1.detail
         );
@@ -1513,7 +1638,8 @@ mod tests {
         let s2 = find(&v, "health-running-s2");
         assert!(!s2.pass);
         assert!(
-            s2.detail.contains("restart between samples: s1[bot=running/0] s2[bot=running/1]"),
+            s2.detail
+                .contains("restart between samples: s1[bot=running/0] s2[bot=running/1]"),
             "{}",
             s2.detail
         );
@@ -1545,7 +1671,9 @@ mod tests {
         let calls = f.calls();
         // memory + gateway scans for bot anchor on the container's own start.
         assert!(
-            calls.iter().any(|c| c.contains("logs bot --since") && c.contains(&format!("--since {STARTED}"))),
+            calls.iter().any(
+                |c| c.contains("logs bot --since") && c.contains(&format!("--since {STARTED}"))
+            ),
             "{calls:?}"
         );
         // speck: zero-value StartedAt → fallback window.
@@ -1566,19 +1694,28 @@ mod tests {
         f.on(
             "logs bot --since",
             vec![
-                ok_line("AI: memory ready dim=1024\n"),                          // memory scan
-                ok_line("booting...\n"),                                          // gateway scan 1: miss
-                ok_line("AI: memory ready dim=1024\nReady!\n"),                   // gateway scan 2: hit
+                ok_line("AI: memory ready dim=1024\n"),         // memory scan
+                ok_line("booting...\n"),                        // gateway scan 1: miss
+                ok_line("AI: memory ready dim=1024\nReady!\n"), // gateway scan 2: hit
             ],
         );
         let pauses = RefCell::new(0usize);
         let v = verify_deploy_with_pause(&f, &spec_docker(), &|| *pauses.borrow_mut() += 1);
         assert_eq!(*pauses.borrow(), 2, "pause hook calls");
-        assert_eq!(f.call_count_containing("logs bot --since"), 3, "{:?}", f.calls());
+        assert_eq!(
+            f.call_count_containing("logs bot --since"),
+            3,
+            "{:?}",
+            f.calls()
+        );
         let gw = find(&v, "gateway-ready");
         assert!(gw.pass, "{}", gw.detail);
         assert!(gw.detail.contains("bot ✓"), "{}", gw.detail);
-        assert!(gw.detail.contains("(recheck after grace pause: bot)"), "{}", gw.detail);
+        assert!(
+            gw.detail.contains("(recheck after grace pause: bot)"),
+            "{}",
+            gw.detail
+        );
         assert_eq!(v.verdict, "PASS");
     }
 
@@ -1589,7 +1726,7 @@ mod tests {
             "logs bot --since",
             vec![
                 ok_line("AI: memory ready dim=1024\n"),
-                ok_line("booting...\n"), // scan 1 miss
+                ok_line("booting...\n"),       // scan 1 miss
                 ok_line("still booting...\n"), // scan 2 miss — FAIL is final
             ],
         );
@@ -1626,17 +1763,38 @@ mod tests {
             (3, "", false, "classifier gate itself failed"),
             (4, "", false, "classifier gate itself failed"),
             (0, "VERDICT=crash count=1", false, "disagrees with exit 0"), // contract says exit 1 for crash
-            (1, "chatter\nVERDICT=crash count=1", false, "VERDICT=crash count=1 (exit 1"), // marker rides amid chatter
+            (
+                1,
+                "chatter\nVERDICT=crash count=1",
+                false,
+                "VERDICT=crash count=1 (exit 1",
+            ), // marker rides amid chatter
             (1, "unparseable noise", false, "VERDICT unparseable"),
-            (7, "VERDICT=clean count=0", false, "exit 7 with unparseable stdout"), // unexpected code
+            (
+                7,
+                "VERDICT=clean count=0",
+                false,
+                "exit 7 with unparseable stdout",
+            ), // unexpected code
         ];
         for (code, stdout, expect_pass, frag) in cases {
             let f = happy_runner();
-            f.on("deploy-host-logs.sh", vec![exit(code, stdout, "stderr noise")]);
+            f.on(
+                "deploy-host-logs.sh",
+                vec![exit(code, stdout, "stderr noise")],
+            );
             let v = verify_deploy_with_pause(&f, &spec_docker(), &noop);
             let cl = find(&v, "logs-classifier");
-            assert_eq!(cl.pass, expect_pass, "case ({code}, {stdout:?}) → {}", cl.detail);
-            assert!(cl.detail.contains(frag), "case ({code}, {stdout:?}) → {}", cl.detail);
+            assert_eq!(
+                cl.pass, expect_pass,
+                "case ({code}, {stdout:?}) → {}",
+                cl.detail
+            );
+            assert!(
+                cl.detail.contains(frag),
+                "case ({code}, {stdout:?}) → {}",
+                cl.detail
+            );
         }
     }
 
@@ -1644,13 +1802,22 @@ mod tests {
     fn truncated_json_inspect_fails_not_panic() {
         // Garbage / truncated inspect JSON aborts the sample as a failed
         // check — never a panic.
-        for junk in ["", "{\"State\":", "not json at all", "{\"State\":{\"Status\":\"run"] {
+        for junk in [
+            "",
+            "{\"State\":",
+            "not json at all",
+            "{\"State\":{\"Status\":\"run",
+        ] {
             let f = happy_runner();
             f.on("inspect --format '{{json .}}' cid1", vec![ok_line(junk)]);
             let v = verify_deploy_with_pause(&f, &spec_docker(), &noop);
             let s1 = find(&v, "health-running-s1");
             assert!(!s1.pass, "junk {junk:?}");
-            assert!(s1.detail.contains("inspect output is not JSON"), "junk {junk:?}: {}", s1.detail);
+            assert!(
+                s1.detail.contains("inspect output is not JSON"),
+                "junk {junk:?}: {}",
+                s1.detail
+            );
             assert_eq!(v.verdict, "FAIL");
         }
     }
@@ -1663,7 +1830,11 @@ mod tests {
             let v = verify_deploy_with_pause(&f, &spec_docker(), &noop);
             let mem = find(&v, "memory-boot-consistency");
             assert!(!mem.pass, "junk {junk:?}");
-            assert!(mem.detail.contains("config.json is not parseable JSON"), "junk {junk:?}: {}", mem.detail);
+            assert!(
+                mem.detail.contains("config.json is not parseable JSON"),
+                "junk {junk:?}: {}",
+                mem.detail
+            );
         }
     }
 
@@ -1673,37 +1844,71 @@ mod tests {
         // yet reads as enabled to a loose parser — must FAIL loudly.
         for raw in ["\"true\"", "1", "null"] {
             let f = happy_runner();
-            f.on("exec -T bot cat", vec![ok_line(&format!("{{\"aiMemoryEnabled\":{raw}}}"))]);
+            f.on(
+                "exec -T bot cat",
+                vec![ok_line(&format!("{{\"aiMemoryEnabled\":{raw}}}"))],
+            );
             let v = verify_deploy_with_pause(&f, &spec_docker(), &noop);
             let mem = find(&v, "memory-boot-consistency");
             assert!(!mem.pass, "raw {raw:?}");
-            assert!(mem.detail.contains("not a JSON boolean"), "raw {raw:?}: {}", mem.detail);
+            assert!(
+                mem.detail.contains("not a JSON boolean"),
+                "raw {raw:?}: {}",
+                mem.detail
+            );
         }
         // env AI_MEMORY_ENABLED=true overrides the file → intent=enabled, pass.
         let f = happy_runner();
-        f.on("exec -T bot cat", vec![ok_line("{\"aiMemoryEnabled\":\"yes please\"}")]);
+        f.on(
+            "exec -T bot cat",
+            vec![ok_line("{\"aiMemoryEnabled\":\"yes please\"}")],
+        );
         f.on("printenv AI_MEMORY_ENABLED", vec![ok_line("true\n")]);
         let v = verify_deploy_with_pause(&f, &spec_docker(), &noop);
         let mem = find(&v, "memory-boot-consistency");
         assert!(mem.pass, "{}", mem.detail);
-        assert!(mem.detail.contains("intent=enabled (env AI_MEMORY_ENABLED=true) observed=ready dim=1024"));
+        assert!(mem
+            .detail
+            .contains("intent=enabled (env AI_MEMORY_ENABLED=true) observed=ready dim=1024"));
     }
 
     #[test]
     fn dim_expectation_chain() {
         // file dim beats default: file=1536, boot dim=1024 → mismatch FAIL.
         let f = happy_runner();
-        f.on("exec -T bot cat", vec![ok_line("{\"aiMemoryEnabled\":true,\"memoryEmbeddingDimension\":1536}")]);
+        f.on(
+            "exec -T bot cat",
+            vec![ok_line(
+                "{\"aiMemoryEnabled\":true,\"memoryEmbeddingDimension\":1536}",
+            )],
+        );
         let v = verify_deploy_with_pause(&f, &spec_docker(), &noop);
         assert!(!find(&v, "memory-boot-consistency").pass);
-        assert!(find(&v, "memory-boot-consistency").detail.contains("expected=1536"));
+        assert!(find(&v, "memory-boot-consistency")
+            .detail
+            .contains("expected=1536"));
         // env dim beats file dim: env=1536 matches boot dim → pass.
         let f = happy_runner();
-        f.on("exec -T bot cat", vec![ok_line("{\"aiMemoryEnabled\":true,\"memoryEmbeddingDimension\":1024}")]);
-        f.on("printenv MEMORY_EMBEDDING_DIMENSION", vec![ok_line("1536\n")]);
-        f.on("logs bot --since", vec![ok_line("AI: memory ready dim=1536\nReady!\n")]);
+        f.on(
+            "exec -T bot cat",
+            vec![ok_line(
+                "{\"aiMemoryEnabled\":true,\"memoryEmbeddingDimension\":1024}",
+            )],
+        );
+        f.on(
+            "printenv MEMORY_EMBEDDING_DIMENSION",
+            vec![ok_line("1536\n")],
+        );
+        f.on(
+            "logs bot --since",
+            vec![ok_line("AI: memory ready dim=1536\nReady!\n")],
+        );
         let v = verify_deploy_with_pause(&f, &spec_docker(), &noop);
-        assert!(find(&v, "memory-boot-consistency").pass, "{}", find(&v, "memory-boot-consistency").detail);
+        assert!(
+            find(&v, "memory-boot-consistency").pass,
+            "{}",
+            find(&v, "memory-boot-consistency").detail
+        );
         // Number() || 1024: env dim "0" → fallback 1024 → pass against dim=1024.
         let f = happy_runner();
         f.on("printenv MEMORY_EMBEDDING_DIMENSION", vec![ok_line("0\n")]);
@@ -1711,17 +1916,28 @@ mod tests {
         assert!(find(&v, "memory-boot-consistency").pass);
         // intent=disabled ⇔ observed disabled line: pass.
         let f = happy_runner();
-        f.on("exec -T bot cat", vec![ok_line("{\"aiMemoryEnabled\":false}")]);
-        f.on("logs bot --since", vec![ok_line("AI: memory disabled\nReady!\n")]);
+        f.on(
+            "exec -T bot cat",
+            vec![ok_line("{\"aiMemoryEnabled\":false}")],
+        );
+        f.on(
+            "logs bot --since",
+            vec![ok_line("AI: memory disabled\nReady!\n")],
+        );
         let v = verify_deploy_with_pause(&f, &spec_docker(), &noop);
-        assert_eq!(find(&v, "memory-boot-consistency").detail, "intent=disabled observed=disabled");
+        assert_eq!(
+            find(&v, "memory-boot-consistency").detail,
+            "intent=disabled observed=disabled"
+        );
         assert_eq!(v.verdict, "PASS");
         // intent=disabled but a ready line → inconsistency FAIL.
         let f = happy_runner();
         f.on("exec -T bot cat", vec![ok_line("{}")]);
         let v = verify_deploy_with_pause(&f, &spec_docker(), &noop);
         assert!(!find(&v, "memory-boot-consistency").pass);
-        assert!(find(&v, "memory-boot-consistency").detail.contains("intent=disabled but observed ready"));
+        assert!(find(&v, "memory-boot-consistency")
+            .detail
+            .contains("intent=disabled but observed ready"));
     }
 
     #[test]
@@ -1743,10 +1959,20 @@ mod tests {
             "logs-classifier",
         ] {
             let c = find(&v, name);
-            assert!(c.pass && c.detail == "skipped: self driver", "{name}: {}", c.detail);
+            assert!(
+                c.pass && c.detail == "skipped: self driver",
+                "{name}: {}",
+                c.detail
+            );
         }
         // No compose surface touched on the self driver.
-        assert!(f.calls().iter().all(|c| !c.contains("docker") && !c.contains("compose")), "{:?}", f.calls());
+        assert!(
+            f.calls()
+                .iter()
+                .all(|c| !c.contains("docker") && !c.contains("compose")),
+            "{:?}",
+            f.calls()
+        );
         assert_eq!(f.calls().len(), 1);
 
         // inactive unit → FAIL (verdict contract identical to docker path).
@@ -1762,13 +1988,20 @@ mod tests {
     #[test]
     fn missing_host_is_config_error_with_zero_remote_calls() {
         let f = happy_runner();
-        let spec = DeploySpec { host: None, ..spec_docker() };
+        let spec = DeploySpec {
+            host: None,
+            ..spec_docker()
+        };
         let v = verify_deploy_with_pause(&f, &spec, &noop);
         assert_eq!(v.verdict, "FAIL");
         assert_eq!(v.exit_code(), 2);
         assert!(v.error.is_some());
         assert!(v.checks.is_empty());
-        assert!(f.calls().is_empty(), "config error must not touch the transport: {:?}", f.calls());
+        assert!(
+            f.calls().is_empty(),
+            "config error must not touch the transport: {:?}",
+            f.calls()
+        );
     }
 
     #[test]
@@ -1776,14 +2009,22 @@ mod tests {
         // compose config --services fails → services empty → exit 2 + top
         // level error, zero further calls (never a rollback-triggering FAIL).
         let f = FakeRunner::new();
-        f.on("config --services", vec![exit(1, "", "no such file: docker-compose.yml")]);
+        f.on(
+            "config --services",
+            vec![exit(1, "", "no such file: docker-compose.yml")],
+        );
         let v = verify_deploy_with_pause(&f, &spec_docker(), &noop);
         assert_eq!(v.verdict, "FAIL");
         assert_eq!(v.exit_code(), 2);
         assert!(v.error.is_some());
         assert_eq!(v.checks.len(), 1);
         assert_eq!(v.checks[0].name, "services-discovery");
-        assert_eq!(f.calls().len(), 1, "zero further calls after discovery: {:?}", f.calls());
+        assert_eq!(
+            f.calls().len(),
+            1,
+            "zero further calls after discovery: {:?}",
+            f.calls()
+        );
 
         // exit 0 but EMPTY service list is the same config error.
         let f = FakeRunner::new();
@@ -1799,7 +2040,10 @@ mod tests {
         // gates mark ssh-error, nothing panics, verdict FAIL exit 1 (NOT the
         // config-error 2 — the transport failing is a deploy problem).
         let f = happy_runner();
-        f.on("ps -q bot", vec![(None, String::new(), "ssh: connect timeout".into())]);
+        f.on(
+            "ps -q bot",
+            vec![(None, String::new(), "ssh: connect timeout".into())],
+        );
         let v = verify_deploy_with_pause(&f, &spec_docker(), &noop);
         assert!(!find(&v, "health-running-s1").pass);
         assert!(find(&v, "health-running-s1").detail.contains("ssh error"));
@@ -1813,7 +2057,12 @@ mod tests {
         let v = verify_deploy_with_pause(&f, &spec_docker(), &noop);
         let value: serde_json::Value = serde_json::to_value(&v).unwrap();
         let keys: Vec<&str> = {
-            let mut k: Vec<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
+            let mut k: Vec<&str> = value
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
             k.sort_unstable();
             k
         };
@@ -1821,7 +2070,12 @@ mod tests {
         assert_eq!(value["verdict"], "PASS");
         assert!(value["error"].is_null());
         let first = &value["checks"][0];
-        let mut ck: Vec<&str> = first.as_object().unwrap().keys().map(String::as_str).collect();
+        let mut ck: Vec<&str> = first
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         ck.sort_unstable();
         assert_eq!(ck, ["detail", "name", "pass"], "check JSON keys");
         // The whole object round-trips through serde_json — the scheduler
@@ -1856,25 +2110,49 @@ mod tests {
         // slashes stripped, '/embeddings' appended (hostUrl() parity — no
         // port guessing).
         let f = happy_runner();
-        f.on("printenv MEMORY_EMBEDDING_HOST", vec![ok_line("http://embed.local:9999/custom/v1///\n")]);
+        f.on(
+            "printenv MEMORY_EMBEDDING_HOST",
+            vec![ok_line("http://embed.local:9999/custom/v1///\n")],
+        );
         let v = verify_deploy_with_pause(&f, &spec_docker(), &noop);
-        assert!(find(&v, "ai-hosts-probe").pass, "{}", find(&v, "ai-hosts-probe").detail);
-        let stdin = f.stdin_for("exec -T bot node -").expect("probe stdin payload");
         assert!(
-            stdin.starts_with("const EMBED_TARGET = \"http://embed.local:9999/custom/v1/embeddings\";\n"),
+            find(&v, "ai-hosts-probe").pass,
+            "{}",
+            find(&v, "ai-hosts-probe").detail
+        );
+        let stdin = f
+            .stdin_for("exec -T bot node -")
+            .expect("probe stdin payload");
+        assert!(
+            stdin.starts_with(
+                "const EMBED_TARGET = \"http://embed.local:9999/custom/v1/embeddings\";\n"
+            ),
             "{stdin}"
         );
         assert!(stdin.contains(PROBE_SRC), "probe source must be verbatim");
-        assert!(stdin.contains("AbortSignal.timeout(30000)"), "the 30s per-fetch budget rides in the source");
+        assert!(
+            stdin.contains("AbortSignal.timeout(30000)"),
+            "the 30s per-fetch budget rides in the source"
+        );
         // vmlxHost fallback: MEMORY_EMBEDDING_HOST unset → VMLX verbatim.
         let f = happy_runner();
         f.on("printenv MEMORY_EMBEDDING_HOST", vec![exit(1, "", "")]);
-        f.on("printenv VMLX_HOST", vec![ok_line("http://192.168.0.145:8080/v1\n")]);
+        f.on(
+            "printenv VMLX_HOST",
+            vec![ok_line("http://192.168.0.145:8080/v1\n")],
+        );
         let v = verify_deploy_with_pause(&f, &spec_docker(), &noop);
-        assert!(find(&v, "ai-hosts-probe").pass, "{}", find(&v, "ai-hosts-probe").detail);
-        let stdin = f.stdin_for("exec -T bot node -").expect("probe stdin payload");
         assert!(
-            stdin.starts_with("const EMBED_TARGET = \"http://192.168.0.145:8080/v1/embeddings\";\n"),
+            find(&v, "ai-hosts-probe").pass,
+            "{}",
+            find(&v, "ai-hosts-probe").detail
+        );
+        let stdin = f
+            .stdin_for("exec -T bot node -")
+            .expect("probe stdin payload");
+        assert!(
+            stdin
+                .starts_with("const EMBED_TARGET = \"http://192.168.0.145:8080/v1/embeddings\";\n"),
             "{stdin}"
         );
         assert!(stdin.contains(PROBE_SRC));
@@ -1888,7 +2166,11 @@ mod tests {
         f.on(
             "exec -T bot node -",
             vec![
-                exit(75, "RETRYABLE=1 HTTP=503 CODE=model_load_failed RETRY_AFTER=30\n", "probe noise"),
+                exit(
+                    75,
+                    "RETRYABLE=1 HTTP=503 CODE=model_load_failed RETRY_AFTER=30\n",
+                    "probe noise",
+                ),
                 ok_line("MODELS=3\nEMBED_DIM=1024\n"),
             ],
         );
@@ -1897,7 +2179,8 @@ mod tests {
         let p = find(&v, "ai-hosts-probe");
         assert!(p.pass, "{}", p.detail);
         assert!(
-            p.detail.contains("recovered after retry 1 of 3 (infra: HTTP 503 model_load_failed)"),
+            p.detail
+                .contains("recovered after retry 1 of 3 (infra: HTTP 503 model_load_failed)"),
             "{}",
             p.detail
         );
@@ -1914,13 +2197,22 @@ mod tests {
         let f = happy_runner();
         f.on(
             "exec -T bot node -",
-            vec![exit(75, "RETRYABLE=1 HTTP=503 CODE=model_load_failed RETRY_AFTER=30\n", "")],
+            vec![exit(
+                75,
+                "RETRYABLE=1 HTTP=503 CODE=model_load_failed RETRY_AFTER=30\n",
+                "",
+            )],
         );
         let pauses = RefCell::new(0usize);
         let v = verify_deploy_with_pause(&f, &spec_docker(), &|| *pauses.borrow_mut() += 1);
         let p = find(&v, "ai-hosts-probe");
         assert!(!p.pass);
-        assert_eq!(f.call_count_containing("exec -T bot node -"), 4, "initial + 3 retries: {:?}", f.calls());
+        assert_eq!(
+            f.call_count_containing("exec -T bot node -"),
+            4,
+            "initial + 3 retries: {:?}",
+            f.calls()
+        );
         assert_eq!(*pauses.borrow(), 4, "sample gap + exactly 3 ladder pauses");
         assert_eq!(
             p.detail,
@@ -1938,13 +2230,21 @@ mod tests {
         let f = happy_runner();
         f.on(
             "exec -T bot node -",
-            vec![exit(75, "", "connect ECONNREFUSED"), ok_line("MODELS=3\nEMBED_DIM=1024\n")],
+            vec![
+                exit(75, "", "connect ECONNREFUSED"),
+                ok_line("MODELS=3\nEMBED_DIM=1024\n"),
+            ],
         );
         let pauses = RefCell::new(0usize);
         let v = verify_deploy_with_pause(&f, &spec_docker(), &|| *pauses.borrow_mut() += 1);
         let p = find(&v, "ai-hosts-probe");
         assert!(p.pass, "{}", p.detail);
-        assert!(p.detail.contains("recovered after retry 1 of 3 (infra: NET exit75)"), "{}", p.detail);
+        assert!(
+            p.detail
+                .contains("recovered after retry 1 of 3 (infra: NET exit75)"),
+            "{}",
+            p.detail
+        );
         assert_eq!(*pauses.borrow(), 2);
         assert_eq!(v.verdict, "PASS");
     }
@@ -1954,7 +2254,10 @@ mod tests {
         // A 2560-dim vector means the sushi CHAT endpoint is answering
         // /v1/embeddings — CONFIG defect: fail-fast, zero ladder pauses.
         let f = happy_runner();
-        f.on("exec -T bot node -", vec![ok_line("MODELS=3\nEMBED_DIM=2560\n")]);
+        f.on(
+            "exec -T bot node -",
+            vec![ok_line("MODELS=3\nEMBED_DIM=2560\n")],
+        );
         let pauses = RefCell::new(0usize);
         let v = verify_deploy_with_pause(&f, &spec_docker(), &|| *pauses.borrow_mut() += 1);
         let p = find(&v, "ai-hosts-probe");
@@ -1963,7 +2266,11 @@ mod tests {
             p.detail,
             "MODELS=3 EMBED_DIM=2560 expected=1024 — sushi misroute: embed host returned 2560-dim chat vectors"
         );
-        assert_eq!(f.call_count_containing("exec -T bot node -"), 1, "no retries for config defects");
+        assert_eq!(
+            f.call_count_containing("exec -T bot node -"),
+            1,
+            "no retries for config defects"
+        );
         assert_eq!(*pauses.borrow(), 1, "sample gap only");
         assert_eq!(v.verdict, "FAIL");
     }
@@ -1978,7 +2285,12 @@ mod tests {
         let p = find(&v, "ai-hosts-probe");
         assert!(!p.pass);
         assert!(p.detail.contains("SUSHI_HOST"), "{}", p.detail);
-        assert_eq!(f.call_count_containing("exec -T bot node -"), 0, "{:?}", f.calls());
+        assert_eq!(
+            f.call_count_containing("exec -T bot node -"),
+            0,
+            "{:?}",
+            f.calls()
+        );
         assert_eq!(v.verdict, "FAIL");
         // No embeddings host at all: MEMORY_EMBEDDING_HOST AND VMLX_HOST both
         // unset → named FAIL (both vars), still zero probe runs.
@@ -1987,7 +2299,11 @@ mod tests {
         let v = verify_deploy_with_pause(&f, &spec_docker(), &noop);
         let p = find(&v, "ai-hosts-probe");
         assert!(!p.pass);
-        assert!(p.detail.contains("MEMORY_EMBEDDING_HOST") && p.detail.contains("VMLX_HOST"), "{}", p.detail);
+        assert!(
+            p.detail.contains("MEMORY_EMBEDDING_HOST") && p.detail.contains("VMLX_HOST"),
+            "{}",
+            p.detail
+        );
         assert_eq!(f.call_count_containing("exec -T bot node -"), 0);
     }
 
@@ -1996,14 +2312,27 @@ mod tests {
         // exit 0 but the MODELS=/EMBED_DIM= contract lines missing or partial
         // → FAIL with the raw stdout tail, never a panic, never a retry
         // (config-defect class).
-        for junk in ["", "no contract fields here\n", "MODELS=3\n", "MODELS=x EMBED_DIM=y\n"] {
+        for junk in [
+            "",
+            "no contract fields here\n",
+            "MODELS=3\n",
+            "MODELS=x EMBED_DIM=y\n",
+        ] {
             let f = happy_runner();
             f.on("exec -T bot node -", vec![ok_line(junk)]);
             let v = verify_deploy_with_pause(&f, &spec_docker(), &noop);
             let p = find(&v, "ai-hosts-probe");
             assert!(!p.pass, "junk {junk:?}");
-            assert!(p.detail.contains("probe output unparseable"), "junk {junk:?}: {}", p.detail);
-            assert_eq!(f.call_count_containing("exec -T bot node -"), 1, "junk {junk:?}");
+            assert!(
+                p.detail.contains("probe output unparseable"),
+                "junk {junk:?}: {}",
+                p.detail
+            );
+            assert_eq!(
+                f.call_count_containing("exec -T bot node -"),
+                1,
+                "junk {junk:?}"
+            );
         }
     }
 }

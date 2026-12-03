@@ -94,17 +94,13 @@ impl SshRunner {
     /// (exit 2 semantics, zero remote calls).
     pub fn new(spec: &DeploySpec) -> Result<SshRunner, ConfigError> {
         spec.validate()?;
-        Ok(SshRunner {
-            spec: spec.clone(),
-        })
+        Ok(SshRunner { spec: spec.clone() })
     }
 
     /// A driver-neutral runner over the same spec (self driver pointed at a
     /// host over ssh, when the wiring supplies one).
     pub fn over(spec: &DeploySpec) -> SshRunner {
-        SshRunner {
-            spec: spec.clone(),
-        }
+        SshRunner { spec: spec.clone() }
     }
 }
 
@@ -183,7 +179,9 @@ fn spawn_captured(
             };
         }
     };
-    command.stdout(Stdio::from(out_file)).stderr(Stdio::from(err_file));
+    command
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file));
     let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -291,7 +289,12 @@ mod tests {
         // one-string rule: the command survives as exactly ONE argv element
         assert_eq!(argv.len(), 9);
         assert_eq!(argv.last().unwrap(), cmd);
-        assert_eq!(argv.iter().filter(|a| a.contains(".deploy-history")).count(), 1);
+        assert_eq!(
+            argv.iter()
+                .filter(|a| a.contains(".deploy-history"))
+                .count(),
+            1
+        );
     }
 
     #[test]

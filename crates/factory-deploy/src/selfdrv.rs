@@ -29,9 +29,7 @@ use crate::driver::{
     history_entry_json, now_ts, parse_history, preflight, run_checked, DeployError, HistoryEntry,
     HISTORY_FILE,
 };
-use crate::ssh::{
-    detail, quote, ARM_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, SELF_GIT_TIMEOUT_MS, Runner,
-};
+use crate::ssh::{detail, quote, Runner, ARM_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, SELF_GIT_TIMEOUT_MS};
 
 /// The systemd user unit owning the daemon (name frozen by the old
 /// deploy-factory.js UNIT + verify-factory.js unitActiveLinux).
@@ -44,9 +42,7 @@ pub const SELF_IMAGE: &str = "daemon";
 
 /// The detached restart arm command (exact; unit-tested).
 pub fn arm_command() -> String {
-    format!(
-        "systemd-run --user --on-active={RESTART_ARM_SECONDS}s systemctl --user restart {UNIT}"
-    )
+    format!("systemd-run --user --on-active={RESTART_ARM_SECONDS}s systemctl --user restart {UNIT}")
 }
 
 /// `FACTORY_DEPLOY_FORCE` bypasses the idempotence guard (real config
@@ -89,11 +85,7 @@ pub fn self_deploy(
     let force = deploy_force_flag();
 
     // Preflight: the runtime clone must exist.
-    let r = runner.run(
-        &format!("test -d {dir}/.git"),
-        None,
-        SELF_GIT_TIMEOUT_MS,
-    );
+    let r = runner.run(&format!("test -d {dir}/.git"), None, SELF_GIT_TIMEOUT_MS);
     if r.code != Some(0) {
         return Err(preflight(format!(
             "runtime clone {dir} is not a git checkout — clone it first (git clone origin {dir})"
@@ -191,8 +183,7 @@ pub fn self_deploy(
     let entries = parse_history(&hist.stdout);
     let last = entries
         .iter()
-        .filter(|e| e.action == "deploy" || e.action == "rollback")
-        .next_back();
+        .rfind(|e| e.action == "deploy" || e.action == "rollback");
     if let Some(last) = last {
         if last.sha == sha && !force {
             let active = runner.run(
@@ -332,7 +323,10 @@ mod tests {
             "git -C /home/factory/factory merge --ff-only origin/master"
         );
         assert_eq!(cmds[8], arm_command());
-        assert_eq!(arm_command(), "systemd-run --user --on-active=2s systemctl --user restart factory-daemon.service");
+        assert_eq!(
+            arm_command(),
+            "systemd-run --user --on-active=2s systemctl --user restart factory-daemon.service"
+        );
         let calls = f.calls();
         assert_eq!(calls[2].2, 120_000); // fetch 120 s
         assert_eq!(calls[8].2, 15_000); // arm 15 s
@@ -426,7 +420,10 @@ mod tests {
         assert!(o.restart_armed);
         let cmds = f.cmds();
         assert_eq!(cmds[4], "git -C /home/factory/factory checkout master");
-        assert_eq!(cmds[5], "git -C /home/factory/factory merge --ff-only origin/master");
+        assert_eq!(
+            cmds[5],
+            "git -C /home/factory/factory merge --ff-only origin/master"
+        );
     }
 
     #[test]
@@ -448,11 +445,15 @@ mod tests {
         let o = self_deploy(&f, &spec(), &mut |l| lines.push(l.to_string())).unwrap();
         assert!(o.skipped && !o.restart_armed);
         assert_eq!(o.via, "restart skipped (unit active on this sha)");
-        assert!(lines[0].contains("restart skipped — unit already active on this sha since 2026-12-01T09:00:00.000Z"));
+        assert!(lines[0].contains(
+            "restart skipped — unit already active on this sha since 2026-12-01T09:00:00.000Z"
+        ));
         let cmds = f.cmds();
         assert_eq!(cmds.len(), 9); // ff path + cat + is-active, then STOP
         assert!(!cmds.iter().any(|c| c.contains("systemd-run")));
-        assert!(!cmds.iter().any(|c| c.contains(".deploy-history >") || c.contains("printf")));
+        assert!(!cmds
+            .iter()
+            .any(|c| c.contains(".deploy-history >") || c.contains("printf")));
     }
 
     #[test]
@@ -519,7 +520,10 @@ mod tests {
             action: "deploy".into(),
         };
         // killed mid-append: last line is truncated garbage
-        f.enqueue_ok(format!("{}\n{{\"ts\":\"2026", serde_json::to_string(&e).unwrap()));
+        f.enqueue_ok(format!(
+            "{}\n{{\"ts\":\"2026",
+            serde_json::to_string(&e).unwrap()
+        ));
         f.enqueue_ok("active\n"); // guard still sees last VALID entry = this sha
         let mut lines: Vec<String> = Vec::new();
         let o = self_deploy(&f, &spec(), &mut |l| lines.push(l.to_string())).unwrap();
@@ -551,5 +555,4 @@ mod tests {
     fn thread_seq_increments() {
         assert!(thread_seq() < thread_seq());
     }
-
 }

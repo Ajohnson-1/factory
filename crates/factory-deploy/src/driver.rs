@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{resolve_actor, ConfigError, DeploySpec};
 use crate::ssh::{
-    detail, quote, BUILD_TIMEOUT_MS, COMPOSE_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, FETCH_TIMEOUT_MS,
-    Runner, Run,
+    detail, quote, Run, Runner, BUILD_TIMEOUT_MS, COMPOSE_TIMEOUT_MS, DEFAULT_TIMEOUT_MS,
+    FETCH_TIMEOUT_MS,
 };
 
 /// The host-side GitHub deploy key the build bootstraps (remote `~` stays
@@ -143,10 +143,15 @@ pub fn git_host(repo_url: &str) -> String {
             }
         }
     }
-    if let Some(rest) = repo_url.strip_prefix("ssh://").or_else(|| repo_url.strip_prefix("https://"))
+    if let Some(rest) = repo_url
+        .strip_prefix("ssh://")
+        .or_else(|| repo_url.strip_prefix("https://"))
     {
         let authority = rest.split('/').next().unwrap_or("");
-        let hostpart = authority.rfind('@').map(|i| &authority[i + 1..]).unwrap_or(authority);
+        let hostpart = authority
+            .rfind('@')
+            .map(|i| &authority[i + 1..])
+            .unwrap_or(authority);
         let host = hostpart.split(':').next().unwrap_or("");
         if !host.is_empty() {
             return host.to_string();
@@ -208,15 +213,20 @@ fn machine_tail_guard(
         format!("IMAGE={image}"),
     ];
     let n = emitted.len();
-    let bad = n < 3
-        || emitted[n - 3..] != want;
+    let bad = n < 3 || emitted[n - 3..] != want;
     if bad {
         return Err(DeployError::Remote {
             step: "machine-line tail".into(),
             code: Some(0),
             detail: format!(
                 "stdout tail must end with SHA=/SHORT=/IMAGE=, got: {}",
-                emitted.iter().rev().take(5).map(String::as_str).collect::<Vec<_>>().join(" | ")
+                emitted
+                    .iter()
+                    .rev()
+                    .take(5)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" | ")
             ),
         });
     }
@@ -225,19 +235,12 @@ fn machine_tail_guard(
 
 /// Append one history entry remotely (one-line printf `>>`; the file is
 /// append-only truth shared by both drivers).
-fn append_history(
-    runner: &dyn Runner,
-    dir: &str,
-    entry: &HistoryEntry,
-) -> Result<(), DeployError> {
+fn append_history(runner: &dyn Runner, dir: &str, entry: &HistoryEntry) -> Result<(), DeployError> {
     let json = history_entry_json(entry);
     run_checked(
         runner,
         "append .deploy-history",
-        &format!(
-            "printf '%s\\n' {} >> {dir}/{HISTORY_FILE}",
-            quote(&json)
-        ),
+        &format!("printf '%s\\n' {} >> {dir}/{HISTORY_FILE}", quote(&json)),
         DEFAULT_TIMEOUT_MS,
     )?;
     Ok(())
@@ -290,7 +293,12 @@ pub fn build_ref(
         out(line);
     };
 
-    run_checked(runner, "mkdir src", &format!("mkdir -p {dir}/src"), DEFAULT_TIMEOUT_MS)?;
+    run_checked(
+        runner,
+        "mkdir src",
+        &format!("mkdir -p {dir}/src"),
+        DEFAULT_TIMEOUT_MS,
+    )?;
 
     // GitHub deploy key bootstrap: generate once, wire ~/.ssh/config
     // idempotently (grep instead of failing — a re-deploy must not clobber
@@ -373,7 +381,11 @@ pub fn build_ref(
         // keys yet — print it + the one-time instruction.
         let pubcmd = format!("cat {GITHUB_KEY}.pub");
         let pubr = runner.run(&pubcmd, None, DEFAULT_TIMEOUT_MS);
-        emit(&format!("fetch failed (code {:?}): {}", fetch.code, detail(&fetch)));
+        emit(&format!(
+            "fetch failed (code {:?}): {}",
+            fetch.code,
+            detail(&fetch)
+        ));
         emit(pubr.stdout.trim());
         emit(&format!(
             "ADD DEPLOY KEY: paste the public key above into GitHub → {} → Settings → Deploy keys (check \"Read-only\"), then re-run build.",
@@ -405,7 +417,11 @@ pub fn build_ref(
         emit(&format!(
             "ATTEMPTED: refs/remotes/origin/{ref_name}^{{commit}} | refs/tags/{ref_name}^{{commit}} | {ref_name}^{{commit}}"
         ));
-        let dump = if d.stdout.is_empty() { &d.stderr } else { &d.stdout };
+        let dump = if d.stdout.is_empty() {
+            &d.stderr
+        } else {
+            &d.stdout
+        };
         emit(&format!("show-ref:\n{dump}"));
         return Err(preflight(format!(
             "cannot resolve ref {ref_name} — tried refs/remotes/origin/{ref_name}, refs/tags/{ref_name}, {ref_name} (show-ref dumped above)"
@@ -506,11 +522,7 @@ fn deploy_core(
 
     // Fresh-host preflight: deploying against a host that never built gets
     // the loud exit-2 hint, not a code-128 surprise.
-    let r = runner.run(
-        &format!("test -d {clone}"),
-        None,
-        DEFAULT_TIMEOUT_MS,
-    );
+    let r = runner.run(&format!("test -d {clone}"), None, DEFAULT_TIMEOUT_MS);
     if r.code != Some(0) {
         return Err(preflight(format!(
             "host clone {clone} missing — run build <ref> first"
@@ -629,7 +641,9 @@ fn deploy_core(
     run_checked(
         runner,
         "compose up",
-        &format!("cd {dir} && docker compose --env-file .deploy-env up -d --no-build --remove-orphans"),
+        &format!(
+            "cd {dir} && docker compose --env-file .deploy-env up -d --no-build --remove-orphans"
+        ),
         COMPOSE_TIMEOUT_MS,
     )?;
     let r = run_checked(
@@ -655,11 +669,7 @@ fn deploy_core(
     let r = run_checked(
         runner,
         "docker inspect",
-        &format!(
-            "docker inspect -f {} {}",
-            quote(INSPECT_FMT),
-            ids.join(" ")
-        ),
+        &format!("docker inspect -f {} {}", quote(INSPECT_FMT), ids.join(" ")),
         DEFAULT_TIMEOUT_MS,
     )?;
     let mut containers: Vec<Container> = Vec::new();
@@ -799,21 +809,33 @@ mod tests {
             lines.last().unwrap(),
             "IMAGE=ghcr.io/ajohnson-1/discord-bot:sha-0123456"
         );
-        assert_eq!(parse_machine_tail(&lines), Some((SHA.into(), "0123456".into(), o.image.clone())));
+        assert_eq!(
+            parse_machine_tail(&lines),
+            Some((SHA.into(), "0123456".into(), o.image.clone()))
+        );
         let cmds = f.cmds();
         assert_eq!(cmds[0], "mkdir -p /opt/discord-bot/src");
-        assert!(cmds[1].starts_with("test -f ~/.ssh/factory_github_deploy_ed25519 || ssh-keygen -t ed25519"));
+        assert!(cmds[1]
+            .starts_with("test -f ~/.ssh/factory_github_deploy_ed25519 || ssh-keygen -t ed25519"));
         assert!(cmds[2].contains("printf 'Host github.com"));
         assert!(cmds[3].contains("|| git init --bare /opt/discord-bot/src/discord-bot.git"));
         assert!(cmds[4].contains("|| git -C /opt/discord-bot/src/discord-bot.git remote add origin git@github.com:Ajohnson-1/discord-bot.git"));
         assert!(cmds[5].starts_with("grep -q 'github.com' ~/.ssh/known_hosts"));
-        assert_eq!(cmds[6], "git -C /opt/discord-bot/src/discord-bot.git fetch --prune origin");
+        assert_eq!(
+            cmds[6],
+            "git -C /opt/discord-bot/src/discord-bot.git fetch --prune origin"
+        );
         assert!(cmds[7].contains("rev-parse --verify 'refs/remotes/origin/master^{commit}'"));
         assert!(cmds[7].contains("'refs/tags/master^{commit}'"));
         assert!(cmds[7].contains("'master^{commit}'"));
         assert!(cmds[8].contains(&format!("rev-parse --short=7 '{SHA}'")));
-        assert_eq!(cmds[9], "rm -rf /opt/discord-bot/src/work && mkdir -p /opt/discord-bot/src/work");
-        assert!(cmds[10].starts_with(&format!("git -C /opt/discord-bot/src/discord-bot.git archive '{SHA}' | tar -x")));
+        assert_eq!(
+            cmds[9],
+            "rm -rf /opt/discord-bot/src/work && mkdir -p /opt/discord-bot/src/work"
+        );
+        assert!(cmds[10].starts_with(&format!(
+            "git -C /opt/discord-bot/src/discord-bot.git archive '{SHA}' | tar -x"
+        )));
         assert!(cmds[11].starts_with("cd /opt/discord-bot/src/work && docker build --platform linux/amd64 -t ghcr.io/ajohnson-1/discord-bot:sha-0123456 ."));
         assert_eq!(cmds.len(), 12); // probe hit → no keyscan seed call
         let calls = f.calls();
@@ -830,7 +852,7 @@ mod tests {
         f.enqueue_fail(""); // probe miss
         f.enqueue_ok("hostkey line"); // seed append
         f.enqueue_ok(""); // fetch
-        f.enqueue_ok(format!("{SHA}"));
+        f.enqueue_ok(SHA.to_string());
         f.enqueue_ok("0123456");
         f.enqueue_ok("");
         f.enqueue_ok("");
@@ -903,7 +925,9 @@ mod tests {
         assert!(lines
             .iter()
             .any(|l| l == "ATTEMPTED: refs/remotes/origin/nosuch^{commit} | refs/tags/nosuch^{commit} | nosuch^{commit}"));
-        assert!(lines.iter().any(|l| l.contains("deadbeef refs/remotes/origin/master")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("deadbeef refs/remotes/origin/master")));
         // nothing downstream ran: no short/archive/docker commands
         assert!(!f.cmds().iter().any(|c| c.contains("docker")));
     }
@@ -976,18 +1000,18 @@ mod tests {
             stderr: String::new(),
         };
         let scripted = vec![
-            ok(String::new()), // test -d clone
-            ok(String::new()), // cat-file || fetch
-            ok(String::new()), // re-cat-file guard
-            ok(format!("{full}\n")), // rev-parse full
-            ok(format!("{short}\n")), // --short=7
-            ok(String::new()), // work reset
-            ok(String::new()), // archive extract
-            ok(String::new()), // cp compose
-            ok(String::new()), // cp deploy-host-logs.sh
-            ok(String::new()), // docker image inspect
-            ok(String::new()), // printf .deploy-env
-            ok(String::new()), // compose up
+            ok(String::new()),             // test -d clone
+            ok(String::new()),             // cat-file || fetch
+            ok(String::new()),             // re-cat-file guard
+            ok(format!("{full}\n")),       // rev-parse full
+            ok(format!("{short}\n")),      // --short=7
+            ok(String::new()),             // work reset
+            ok(String::new()),             // archive extract
+            ok(String::new()),             // cp compose
+            ok(String::new()),             // cp deploy-host-logs.sh
+            ok(String::new()),             // docker image inspect
+            ok(String::new()),             // printf .deploy-env
+            ok(String::new()),             // compose up
             ok("aaa111\nbbb222\n".into()), // compose ps -q
         ];
         for r in scripted.into_iter().take(steps) {
@@ -1003,7 +1027,12 @@ mod tests {
     #[test]
     fn deploy_happy_emits_containers_digest_and_appends_history() {
         let f = FakeRunner::new();
-        script_deploy(&f, SHA, "0123456", "ghcr.io/ajohnson-1/discord-bot:sha-0123456");
+        script_deploy(
+            &f,
+            SHA,
+            "0123456",
+            "ghcr.io/ajohnson-1/discord-bot:sha-0123456",
+        );
         f.enqueue_ok("cidA running sha256:aaa docker-ref/beat worker\n");
         f.enqueue_ok(""); // history append
         let mut lines: Vec<String> = Vec::new();
@@ -1039,7 +1068,7 @@ mod tests {
         assert_eq!(e.actor, "tester");
         assert_eq!(e.action, "deploy");
         assert!(json.starts_with("{\"ts\":")); // field order ts-first
-        // local-first lookup with fetch fallback is ONE compound command
+                                               // local-first lookup with fetch fallback is ONE compound command
         assert!(cmds[1].contains("cat-file -e '0123456^{commit}' 2>/dev/null || git -C"));
         assert_eq!(f.calls()[12].2, DEFAULT_TIMEOUT_MS);
         assert_eq!(f.calls()[11].2, COMPOSE_TIMEOUT_MS); // compose up 120 s
@@ -1112,10 +1141,15 @@ mod tests {
         let mut sink = |_l: &str| {};
         let e = deploy_sha(&f, &spec(), "0123456", &mut sink).unwrap_err();
         assert_eq!(e.exit_code(), 2);
-        assert!(e.to_string().contains("not built on host — run build <ref> first"));
+        assert!(e
+            .to_string()
+            .contains("not built on host — run build <ref> first"));
         // loud BEFORE compose up: nothing after inspect ran
         assert_eq!(f.cmds().len(), 10);
-        assert!(!f.cmds().iter().any(|c| c.contains("compose up") || c.contains(".deploy-env")));
+        assert!(!f
+            .cmds()
+            .iter()
+            .any(|c| c.contains("compose up") || c.contains(".deploy-env")));
     }
 
     #[test]
@@ -1169,7 +1203,11 @@ mod tests {
             image: "ghcr.io/ajohnson-1/discord-bot:sha-0123456".into(),
             ..e1.clone()
         };
-        f.enqueue_ok(format!("{}\n{}\n", history_entry_json(&e1), history_entry_json(&e2)));
+        f.enqueue_ok(format!(
+            "{}\n{}\n",
+            history_entry_json(&e1),
+            history_entry_json(&e2)
+        ));
         script_deploy(&f, &e1.sha, "1111111", &e1.image);
         f.enqueue_ok("cid9 running img9 ref9 worker\n");
         f.enqueue_ok("");
@@ -1206,14 +1244,17 @@ mod tests {
         assert!(e.to_string().contains("missing"));
 
         let f = FakeRunner::new();
-        f.enqueue_ok(format!("{}\n", history_entry_json(&HistoryEntry {
-            ts: "ts".into(),
-            sha: SHA.into(),
-            short: "0123456".into(),
-            image: "x:sha-0123456".into(),
-            actor: "a".into(),
-            action: "deploy".into(),
-        })));
+        f.enqueue_ok(format!(
+            "{}\n",
+            history_entry_json(&HistoryEntry {
+                ts: "ts".into(),
+                sha: SHA.into(),
+                short: "0123456".into(),
+                image: "x:sha-0123456".into(),
+                actor: "a".into(),
+                action: "deploy".into(),
+            })
+        ));
         let e = rollback(&f, &spec(), &mut sink).unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("fewer than 2"));
@@ -1249,7 +1290,8 @@ mod tests {
         let o = rollback(&f, &spec(), &mut sink).unwrap();
         // truncated tail dropped; entries = [e1, e2] ⇒ bounce target still e1
         assert_eq!(o.sha, e1.sha);
-        let e: HistoryEntry = serde_json::from_str(printf_payload(f.cmds().last().unwrap())).unwrap();
+        let e: HistoryEntry =
+            serde_json::from_str(printf_payload(f.cmds().last().unwrap())).unwrap();
         assert_eq!(e.action, "rollback");
     }
 
@@ -1257,7 +1299,12 @@ mod tests {
     fn machine_tail_guard_rejects_corrupted_tail() {
         let mk = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
         assert_eq!(
-            parse_machine_tail(&mk(&["hi", &format!("SHA={SHA}"), "SHORT=0123456", "IMAGE=x"])),
+            parse_machine_tail(&mk(&[
+                "hi",
+                &format!("SHA={SHA}"),
+                "SHORT=0123456",
+                "IMAGE=x"
+            ])),
             Some((SHA.into(), "0123456".into(), "x".into()))
         );
         assert!(parse_machine_tail(&mk(&["SHORT=0123456", "IMAGE=x"])).is_none()); // too short
@@ -1276,10 +1323,16 @@ mod tests {
     #[test]
     fn git_host_and_repo_name_derivation() {
         assert_eq!(git_host("git@github.com:A/b.git"), "github.com");
-        assert_eq!(git_host("https://gitlab.example.com/a/b"), "gitlab.example.com");
+        assert_eq!(
+            git_host("https://gitlab.example.com/a/b"),
+            "gitlab.example.com"
+        );
         assert_eq!(git_host("ssh://git@host.example:2222/a/b"), "host.example");
         assert_eq!(git_host("not-a-url"), "github.com");
-        assert_eq!(repo_name("git@github.com:Ajohnson-1/discord-bot.git"), "discord-bot");
+        assert_eq!(
+            repo_name("git@github.com:Ajohnson-1/discord-bot.git"),
+            "discord-bot"
+        );
         assert_eq!(repo_name("https://x/y/z"), "z");
         assert_eq!(repo_name("weird*name.git"), "weird-name");
         assert_eq!(repo_name(""), "repo");

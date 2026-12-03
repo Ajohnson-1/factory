@@ -16,12 +16,19 @@ use std::fmt;
 use serde::Deserialize;
 
 /// Which deploy driver fills this spec (config/repos.toml `deploy.driver`).
+/// The wire vocabulary is exactly `"docker-ssh" | "self"` — the spelling
+/// every producer uses (repos.toml, `DEPLOY_DRIVER`, the CLI stage name,
+/// [`DeploySpec::from_env_and_defaults`]'s hand parse). Spelled explicitly,
+/// not `rename_all = "kebab-case"`: the kebab-case form of `SelfDriver` is
+/// "self-driver", which nothing in the system writes, and the serde derive
+/// would reject the real "self" spelling at the CLI registry seam.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "kebab-case")]
 pub enum Driver {
     /// Build + docker-compose on a remote host over ssh.
+    #[serde(rename = "docker-ssh")]
     DockerSsh,
     /// Fast-forward the factory runtime clone + arm the daemon restart.
+    #[serde(rename = "self")]
     SelfDriver,
 }
 
@@ -130,7 +137,9 @@ impl DeploySpec {
             host,
             user: pick_opt("DEPLOY_USER").unwrap_or_else(|| DEFAULT_USER.to_string()),
             key_path: expand_tilde(
-                pick_opt("DEPLOY_KEY").as_deref().unwrap_or(DEFAULT_KEY_PATH),
+                pick_opt("DEPLOY_KEY")
+                    .as_deref()
+                    .unwrap_or(DEFAULT_KEY_PATH),
             ),
             dir: pick_opt("DEPLOY_DIR").unwrap_or_else(|| DEFAULT_DIR.to_string()),
             repo_url: pick_opt("DEPLOY_REPO").unwrap_or_else(|| DEFAULT_REPO_URL.to_string()),
@@ -252,6 +261,31 @@ mod tests {
         let e = DeploySpec::from_env_and_defaults().unwrap_err();
         assert!(e.to_string().contains("DEPLOY_DRIVER=kubernetes"));
         std::env::remove_var("DEPLOY_DRIVER");
+    }
+
+    #[test]
+    fn driver_serde_spells_the_registry_and_env_vocabulary() {
+        // The CLI seam parses the registry's `deploy.driver` string through
+        // `serde_json::from_value::<Driver>`; every producer in the system
+        // spells the drivers "docker-ssh" | "self" (repos.toml,
+        // DEPLOY_DRIVER, the CLI stage name). The kebab-case rename of
+        // `SelfDriver` ("self-driver") matched nothing and rejected the
+        // real spelling; anything else stays a config-failure typo.
+        for (text, want) in [
+            ("docker-ssh", Driver::DockerSsh),
+            ("self", Driver::SelfDriver),
+        ] {
+            let got: Driver = serde_json::from_value(serde_json::Value::String(text.to_string()))
+                .unwrap_or_else(|e| panic!("{text:?} must deserialize: {e}"));
+            assert_eq!(got, want);
+        }
+        for text in ["self-driver", "SelfDriver", "kubernetes", ""] {
+            assert!(
+                serde_json::from_value::<Driver>(serde_json::Value::String(text.to_string()))
+                    .is_err(),
+                "{text:?} is a typo, not a driver"
+            );
+        }
     }
 
     #[test]

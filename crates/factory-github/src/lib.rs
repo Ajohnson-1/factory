@@ -786,7 +786,11 @@ fn map_commit_list_entry(entry: &serde_json::Value) -> Result<CommitInfo, GhErro
         .and_then(|v| v.as_str())
         .ok_or_else(|| GhError::Api(format!("commit {sha} missing commit.committer.date")))?;
     let date = DateTime::parse_from_rfc3339(raw_date)
-        .map_err(|e| GhError::Api(format!("commit {sha} has unparseable date {raw_date:?}: {e}")))?
+        .map_err(|e| {
+            GhError::Api(format!(
+                "commit {sha} has unparseable date {raw_date:?}: {e}"
+            ))
+        })?
         .with_timezone(&Utc);
     Ok(CommitInfo {
         sha,
@@ -1442,7 +1446,10 @@ mod tests {
             serde_json::json!({"message": "Not Found"}),
             serde_json::json!([{"sha": "a1", "status": "modified"}]),
         ] {
-            assert!(matches!(map_pr_file_names(&bad), Err(GhError::Api(_))), "{bad}");
+            assert!(
+                matches!(map_pr_file_names(&bad), Err(GhError::Api(_))),
+                "{bad}"
+            );
         }
     }
 
@@ -1462,7 +1469,7 @@ mod tests {
         assert_eq!(commits[0].date, ts("2026-12-01T10:00:00Z")); // committer, not author
         assert_eq!(commits[0].message, "fix: watch window off-by-one\n\nbody");
         assert!(commits[0].files.is_empty()); // the list has no paths
-        // Canned GET .../commits/{sha} detail body -> paths land in files.
+                                              // Canned GET .../commits/{sha} detail body -> paths land in files.
         let detail = serde_json::json!({
             "sha": "fix0001",
             "files": [{"filename": "crates/factory-github/src/lib.rs", "additions": 3},
@@ -1525,7 +1532,10 @@ mod tests {
             serde_json::json!({"sha": "a", "files": {"message": "Not Found"}}),
             serde_json::json!({"sha": "a", "files": [{"status": "added"}]}),
         ] {
-            assert!(matches!(map_commit_files(&bad), Err(GhError::Api(_))), "{bad}");
+            assert!(
+                matches!(map_commit_files(&bad), Err(GhError::Api(_))),
+                "{bad}"
+            );
         }
     }
 
@@ -1582,7 +1592,8 @@ mod tests {
             ),
             Some((
                 "fix0007zz".into(),
-                "follow-up fix fix0007: fix: watch window off-by-one touching 1 of the PR's files".into(),
+                "follow-up fix fix0007: fix: watch window off-by-one touching 1 of the PR's files"
+                    .into(),
             ))
         );
     }
@@ -1614,7 +1625,12 @@ mod tests {
         // pre-merge history), and the merge commit itself dated exactly
         // merged_at: neither is post-merge activity.
         let commits = vec![
-            cinfo("merge01", "2026-12-01T00:00:00Z", "feat: x (#12)", &["src/a.rs"]),
+            cinfo(
+                "merge01",
+                "2026-12-01T00:00:00Z",
+                "feat: x (#12)",
+                &["src/a.rs"],
+            ),
             cinfo("pre0001", "2026-11-30T23:00:00Z", "wip", &["src/a.rs"]),
         ];
         assert_eq!(
@@ -1678,7 +1694,12 @@ mod tests {
         // GitHub newest-first order: newest offender wins over the older
         // revert it follows.
         let commits = vec![
-            cinfo("fix0007", "2026-12-05T00:00:00Z", "fix: retry after revert", &["src/a.rs"]),
+            cinfo(
+                "fix0007",
+                "2026-12-05T00:00:00Z",
+                "fix: retry after revert",
+                &["src/a.rs"],
+            ),
             cinfo(
                 "rev2222",
                 "2026-12-02T00:00:00Z",
@@ -1695,8 +1716,18 @@ mod tests {
         );
         // Equal dates: stable tie-break, FIRST entry in input order wins.
         let tied = vec![
-            cinfo("first01", "2026-12-03T00:00:00Z", "first fix", &["src/a.rs"]),
-            cinfo("secon01", "2026-12-03T00:00:00Z", "second fix", &["src/a.rs"]),
+            cinfo(
+                "first01",
+                "2026-12-03T00:00:00Z",
+                "first fix",
+                &["src/a.rs"],
+            ),
+            cinfo(
+                "secon01",
+                "2026-12-03T00:00:00Z",
+                "second fix",
+                &["src/a.rs"],
+            ),
         ];
         assert_eq!(
             detect_outcome_regression(&paths(&["src/a.rs"]), merged_at, 7, &tied, now)

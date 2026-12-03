@@ -19,7 +19,7 @@ pub mod ssh;
 pub mod verify;
 
 pub use config::DeploySpec;
-pub use driver::{deploy_sha, build_ref, rollback, DeployOutputs};
+pub use driver::{build_ref, deploy_sha, rollback, DeployOutputs};
 pub use selfdrv::{self_deploy, SelfOutputs};
-pub use ssh::{Run, Runner, SshRunner, ssh_argv};
+pub use ssh::{ssh_argv, Run, Runner, SshRunner};
 pub use verify::{verify_deploy, VerifyVerdict};
