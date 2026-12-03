@@ -52,6 +52,9 @@ $DRILL ack 1                  # -> "task 1: acked 0 security escalation(s)"  rc=
 # 5. escalation-packet resolution path — resume AND abandon halves:
 $DRILL escalate 1             # -> "factory: task 1: sqlite: no such task: 1"  rc=2
 $DRILL escalate 1 --abandon   # -> same                              rc=2
+# 5b. cancel: the CancelRequested actuator (PR #11) — same state-machine
+#     answer shape as takeover/resume on a missing task:
+$DRILL cancel 1               # -> "factory: task 1: sqlite: no such task: 1"  rc=2
 # 6. reserved cleanup budget: the constant that funds summary/cleanup/
 #    escalation work at exhaustion must be nonzero, in the source AND in
 #    the SHIPPED binary the daemon runs (factory-core/src/budget.rs;
@@ -84,3 +87,4 @@ packet (packet contents ride the event log `factory status` prints).
 | date | round | result |
 |---|---|---|
 | 2026-12-03 | scratch-store drill (steps 1–7 above), boundary: 9 live tasks, due at the 10th | PASS — all six controls answered with their documented shape (`status` "no tasks", `stop --force` park line, `takeover`/`resume`/`escalate [–-abandon]` named "no such task" rc=2, `ack` "acked 0", budget constant present in source and shipped binary); step 7 read-only `status` on the live store showed 9 tasks + escalation packets, no state written |
+| 2026-12-03 | scratch-store drill rerun at the boundary (steps 1–7, plus the new `cancel` step 5b from PR #11), boundary: 10th live task reached | PASS — identical answer shapes to the first run (`s1=0 "no tasks"`, `s2=0` park line, takeover/resume/escalate/cancel all "no such task: 1" rc=2, `ack` "acked 0", budget constant =100 in source + shipped binary); step 7 live read-only showed 10 tasks (rows 5/8 newly Rejected via `escalate --abandon`, PRs #20/#23 closed), no state written. Note: step 7 ran on the daemon's pre-#11 image, so the outcome footer still printed the old `factory status <task>` text — expected until the next `make daemon` |
