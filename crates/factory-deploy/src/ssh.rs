@@ -106,13 +106,20 @@ impl SshRunner {
 
 impl Runner for SshRunner {
     fn run(&self, cmd: &str, stdin: Option<&str>, timeout_ms: u64) -> Run {
-        let argv = ssh_argv(&self.spec, cmd);
-        // coreutils `timeout -k 5 <secs> <program> <args…>`: a hung remote
-        // command cannot outlive its slot; 124/137 map to `code: None`.
-        let mut args = timeout_prefix(timeout_ms);
-        args.extend(argv.iter().skip(1).cloned());
-        spawn_captured(&argv[0], &args, stdin, timeout_ms, "ssh")
+        let (program, args) = ssh_spawn_argv(&self.spec, cmd, timeout_ms);
+        spawn_captured(&program, &args, stdin, timeout_ms, "ssh")
     }
+}
+
+/// The exact (program, args) an ssh spawn takes: coreutils
+/// `timeout -k 5 <secs> ssh <hardening…> user@host <cmd>` — the WRAPPER is
+/// the program and `ssh` is the first wrapped arg. Prepending the timeout
+/// flags to ssh's own argv instead (spawning `ssh -k 5 30 …`) made ssh parse
+/// `-k` as agent-forward-confirm and take `5` as the HOSTNAME — the first
+/// live docker-ssh round-trip (2026-12-03) failed with
+/// `ssh: connect to host 0.0.0.5 port 22` before any remote call landed.
+fn ssh_spawn_argv(spec: &DeploySpec, cmd: &str, timeout_ms: u64) -> (String, Vec<String>) {
+    timeout_wrap(&ssh_argv(spec, cmd), timeout_ms)
 }
 
 /// In-place command runner for the `self` driver (and local smoke wiring):
@@ -130,11 +137,8 @@ impl LocalRunner {
 
 impl Runner for LocalRunner {
     fn run(&self, cmd: &str, stdin: Option<&str>, timeout_ms: u64) -> Run {
-        let mut args = timeout_prefix(timeout_ms);
-        args.push("sh".into());
-        args.push("-c".into());
-        args.push(cmd.into());
-        spawn_captured("timeout", &args, stdin, timeout_ms, "sh")
+        let (program, args) = timeout_wrap(&["sh".into(), "-c".into(), cmd.into()], timeout_ms);
+        spawn_captured(&program, &args, stdin, timeout_ms, "sh")
     }
 }
 
@@ -142,6 +146,15 @@ impl Runner for LocalRunner {
 fn timeout_prefix(timeout_ms: u64) -> Vec<String> {
     let secs = timeout_ms.div_ceil(1000).max(1).to_string();
     vec!["-k".into(), "5".into(), secs]
+}
+
+/// Wrap a full `<program> <args…>` argv in coreutils `timeout`: returns the
+/// spawn pair `(program, args)` where program is `timeout` and args is the
+/// timeout flags followed by the WHOLE wrapped argv, wrapper-program-first.
+fn timeout_wrap(argv: &[String], timeout_ms: u64) -> (String, Vec<String>) {
+    let mut args = timeout_prefix(timeout_ms);
+    args.extend(argv.iter().cloned());
+    ("timeout".into(), args)
 }
 
 /// Spawn `program args…` with stdin payload, capturing stdout/stderr into
@@ -318,6 +331,24 @@ mod tests {
         let neutral = SshRunner::over(&s);
         let argv = ssh_argv(&neutral.spec, "true");
         assert_eq!(argv[7], "factory@");
+    }
+
+    #[test]
+    fn ssh_spawn_wraps_the_whole_ssh_argv_in_timeout() {
+        // First live docker-ssh round-trip (2026-12-03) regression: the old
+        // wiring spawned `ssh -k 5 30 …` (timeout flags inside ssh's argv),
+        // so ssh read `-k` as agent-forward-confirm and `5` as the HOSTNAME —
+        // `ssh: connect to host 0.0.0.5 port 22: Connection timed out`.
+        let cmd = "mkdir -p /opt/discord-bot/src";
+        let (program, args) = ssh_spawn_argv(&spec(), cmd, DEFAULT_TIMEOUT_MS);
+        assert_eq!(program, "timeout");
+        let mut want = timeout_prefix(DEFAULT_TIMEOUT_MS);
+        want.extend(ssh_argv(&spec(), cmd));
+        assert_eq!(args, want);
+        // wrapper-first: after `-k 5 <secs>` comes `ssh`, never a bare
+        // number that ssh could parse as a hostname (0.0.0.5).
+        assert_eq!(args[3], "ssh");
+        assert_eq!(args.last().unwrap(), cmd);
     }
 
     #[cfg(target_os = "linux")]
