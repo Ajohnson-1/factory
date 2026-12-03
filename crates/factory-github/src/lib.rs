@@ -70,6 +70,23 @@ pub enum GhError {
     Io(String),
 }
 
+/// Render an octocrab error WITH its source chain. `octocrab::Error`'s
+/// variants display only the variant name alone — the `GitHub` variant
+/// (any non-2xx response) prints `"GitHub"` while the HTTP status, URL,
+/// and API message sit behind `source`. `map_err(|e| e.to_string())`
+/// leaked a useless `"github api: GitHub"` fault line (observed live on
+/// an outcome probe); walking the chain recovers the real reason.
+fn api_err(e: impl std::error::Error) -> String {
+    let mut msg = e.to_string();
+    let mut src: Option<&(dyn std::error::Error + 'static)> = e.source();
+    while let Some(s) = src {
+        msg.push_str(": ");
+        msg.push_str(&s.to_string());
+        src = s.source();
+    }
+    msg
+}
+
 /// Repo-scoped GitHub client. Holds only the token; the octocrab client is
 /// built per call so nothing async outlives the hidden runtime.
 pub struct GitHub {
@@ -121,7 +138,7 @@ impl GitHub {
         let octo = octocrab::Octocrab::builder()
             .personal_token(self.token.clone())
             .build()
-            .map_err(|e| GhError::Api(e.to_string()))?;
+            .map_err(|e| GhError::Api(api_err(e)))?;
         let payload = serde_json::json!({
             "title": title,
             "head": head,
@@ -131,7 +148,7 @@ impl GitHub {
         let resp: serde_json::Value = octo
             .post(format!("/repos/{owner}/{repo}/pulls"), Some(&payload))
             .await
-            .map_err(|e| GhError::Api(e.to_string()))?;
+            .map_err(|e| GhError::Api(api_err(e)))?;
         map_pr_head(&resp)
     }
 
@@ -161,7 +178,7 @@ impl GitHub {
         let octo = octocrab::Octocrab::builder()
             .personal_token(self.token.clone())
             .build()
-            .map_err(|e| GhError::Api(e.to_string()))?;
+            .map_err(|e| GhError::Api(api_err(e)))?;
         let query = serde_json::json!({
             "state": "open",
             "head": format!("{owner}:{head_branch}"),
@@ -169,7 +186,7 @@ impl GitHub {
         let resp: serde_json::Value = octo
             .get(format!("/repos/{owner}/{repo}/pulls"), Some(&query))
             .await
-            .map_err(|e| GhError::Api(e.to_string()))?;
+            .map_err(|e| GhError::Api(api_err(e)))?;
         first_pr_head(&resp)
     }
 
@@ -208,7 +225,7 @@ impl GitHub {
         let octo = octocrab::Octocrab::builder()
             .personal_token(self.token.clone())
             .build()
-            .map_err(|e| GhError::Api(e.to_string()))?;
+            .map_err(|e| GhError::Api(api_err(e)))?;
         // Every workflow run for this sha, all workflows and all events
         // (push and pull_request both trigger the required checks).
         let mut run_ids: Vec<u64> = Vec::new();
@@ -218,7 +235,7 @@ impl GitHub {
             let resp: serde_json::Value = octo
                 .get(format!("/repos/{owner}/{repo}/actions/runs"), Some(&query))
                 .await
-                .map_err(|e| GhError::Api(e.to_string()))?;
+                .map_err(|e| GhError::Api(api_err(e)))?;
             let batch = map_workflow_run_ids(&resp)?;
             // A short page is the last page; a full one promises more.
             let full = batch.len() == 100;
@@ -242,7 +259,7 @@ impl GitHub {
                         Some(&query),
                     )
                     .await
-                    .map_err(|e| GhError::Api(e.to_string()))?;
+                    .map_err(|e| GhError::Api(api_err(e)))?;
                 let batch = map_jobs(run_id, &resp)?;
                 let full = batch.len() == 100;
                 tagged.extend(batch.into_iter().map(|job| (run_id, job)));
@@ -280,7 +297,7 @@ impl GitHub {
         let octo = octocrab::Octocrab::builder()
             .personal_token(self.token.clone())
             .build()
-            .map_err(|e| GhError::Api(e.to_string()))?;
+            .map_err(|e| GhError::Api(api_err(e)))?;
         let query = serde_json::json!({
             "state": "all",
             "head": format!("{owner}:{head_branch}"),
@@ -288,7 +305,7 @@ impl GitHub {
         let resp: serde_json::Value = octo
             .get(format!("/repos/{owner}/{repo}/pulls"), Some(&query))
             .await
-            .map_err(|e| GhError::Api(e.to_string()))?;
+            .map_err(|e| GhError::Api(api_err(e)))?;
         map_pr_state(&resp)
     }
 
@@ -317,7 +334,7 @@ impl GitHub {
         let octo = octocrab::Octocrab::builder()
             .personal_token(self.token.clone())
             .build()
-            .map_err(|e| GhError::Api(e.to_string()))?;
+            .map_err(|e| GhError::Api(api_err(e)))?;
         let payload = serde_json::json!({ "body": body });
         // Only the HTTP outcome matters; the reply body (the created
         // comment) is read as a value and dropped.
@@ -327,7 +344,7 @@ impl GitHub {
                 Some(&payload),
             )
             .await
-            .map_err(|e| GhError::Api(e.to_string()))?;
+            .map_err(|e| GhError::Api(api_err(e)))?;
         Ok(())
     }
 
@@ -361,7 +378,7 @@ impl GitHub {
         let octo = octocrab::Octocrab::builder()
             .personal_token(self.token.clone())
             .build()
-            .map_err(|e| GhError::Api(e.to_string()))?;
+            .map_err(|e| GhError::Api(api_err(e)))?;
         let mut paths: Vec<String> = Vec::new();
         let mut page: u64 = 1;
         loop {
@@ -372,7 +389,7 @@ impl GitHub {
                     Some(&query),
                 )
                 .await
-                .map_err(|e| GhError::Api(e.to_string()))?;
+                .map_err(|e| GhError::Api(api_err(e)))?;
             let batch = map_pr_file_names(&resp)?;
             // A short page is the last page; a full one promises more.
             let full = batch.len() == 100;
@@ -425,7 +442,7 @@ impl GitHub {
         let octo = octocrab::Octocrab::builder()
             .personal_token(self.token.clone())
             .build()
-            .map_err(|e| GhError::Api(e.to_string()))?;
+            .map_err(|e| GhError::Api(api_err(e)))?;
         // GitHub takes ISO 8601; the `Z` second-precision form is what the
         // API echoes back, so send exactly that.
         let since_arg = since.to_rfc3339_opts(SecondsFormat::Secs, true);
@@ -440,7 +457,7 @@ impl GitHub {
             let resp: serde_json::Value = octo
                 .get(format!("/repos/{owner}/{repo}/commits"), Some(&query))
                 .await
-                .map_err(|e| GhError::Api(e.to_string()))?;
+                .map_err(|e| GhError::Api(api_err(e)))?;
             let batch = map_commit_list_entries(&resp)?;
             // A short page is the last page; a full one promises more.
             let full = batch.len() == 100;
@@ -459,7 +476,7 @@ impl GitHub {
                     Some(&query),
                 )
                 .await
-                .map_err(|e| GhError::Api(e.to_string()))?;
+                .map_err(|e| GhError::Api(api_err(e)))?;
             commit.files = map_commit_files(&resp)?;
         }
         Ok(commits)
@@ -1050,6 +1067,44 @@ mod tests {
         let gh = GitHub::from_token_file(&path).expect("read token file");
         let _ = std::fs::remove_file(&path);
         assert_eq!(gh.token, "ghp_abc");
+    }
+
+    #[derive(Debug)]
+    struct ChainInner;
+    impl std::fmt::Display for ChainInner {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("HTTP 404 Not Found: GET /repos/x/y/commits")
+        }
+    }
+    impl std::error::Error for ChainInner {}
+
+    #[derive(Debug)]
+    struct ChainOuter;
+    impl std::fmt::Display for ChainOuter {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            // Exactly what octocrab 0.54's `Error::GitHub` variant prints
+            // alone: the variant name, nothing else.
+            f.write_str("GitHub")
+        }
+    }
+    impl std::error::Error for ChainOuter {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&ChainInner)
+        }
+    }
+
+    #[test]
+    fn api_err_renders_the_source_chain_the_variant_name_hides() {
+        // The live fault line was `github api: GitHub` — variant name only.
+        // The chain walk must recover the nested reason.
+        assert_eq!(
+            api_err(ChainOuter),
+            "GitHub: HTTP 404 Not Found: GET /repos/x/y/commits"
+        );
+        assert_eq!(
+            api_err(ChainInner),
+            "HTTP 404 Not Found: GET /repos/x/y/commits"
+        );
     }
 
     #[test]
