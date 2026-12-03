@@ -11,3 +11,4 @@ images/runner-rust/.omp-binary
 
 # release binary staged for the daemon image (make release-bin)
 .docker-bin/
+.deploy-history

@@ -176,3 +176,31 @@ push+PR; octocrab rendering GitHub API errors as the bare string
 absent from `usage` (no run row, CLI-side); exit-125 transport failures
 counted as agent failures against the invocation cap. All six have a
 fix, a spec note, or a recorded-follow-up line above.
+
+## P6 — live `factory deploy factory self` after the merge
+
+After #4 and #3 merged, the self driver ran against the real runtime
+clone. First attempt through `docker compose run … factory deploy
+factory self` failed exactly the way the docs say it must — the
+container's root uid vs the host-owned clone trips git's
+dubious-ownership guard (exit 128), the stage refuses loudly, and zero
+`.deploy-history` lines are appended. The documented invocation is the
+host binary as the factory user: `./.docker-bin/factory deploy factory
+self` printed `DEPLOYED 3de6fb8 sha=3de6fb85… clone=/home/factory/factory
+restart armed via systemd-run factory-daemon.service in 2s`, exit 0, one
+history entry, clone fast-forwarded to the merged master.
+
+Two host-reality findings, recorded not papered over: (1) the systemd
+user unit the self driver arms — `factory-daemon.service`, frozen from
+the old daemon era — does not exist on this host; the Rust daemon runs as
+a compose service, so the arm fires into a unit-less restart and the
+running container is untouched (supervised by `restart: unless-stopped`,
+image refreshed by `make daemon`). Wiring the daemon under that unit (or
+retargeting the arm to compose) is the operator's call at the next
+quarterly review — until then `self` on this host lands the clone but not
+the restart. (2) Daemon-side self invocation (container git on a
+host-owned clone) would hit the same dubious-ownership wall; harmless
+today because scheduler-driven deploys are not wired yet, and the fix
+(`git -c safe.directory=<dir>` on the self driver's invocations) belongs
+with that wiring, not a silent hotpatch now.
+
