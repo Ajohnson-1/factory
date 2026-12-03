@@ -1,0 +1,17 @@
+[
+  {
+    "sha": "fix0001",
+    "commit": {
+      "message": "fix: watch window off-by-one\n\nbody",
+      "author": {"name": "rex", "date": "2026-12-01T09:00:00Z"},
+      "committer": {"name": "GitHub", "date": "2026-12-01T10:00:00Z"}
+    }
+  },
+  {
+    "sha": "merge01",
+    "commit": {
+      "message": "feat: outcome watcher (#12)",
+      "committer": {"date": "2026-12-01T00:00:00Z"}
+    }
+  }
+]

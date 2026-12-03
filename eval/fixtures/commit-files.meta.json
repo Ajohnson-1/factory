@@ -1,0 +1,5 @@
+{
+  "fixture": "GET /repos/{owner}/{repo}/commits/{sha} response (detail shape; GitHub omits files entirely for a root commit — map_commit_files treats that as zero paths, not a shape failure)",
+  "source": "crates/factory-github/src/lib.rs commits_list_fixture_maps_and_detail_fixture_fills_files",
+  "required_key_paths": ["sha", "files", "files[].filename"]
+}

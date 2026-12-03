@@ -1,0 +1,7 @@
+{
+  "total_count": 2,
+  "workflow_runs": [
+    {"id": 101, "name": "CI", "head_sha": "abc123"},
+    {"id": 97, "name": "Release", "head_sha": "abc123"}
+  ]
+}

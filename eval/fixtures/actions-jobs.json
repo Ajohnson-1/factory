@@ -1,0 +1,18 @@
+{
+  "total_count": 2,
+  "jobs": [
+    {
+      "id": 5001,
+      "name": "fmt + clippy + test",
+      "status": "completed",
+      "conclusion": "success",
+      "html_url": "https://github.com/o/r/actions/runs/101/job/5001"
+    },
+    {
+      "id": 5002,
+      "name": "floorplan matches the code (AGENT.MD §10)",
+      "status": "in_progress",
+      "conclusion": null
+    }
+  ]
+}
