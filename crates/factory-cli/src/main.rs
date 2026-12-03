@@ -10,8 +10,14 @@ use clap::{Parser, Subcommand};
 use factory_agent::OmpAdapter;
 use factory_core::event::TaskEvent;
 use factory_core::finding::FindingClass;
-use factory_core::repo::{find, load_settings, parse_registry, schedulable, RepoConfig};
+use factory_core::repo::{
+    find, load_settings, parse_registry, schedulable, DeployCfg, RepoConfig,
+    DEFAULT_OUTCOME_WATCH_DAYS, DEFAULT_VERIFICATION_OVERHEAD_RATIO_MAX,
+};
 use factory_core::state::TaskState;
+use factory_deploy::config::{expand_tilde, ConfigError, Driver};
+use factory_deploy::ssh::{LocalRunner, Runner, SshRunner};
+use factory_deploy::{build_ref, deploy_sha, rollback, self_deploy, verify_deploy, DeploySpec};
 use factory_exec::DockerSandbox;
 use factory_github::GitHub;
 use factory_orchestrator::effective_spec;
@@ -91,6 +97,11 @@ enum Command {
     },
     /// Tasks, states, and what is waiting on the human.
     Status,
+    /// Machine-readable exports for operator-side analysis.
+    Export {
+        #[command(subcommand)]
+        dataset: ExportDataset,
+    },
     /// Stop all runs and park all tasks; --force signals runs immediately.
     Stop {
         #[arg(long)]
@@ -104,6 +115,80 @@ enum Command {
     Resume { task: u64 },
     /// Run the orchestrator worker loop (what the daemon container runs).
     Daemon,
+    /// `factory deploy <repo> <stage>` (M5 deploy ownership): the factory,
+    /// not a human, drives its deploys. This is a daemon-side/operator-side
+    /// privileged op, NEVER a task: the task sandbox sees no docker socket
+    /// and no deploy key (11A §2), so the stage runs from this process —
+    /// the docker-ssh driver talks ssh to the deploy host, the self driver
+    /// runs in place through LocalRunner. Exit codes are the deploy crate's
+    /// contract passed through verbatim: 0 ok / 1 remote failure /
+    /// 2 config-preflight with ZERO remote calls.
+    Deploy {
+        /// Registry name of the repo to deploy.
+        repo: String,
+        /// Repo registry TOML (same `pick` ladder as `run --config`).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[command(subcommand)]
+        stage: DeployStage,
+    },
+}
+
+/// The stage `factory deploy <repo> <stage>` runs. Which stages exist is
+/// which driver the registry's `[repos.deploy]` sub-table names; running a
+/// stage the driver cannot serve is a loud exit-2 refusal, never a silent
+/// in-place surprise.
+#[derive(Subcommand)]
+enum DeployStage {
+    /// docker-ssh driver: resolve a ref to a full sha on the target host
+    /// and build `<image_repo>:sha-<short7>` there (host-local image,
+    /// never pushed). stdout tail SHA=/SHORT=/IMAGE= is the scheduler
+    /// contract.
+    Build {
+        /// Ref to build (default: the resolved spec's base_branch).
+        #[arg(long)]
+        r#ref: Option<String>,
+        /// Print the resolved spec + the planned stage; ZERO remote calls.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// docker-ssh driver: deploy a built sha (compose up + one append-only
+    /// `.deploy-history` entry). The sha is the build tail's full SHA=.
+    Deploy {
+        /// Full sha to deploy (from `build`'s SHA= line).
+        #[arg(long)]
+        sha: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// docker-ssh driver: bounce to the second-to-last `.deploy-history`
+    /// entry (no rebuild; appends an action:"rollback" entry).
+    Rollback {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// The post-deploy gate: JSON verdict on stdout, human summary on
+    /// stderr; exit 0 PASS / 1 FAIL / 2 config (the verdict's own mapping).
+    Verify {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// self driver: fast-forward the runtime clone to origin/<base_branch>
+    /// and arm the detached daemon restart in place (`FACTORY_DEPLOY_FORCE`
+    /// bypasses the idempotence guard, env knob read by the crate).
+    /// OPS CAVEAT: this stage runs commands locally through the crate's
+    /// LocalRunner (`sh -c`), and the arm is `systemd-run --user ...` —
+    /// reachable only with a linger-enabled systemd USER bus. The daemon
+    /// CONTAINER does not mount that bus, so run this stage on the host as
+    /// the `factory` user (provision grants the user bus + linger);
+    /// inside the container the arm fails loudly (exit 1), never silently.
+    /// Reaching systemd from inside the container instead means pointing
+    /// an SshRunner over loopback — not wired today.
+    #[command(name = "self")]
+    SelfDeploy {
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 /// The human verdict a `finding` override records; `false-positive` is the
@@ -113,6 +198,19 @@ enum FindingVerdict {
     /// Reclassify as false positive: stops blocking and leaves the fix
     /// batch; the row stays for reviewer-accuracy scoring.
     FalsePositive,
+}
+
+/// The export targets (`factory export <dataset>`).
+#[derive(Subcommand)]
+enum ExportDataset {
+    /// The M5 Laya dataset: one JSONL line per task — the full
+    /// machine-readable record the operator-side LLM judge scores
+    /// (docs/specs/12A §2).
+    Laya {
+        /// Output file, truncated; one JSON object per line.
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 /// Resolve a path knob: explicit flag, then env var, then each candidate in
@@ -512,7 +610,7 @@ fn cmd_status(db: Option<PathBuf>, out: &mut impl Write) {
         "{:<4} {:<20} {:<20} {:<5} {:<24} {:<25} pr",
         "id", "repo", "state", "tier", "lease", "expires"
     );
-    for row in rows {
+    for row in &rows {
         let anomaly = match store.verify_projection(row.id) {
             Ok(true) => "",
             Ok(false) => "  ANOMALY(stored != replay)",
@@ -546,7 +644,7 @@ fn cmd_status(db: Option<PathBuf>, out: &mut impl Write) {
             Err(e) => die(format!("task {}: {e}", row.id)),
         };
         if let Some((_pr, sha)) = head {
-            print_gate(&store, &repos, &row, &sha, out);
+            print_gate(&store, &repos, row, &sha, out);
         }
         // The effective launch shape for this state (11A §8): one compact
         // JSON line, the same `TaskSpec` the launch gate judges. A repo
@@ -569,6 +667,83 @@ fn cmd_status(db: Option<PathBuf>, out: &mut impl Write) {
                 let _ = writeln!(out, "    spec: {json}");
             }
         }
+    }
+    // The M5 P2 outcome aggregate, one line under the task table: how many
+    // merged tasks the outcome observer marked regressed. The watch window
+    // is the registry's `outcome_watch_days` when every repo agrees (via
+    // the core getter, so absence reports the default); one global line
+    // cannot carry per-repo windows, so a disagreeing or absent registry
+    // shows the shipped default constant.
+    let (merged, regressed) = match store.outcome_stats() {
+        Ok(s) => s,
+        Err(e) => die(format!("cannot read outcome stats: {e}")),
+    };
+    let watched_days = {
+        let windows: Vec<u32> = repos.iter().map(|c| c.outcome_watch_days()).collect();
+        match windows.first().copied() {
+            Some(d) if windows.iter().all(|w| *w == d) => d,
+            _ => DEFAULT_OUTCOME_WATCH_DAYS,
+        }
+    };
+    let _ = writeln!(
+        out,
+        "outcome: {regressed}/{merged} merged tasks regressed (watched {watched_days}d)"
+    );
+    // A2: per-repo scope-drift rate, one line per repo with tasks (the
+    // planner-quality lever — each drifted task is a re-plan cycle the
+    // scope gate at `approve` could have tightened away; `approve` is the
+    // actuator named on the line).
+    let drift = match store.drift_stats() {
+        Ok(d) => d,
+        Err(e) => die(format!("cannot read drift stats: {e}")),
+    };
+    for (repo, drifted, total) in drift {
+        if total == 0 {
+            continue;
+        }
+        let _ = writeln!(
+            out,
+            "drift: {drifted}/{total} tasks in {repo} drifted \
+             (planner lever: approve tightens scope)"
+        );
+    }
+    // A8: per-tier verification-overhead ratio (review + planner + pr-agent
+    // tokens vs implementation tokens). A tier with no implementation
+    // tokens renders nothing — the ratio is undefined there, no overspend
+    // evidence yet. The threshold is the registry's
+    // `verification_overhead_ratio_max` knob (the actuator named on the
+    // line): one distinct knob value among the repos hosting this tier's
+    // tasks is that tier's threshold; absent or disagreeing knobs, the
+    // shipped default constant — one global line cannot carry conflicting
+    // knobs (same rule as `watched_days` above).
+    let overhead = match store.overhead_stats() {
+        Ok(o) => o,
+        Err(e) => die(format!("cannot read overhead stats: {e}")),
+    };
+    for (tier, verification, implementation) in overhead {
+        if implementation == 0 {
+            continue;
+        }
+        let max = {
+            let knobs: Vec<f64> = rows
+                .iter()
+                .filter(|r| r.tier.as_deref() == Some(tier.as_str()))
+                .filter_map(|r| {
+                    find(&repos, &r.repo).and_then(|c| c.verification_overhead_ratio_max)
+                })
+                .collect();
+            match knobs.first().copied() {
+                Some(x) if knobs.iter().all(|k| *k == x) => x,
+                _ => DEFAULT_VERIFICATION_OVERHEAD_RATIO_MAX,
+            }
+        };
+        let ratio = verification as f64 / implementation as f64;
+        let alert = if ratio > max { "OVERHEAD-ALERT " } else { "" };
+        let _ = writeln!(
+            out,
+            "{alert}overhead: tier {tier} {verification}/{implementation} tokens \
+             (ratio {ratio:.1}, threshold {max} in config/repos.toml)"
+        );
     }
 }
 
@@ -685,6 +860,105 @@ fn print_gate(store: &Store, repos: &[RepoConfig], row: &TaskRow, sha: &str, out
     }
 }
 
+/// `factory export laya` (M5, docs/specs/12A §2): one JSONL line per task
+/// — the full machine-readable record for operator-side LLM-judge scoring.
+/// The events are the store's `Recorded` JSON verbatim; the store writes
+/// events only through `record`, whose redaction is a store-insert
+/// invariant (crate::redaction), so the export inherits the scrubbed text
+/// and must not re-implement redaction here.
+fn cmd_export(db: Option<PathBuf>, out_path: PathBuf) {
+    let store = open_store(db);
+    let rows = match store.all_tasks() {
+        Ok(r) => r,
+        Err(e) => die(format!("cannot read tasks: {e}")),
+    };
+    let mut file = match std::fs::File::create(&out_path) {
+        Ok(f) => f,
+        Err(e) => die(format!("cannot open export {}: {e}", out_path.display())),
+    };
+    for row in &rows {
+        let events = match store.replay(row.id) {
+            Ok(e) => e,
+            Err(e) => die(format!("task {}: {e}", row.id)),
+        };
+        // The prompt lives in the genesis event (the projection carries
+        // only the state machine), and every task has that row.
+        let prompt = events
+            .iter()
+            .find_map(|rec| match &rec.event {
+                TaskEvent::TaskCreated { prompt, .. } => Some(prompt.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let outcome_regressions: Vec<TaskEvent> = events
+            .iter()
+            .filter(|rec| matches!(rec.event, TaskEvent::OutcomeRegression { .. }))
+            .map(|rec| rec.event.clone())
+            .collect();
+        let plan_versions = match store.plan_versions(row.id) {
+            Ok(p) => p,
+            Err(e) => die(format!("task {}: {e}", row.id)),
+        };
+        let runs = match store.runs_for(row.id) {
+            Ok(r) => r,
+            Err(e) => die(format!("task {}: {e}", row.id)),
+        };
+        let findings = match store.findings_all(row.id) {
+            Ok(f) => f,
+            Err(e) => die(format!("task {}: {e}", row.id)),
+        };
+        let verdicts = match store.verdicts_for(row.id) {
+            Ok(v) => v,
+            Err(e) => die(format!("task {}: {e}", row.id)),
+        };
+        let escalations = match store.escalations_for(row.id) {
+            Ok(e) => e,
+            Err(e) => die(format!("task {}: {e}", row.id)),
+        };
+        let line = serde_json::json!({
+            "task_id": row.id,
+            "repo": row.repo,
+            "prompt": prompt,
+            "tier": row.tier,
+            "state": row.state,
+            "events": events,
+            "plan_versions": plan_versions,
+            "runs": runs,
+            "findings": findings
+                .into_iter()
+                .map(|(id, head_sha, f)| {
+                    serde_json::json!({"id": id, "head_sha": head_sha, "finding": f})
+                })
+                .collect::<Vec<_>>(),
+            "verdicts": verdicts
+                .into_iter()
+                .map(|(reviewer, head_sha, approved)| {
+                    serde_json::json!({
+                        "reviewer": reviewer, "head_sha": head_sha, "approved": approved,
+                    })
+                })
+                .collect::<Vec<_>>(),
+            "escalations": escalations
+                .into_iter()
+                .map(|(reason, summary)| {
+                    serde_json::json!({"reason": reason, "summary": summary})
+                })
+                .collect::<Vec<_>>(),
+            "outcome_regressions": outcome_regressions,
+        });
+        match serde_json::to_string(&line) {
+            Ok(json) => {
+                let _ = writeln!(file, "{json}");
+            }
+            Err(e) => die(format!(
+                "task {}: cannot serialize export line: {e}",
+                row.id
+            )),
+        }
+    }
+    println!("exported {} tasks to {}", rows.len(), out_path.display());
+}
+
 fn cmd_stop(db: Option<PathBuf>, force: bool) {
     let store = open_store(db);
     if let Err(e) = store.request_stop(force) {
@@ -750,6 +1024,254 @@ fn cmd_daemon(db: Option<PathBuf>) {
     }
 }
 
+/// The registry's `deploy.driver` string parsed into the crate's driver:
+/// kebab-case names only ("docker-ssh" | "self"); anything else is the
+/// config-failure path (exit 2, ZERO remote calls) — a typo'd transport in
+/// the policy file stops the deploy, it never silently picks one.
+fn parse_deploy_driver(s: &str) -> Result<Driver, ConfigError> {
+    serde_json::from_value::<Driver>(serde_json::Value::String(s.to_string())).map_err(|_| {
+        ConfigError(vec![format!(
+            "deploy.driver {s:?} — expected docker-ssh or self"
+        )])
+    })
+}
+
+/// The M5 deploy-target resolution chain (the wiring contract): hard-coded
+/// crate defaults < daemon env (DEPLOY_HOST, DEPLOY_ACTOR, every DEPLOY_*
+/// override) < the registry's `[repos.deploy]` sub-table — deploy ownership
+/// is repo policy, not a laptop-side whim. Two keys live in env ONLY:
+/// `host` (a machine address is not registry policy and is unknown at merge
+/// time — unset + docker-ssh is the loud exit-2 path) and `deploy_actor`
+/// (identity, never policy). When the registry names a driver it is
+/// exported to DEPLOY_DRIVER before the env read so the docker-ssh host
+/// preflight judges the FINAL driver: a registry-`self` repo deploys
+/// without DEPLOY_HOST, and a typo'd driver name fails from the env read
+/// naming itself. The merged spec re-validates: config failure = exit 2,
+/// zero remote calls. `key_path` gets the same tilde discipline the env
+/// value has (`expand_tilde` — it is the local `ssh -i` identity file).
+fn resolve_deploy_spec(deploy: &DeployCfg) -> Result<DeploySpec, ConfigError> {
+    if let Some(d) = deploy.driver.as_deref() {
+        let _ = parse_deploy_driver(d)?;
+        std::env::set_var("DEPLOY_DRIVER", d);
+    }
+    let mut spec = DeploySpec::from_env_and_defaults()?;
+    if let Some(d) = deploy.driver.as_deref() {
+        spec.driver = parse_deploy_driver(d)?;
+    }
+    if let Some(v) = &deploy.dir {
+        spec.dir = v.clone();
+    }
+    if let Some(v) = &deploy.repo_url {
+        spec.repo_url = v.clone();
+    }
+    if let Some(v) = &deploy.image_repo {
+        spec.image_repo = v.clone();
+    }
+    if let Some(v) = &deploy.base_branch {
+        spec.base_branch = v.clone();
+    }
+    if let Some(v) = &deploy.user {
+        spec.user = v.clone();
+    }
+    if let Some(v) = &deploy.key_path {
+        spec.key_path = expand_tilde(v);
+    }
+    spec.validate()?;
+    Ok(spec)
+}
+
+/// The runner the stage talks through: docker-ssh ⇒ [`SshRunner::new`]
+/// (re-validates the host — exit-2 semantics, zero remote calls); self ⇒
+/// the crate's [`LocalRunner`] running `sh -c` in place (`host: None` is
+/// legitimate for this driver; see the `self` stage's OPS CAVEAT).
+fn deploy_runner(spec: &DeploySpec) -> Result<Box<dyn Runner>, ConfigError> {
+    match spec.driver {
+        Driver::DockerSsh => Ok(Box::new(SshRunner::new(spec)?)),
+        Driver::SelfDriver => Ok(Box::new(LocalRunner::new())),
+    }
+}
+
+fn driver_name(d: Driver) -> &'static str {
+    match d {
+        Driver::DockerSsh => "docker-ssh",
+        Driver::SelfDriver => "self",
+    }
+}
+
+/// `factory deploy <repo> <stage>` (M5 deploy ownership): resolve the
+/// target through the registry sub-table + env chain, run the stage through
+/// the deploy crate, and pass the crate's exit codes through VERBATIM —
+/// build/deploy/rollback 0 ok / 1 remote failure / 2 config-preflight
+/// (zero remote calls); verify 0 PASS / 1 FAIL / 2 config, the verdict's
+/// own mapping. stdout is streamed verbatim: SHA=/SHORT=/IMAGE= and
+/// CONTAINER/DIGEST tails, the DEPLOYED line, the verify JSON verdict —
+/// the scheduler pipes these unchanged (review-guide/deploy-ssh.md).
+fn cmd_deploy(repo: &str, config: Option<PathBuf>, stage: DeployStage) -> ! {
+    let repos = load_registry(config);
+    let cfg = match find(&repos, repo) {
+        Some(c) => c,
+        None => die(format!(
+            "deploy: unknown repo {repo:?} — the registry has: {}",
+            repos
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    };
+    let deploy = match cfg.deploy.as_ref() {
+        Some(d) => d,
+        None => die(format!(
+            "deploy: repo {repo:?} has no [repos.deploy] sub-table — the deploy target is unowned; add driver/dir/repo_url/base_branch to config/repos.toml first (M5 deploy ownership: absence is never a guess)"
+        )),
+    };
+    let spec = match resolve_deploy_spec(deploy) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("deploy: {e}");
+            std::process::exit(e.exit_code());
+        }
+    };
+    let dry_run = match &stage {
+        DeployStage::Build { dry_run, .. }
+        | DeployStage::Deploy { dry_run, .. }
+        | DeployStage::Rollback { dry_run }
+        | DeployStage::Verify { dry_run }
+        | DeployStage::SelfDeploy { dry_run } => *dry_run,
+    };
+    let stage_label = match &stage {
+        DeployStage::Build { .. } => "build",
+        DeployStage::Deploy { .. } => "deploy",
+        DeployStage::Rollback { .. } => "rollback",
+        DeployStage::Verify { .. } => "verify",
+        DeployStage::SelfDeploy { .. } => "self",
+    };
+    // A stage belongs to its driver: build/deploy/rollback are the
+    // docker-ssh transport's (the self artifact is the clone, not an
+    // image); `self` is the self driver's in-place git + systemd dance.
+    // Only `verify` speaks both (verify_self is the crate's second path).
+    let required = match &stage {
+        DeployStage::Build { .. } | DeployStage::Deploy { .. } | DeployStage::Rollback { .. } => {
+            Some(Driver::DockerSsh)
+        }
+        DeployStage::SelfDeploy { .. } => Some(Driver::SelfDriver),
+        DeployStage::Verify { .. } => None,
+    };
+    if let Some(d) = required {
+        if spec.driver != d {
+            let e = ConfigError(vec![format!(
+                "repo {repo:?} deploys with driver {}; the `{stage_label}` stage belongs to {d_name} — pick the stage your [repos.deploy] driver serves",
+                driver_name(spec.driver),
+                d_name = driver_name(d)
+            )]);
+            eprintln!("deploy: {e}");
+            std::process::exit(e.exit_code());
+        }
+    }
+    let ref_name = match &stage {
+        DeployStage::Build { r#ref, .. } => {
+            r#ref.clone().unwrap_or_else(|| spec.base_branch.clone())
+        }
+        _ => String::new(),
+    };
+    let sha = match &stage {
+        DeployStage::Deploy { sha, .. } => match sha.as_deref() {
+            Some(s) => s.to_string(),
+            None => {
+                let e = ConfigError(vec![
+                    "deploy: the `deploy` stage needs --sha <full-sha> — the SHA= tail printed by `build`".to_string(),
+                ]);
+                eprintln!("deploy: {e}");
+                std::process::exit(e.exit_code());
+            }
+        },
+        _ => String::new(),
+    };
+    if dry_run {
+        let planned = match &stage {
+            DeployStage::Build { .. } => format!("build {ref_name}"),
+            DeployStage::Deploy { .. } => format!("deploy {sha}"),
+            DeployStage::Rollback { .. } => {
+                "rollback (second-to-last .deploy-history entry)".to_string()
+            }
+            DeployStage::Verify { .. } => "verify (post-deploy gate)".to_string(),
+            DeployStage::SelfDeploy { .. } => format!(
+                "self-deploy (fast-forward {} to origin/{} + arm the daemon restart)",
+                spec.dir, spec.base_branch
+            ),
+        };
+        // Names and paths only — never a secret VALUE (deploy-ssh.md
+        // invariant); host/user/key_path are addresses, not credentials.
+        println!("deploy dry-run for repo {repo:?} — resolved spec, ZERO remote calls");
+        println!("  stage:       {planned}");
+        println!("  driver:      {}", driver_name(spec.driver));
+        println!(
+            "  runner:      {}",
+            match spec.driver {
+                Driver::DockerSsh => "ssh to the deploy host (SshRunner)",
+                Driver::SelfDriver => "local shell in place (LocalRunner)",
+            }
+        );
+        println!(
+            "  host:        {}",
+            spec.host
+                .clone()
+                .unwrap_or_else(|| "<unset — the self driver runs in place>".to_string())
+        );
+        println!("  user:        {}", spec.user);
+        println!("  key_path:    {}", spec.key_path);
+        println!("  dir:         {}", spec.dir);
+        println!("  repo_url:    {}", spec.repo_url);
+        println!("  image_repo:  {}", spec.image_repo);
+        println!("  base_branch: {}", spec.base_branch);
+        std::process::exit(0);
+    }
+    let runner = match deploy_runner(&spec) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("deploy: {e}");
+            std::process::exit(e.exit_code());
+        }
+    };
+    // The crate prints its own machine tails and status lines; forwarding
+    // them verbatim IS the scheduler contract (SHA=/IMAGE=/CONTAINER/
+    // DIGEST/DEPLOYED/verify JSON). Nothing here re-formats them.
+    let mut out = |line: &str| println!("{line}");
+    match stage {
+        DeployStage::Build { .. } => {
+            if let Err(e) = build_ref(runner.as_ref(), &spec, &ref_name, &mut out) {
+                eprintln!("deploy: {e}");
+                std::process::exit(e.exit_code());
+            }
+        }
+        DeployStage::Deploy { .. } => {
+            if let Err(e) = deploy_sha(runner.as_ref(), &spec, &sha, &mut out) {
+                eprintln!("deploy: {e}");
+                std::process::exit(e.exit_code());
+            }
+        }
+        DeployStage::Rollback { .. } => {
+            if let Err(e) = rollback(runner.as_ref(), &spec, &mut out) {
+                eprintln!("deploy: {e}");
+                std::process::exit(e.exit_code());
+            }
+        }
+        DeployStage::SelfDeploy { .. } => {
+            if let Err(e) = self_deploy(runner.as_ref(), &spec, &mut out) {
+                eprintln!("deploy: {e}");
+                std::process::exit(e.exit_code());
+            }
+        }
+        DeployStage::Verify { .. } => {
+            let verdict = verify_deploy(runner.as_ref(), &spec);
+            verdict.to_json_stdout();
+            verdict.print_summary_stderr();
+            std::process::exit(verdict.exit_code());
+        }
+    }
+    std::process::exit(0)
+}
+
 /// `pick` without the env knob: flag, else first existing candidate.
 fn pick_option_exists(
     explicit: Option<PathBuf>,
@@ -797,10 +1319,18 @@ fn main() {
             cmd_finding(cli.db, id)
         }
         Command::Status => cmd_status(cli.db, &mut io::stdout()),
+        Command::Export {
+            dataset: ExportDataset::Laya { out },
+        } => cmd_export(cli.db, out),
         Command::Stop { force } => cmd_stop(cli.db, force),
         Command::Takeover { task } => cmd_takeover(cli.db, task),
         Command::Resume { task } => cmd_resume(cli.db, task),
         Command::Daemon => cmd_daemon(cli.db),
+        Command::Deploy {
+            repo,
+            config,
+            stage,
+        } => cmd_deploy(&repo, config, stage),
     }
 }
 
@@ -960,6 +1490,10 @@ mod tests {
             secrets: vec!["GATE_REPO_TOKEN".into()],
             deploy_key: None,
             is_factory: false,
+            outcome_watch_days: None,
+            verification_overhead_ratio_max: None,
+            spot_audit_every: None,
+            deploy: None,
         };
         let repos = [cfg.clone()];
         let sha = "0123456789abcdef0123456789abcdef01234567";
@@ -1401,9 +1935,623 @@ secrets = ["SPEC_REPO_TOKEN"]
             line.contains("\"token_file\":null"),
             "planner carries no credential: {line}"
         );
+        // The M5 outcome aggregate under the table: nothing merged or
+        // regressed in this store, and the fixture registry omits the
+        // `outcome_watch_days` knob — the core getter answers the default.
+        assert!(
+            text.contains("outcome: 0/0 merged tasks regressed (watched 7d)"),
+            "outcome aggregate line missing: {text}"
+        );
+        // The A2 drift aggregate under the table: one task, nothing
+        // drifted (the honest `0/t` row). The task has no projected tier,
+        // so no A8 overhead line renders.
+        assert!(
+            text.contains(
+                "drift: 0/1 tasks in specrepo drifted (planner lever: approve tightens scope)"
+            ),
+            "drift aggregate line missing: {text}"
+        );
+        assert!(
+            !text.contains("overhead: tier"),
+            "a tierless task renders no overhead line: {text}"
+        );
         let _ = std::fs::remove_file(&reg_path);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+        }
+    }
+
+    /// Seed one status-probe task: the legal chain to `Implementing`
+    /// (`PlanGenerated` projects the tier), optional scope drift, and per
+    /// `(role, tokens)` a run — `None` tokens leaves it unfinished (NULL
+    /// usage, A8 counts it zero). Dedup keys carry the task id
+    /// (`dedup_key` is globally unique); run ids per role occurrence.
+    fn seed_status_probe(
+        store: &Store,
+        id: u64,
+        tier: factory_core::tier::RiskTier,
+        drift: bool,
+        runs: &[(&str, Option<i64>)],
+    ) {
+        let steps: Vec<TaskEvent> = vec![
+            TaskEvent::PlanningStarted {
+                run_id: format!("p{id}"),
+            },
+            TaskEvent::PlanGenerated {
+                plan_version_id: 1,
+                hash: format!("h{id}"),
+                tier,
+            },
+            TaskEvent::PlanApproved {
+                plan_version_id: 1,
+                actor: "human".into(),
+            },
+            TaskEvent::WorktreeCreated {
+                path: format!("/w{id}"),
+            },
+            TaskEvent::ImplementationStarted {
+                run_id: format!("i{id}"),
+            },
+        ];
+        for (i, ev) in steps.iter().enumerate() {
+            assert!(
+                store.record(id, ev, &format!("probe-{id}-{i}")).unwrap(),
+                "step {i}"
+            );
+        }
+        if drift {
+            store
+                .record(
+                    id,
+                    &TaskEvent::ScopeDriftDetected {
+                        paths: vec![format!("src/outside{id}.rs")],
+                    },
+                    &format!("probe-{id}-drift"),
+                )
+                .unwrap();
+        }
+        for (n, (role, tokens)) in runs.iter().enumerate() {
+            let run_id = format!("factory-task{id}-{role}-{n}");
+            store
+                .start_run(id, &run_id, (n + 1) as u64, role)
+                .expect("start run");
+            if let Some(t) = tokens {
+                store
+                    .finish_run(
+                        &run_id,
+                        factory_store::RunStatusName::Completed,
+                        None,
+                        None,
+                        Some(*t),
+                        None,
+                    )
+                    .expect("finish run");
+            }
+        }
+    }
+
+    /// `factory status` renders the A2 drift line and the A8 overhead
+    /// lines with the algedonic alert: a drifted Tier 2 task whose
+    /// review-heavy runs blow the default 3.0 ceiling (900/200 = ratio
+    /// 4.5 ⇒ `OVERHEAD-ALERT`), a clean Tier 3 task under it (1.0 ⇒ a
+    /// quiet line), and an unfinished run contributing zero tokens. Both
+    /// lines name their actuator (`approve`, `config/repos.toml`) per the
+    /// M5 §4 render rule.
+    #[test]
+    fn cmd_status_prints_drift_and_overhead_lines() {
+        use factory_core::tier::RiskTier;
+        let _env = env_guard();
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let pid = std::process::id();
+        let db_path =
+            std::env::temp_dir().join(format!("factory-cli-overhead-test-{pid}-{n}.sqlite3"));
+        let reg_path =
+            std::env::temp_dir().join(format!("factory-cli-overhead-test-{pid}-{n}.toml"));
+        let _ = std::fs::remove_file(&db_path);
+        std::fs::write(&reg_path, SPEC_REPO_TOML).expect("write fixture registry");
+        std::env::set_var("FACTORY_CONFIG", &reg_path);
+        let store = Store::open(&db_path).expect("open temp store");
+        let drifted = store
+            .create_task("drifted probe", "specrepo")
+            .expect("create");
+        seed_status_probe(
+            &store,
+            drifted,
+            RiskTier::Tier2,
+            true,
+            &[
+                ("planner", Some(300)),
+                ("correctness", Some(400)),
+                ("pr-agent", Some(200)),
+                ("implementer", Some(200)),
+                ("implementer", None),
+            ],
+        );
+        let clean = store
+            .create_task("clean probe", "specrepo")
+            .expect("create");
+        seed_status_probe(
+            &store,
+            clean,
+            RiskTier::Tier3,
+            false,
+            &[("security", Some(300)), ("implementer", Some(300))],
+        );
+        let mut buf = Vec::new();
+        cmd_status(Some(db_path.clone()), &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        std::env::remove_var("FACTORY_CONFIG");
+        assert!(
+            text.contains(
+                "drift: 1/2 tasks in specrepo drifted (planner lever: approve tightens scope)"
+            ),
+            "drift line missing: {text}"
+        );
+        assert!(
+            text.contains(
+                "OVERHEAD-ALERT overhead: tier Tier2 900/200 tokens \
+                 (ratio 4.5, threshold 3 in config/repos.toml)"
+            ),
+            "alert line missing: {text}"
+        );
+        assert!(
+            text.contains(
+                "overhead: tier Tier3 300/300 tokens \
+                 (ratio 1.0, threshold 3 in config/repos.toml)"
+            ),
+            "quiet overhead line missing: {text}"
+        );
+        assert!(
+            !text.contains("OVERHEAD-ALERT overhead: tier Tier3"),
+            "ratio 1.0 stays under the ceiling: {text}"
+        );
+        let _ = std::fs::remove_file(&reg_path);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+        }
+    }
+
+    /// `factory export laya` writes one parseable JSONL line per task
+    /// (M5 dataset): the temp-store seeding the takeover tests use, then
+    /// the command's file is read back — task identity, the full event log
+    /// as `Recorded` JSON, and every collection present as an array.
+    #[test]
+    fn cmd_export_writes_one_parseable_line_per_task() {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let pid = std::process::id();
+        let db_path =
+            std::env::temp_dir().join(format!("factory-cli-export-test-{pid}-{n}.sqlite3"));
+        let out_path =
+            std::env::temp_dir().join(format!("factory-cli-export-test-{pid}-{n}.jsonl"));
+        let _ = std::fs::remove_file(&db_path);
+        let store = Store::open(&db_path).expect("open temp store");
+        let id = store
+            .create_task("export probe", "specrepo")
+            .expect("create");
+        store
+            .record(
+                id,
+                &TaskEvent::PlanningStarted {
+                    run_id: "plan-1".into(),
+                },
+                "exp:plan",
+            )
+            .expect("record");
+        let id2 = store.create_task("second task", "other").expect("create");
+        drop(store);
+        cmd_export(Some(db_path.clone()), out_path.clone());
+        let text = std::fs::read_to_string(&out_path).expect("export written");
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("each line parses as JSON"))
+            .collect();
+        assert_eq!(lines.len(), 2, "one line per task");
+        assert_eq!(lines[0]["task_id"], id);
+        assert_eq!(lines[1]["task_id"], id2);
+        assert_eq!(lines[0]["repo"], "specrepo");
+        assert_eq!(lines[0]["prompt"], "export probe", "genesis prompt");
+        // The seeding appended `PlanningStarted` on top of the genesis
+        // event, so the replay projects `Planning` — the export line
+        // carries the projected state, not the genesis-only "Received".
+        assert_eq!(lines[0]["state"], "Planning", "projection state");
+        let events = lines[0]["events"].as_array().expect("events array");
+        assert_eq!(events.len(), 2, "genesis + PlanningStarted, seq order");
+        assert_eq!(events[0]["event"]["type"], "task_created");
+        assert_eq!(
+            events[0]["dedup_key"],
+            format!("task:{id}:created"),
+            "Recorded verbatim"
+        );
+        assert_eq!(events[1]["event"]["type"], "planning_started");
+        assert_eq!(lines[1]["events"].as_array().unwrap().len(), 1);
+        for key in [
+            "plan_versions",
+            "runs",
+            "findings",
+            "verdicts",
+            "escalations",
+            "outcome_regressions",
+        ] {
+            assert!(
+                lines[0][key].is_array(),
+                "{key} present as array: {}",
+                lines[0]
+            );
+        }
+        // The second task's line is empty-collection clean and one line
+        // (no embedded newline broke the JSONL framing).
+        assert_eq!(lines[1]["plan_versions"].as_array().unwrap().len(), 0);
+        let _ = std::fs::remove_file(&out_path);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+        }
+    }
+
+    // ── M5 deploy ownership wiring ─────────────────────────────────────────
+
+    /// In-process scripted [`Runner`] for the deploy wiring tests (the
+    /// crate's own `fake::FakeRunner` is `#[cfg(test)]` and does not cross
+    /// crate boundaries): records every command it is handed and replays
+    /// the queued [`Run`]s in order. No process, no network.
+    #[derive(Default)]
+    struct ScriptedRunner {
+        steps: std::cell::RefCell<std::collections::VecDeque<factory_deploy::ssh::Run>>,
+        calls: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl ScriptedRunner {
+        fn ok(&self, stdout: impl Into<String>) -> &ScriptedRunner {
+            self.push(factory_deploy::ssh::Run {
+                code: Some(0),
+                stdout: stdout.into(),
+                stderr: String::new(),
+            })
+        }
+        fn fail(&self, stderr: impl Into<String>) -> &ScriptedRunner {
+            self.push(factory_deploy::ssh::Run {
+                code: Some(1),
+                stdout: String::new(),
+                stderr: stderr.into(),
+            })
+        }
+        fn push(&self, r: factory_deploy::ssh::Run) -> &ScriptedRunner {
+            self.steps.borrow_mut().push_back(r);
+            self
+        }
+        fn cmds(&self) -> Vec<String> {
+            self.calls.borrow().clone()
+        }
+    }
+
+    impl Runner for ScriptedRunner {
+        fn run(
+            &self,
+            cmd: &str,
+            _stdin: Option<&str>,
+            _timeout_ms: u64,
+        ) -> factory_deploy::ssh::Run {
+            self.calls.borrow_mut().push(cmd.to_string());
+            self.steps
+                .borrow_mut()
+                .pop_front()
+                .expect("ScriptedRunner: scripted steps exhausted")
+        }
+    }
+
+    /// The full `deploy` grammar parses: repo + stage subcommands, the
+    /// per-stage flags (`--ref`, `--sha`, `--dry-run`), and `self` spelled
+    /// exactly as the driver is spelled in the registry.
+    #[test]
+    fn cli_grammar_accepts_deploy_stages() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+        let cli = <Cli as clap::Parser>::try_parse_from([
+            "factory",
+            "deploy",
+            "discordmod",
+            "build",
+            "--ref",
+            "release-7",
+            "--dry-run",
+        ])
+        .expect("build stage parses");
+        match cli.cmd {
+            Command::Deploy { repo, stage, .. } => match stage {
+                DeployStage::Build { r#ref, dry_run } => {
+                    assert_eq!(repo, "discordmod");
+                    assert_eq!(r#ref.as_deref(), Some("release-7"));
+                    assert!(dry_run);
+                }
+                other => {
+                    let _ = other;
+                    panic!("wrong stage")
+                }
+            },
+            _ => panic!("wrong subcommand"),
+        }
+        let cli = <Cli as clap::Parser>::try_parse_from([
+            "factory",
+            "deploy",
+            "discordmod",
+            "--config",
+            "/c.toml",
+            "deploy",
+            "--sha",
+            "0123456789abcdef0123456789abcdef01234567",
+        ])
+        .expect("deploy stage parses");
+        match cli.cmd {
+            Command::Deploy { config, stage, .. } => match stage {
+                DeployStage::Deploy { sha, dry_run } => {
+                    assert_eq!(config, Some(PathBuf::from("/c.toml")));
+                    assert_eq!(
+                        sha.as_deref(),
+                        Some("0123456789abcdef0123456789abcdef01234567")
+                    );
+                    assert!(!dry_run);
+                }
+                other => {
+                    let _ = other;
+                    panic!("wrong stage")
+                }
+            },
+            _ => panic!("wrong subcommand"),
+        }
+        // `self` is spelled like the registry driver, not the Rust keyword.
+        <Cli as clap::Parser>::try_parse_from(["factory", "deploy", "factory", "self"])
+            .expect("self stage parses");
+        <Cli as clap::Parser>::try_parse_from([
+            "factory",
+            "deploy",
+            "discordmod",
+            "rollback",
+            "--dry-run",
+        ])
+        .expect("rollback parses");
+        <Cli as clap::Parser>::try_parse_from(["factory", "deploy", "discordmod", "verify"])
+            .expect("verify parses");
+        // No stage is not a deploy: the stage subcommand is mandatory.
+        assert!(<Cli as clap::Parser>::try_parse_from(["factory", "deploy", "factory"]).is_err());
+    }
+
+    /// C2 fault-injection (i): mid-deploy crash idempotence. The detached
+    /// restart can SIGTERM the deploying process mid-run; crash recovery
+    /// then RE-RUNS the self deploy. With the same head sha and the unit
+    /// already active, the crate's idempotence guard must make the re-entry
+    /// a no-op: restart skipped AND no second history append (a second arm
+    /// would only self-kill the caller's own run a second time). The test
+    /// also proves the CLI-level resolution hands the guard the REGISTRY's
+    /// dir — resolved to any other clone, the guard looks at the wrong
+    /// history file and never fires.
+    #[test]
+    fn deploy_self_crash_resume_skips_the_second_history_append() {
+        let _env = env_guard();
+        const SHA40: &str = "0123456789abcdef0123456789abcdef01234567";
+        for k in [
+            "DEPLOY_DRIVER",
+            "DEPLOY_HOST",
+            "DEPLOY_USER",
+            "DEPLOY_KEY",
+            "DEPLOY_DIR",
+            "DEPLOY_REPO",
+            "DEPLOY_IMAGE_REPO",
+            "DEPLOY_BASE_BRANCH",
+            "DEPLOY_ACTOR",
+            "FACTORY_DEPLOY_FORCE",
+        ] {
+            std::env::remove_var(k);
+        }
+        let cfg = DeployCfg {
+            driver: Some("self".into()),
+            dir: Some("/home/factory/factory".into()),
+            repo_url: Some("git@github.com:Ajohnson-1/factory.git".into()),
+            image_repo: None,
+            base_branch: Some("master".into()),
+            user: None,
+            key_path: None,
+        };
+        let spec = resolve_deploy_spec(&cfg).expect("the self driver needs no DEPLOY_HOST");
+        assert_eq!(spec.driver, Driver::SelfDriver);
+        assert!(spec.host.is_none(), "in-place deploy carries no host");
+        assert_eq!(
+            spec.dir, "/home/factory/factory",
+            "the guard fires on the clone the registry names, never the crate default"
+        );
+        let dir = spec.dir.clone();
+        let mut noout = |_: &str| {};
+
+        // First deploy: no history file yet ⇒ the arm path runs and exactly
+        // one entry is appended.
+        let r1 = ScriptedRunner::default();
+        r1.ok("") // test -d .git
+            .ok("") // status --porcelain (clean)
+            .ok("") // fetch origin
+            .ok("refs/heads/master\n") // symbolic-ref ⇒ attached
+            .ok("") // merge --ff-only
+            .ok(format!("{SHA40}\n")) // rev-parse HEAD
+            .ok("0123456\n") // rev-parse --short=7
+            .fail("no such file") // cat .deploy-history ⇒ nothing deployed
+            .ok("") // systemd-run arm
+            .ok(""); // history append
+        let o1 = self_deploy(&r1, &spec, &mut noout).expect("first deploy arms the restart");
+        assert!(!o1.skipped && o1.restart_armed);
+        assert!(
+            r1.cmds()
+                .iter()
+                .any(|c| c.contains(&format!(">> {dir}/.deploy-history"))),
+            "the first deploy appended no history: {:?}",
+            r1.cmds()
+        );
+
+        // Crash-resume re-entry: same head sha, last entry on THIS sha, unit
+        // ACTIVE ⇒ skip. Scripted identically except the history now carries
+        // the first run's entry.
+        let entry = format!(
+            "{{\"ts\":\"2026-12-03T00:00:00.000Z\",\"sha\":\"{SHA40}\",\"short\":\"0123456\",\"image\":\"daemon\",\"actor\":\"crash-resume\",\"action\":\"deploy\"}}\n"
+        );
+        let r2 = ScriptedRunner::default();
+        r2.ok("")
+            .ok("")
+            .ok("")
+            .ok("refs/heads/master\n")
+            .ok("")
+            .ok(format!("{SHA40}\n"))
+            .ok("0123456\n")
+            .ok(entry) // cat .deploy-history ⇒ last deploy == HEAD sha
+            .ok("active\n"); // systemctl --user is-active ⇒ code 0
+        let o2 = self_deploy(&r2, &spec, &mut noout).expect("crash re-entry must no-op, not fail");
+        assert!(o2.skipped);
+        assert!(!o2.restart_armed, "a second arm would self-kill again");
+        assert_eq!(o2.sha, SHA40);
+        let cmds = r2.cmds();
+        assert!(
+            cmds.iter()
+                .any(|c| c.contains("is-active factory-daemon.service")),
+            "the guard must check the unit before skipping: {cmds:?}"
+        );
+        assert!(
+            cmds.iter()
+                .all(|c| !c.contains(">>") && !c.contains("systemd-run --user")),
+            "skip means NO history append and NO second arm: {cmds:?}"
+        );
+        std::env::remove_var("DEPLOY_DRIVER");
+    }
+
+    /// C2 fault-injection (ii): a git/GitHub fetch hard-fail mid-stage exits
+    /// 1 as `Remote` with the failing step recorded, and NEVER appends
+    /// history — build touches `.deploy-history` not at all, and deploy
+    /// appends only after every remote step succeeded (append-only truth: a
+    /// failed stage leaves no trace). Note build's OWN fetch failure is the
+    /// crate's exit-2 preflight WITH the deploy-key hint; the hard-fail
+    /// Remote mapping is the `run_checked` seam (`cat-file/fetch` during
+    /// deploy, `archive extract` mid-build). Also pins the CLI precedence
+    /// seam: the registry's dir/image_repo override the DEPLOY_* env values.
+    #[test]
+    fn deploy_fetch_hard_fail_exits_remote_and_never_appends_history() {
+        let _env = env_guard();
+        const SHA40: &str = "0123456789abcdef0123456789abcdef01234567";
+        for k in [
+            "DEPLOY_DRIVER",
+            "DEPLOY_HOST",
+            "DEPLOY_USER",
+            "DEPLOY_KEY",
+            "DEPLOY_DIR",
+            "DEPLOY_REPO",
+            "DEPLOY_IMAGE_REPO",
+            "DEPLOY_BASE_BRANCH",
+            "DEPLOY_ACTOR",
+        ] {
+            std::env::remove_var(k);
+        }
+        std::env::set_var("DEPLOY_HOST", "deploy.example");
+        std::env::set_var("DEPLOY_DIR", "/env/override-me");
+        std::env::set_var("DEPLOY_IMAGE_REPO", "env.example/nope");
+        let cfg = DeployCfg {
+            driver: Some("docker-ssh".into()),
+            dir: Some("/opt/discord-bot".into()),
+            repo_url: Some("git@github.com:Ajohnson-1/discord-bot.git".into()),
+            image_repo: Some("ghcr.io/ajohnson-1/discord-bot".into()),
+            base_branch: Some("master".into()),
+            user: None,
+            key_path: None,
+        };
+        let spec = resolve_deploy_spec(&cfg).expect("DEPLOY_HOST set ⇒ resolves");
+        assert_eq!(spec.driver, Driver::DockerSsh);
+        assert_eq!(spec.dir, "/opt/discord-bot", "registry beats env");
+        assert_eq!(
+            spec.image_repo, "ghcr.io/ajohnson-1/discord-bot",
+            "registry beats env"
+        );
+        assert_eq!(
+            spec.host.as_deref(),
+            Some("deploy.example"),
+            "env supplies the host"
+        );
+        let mut noout = |_: &str| {};
+
+        // Whole scripted build (bootstrap hits, fetch hits, build green):
+        // the BUILD path never writes .deploy-history at all.
+        let r = ScriptedRunner::default();
+        r.ok("") // mkdir src
+            .ok("") // ssh-keygen bootstrap
+            .ok("") // ssh config wiring
+            .ok("") // git init --bare
+            .ok("") // remote add origin
+            .ok("") // known_hosts probe hit ⇒ no keyscan seed
+            .ok("") // fetch --prune origin
+            .ok(format!("{SHA40}\n")) // ref resolution chain
+            .ok("0123456\n") // rev-parse --short=7
+            .ok("") // work reset
+            .ok("") // archive extract
+            .ok(""); // docker build
+        let o = build_ref(&r, &spec, "master", &mut noout).expect("scripted build succeeds");
+        assert_eq!(o.image, "ghcr.io/ajohnson-1/discord-bot:sha-0123456");
+        assert!(
+            r.cmds().iter().all(|c| !c.contains(".deploy-history")),
+            "build never appends history: {:?}",
+            r.cmds()
+        );
+
+        // The git hard-fails MID-build (archive extract dies): exit 1,
+        // Remote with the step recorded, and the scripted calls prove no
+        // history was written before the failure.
+        let r2 = ScriptedRunner::default();
+        r2.ok("")
+            .ok("")
+            .ok("")
+            .ok("")
+            .ok("")
+            .ok("")
+            .ok("")
+            .ok(format!("{SHA40}\n"))
+            .ok("0123456\n")
+            .ok("")
+            .fail("tar: unexpected end of file");
+        let e = build_ref(&r2, &spec, "master", &mut noout)
+            .expect_err("mid-build git failure surfaces");
+        assert_eq!(e.exit_code(), 1, "{e}");
+        match &e {
+            factory_deploy::driver::DeployError::Remote { step, code, .. } => {
+                assert_eq!(step, "archive extract");
+                assert_eq!(*code, Some(1));
+            }
+            other => panic!("expected Remote, got {other:?}"),
+        }
+        assert!(
+            r2.cmds().iter().all(|c| !c.contains(".deploy-history")),
+            "{:?}",
+            r2.cmds()
+        );
+
+        // The FETCH itself hard-fails mid-deploy (fetch-on-miss, the deploy
+        // path): exit 1, step "cat-file/fetch", zero history writes.
+        let r3 = ScriptedRunner::default();
+        r3.ok("") // test -d clone ⇒ host bootstrapped
+            .fail("git fetch: fatal: unable to access origin");
+        let e = deploy_sha(&r3, &spec, SHA40, &mut noout)
+            .expect_err("fetch hard-fail must fail the deploy");
+        assert_eq!(e.exit_code(), 1, "{e}");
+        match &e {
+            factory_deploy::driver::DeployError::Remote { step, code, .. } => {
+                assert_eq!(step, "cat-file/fetch");
+                assert_eq!(*code, Some(1));
+            }
+            other => panic!("expected Remote, got {other:?}"),
+        }
+        assert!(
+            r3.cmds().iter().all(|c| !c.contains(".deploy-history")),
+            "a failed deploy leaves no history trace: {:?}",
+            r3.cmds()
+        );
+        for k in [
+            "DEPLOY_HOST",
+            "DEPLOY_DIR",
+            "DEPLOY_IMAGE_REPO",
+            "DEPLOY_DRIVER",
+        ] {
+            std::env::remove_var(k);
         }
     }
 }
