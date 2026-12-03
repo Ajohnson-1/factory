@@ -156,6 +156,15 @@ Two self-modification-specific surfaces:
   only by human hands; the daemon transcribes a merge into the ledger
   only when the human resumes.
 
+**M5 §5 note (round-1 finding 8 — the note `docs/m5-exit-runs.md`'s
+"Deviations recorded" section pointed at but which was never written):**
+this guard is the codified reading of §5 the M5 exit ran under. §5 does
+NOT require a factory-triggered merge; the M5 exit criterion was met by
+factory-implemented + factory-CI-verified + factory-reviewed +
+`merge_ready` presented to a human, who pulled the trigger — the
+merge decision stays the one human act in the loop, exactly as the
+guard above enforces it mechanically for factory-master rows.
+
 ## 6. What a self-modification task CAN change
 
 Everything NOT matched by the entry's protected globs: docs outside

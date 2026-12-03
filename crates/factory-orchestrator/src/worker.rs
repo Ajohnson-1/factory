@@ -464,7 +464,6 @@ pub(crate) fn replay_tail_seq(events: &[Recorded]) -> i64 {
 /// fire only when `record` actually appended (round-2 item 4).
 pub fn enforce_infra_bound(
     store: &Store,
-    reg: &Regulator,
     task_id: u64,
     out: &mut impl Write,
 ) -> Result<(), WorkerError> {
@@ -482,7 +481,6 @@ pub fn enforce_infra_bound(
     let reason = EscalationReason::InfraFault;
     let appended = append_event(
         store,
-        reg,
         task_id,
         TaskEvent::Escalated { reason },
         &format!(
@@ -521,7 +519,6 @@ pub fn enforce_infra_bound(
 /// any append still can't happen: the fault itself advances the tail.)
 fn record_infra_fault(
     store: &Store,
-    reg: &Regulator,
     task_id: u64,
     out: &mut impl Write,
 ) -> Result<(), WorkerError> {
@@ -537,18 +534,19 @@ fn record_infra_fault(
     let key = format!("infra_failed:{task_id}:{run_id}:{tail}");
     // TERMINAL rows cannot carry fault events: `apply` rejects
     // `AgentRunFailed` from `Merged`/`Cancelled`/`Rejected`, so the append
-    // below could only fail as a Transition — and `append_event`'s anomaly
-    // branch trips the A3 regulator, a daemon-wide park of claiming. That
-    // would be the wrong control decision here: a transient GitHub/docker
-    // fault sensed while observing a CLOSED row is a fault, not a
-    // state-machine anomaly. Print the same loud anomaly line (the print is
-    // the operator signal) and count nothing — no append, no bound, no
-    // packet, no latch; the bound's state gate could never park a terminal
-    // row anyway, and the probe paths' throttles (the outcome observer's
-    // day-stamp, the spot auditor's once-per-row set) already bound the
-    // retry rate, so skipping the append carries no spin risk. The
-    // non-terminal tick path is byte-for-byte unchanged: fault appended,
-    // streak grows, bound parks at the limit.
+    // below could only be refused as a Transition. Round-1 finding 6 took
+    // the latch off that refusal (a rejected append is a benign race, not
+    // an anomaly), but appending is still pointless: a transient GitHub/
+    // docker fault sensed while observing a CLOSED row is a fault about
+    // the transport, not about this row's state machine. Print the same
+    // loud anomaly line (the print is the operator signal) and count
+    // nothing — no append, no bound, no packet; the bound's state gate
+    // could never park a terminal row anyway, and the probe paths'
+    // throttles (the outcome observer's day-stamp, the spot auditor's
+    // once-per-row set) already bound the retry rate, so skipping the
+    // append carries no spin risk. The non-terminal tick path is
+    // byte-for-byte unchanged: fault appended, streak grows, bound parks
+    // at the limit.
     let state = store.project(task_id)?.state;
     if state.is_terminal() {
         writeln!(
@@ -560,7 +558,6 @@ fn record_infra_fault(
     }
     append_event(
         store,
-        reg,
         task_id,
         TaskEvent::AgentRunFailed {
             run_id,
@@ -569,7 +566,7 @@ fn record_infra_fault(
         &key,
         out,
     )?;
-    enforce_infra_bound(store, reg, task_id, out)
+    enforce_infra_bound(store, task_id, out)
 }
 
 /// The escalation decision packet (12A §10), exactly three sections,
@@ -703,11 +700,11 @@ pub fn escalation_summary(
 /// boot starts unlatched by construction — no store column, no drift.
 /// The payload lock is poison-tolerant the same way `shared` treats the
 /// drive report: an anomaly verdict must survive a panicking peer.
-/// `pub` only because [`enforce_infra_bound`] takes it on its public
-/// interface; the latch itself is constructed exclusively by
-/// `Worker::new` and tripped through the module-private helpers below.
+/// Module-internal since round-1 finding 6 took the latch off the append
+/// surface: only `Worker::new` constructs it and only `tick`'s A3 verify
+/// gate trips it.
 #[derive(Debug, Default)]
-pub struct Regulator {
+pub(crate) struct Regulator {
     /// Set once by the first anomaly; never cleared in-process.
     latched: AtomicBool,
     /// The first anomaly's trigger sentence — names the triggering task
@@ -1700,7 +1697,7 @@ impl Worker {
                 } else {
                     format!("interrupt:{run_id}")
                 };
-                append_event(store, &self.regulator, task_id, event, &key, out)?;
+                append_event(store, task_id, event, &key, out)?;
             }
             FlowError::Agent(RuntimeError::Parse(_)) => {
                 // Bad verdict on an exited run: genuinely failed, kind
@@ -1716,7 +1713,6 @@ impl Worker {
                     )?;
                     append_event(
                         store,
-                        &self.regulator,
                         task_id,
                         TaskEvent::AgentRunFailed {
                             run_id: run.run_id.clone(),
@@ -1741,7 +1737,6 @@ impl Worker {
                     )?;
                     append_event(
                         store,
-                        &self.regulator,
                         task_id,
                         TaskEvent::AgentRunInterrupted {
                             run_id: run.run_id.clone(),
@@ -1770,7 +1765,7 @@ impl Worker {
     /// the decision packet — the algedonic signal that says "stop retrying,
     /// a human must look at the environment".
     fn infra_failure(&self, task_id: u64, out: &mut impl Write) -> Result<(), WorkerError> {
-        record_infra_fault(&self.store, &self.regulator, task_id, out)
+        record_infra_fault(&self.store, task_id, out)
     }
 
     /// M5 P2 post-merge outcome observer: every row whose REPLAY projects
@@ -1787,14 +1782,14 @@ impl Worker {
     /// writes the row's `pr_number` under that event). A fresh observation
     /// appends `OutcomeRegression` through [`append_event`]: the append is
     /// the legal no-op self-loop out of `Merged`, and a `Transition`
-    /// rejection rides the existing anomaly surface (print + latch), never
-    /// a panic. Packet and loud print fire ONLY when `record` actually
-    /// appended — dedup-false stays silent (the packet-once rule). A probe
-    /// `Err` is an infra fault, NOT an anomaly: it goes through
-    /// [`record_infra_fault`] with a throwaway `Regulator` (the shape the
-    /// infra tests already run) — `AgentRunFailed` is illegal from the
-    /// terminal `Merged` row, so `record_infra_fault` recognizes the closed
-    /// row and skips the append: same loud anomaly print, counted for
+    /// rejection rides the existing anomaly surface (print only since
+    /// round-1 finding 6 — never a latch, never a panic). Packet and loud
+    /// print fire ONLY when `record` actually appended — dedup-false stays
+    /// silent (the packet-once rule). A probe `Err` is an infra fault, NOT
+    /// an anomaly: it goes through [`record_infra_fault`] —
+    /// `AgentRunFailed` is illegal from the terminal `Merged` row, so
+    /// `record_infra_fault` recognizes the closed row and skips the
+    /// append: same loud anomaly print, counted for
     /// nothing, and the DAEMON's latch stays clear: a GitHub blip on a
     /// closed task is not a state-machine fault, the same fault-vs-anomaly
     /// split as `tick`'s verify-fault arm.
@@ -1863,13 +1858,12 @@ impl Worker {
                         out,
                         "task {id}: outcome probe failed ({e}); infra fault, retried next day"
                     )?;
-                    record_infra_fault(&self.store, &Regulator::default(), id, out)?;
+                    record_infra_fault(&self.store, id, out)?;
                 }
                 Ok(Some((observed_sha, summary))) => {
                     let key = outcome_dedup_key(id, &observed_sha);
                     if append_event(
                         &self.store,
-                        &self.regulator,
                         id,
                         TaskEvent::OutcomeRegression {
                             observed_sha,
@@ -1898,13 +1892,16 @@ impl Worker {
     /// "Newly observed" = the replay projects `Merged` (the A3 discipline:
     /// projection from the log, never the row column) and the id is not
     /// yet in `spot_audited`. The counter and the set are process-local:
-    /// a restart re-observes each closed row once and re-arms the counter
+    /// a restart re-OBSERVES each closed row once and re-arms the counter
     /// from zero, so the cadence is approximate by construction — which
     /// is the feature: S3* cannot predict which merge gets the spot check
-    /// because even this daemon cannot. An unknown reviewer name in the
+    /// because even this daemon cannot. A re-OBSERVED row is not
+    /// re-DISPATCHED: the deterministic run ids make the store the durable
+    /// once-per-row marker (round-1 finding 12, see the prefix check in
+    /// the walk). An unknown reviewer name in the
     /// registry prints the same skip line the gating rounds print. A
     /// pass `Err` is the outcome-probe's infra shape (print +
-    /// [`record_infra_fault`] with a throwaway `Regulator` — the merged
+    /// [`record_infra_fault`] — the merged
     /// row is never parked, the DAEMON's latch stays clear: a docker
     /// blip on a closed task is not a state-machine fault). The audit is
     /// INFORMATIONAL: its only writes are run rows, findings and verdicts
@@ -1945,6 +1942,27 @@ impl Worker {
                 continue;
             };
             let sha7 = &sha[..7.min(sha.len())];
+            // Round-1 finding 12: restart tolerance. `spot_audited` and the
+            // counter are process-local, but the run id is deterministic
+            // (`spot-audit-{id}-{sha7}-{name}`), so after a restart the
+            // k-th merged row used to be re-observed: `start_run` hit its
+            // PRIMARY KEY, the audit returned Err, and every previously
+            // audited row printed "infra fault" once per boot. The run
+            // rows ARE the durable marker — if any exist for this row's
+            // merged sha, the audit happened, and re-running it is noise.
+            let audited_prefix = format!("spot-audit-{id}-{sha7}-");
+            if self
+                .store
+                .runs_for(id)?
+                .iter()
+                .any(|r| r.run_id.starts_with(&audited_prefix))
+            {
+                writeln!(
+                    out,
+                    "SPOT-AUDIT task {id} sha {sha7}: run rows already present (audited by an earlier process); skipped"
+                )?;
+                continue;
+            }
             let mut findings = 0usize;
             let mut approvals = 0usize;
             for name in &cfg.reviewers {
@@ -1977,7 +1995,7 @@ impl Worker {
                             out,
                             "task {id}: spot audit {name} failed ({e}); infra fault"
                         )?;
-                        record_infra_fault(&self.store, &Regulator::default(), id, out)?;
+                        record_infra_fault(&self.store, id, out)?;
                     }
                 }
             }
@@ -2169,16 +2187,18 @@ impl Worker {
 }
 
 /// Append one worker event; an illegal transition is an anomaly print (the
-/// human or another worker already moved the task), never a tick abort —
-/// and it trips the regulator latch (A3 actuator): a transition the
-/// daemon's own `apply` refuses means its state machine can no longer be
-/// trusted to take on new claims. `reg` is the calling worker's latch.
+/// human or another tick already moved the task — resume/cancel/abandon
+/// races land here by design), never a tick abort and never a regulator
+/// trip (M5 review round-1 finding 6): a rejected append means the row
+/// moved under the worker, not that the projection diverged from its log.
+/// The ONE latch class stays the A3 anomaly — stored projection ≠ event
+/// replay — tripped solely by the per-row verify gate in `tick`, whose
+/// evidence survives restart (the row keeps mismatching until resolved).
 /// `Ok(true)` = the event was appended; `Ok(false)` = deduped or rejected,
 /// nothing changed (round-2 item 4: consequences like packets and log
 /// verdicts must fire on the append, never on a collided no-op).
 fn append_event(
     store: &Store,
-    reg: &Regulator,
     task_id: u64,
     event: TaskEvent,
     dedup_key: &str,
@@ -2190,15 +2210,6 @@ fn append_event(
             writeln!(
                 out,
                 "task {task_id}: anomaly, event {dedup_key} rejected — {t}"
-            )?;
-            // The print above stays byte-identical (tests match it); the
-            // latch print and packet ride on top of it.
-            regulator_trip(
-                store,
-                reg,
-                task_id,
-                format!("task {task_id}: anomaly, event {dedup_key} rejected — {t}"),
-                out,
             )?;
             Ok(false)
         }
@@ -2723,7 +2734,6 @@ mod tests {
         let mut out = Vec::new();
         append_event(
             store,
-            &Regulator::default(),
             id,
             TaskEvent::AgentRunInterrupted {
                 run_id: run_id.to_string(),
@@ -3096,7 +3106,7 @@ is_factory = true
                     &format!("infra:{i}"),
                 )
                 .expect("record infra fault");
-            enforce_infra_bound(&store, &Regulator::default(), id, &mut out).expect("bound");
+            enforce_infra_bound(&store, id, &mut out).expect("bound");
             assert_eq!(
                 store.project(id).unwrap().state,
                 TaskState::Implementing,
@@ -3113,7 +3123,7 @@ is_factory = true
                 "infra:bound",
             )
             .expect("record the bounded fault");
-        enforce_infra_bound(&store, &Regulator::default(), id, &mut out).expect("bound");
+        enforce_infra_bound(&store, id, &mut out).expect("bound");
         assert_eq!(
             store.project(id).unwrap().state,
             TaskState::Escalated,
@@ -3159,8 +3169,7 @@ is_factory = true
                 "infra:resume:1",
             )
             .expect("first fault of the new streak");
-        enforce_infra_bound(&store, &Regulator::default(), id, &mut std::io::sink())
-            .expect("below bound");
+        enforce_infra_bound(&store, id, &mut std::io::sink()).expect("below bound");
         assert_eq!(
             store.project(id).unwrap().state,
             TaskState::Implementing,
@@ -3175,8 +3184,7 @@ is_factory = true
             .expect("forge");
         let replay = store.replay(id).unwrap();
         assert_eq!(infra_fail_streak(&replay), 1);
-        enforce_infra_bound(&store, &Regulator::default(), id, &mut std::io::sink())
-            .expect("guard silent");
+        enforce_infra_bound(&store, id, &mut std::io::sink()).expect("guard silent");
         assert_eq!(
             store.project(id).unwrap().state,
             TaskState::AwaitingMerge,
@@ -3197,7 +3205,7 @@ is_factory = true
         let id = implementing_task(&store);
         let mut out = Vec::new();
         for tick in 1..INFRA_FAULT_BOUND {
-            record_infra_fault(&store, &Regulator::default(), id, &mut out).expect("fault tick");
+            record_infra_fault(&store, id, &mut out).expect("fault tick");
             assert_eq!(
                 store.project(id).unwrap().state,
                 TaskState::Implementing,
@@ -3218,7 +3226,7 @@ is_factory = true
             String::from_utf8(out.clone()).expect("utf8").is_empty(),
             "below the bound nothing is printed"
         );
-        record_infra_fault(&store, &Regulator::default(), id, &mut out).expect("bounded tick");
+        record_infra_fault(&store, id, &mut out).expect("bounded tick");
         assert_eq!(
             store.project(id).unwrap().state,
             TaskState::Escalated,
@@ -3245,7 +3253,7 @@ is_factory = true
         let id = implementing_task(&store);
         let mut out = Vec::new();
         for _ in 0..INFRA_FAULT_BOUND {
-            record_infra_fault(&store, &Regulator::default(), id, &mut out).expect("cycle-1 fault");
+            record_infra_fault(&store, id, &mut out).expect("cycle-1 fault");
         }
         assert_eq!(store.project(id).unwrap().state, TaskState::Escalated);
         store
@@ -3253,14 +3261,14 @@ is_factory = true
             .expect("resume");
         assert_eq!(store.project(id).unwrap().state, TaskState::Implementing);
         for tick in 1..INFRA_FAULT_BOUND {
-            record_infra_fault(&store, &Regulator::default(), id, &mut out).expect("cycle-2 fault");
+            record_infra_fault(&store, id, &mut out).expect("cycle-2 fault");
             assert_eq!(
                 store.project(id).unwrap().state,
                 TaskState::Implementing,
                 "cycle 2 tick {tick} retries in place"
             );
         }
-        record_infra_fault(&store, &Regulator::default(), id, &mut out).expect("cycle-2 bounded");
+        record_infra_fault(&store, id, &mut out).expect("cycle-2 bounded");
         assert_eq!(
             store.project(id).unwrap().state,
             TaskState::Escalated,
@@ -3274,7 +3282,7 @@ is_factory = true
         );
         // A replayed bound check with no new fault dedups: no third verdict
         // over an already-parked row, and no packet rewrite.
-        enforce_infra_bound(&store, &Regulator::default(), id, &mut out).expect("idempotent");
+        enforce_infra_bound(&store, id, &mut out).expect("idempotent");
         let log = String::from_utf8(out).expect("utf8");
         assert_eq!(
             log.matches("parked Escalated (infra_fault)").count(),
@@ -3577,33 +3585,32 @@ is_factory = true
     }
 
     #[test]
-    fn a_rejected_append_latches_the_regulator_and_parks_claiming() {
-        // A3 actuator: the append-rejection anomaly surface has teeth —
-        // a rejected append latches the worker's regulator, and the NEXT
-        // tick refuses to claim: the seeded open task stays unclaimed
-        // (no lease stamped, no dispatch walk). The store itself stays
-        // claimable — only THIS daemon process parks, and a restart is
-        // the human-clear path.
-        let (store, db_path) = temp_store("reg-latch-claim");
+    fn a_rejected_append_prints_but_leaves_the_daemon_claiming() {
+        // M5 review round-1 finding 6: a rejected append is a BENIGN race
+        // (a human resume/cancel, or a peer tick, moved the row under the
+        // worker). It prints the anomaly line, changes nothing, and must
+        // NOT latch — the next tick claims and walks the open task exactly
+        // as a healthy daemon does. The latch class is the A3 anomaly
+        // (projection ≠ replay), which a transition rejection is not.
+        let (store, db_path) = temp_store("reg-race-append");
         let id = implementing_task(&store);
-        let (worker, dir) = worker_on(&db_path, "reg-latch-claim");
+        let (worker, dir) = worker_on(&db_path, "reg-race-append");
         assert!(
             !worker.regulator.latched(),
             "a fresh daemon boot is unlatched"
         );
-        // The trip: `PlanApproved` is legal only from
+        // The race: `PlanApproved` is legal only from
         // `AwaitingPlanApproval`; the row projects `Implementing`, so
         // `apply` refuses and the append helper prints the anomaly.
         let mut trip_out = Vec::new();
         let appended = append_event(
             &worker.store,
-            &worker.regulator,
             id,
             TaskEvent::PlanApproved {
                 plan_version_id: 9,
                 actor: "human".into(),
             },
-            "reg-latch:approve:9",
+            "reg-race:approve:9",
             &mut trip_out,
         )
         .expect("append");
@@ -3611,44 +3618,40 @@ is_factory = true
         assert!(!appended, "the rejected append changed nothing");
         assert!(
             trip.contains(&format!(
-                "task {id}: anomaly, event reg-latch:approve:9 rejected"
+                "task {id}: anomaly, event reg-race:approve:9 rejected"
             )),
             "the anomaly print format is unchanged: {trip}"
         );
         assert!(
-            trip.contains("REGULATOR-FAULT:"),
-            "the loud latch line fires: {trip}"
+            !trip.contains("REGULATOR-FAULT"),
+            "a benign human race must not latch the daemon: {trip}"
         );
-        assert!(worker.regulator.latched(), "the rejection latches");
-        // The next tick: claiming is parked.
+        assert!(
+            !worker.regulator.latched(),
+            "the rejection leaves the latch up"
+        );
+        // The next tick: claiming proceeds — the healthy walk runs.
         let mut out = Vec::new();
         let report = worker.tick(&mut out).expect("tick");
         let log = String::from_utf8(out).expect("utf8");
-        assert_eq!(
-            report.claimed, 0,
-            "a latched regulator claims nothing: {log}"
-        );
+        assert_eq!(report.anomalous, 0, "a moved row is not anomalous: {log}");
+        assert!(!log.contains("REGULATOR-FAULT"), "{log}");
+        assert_eq!(report.skipped, 1, "the open task was walked: {log}");
         assert!(
-            !log.contains(&format!("task {id}: repo")),
-            "the claim/dispatch walk never ran for the open task: {log}"
+            log.contains(&format!("task {id}: repo")),
+            "the claim/dispatch walk ran after the race: {log}"
         );
         assert_eq!(
             store.project(id).expect("project").state,
             TaskState::Implementing
         );
-        let row = store
-            .all_tasks()
-            .expect("rows")
-            .into_iter()
-            .find(|r| r.id == id)
-            .expect("row");
         assert!(
-            row.lease_owner.is_none(),
-            "no lease was ever stamped while latched"
+            !worker.regulator.latched(),
+            "walking an open row after the race latches nothing"
         );
         assert!(
             store.claim(id, "someone-else", 60).expect("claim"),
-            "the task stays claimable — the latch parks only this daemon process"
+            "the unlatched daemon walked the row and released it — the walk never parked it"
         );
         let _ = std::fs::remove_dir_all(&dir);
         clean(&db_path);
@@ -3657,34 +3660,30 @@ is_factory = true
     #[test]
     fn the_regulator_packet_is_written_exactly_once_across_latched_ticks() {
         // A3 actuator: one latch, ONE escalation packet — never one per
-        // tick. Trip the latch, tick twice, and the escalations table
-        // holds exactly one `regulator_fault` row for the trigger task,
-        // the loud `REGULATOR-FAULT:` line printed exactly once across
-        // trip + both latched ticks, and the packet names the first
-        // triggering task and dedup key.
+        // tick. Round-1 finding 6 left the A3 anomaly (stored projection
+        // ≠ event replay) as the ONLY trip class, so the trip here is a
+        // forged row: the first tick latches, two more ticks park the row
+        // quietly, and the escalations table holds exactly one
+        // `regulator_fault` row for it, the loud `REGULATOR-FAULT:` line
+        // printed exactly once across all three ticks, the packet naming
+        // the mismatch.
         let (store, db_path) = temp_store("reg-packet-once");
         let id = implementing_task(&store);
+        // Forge: replay says `Implementing`, the row lies `Received`.
+        store
+            .forge_task_state(id, &TaskState::Received)
+            .expect("forge");
         let (worker, dir) = worker_on(&db_path, "reg-packet-once");
-        let mut trip_out = Vec::new();
-        append_event(
-            &worker.store,
-            &worker.regulator,
-            id,
-            TaskEvent::PlanApproved {
-                plan_version_id: 7,
-                actor: "human".into(),
-            },
-            "reg-packet:approve:7",
-            &mut trip_out,
-        )
-        .expect("trip");
         let mut o1 = Vec::new();
-        worker.tick(&mut o1).expect("latched tick 1");
+        worker.tick(&mut o1).expect("tripping tick");
         let mut o2 = Vec::new();
         worker.tick(&mut o2).expect("latched tick 2");
-        let mut log = String::from_utf8(trip_out).expect("utf8");
-        log.push_str(&String::from_utf8(o1).expect("utf8"));
+        let mut o3 = Vec::new();
+        worker.tick(&mut o3).expect("latched tick 3");
+        let mut log = String::from_utf8(o1).expect("utf8");
         log.push_str(&String::from_utf8(o2).expect("utf8"));
+        log.push_str(&String::from_utf8(o3).expect("utf8"));
+        assert!(worker.regulator.latched(), "the mismatch latched");
         assert_eq!(
             log.matches("REGULATOR-FAULT:").count(),
             1,
@@ -3707,8 +3706,9 @@ is_factory = true
             .expect("packet")
             .expect("the latch wrote its packet");
         assert!(
-            packet.contains(&format!("task {id}")) && packet.contains("reg-packet:approve:7"),
-            "the summary names the first triggering task and dedup key: {packet}"
+            packet.contains(&format!("task {id}"))
+                && packet.contains("stored projection disagrees with the event replay"),
+            "the summary names the first triggering task and its mismatch: {packet}"
         );
         assert!(
             packet.contains("regulator_fault"),
@@ -3733,7 +3733,6 @@ is_factory = true
         let run_id = format!("factory-task{id}-implementer-1");
         let appended = append_event(
             &worker.store,
-            &worker.regulator,
             id,
             TaskEvent::AgentRunInterrupted {
                 run_id: run_id.clone(),
@@ -4417,6 +4416,23 @@ spot_audit_every = 1
                 (st.answer.clone(), st.findings.clone())
             };
             let (approved, n) = answer?;
+            // The production pass opens and closes its run row (the run
+            // table is what makes round-1 finding 12's restart check see
+            // an audit that happened); the scripted pass mirrors that
+            // write set too.
+            self.store
+                .start_run(task_id, run_id, 1, role)
+                .map_err(|e| e.to_string())?;
+            self.store
+                .finish_run(
+                    run_id,
+                    RunStatusName::Completed,
+                    None,
+                    None,
+                    Some(0),
+                    Some(0),
+                )
+                .map_err(|e| e.to_string())?;
             // The production pass's exact write set: finding rows keyed
             // UNIQUE by (task, sha, file, line, class) (8A §2)…
             for f in &findings {
@@ -4525,6 +4541,50 @@ spot_audit_every = 1
         assert_eq!(audit.calls(), 2, "the 4th new merge is the k-th again");
         assert_eq!(audit.last_call().expect("call").0, m4);
         let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn spot_audit_survives_restart_without_redispatch() {
+        // Round-1 finding 12: `spot_audited` is process-local, so a fresh
+        // daemon re-OBSERVES every closed row. It must not re-DISPATCH:
+        // the deterministic run ids make the run table the durable
+        // once-per-row marker. Pre-fix the second boot re-ran the audit,
+        // `start_run` collided on the existing PK, and the row printed an
+        // infra fault per boot per role.
+        let (store, db_path) = temp_store("spot-restart");
+        let m = merged_task_at(&store, &db_path, "audit", outcome_now());
+        let (mut worker, dir) = worker_on(&db_path, "spot-restart");
+        worker.repos = parse_registry(AUDIT_REGISTRY).expect("audit registry");
+        let audit = ScriptedAudit::new(&store, Ok((true, 1)), vec![]);
+        worker.spot_audit = Box::new(audit.clone());
+        let mut out = Vec::new();
+        worker.spot_audit_merged(&mut out).expect("boot 1");
+        assert_eq!(audit.calls(), 1, "cadence 1 audits the new merge");
+        // Boot 2: a brand-new worker, empty process-local set.
+        let (mut worker2, dir2) = worker_on(&db_path, "spot-restart-2");
+        worker2.repos = parse_registry(AUDIT_REGISTRY).expect("audit registry");
+        let audit2 = ScriptedAudit::new(&store, Ok((true, 1)), vec![]);
+        worker2.spot_audit = Box::new(audit2.clone());
+        let mut out2 = Vec::new();
+        worker2.spot_audit_merged(&mut out2).expect("boot 2");
+        let log2 = String::from_utf8(out2).expect("utf8");
+        assert_eq!(audit2.calls(), 0, "the store says it was audited: {log2}");
+        assert!(
+            log2.contains("run rows already present (audited by an earlier process)"),
+            "the skip is stated, not silent: {log2}"
+        );
+        assert!(
+            !log2.contains("infra fault"),
+            "no phantom infra fault across a restart: {log2}"
+        );
+        assert_eq!(
+            audit_run_ids(&db_path, "review_verdicts", m).len(),
+            1,
+            "the durable audit rows are still exactly one pass deep"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
         clean(&db_path);
     }
 
@@ -4980,6 +5040,75 @@ spot_audit_every = 1
                 "task {id}: walked claims release their lease"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn cap_zero_parks_dispatch_loudly_and_keeps_rows_claimable() {
+        // Round-1 finding 10, pinned: `max_parallel_tasks = 0` is the
+        // documented pause-claiming knob — every launch-capable row prints
+        // the cap line and stays open (no claim, no dispatch), and unlike
+        // the regulator latch there is no daemon-wide park: human-parked
+        // rows keep being walked, and every row stays claimable by anyone.
+        // The sibling opt-outs (watch window `outcome_watch_days = 0`)
+        // share the rule: 0 is a deliberate operator answer, never an
+        // accident.
+        let (store, db_path) = temp_store("cap-zero");
+        let id = store.create_task("do the thing", "r").expect("create");
+        store
+            .record(
+                id,
+                &TaskEvent::PlanningStarted {
+                    run_id: format!("factory-task{id}-planner-1"),
+                },
+                &format!("planning:{id}"),
+            )
+            .expect("planning");
+        store
+            .record(
+                id,
+                &TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h".into(),
+                    tier: RiskTier::Tier2,
+                },
+                &format!("plan_generated:{id}:1"),
+            )
+            .expect("plan");
+        store
+            .record(
+                id,
+                &TaskEvent::PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+                &format!("plan_approved:{id}:1"),
+            )
+            .expect("approve");
+        // `Approved` is launch-capable (it dispatches the implementer).
+        let (worker, dir) = worker_on(&db_path, "cap-zero");
+        std::fs::write(
+            &worker.config_path,
+            "[settings]\nself_modification = false\nmax_parallel_tasks = 0\n",
+        )
+        .expect("registry settings");
+        let mut out = Vec::new();
+        let report = worker.tick(&mut out).expect("tick");
+        let log = String::from_utf8(out).expect("utf8");
+        assert_eq!(report.claimed, 0, "cap 0 launches nothing: {log}");
+        assert!(
+            log.contains("launch cap 0 reached (max_parallel_tasks)"),
+            "the pause prints its reason, it never starves silently: {log}"
+        );
+        assert!(
+            !worker.regulator.latched(),
+            "a knob at 0 is operator choice, not an anomaly"
+        );
+        assert!(
+            store.claim(id, "someone-else", 60).expect("claim"),
+            "the capped row stays fully claimable"
+        );
         let _ = std::fs::remove_dir_all(&dir);
         clean(&db_path);
     }

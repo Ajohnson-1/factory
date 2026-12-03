@@ -81,14 +81,22 @@ use crate::ssh::{Run, Runner};
 /// Per-command ssh timeout for every verify call (the transport's default;
 /// the ai-hosts-probe run carries its own PROBE_TIMEOUT_MS budget).
 pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
-/// Production pause between health samples (local sleep — never an ssh
-/// `sleep` holding a session). Also serves as the gateway cold-start grace
-/// because the hook is caller-supplied and duration-free; the old verify ran
-/// the gateway recheck after 20s (see DEVIATION note on
-/// `verify_deploy_with_pause`).
+/// Production pause between the two health samples (local sleep — never an
+/// ssh `sleep` holding a session). The pause seam is duration-taking, so
+/// this value applies to the sample gap only; the probe ladder and the
+/// gateway grace sleep their own (finding 15 restored the old contract).
 pub const SAMPLE_GAP_MS: u64 = 60_000;
-/// systemd user unit backing the factory daemon on its own host (self driver).
-pub const SELF_UNIT: &str = "factory";
+/// systemd user unit backing the factory daemon on its own host (self
+/// driver). SHARED with `selfdrv` (which arms and idempotence-probes the
+/// same unit) — M5 review round-1 finding 3: verify used to probe
+/// `factory` (= `factory.service`) while selfdrv armed
+/// `factory-daemon.service`; two test suites pinned the two spellings and
+/// CI could not see the split. One constant, one name.
+pub const SELF_UNIT: &str = crate::selfdrv::UNIT;
+/// Gateway cold-start grace before the recheck scan (the deleted Node
+/// verify slept a dedicated 20s; restored verbatim now that the pause
+/// seam carries durations — finding 15).
+pub const GATEWAY_RECHECK_GRACE_SECS: u64 = 20;
 /// systemd user unit name → service-ish label used in check details.
 const GATEWAY_MARK_OK: &str = "✓";
 const GATEWAY_MARK_BAD: &str = "✗";
@@ -261,31 +269,26 @@ impl VerifyVerdict {
     }
 }
 
-/// Production entry: two health samples 60s apart plus the cold-start grace,
-/// sleeping in-process (`SAMPLE_GAP_MS`).
+/// Production entry: two health samples 60s apart plus the cold-start
+/// grace, sleeping in-process for EXACTLY the requested duration — the
+/// sample gap (`SAMPLE_GAP_MS`), the probe's 30/60/120s infra ladder, and
+/// the 20s gateway grace each sleep their own value (finding 15: the old
+/// duration-free hook flattened every wait to 60s).
 pub fn verify_deploy(runner: &dyn Runner, spec: &DeploySpec) -> VerifyVerdict {
-    verify_deploy_with_pause(runner, spec, &|| {
-        std::thread::sleep(std::time::Duration::from_millis(SAMPLE_GAP_MS));
-    })
+    verify_deploy_with_pause(runner, spec, &|d| std::thread::sleep(d))
 }
 
 /// The six gates with an injectable pause seam so unit tests drive the
 /// sample gap, the probe retry ladder, and the gateway recheck without
-/// waiting. Every call of `pause` is one production sleep (60s between
-/// samples; the probe's 30/60/120s infra ladder and the gateway recheck
-/// reuse the same hook).
-///
-/// DEVIATION vs the deleted Node verify: the gateway cold-start recheck slept
-/// a dedicated 20s there; the duration-free hook here makes it inherit the
-/// 60s sample gap — strictly more conservative (longer grace never false-FAILs
-/// a healthy cold start; it only delays an authoritative FAIL).
+/// waiting. Every call of `pause` is one production sleep — for the
+/// DURATION the caller is owed (sample gap, ladder step, gateway grace).
 pub fn verify_deploy_with_pause(
     runner: &dyn Runner,
     spec: &DeploySpec,
-    pause: &dyn Fn(),
+    pause: &dyn Fn(std::time::Duration),
 ) -> VerifyVerdict {
     if matches!(spec.driver, Driver::SelfDriver) {
-        return verify_self(runner);
+        return verify_self(runner, &spec.dir);
     }
     // Config-error guard: docker-ssh verify is meaningless without a host, and
     // the contract is ZERO remote calls on this path (the old script exited 2
@@ -364,7 +367,7 @@ pub fn verify_deploy_with_pause(
         detail: s1.detail.clone(),
     });
 
-    pause();
+    pause(std::time::Duration::from_millis(SAMPLE_GAP_MS));
 
     let s2 = health_sample(runner, dir, &services);
     let mut s2_detail = s2.detail.clone();
@@ -413,7 +416,7 @@ pub fn verify_deploy_with_pause(
         .collect();
     let mut final_marks = marks;
     if !retried.is_empty() {
-        pause();
+        pause(std::time::Duration::from_secs(GATEWAY_RECHECK_GRACE_SECS));
         let (marks2, ok2) = scan_gateway(runner, dir, &services, &started);
         final_marks = marks2;
         gw_ok = ok2;
@@ -452,10 +455,22 @@ pub fn verify_deploy_with_pause(
 }
 
 /// Self-driver verify: no compose surface on the factory's own host — the
-/// daemon is a systemd user unit, so the entire health story is
-/// `systemctl --user is-active <unit>`. The compose-shaped gates record an
-/// explicit skip so the check list stays uniform for downstream consumers.
-fn verify_self(runner: &dyn Runner) -> VerifyVerdict {
+/// daemon is a systemd user unit, so the health story is
+/// `systemctl --user is-active <unit>` PLUS a restart-landed proof, and the
+/// compose-shaped gates record an explicit skip so the check list stays
+/// uniform for downstream consumers.
+///
+/// The restart-landed gate is why a bare `is-active` could never verify a
+/// self deploy (M5 review round-1 finding 4): `self_deploy` arms the
+/// restart with a 2s delay, so a probe inside the window reads the OLD
+/// daemon active and PASSes the pre-deploy binary — the untruthful state
+/// C2 forbids. The proof is a timestamp comparison: the unit's
+/// `ActiveEnterTimestamp` must be at or after the last `.deploy-history`
+/// entry's `ts` (the same record `self_deploy` appends, so deploy→verify
+/// carries the bound through the append-only ledger, not a process
+/// variable). No history ⇒ no bound ⇒ FAIL: an unbounded active unit is
+/// exactly the lie being guarded against.
+fn verify_self(runner: &dyn Runner, dir: &str) -> VerifyVerdict {
     let probe = run(runner, &format!("systemctl --user is-active {SELF_UNIT}"));
     let (pass, detail) = match probe.code {
         Some(0) if probe.stdout.trim() == "active" => {
@@ -490,6 +505,53 @@ fn verify_self(runner: &dyn Runner) -> VerifyVerdict {
             ),
         ),
     };
+    // Restart-landed proof (finding 4). cat is tolerant of a missing file
+    // (2>/dev/null: an absent history reads as an empty one).
+    let hist = run(runner, &format!("cat {dir}/.deploy-history 2>/dev/null"));
+    let floor = crate::driver::parse_history(&hist.stdout)
+        .last()
+        .map(|e| e.ts.clone());
+    let (land_pass, land_detail) = match floor {
+        None => (
+            false,
+            format!("no .deploy-history entry under {dir} — a bare is-active would credit the pre-deploy daemon; nothing to bound the restart against"),
+        ),
+        Some(ts) => {
+            let shown = run(
+                runner,
+                &format!("systemctl --user show {SELF_UNIT} -p ActiveEnterTimestamp"),
+            );
+            match (parse_systemd_ts(&shown.stdout), parse_deploy_ts(&ts)) {
+                (Some(entered), Some(deployed)) if entered >= deployed => (
+                    true,
+                    format!(
+                        "unit entered active at {} >= last deploy ts {} — the restart landed",
+                        entered.to_rfc3339(),
+                        ts
+                    ),
+                ),
+                (Some(entered), Some(deployed)) => (
+                    false,
+                    format!(
+                        "unit active since {} predates the last deploy ({}) — the OLD daemon is still running; the armed restart did not land",
+                        entered.to_rfc3339(),
+                        deployed.to_rfc3339(),
+                    )
+                ),
+                (None, _) => (
+                    false,
+                    format!(
+                        "ActiveEnterTimestamp unreadable from `systemctl show` output '{}'",
+                        clip(shown.stdout.trim(), 120)
+                    ),
+                ),
+                (_, None) => (
+                    false,
+                    format!("deploy-history ts {ts:?} is not an ISO-8601 UTC timestamp"),
+                ),
+            }
+        }
+    };
     let skipped = |name: &str| Check {
         name: name.into(),
         pass: true,
@@ -500,6 +562,11 @@ fn verify_self(runner: &dyn Runner) -> VerifyVerdict {
         name: "health-running-s1".into(),
         pass,
         detail,
+    });
+    checks.push(Check {
+        name: "restart-landed".into(),
+        pass: land_pass,
+        detail: land_detail,
     });
     checks.push(skipped("health-running-s2"));
     checks.push(skipped("memory-boot-consistency"));
@@ -516,6 +583,27 @@ fn verify_self(runner: &dyn Runner) -> VerifyVerdict {
         checks,
         error: None,
     }
+}
+
+/// `systemctl show -p ActiveEnterTimestamp` prints `Fri 2026-12-03
+/// 04:44:40 UTC` (empty or `n/a` for a unit that never started).
+fn parse_systemd_ts(out: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let body = out
+        .lines()
+        .find_map(|l| l.strip_prefix("ActiveEnterTimestamp="))?
+        .trim();
+    let body = body.strip_suffix(" UTC").unwrap_or(body);
+    let (_, rest) = body.split_once(' ')?; // drop the weekday token
+    chrono::NaiveDateTime::parse_from_str(rest, "%Y-%m-%d %H:%M:%S")
+        .ok()
+        .map(|n| chrono::TimeZone::from_utc_datetime(&chrono::Utc, &n))
+}
+
+/// The `.deploy-history` ts (RFC3339 UTC milliseconds, `now_ts`'s format).
+fn parse_deploy_ts(ts: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(ts)
+        .ok()
+        .map(|d| d.with_timezone(&chrono::Utc))
 }
 
 /// One gate runner call with the uniform per-command timeout and no stdin.
@@ -1150,7 +1238,7 @@ fn probe_gate(
     runner: &dyn Runner,
     dir: &str,
     expected_dim: Option<f64>,
-    pause: &dyn Fn(),
+    pause: &dyn Fn(std::time::Duration),
 ) -> (bool, String) {
     if env_var(runner, dir, "bot", "SUSHI_HOST").is_none() {
         return (
@@ -1186,7 +1274,9 @@ fn probe_gate(
     let mut last_infra = infra.clone();
     let mut retries = 0usize;
     while infra.is_some() && retries < PROBE_RETRY_LADDER_MS.len() {
-        pause();
+        pause(std::time::Duration::from_millis(
+            PROBE_RETRY_LADDER_MS[retries],
+        ));
         retries += 1;
         probe = runner.run(&cmd, Some(&payload), PROBE_TIMEOUT_MS);
         infra = classify_infra_retry(&probe);
@@ -1531,7 +1621,7 @@ mod tests {
         f
     }
 
-    fn noop() {}
+    fn noop(_d: std::time::Duration) {}
 
     fn find<'a>(v: &'a VerifyVerdict, name: &str) -> &'a Check {
         v.checks.iter().find(|c| c.name == name).expect(name)
@@ -1700,7 +1790,7 @@ mod tests {
             ],
         );
         let pauses = RefCell::new(0usize);
-        let v = verify_deploy_with_pause(&f, &spec_docker(), &|| *pauses.borrow_mut() += 1);
+        let v = verify_deploy_with_pause(&f, &spec_docker(), &|_| *pauses.borrow_mut() += 1);
         assert_eq!(*pauses.borrow(), 2, "pause hook calls");
         assert_eq!(
             f.call_count_containing("logs bot --since"),
@@ -1731,7 +1821,7 @@ mod tests {
             ],
         );
         let pauses = RefCell::new(0usize);
-        let v = verify_deploy_with_pause(&f, &spec_docker(), &|| *pauses.borrow_mut() += 1);
+        let v = verify_deploy_with_pause(&f, &spec_docker(), &|_| *pauses.borrow_mut() += 1);
         assert_eq!(*pauses.borrow(), 2, "exactly ONE recheck");
         let gw = find(&v, "gateway-ready");
         assert!(!gw.pass);
@@ -1940,16 +2030,51 @@ mod tests {
             .contains("intent=disabled but observed ready"));
     }
 
+    /// A `.deploy-history` line with the given ts (the restart bound).
+    fn hist_line(ts: &str) -> String {
+        format!(
+            "{{\"ts\":\"{ts}\",\"sha\":\"{}\",\"short\":\"0123456\",\"image\":\"daemon\",\"actor\":\"ci\",\"action\":\"deploy\"}}\n",
+            "a".repeat(40)
+        )
+    }
+
+    fn self_verify_runner(is_active: &str, history: &str, entered: &str) -> FakeRunner {
+        let f = FakeRunner::new();
+        f.on(
+            "is-active factory-daemon.service",
+            vec![ok_line(&format!("{is_active}\n"))],
+        );
+        f.on(
+            "cat /opt/discord-bot/.deploy-history",
+            vec![ok_line(history)],
+        );
+        f.on(
+            "show factory-daemon.service -p ActiveEnterTimestamp",
+            vec![ok_line(&format!("ActiveEnterTimestamp={entered}\n"))],
+        );
+        f
+    }
+
     #[test]
     fn self_driver_skips_and_probes_unit() {
-        let f = FakeRunner::new();
-        f.on("is-active factory", vec![ok_line("active\n")]);
+        // Deploy at 04:44:35, unit entered active at 04:44:40 ⇒ the armed
+        // restart landed ⇒ PASS.
+        let f = self_verify_runner(
+            "active",
+            hist_line("2026-12-03T04:44:35.553Z").trim(),
+            "Fri 2026-12-03 04:44:40 UTC",
+        );
         let v = verify_deploy_with_pause(&f, &spec_self(), &noop);
         assert_eq!(v.verdict, "PASS");
         assert_eq!(v.exit_code(), 0);
-        assert_eq!(v.checks.len(), 7);
+        assert_eq!(v.checks.len(), 8);
         assert!(find(&v, "health-running-s1").pass);
         assert!(find(&v, "health-running-s1").detail.contains("active"));
+        assert!(
+            find(&v, "restart-landed").pass,
+            "{}",
+            find(&v, "restart-landed").detail
+        );
         for name in [
             "services-discovery",
             "health-running-s2",
@@ -1973,16 +2098,55 @@ mod tests {
             "{:?}",
             f.calls()
         );
-        assert_eq!(f.calls().len(), 1);
+        assert_eq!(f.calls().len(), 3);
 
         // inactive unit → FAIL (verdict contract identical to docker path).
-        let f = FakeRunner::new();
-        f.on("is-active factory", vec![ok_line("inactive\n")]);
+        let f = self_verify_runner(
+            "inactive",
+            hist_line("2026-12-03T04:44:35.553Z").trim(),
+            "Fri 2026-12-03 04:44:40 UTC",
+        );
         let v = verify_deploy_with_pause(&f, &spec_self(), &noop);
         assert_eq!(v.verdict, "FAIL");
         assert_eq!(v.verdict_tag(), "[VERIFY:FAIL]");
         assert_eq!(v.exit_code(), 1);
         assert!(!find(&v, "health-running-s1").pass);
+    }
+
+    #[test]
+    fn self_verify_fails_when_the_restart_did_not_land() {
+        // The 2s-arm window lie: unit ACTIVE but entered long before the
+        // deploy ts ⇒ the pre-deploy daemon is still running ⇒ FAIL with
+        // the old-daemon explanation (finding 4).
+        let f = self_verify_runner(
+            "active",
+            hist_line("2026-12-03T04:44:35.553Z").trim(),
+            "Fri 2026-12-03 03:00:00 UTC",
+        );
+        let v = verify_deploy_with_pause(&f, &spec_self(), &noop);
+        assert_eq!(v.verdict, "FAIL");
+        let c = find(&v, "restart-landed");
+        assert!(!c.pass);
+        assert!(c.detail.contains("OLD daemon"), "{}", c.detail);
+        // health-running-s1 still says active — the proof is orthogonal.
+        assert!(find(&v, "health-running-s1").pass);
+    }
+
+    #[test]
+    fn self_verify_without_history_fails_closed() {
+        // An empty history means nothing bounds the restart: an active
+        // unit proves only that SOME daemon is running.
+        let f = self_verify_runner("active", "", "Fri 2026-12-03 04:44:40 UTC");
+        let v = verify_deploy_with_pause(&f, &spec_self(), &noop);
+        assert_eq!(v.verdict, "FAIL");
+        let c = find(&v, "restart-landed");
+        assert!(!c.pass);
+        assert!(c.detail.contains("nothing to bound"), "{}", c.detail);
+        // With no floor there is no `show` call either: cat → decide.
+        assert!(f
+            .calls()
+            .iter()
+            .all(|c| !c.contains("ActiveEnterTimestamp")));
     }
 
     #[test]
@@ -2093,7 +2257,7 @@ mod tests {
         // gate's expected dim (1024) → pass, single run, no ladder pauses.
         let f = happy_runner();
         let pauses = RefCell::new(0usize);
-        let v = verify_deploy_with_pause(&f, &spec_docker(), &|| *pauses.borrow_mut() += 1);
+        let v = verify_deploy_with_pause(&f, &spec_docker(), &|_| *pauses.borrow_mut() += 1);
         let p = find(&v, "ai-hosts-probe");
         assert!(p.pass, "{}", p.detail);
         assert_eq!(p.detail, "MODELS=3 EMBED_DIM=1024 (expected 1024)");
@@ -2175,7 +2339,7 @@ mod tests {
             ],
         );
         let pauses = RefCell::new(0usize);
-        let v = verify_deploy_with_pause(&f, &spec_docker(), &|| *pauses.borrow_mut() += 1);
+        let v = verify_deploy_with_pause(&f, &spec_docker(), &|_| *pauses.borrow_mut() += 1);
         let p = find(&v, "ai-hosts-probe");
         assert!(p.pass, "{}", p.detail);
         assert!(
@@ -2204,7 +2368,7 @@ mod tests {
             )],
         );
         let pauses = RefCell::new(0usize);
-        let v = verify_deploy_with_pause(&f, &spec_docker(), &|| *pauses.borrow_mut() += 1);
+        let v = verify_deploy_with_pause(&f, &spec_docker(), &|_| *pauses.borrow_mut() += 1);
         let p = find(&v, "ai-hosts-probe");
         assert!(!p.pass);
         assert_eq!(
@@ -2236,7 +2400,7 @@ mod tests {
             ],
         );
         let pauses = RefCell::new(0usize);
-        let v = verify_deploy_with_pause(&f, &spec_docker(), &|| *pauses.borrow_mut() += 1);
+        let v = verify_deploy_with_pause(&f, &spec_docker(), &|_| *pauses.borrow_mut() += 1);
         let p = find(&v, "ai-hosts-probe");
         assert!(p.pass, "{}", p.detail);
         assert!(
@@ -2259,7 +2423,7 @@ mod tests {
             vec![ok_line("MODELS=3\nEMBED_DIM=2560\n")],
         );
         let pauses = RefCell::new(0usize);
-        let v = verify_deploy_with_pause(&f, &spec_docker(), &|| *pauses.borrow_mut() += 1);
+        let v = verify_deploy_with_pause(&f, &spec_docker(), &|_| *pauses.borrow_mut() += 1);
         let p = find(&v, "ai-hosts-probe");
         assert!(!p.pass);
         assert_eq!(

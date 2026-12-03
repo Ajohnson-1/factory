@@ -17,7 +17,9 @@ use factory_core::repo::{
 use factory_core::state::TaskState;
 use factory_deploy::config::{expand_tilde, ConfigError, Driver};
 use factory_deploy::ssh::{LocalRunner, Runner, SshRunner};
-use factory_deploy::{build_ref, deploy_sha, rollback, self_deploy, verify_deploy, DeploySpec};
+use factory_deploy::{
+    build_ref, deploy_sha, rollback, self_deploy, self_rollback, verify_deploy, DeploySpec,
+};
 use factory_exec::DockerSandbox;
 use factory_github::GitHub;
 use factory_orchestrator::effective_spec;
@@ -673,7 +675,11 @@ fn cmd_status(db: Option<PathBuf>, out: &mut impl Write) {
     // is the registry's `outcome_watch_days` when every repo agrees (via
     // the core getter, so absence reports the default); one global line
     // cannot carry per-repo windows, so a disagreeing or absent registry
-    // shows the shipped default constant.
+    // shows the shipped default constant. Round-1 finding 14: the line
+    // names its actuator — every regression wrote an `outcome_regression`
+    // escalation packet on its task row, readable with
+    // `factory status <task>`; the row itself stays `Merged` (the event
+    // is a no-op self-loop), so the packet is the handle a human pulls.
     let (merged, regressed) = match store.outcome_stats() {
         Ok(s) => s,
         Err(e) => die(format!("cannot read outcome stats: {e}")),
@@ -687,7 +693,7 @@ fn cmd_status(db: Option<PathBuf>, out: &mut impl Write) {
     };
     let _ = writeln!(
         out,
-        "outcome: {regressed}/{merged} merged tasks regressed (watched {watched_days}d)"
+        "outcome: {regressed}/{merged} merged tasks regressed (watched {watched_days}d; each carries an outcome_regression packet — factory status <task>)"
     );
     // A2: per-repo scope-drift rate, one line per repo with tasks (the
     // planner-quality lever — each drifted task is a re-plan cycle the
@@ -862,10 +868,21 @@ fn print_gate(store: &Store, repos: &[RepoConfig], row: &TaskRow, sha: &str, out
 
 /// `factory export laya` (M5, docs/specs/12A §2): one JSONL line per task
 /// — the full machine-readable record for operator-side LLM-judge scoring.
-/// The events are the store's `Recorded` JSON verbatim; the store writes
-/// events only through `record`, whose redaction is a store-insert
-/// invariant (crate::redaction), so the export inherits the scrubbed text
-/// and must not re-implement redaction here.
+///
+/// Redaction IS a store-insert invariant for AGENT TRACES only (11A §6:
+/// `factory-agent::write_trace` scrubs before the trace file exists).
+/// Event payloads, findings, verdicts, and escalation summaries reach the
+/// store RAW (`record_in` inserts `serde_json::to_string(event)`), and the
+/// dataset ships all four — so the export scrubs every serialized line
+/// against the same inventory the daemon uses for traces (registry secret
+/// names resolved against this process's env, plus the GitHub token
+/// content). Mechanical, not advisory: a secret pasted into a task prompt
+/// can no longer ride `task_created` into a shareable file.
+///
+/// Residual (accepted): a secret whose VALUE is absent from the resolving
+/// env and matches none of the three redactor passes still ships — the
+/// same floor trace redaction has; the passes are deterministic and the
+/// inventory is whatever this process can see.
 fn cmd_export(db: Option<PathBuf>, out_path: PathBuf) {
     let store = open_store(db);
     let rows = match store.all_tasks() {
@@ -876,87 +893,139 @@ fn cmd_export(db: Option<PathBuf>, out_path: PathBuf) {
         Ok(f) => f,
         Err(e) => die(format!("cannot open export {}: {e}", out_path.display())),
     };
+    let inventory = laya_inventory();
+    let refs: Vec<(&str, &str)> = inventory
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
     for row in &rows {
-        let events = match store.replay(row.id) {
-            Ok(e) => e,
-            Err(e) => die(format!("task {}: {e}", row.id)),
-        };
-        // The prompt lives in the genesis event (the projection carries
-        // only the state machine), and every task has that row.
-        let prompt = events
-            .iter()
-            .find_map(|rec| match &rec.event {
-                TaskEvent::TaskCreated { prompt, .. } => Some(prompt.clone()),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let outcome_regressions: Vec<TaskEvent> = events
-            .iter()
-            .filter(|rec| matches!(rec.event, TaskEvent::OutcomeRegression { .. }))
-            .map(|rec| rec.event.clone())
-            .collect();
-        let plan_versions = match store.plan_versions(row.id) {
-            Ok(p) => p,
-            Err(e) => die(format!("task {}: {e}", row.id)),
-        };
-        let runs = match store.runs_for(row.id) {
-            Ok(r) => r,
-            Err(e) => die(format!("task {}: {e}", row.id)),
-        };
-        let findings = match store.findings_all(row.id) {
-            Ok(f) => f,
-            Err(e) => die(format!("task {}: {e}", row.id)),
-        };
-        let verdicts = match store.verdicts_for(row.id) {
-            Ok(v) => v,
-            Err(e) => die(format!("task {}: {e}", row.id)),
-        };
-        let escalations = match store.escalations_for(row.id) {
-            Ok(e) => e,
-            Err(e) => die(format!("task {}: {e}", row.id)),
-        };
-        let line = serde_json::json!({
-            "task_id": row.id,
-            "repo": row.repo,
-            "prompt": prompt,
-            "tier": row.tier,
-            "state": row.state,
-            "events": events,
-            "plan_versions": plan_versions,
-            "runs": runs,
-            "findings": findings
-                .into_iter()
-                .map(|(id, head_sha, f)| {
-                    serde_json::json!({"id": id, "head_sha": head_sha, "finding": f})
-                })
-                .collect::<Vec<_>>(),
-            "verdicts": verdicts
-                .into_iter()
-                .map(|(reviewer, head_sha, approved)| {
-                    serde_json::json!({
-                        "reviewer": reviewer, "head_sha": head_sha, "approved": approved,
-                    })
-                })
-                .collect::<Vec<_>>(),
-            "escalations": escalations
-                .into_iter()
-                .map(|(reason, summary)| {
-                    serde_json::json!({"reason": reason, "summary": summary})
-                })
-                .collect::<Vec<_>>(),
-            "outcome_regressions": outcome_regressions,
-        });
-        match serde_json::to_string(&line) {
+        match laya_line(&store, row, &refs) {
             Ok(json) => {
                 let _ = writeln!(file, "{json}");
             }
-            Err(e) => die(format!(
-                "task {}: cannot serialize export line: {e}",
-                row.id
-            )),
+            Err(e) => die(format!("task {}: {e}", row.id)),
         }
     }
     println!("exported {} tasks to {}", rows.len(), out_path.display());
+}
+
+/// The export scrub inventory: every repo-declared secret NAME from the
+/// registry resolved against this process's env (values the env doesn't
+/// carry pair empty — the name-keyed scrub still arms), plus the GitHub
+/// token content if a ladder file or `GITHUB_TOKEN` exists. Unlike every
+/// other registry reader this one is permissive: an unreadable registry
+/// degrades the scrub (warned on stderr), it never kills an export of
+/// data that is already on disk.
+fn laya_inventory() -> Vec<(String, String)> {
+    let reg_path = pick(
+        None,
+        "FACTORY_CONFIG",
+        &["/opt/factory/config/repos.toml", "config/repos.toml"],
+    );
+    let mut names: Vec<String> = Vec::new();
+    match std::fs::read_to_string(&reg_path) {
+        Ok(text) => match parse_registry(&text) {
+            Ok(repos) => {
+                for repo in repos {
+                    for name in repo.secrets {
+                        if !names.contains(&name) {
+                            names.push(name);
+                        }
+                    }
+                }
+            }
+            Err(e) => eprintln!(
+                "export: registry {} unparseable ({e}) — scrubbing with env token only",
+                reg_path.display()
+            ),
+        },
+        Err(_) => eprintln!(
+            "export: no registry at {} — scrub inventory degraded to env token",
+            reg_path.display()
+        ),
+    }
+    let gh_token =
+        match pick_option_exists(None, "FACTORY_TOKEN_FILE", &["/run/secrets/github_token"]) {
+            Some(tf) => std::fs::read_to_string(&tf)
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            None => std::env::var("GITHUB_TOKEN").unwrap_or_default(),
+        };
+    secret_inventory(&names, &gh_token)
+}
+
+/// One task's JSONL line: the full record serialized, then scrubbed
+/// through the store's redactor over the serialized text (a secret can
+/// ride any section — prompt, event payloads, findings, escalations).
+/// Pure over the store + inventory so it is testable without the CLI's
+/// registry/file ladder.
+fn laya_line(store: &Store, row: &TaskRow, inventory: &[(&str, &str)]) -> Result<String, String> {
+    let events = store
+        .replay(row.id)
+        .map_err(|e| format!("task {}: {e}", row.id))?;
+    // The prompt lives in the genesis event (the projection carries
+    // only the state machine), and every task has that row.
+    let prompt = events
+        .iter()
+        .find_map(|rec| match &rec.event {
+            TaskEvent::TaskCreated { prompt, .. } => Some(prompt.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let outcome_regressions: Vec<TaskEvent> = events
+        .iter()
+        .filter(|rec| matches!(rec.event, TaskEvent::OutcomeRegression { .. }))
+        .map(|rec| rec.event.clone())
+        .collect();
+    let plan_versions = store
+        .plan_versions(row.id)
+        .map_err(|e| format!("task {}: {e}", row.id))?;
+    let runs = store
+        .runs_for(row.id)
+        .map_err(|e| format!("task {}: {e}", row.id))?;
+    let findings = store
+        .findings_all(row.id)
+        .map_err(|e| format!("task {}: {e}", row.id))?;
+    let verdicts = store
+        .verdicts_for(row.id)
+        .map_err(|e| format!("task {}: {e}", row.id))?;
+    let escalations = store
+        .escalations_for(row.id)
+        .map_err(|e| format!("task {}: {e}", row.id))?;
+    let line = serde_json::json!({
+        "task_id": row.id,
+        "repo": row.repo,
+        "prompt": prompt,
+        "tier": row.tier,
+        "state": row.state,
+        "events": events,
+        "plan_versions": plan_versions,
+        "runs": runs,
+        "findings": findings
+            .into_iter()
+            .map(|(id, head_sha, f)| {
+                serde_json::json!({"id": id, "head_sha": head_sha, "finding": f})
+            })
+            .collect::<Vec<_>>(),
+        "verdicts": verdicts
+            .into_iter()
+            .map(|(reviewer, head_sha, approved)| {
+                serde_json::json!({
+                    "reviewer": reviewer, "head_sha": head_sha, "approved": approved,
+                })
+            })
+            .collect::<Vec<_>>(),
+        "escalations": escalations
+            .into_iter()
+            .map(|(reason, summary)| {
+                serde_json::json!({"reason": reason, "summary": summary})
+            })
+            .collect::<Vec<_>>(),
+        "outcome_regressions": outcome_regressions,
+    });
+    let text = serde_json::to_string(&line).map_err(|e| format!("task {}: {e}", row.id))?;
+    Ok(factory_store::redaction::redact(&text, inventory))
 }
 
 fn cmd_stop(db: Option<PathBuf>, force: bool) {
@@ -1049,12 +1118,16 @@ fn parse_deploy_driver(s: &str) -> Result<Driver, ConfigError> {
 /// naming itself. The merged spec re-validates: config failure = exit 2,
 /// zero remote calls. `key_path` gets the same tilde discipline the env
 /// value has (`expand_tilde` — it is the local `ssh -i` identity file).
-fn resolve_deploy_spec(deploy: &DeployCfg) -> Result<DeploySpec, ConfigError> {
+/// `require_host=false` is the `--dry-run` path: the promise is ZERO
+/// remote calls, so printing the resolved spec must not demand the host
+/// VALUE — the guard still fires on any stage that talks (and again in
+/// `SshRunner::new`).
+fn resolve_deploy_spec(deploy: &DeployCfg, require_host: bool) -> Result<DeploySpec, ConfigError> {
     if let Some(d) = deploy.driver.as_deref() {
         let _ = parse_deploy_driver(d)?;
         std::env::set_var("DEPLOY_DRIVER", d);
     }
-    let mut spec = DeploySpec::from_env_and_defaults()?;
+    let mut spec = DeploySpec::from_env_and_defaults_unvalidated()?;
     if let Some(d) = deploy.driver.as_deref() {
         spec.driver = parse_deploy_driver(d)?;
     }
@@ -1076,7 +1149,9 @@ fn resolve_deploy_spec(deploy: &DeployCfg) -> Result<DeploySpec, ConfigError> {
     if let Some(v) = &deploy.key_path {
         spec.key_path = expand_tilde(v);
     }
-    spec.validate()?;
+    if require_host {
+        spec.validate()?;
+    }
     Ok(spec)
 }
 
@@ -1125,19 +1200,21 @@ fn cmd_deploy(repo: &str, config: Option<PathBuf>, stage: DeployStage) -> ! {
             "deploy: repo {repo:?} has no [repos.deploy] sub-table — the deploy target is unowned; add driver/dir/repo_url/base_branch to config/repos.toml first (M5 deploy ownership: absence is never a guess)"
         )),
     };
-    let spec = match resolve_deploy_spec(deploy) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("deploy: {e}");
-            std::process::exit(e.exit_code());
-        }
-    };
     let dry_run = match &stage {
         DeployStage::Build { dry_run, .. }
         | DeployStage::Deploy { dry_run, .. }
         | DeployStage::Rollback { dry_run }
         | DeployStage::Verify { dry_run }
         | DeployStage::SelfDeploy { dry_run } => *dry_run,
+    };
+    // --dry-run resolves the SAME chain but without the host guard: zero
+    // remote calls includes zero demands for a value it will never use.
+    let spec = match resolve_deploy_spec(deploy, !dry_run) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("deploy: {e}");
+            std::process::exit(e.exit_code());
+        }
     };
     let stage_label = match &stage {
         DeployStage::Build { .. } => "build",
@@ -1146,16 +1223,17 @@ fn cmd_deploy(repo: &str, config: Option<PathBuf>, stage: DeployStage) -> ! {
         DeployStage::Verify { .. } => "verify",
         DeployStage::SelfDeploy { .. } => "self",
     };
-    // A stage belongs to its driver: build/deploy/rollback are the
-    // docker-ssh transport's (the self artifact is the clone, not an
-    // image); `self` is the self driver's in-place git + systemd dance.
-    // Only `verify` speaks both (verify_self is the crate's second path).
+    // A stage belongs to its driver: build/deploy are the docker-ssh
+    // transport's (the self artifact is the clone, not an image); `self`
+    // is the self driver's in-place git + systemd dance. `verify` and
+    // `rollback` speak BOTH: verify has verify_self, and rollback bounces
+    // the deploy history on both transports — compose-up for docker-ssh,
+    // detached checkout for self (both read the same .deploy-history;
+    // finding 5 wired the self side).
     let required = match &stage {
-        DeployStage::Build { .. } | DeployStage::Deploy { .. } | DeployStage::Rollback { .. } => {
-            Some(Driver::DockerSsh)
-        }
+        DeployStage::Build { .. } | DeployStage::Deploy { .. } => Some(Driver::DockerSsh),
         DeployStage::SelfDeploy { .. } => Some(Driver::SelfDriver),
-        DeployStage::Verify { .. } => None,
+        DeployStage::Rollback { .. } | DeployStage::Verify { .. } => None,
     };
     if let Some(d) = required {
         if spec.driver != d {
@@ -1214,9 +1292,13 @@ fn cmd_deploy(repo: &str, config: Option<PathBuf>, stage: DeployStage) -> ! {
         );
         println!(
             "  host:        {}",
-            spec.host
-                .clone()
-                .unwrap_or_else(|| "<unset — the self driver runs in place>".to_string())
+            spec.host.clone().unwrap_or_else(|| match spec.driver {
+                Driver::DockerSsh => "<unset — talking stages exit 2 until DEPLOY_HOST \
+                                      reaches this container: `docker compose run -e \
+                                      DEPLOY_HOST …` or the shell env (docs/deploy-host.md)>"
+                    .to_string(),
+                Driver::SelfDriver => "<unset — the self driver runs in place>".to_string(),
+            })
         );
         println!("  user:        {}", spec.user);
         println!("  key_path:    {}", spec.key_path);
@@ -1251,9 +1333,22 @@ fn cmd_deploy(repo: &str, config: Option<PathBuf>, stage: DeployStage) -> ! {
             }
         }
         DeployStage::Rollback { .. } => {
-            if let Err(e) = rollback(runner.as_ref(), &spec, &mut out) {
-                eprintln!("deploy: {e}");
-                std::process::exit(e.exit_code());
+            // Same history-bounce semantics on both transports; the self
+            // driver checks the target out detached, docker-ssh bounces
+            // the compose stack (finding 5).
+            match spec.driver {
+                Driver::DockerSsh => {
+                    if let Err(e) = rollback(runner.as_ref(), &spec, &mut out) {
+                        eprintln!("deploy: {e}");
+                        std::process::exit(e.exit_code());
+                    }
+                }
+                Driver::SelfDriver => {
+                    if let Err(e) = self_rollback(runner.as_ref(), &spec, &mut out) {
+                        eprintln!("deploy: {e}");
+                        std::process::exit(e.exit_code());
+                    }
+                }
             }
         }
         DeployStage::SelfDeploy { .. } => {
@@ -1263,6 +1358,15 @@ fn cmd_deploy(repo: &str, config: Option<PathBuf>, stage: DeployStage) -> ! {
             }
         }
         DeployStage::Verify { .. } => {
+            // The self restart is armed with a 2s delay; verifying inside
+            // that window reads the pre-restart unit state. Wait past the
+            // arm window before probing (the restart-landed gate then
+            // proves the landing rather than trusting the moment).
+            if matches!(spec.driver, Driver::SelfDriver) {
+                std::thread::sleep(std::time::Duration::from_secs(
+                    factory_deploy::selfdrv::RESTART_ARM_SECONDS + 3,
+                ));
+            }
             let verdict = verify_deploy(runner.as_ref(), &spec);
             verdict.to_json_stdout();
             verdict.print_summary_stderr();
@@ -1939,7 +2043,7 @@ secrets = ["SPEC_REPO_TOKEN"]
         // regressed in this store, and the fixture registry omits the
         // `outcome_watch_days` knob — the core getter answers the default.
         assert!(
-            text.contains("outcome: 0/0 merged tasks regressed (watched 7d)"),
+            text.contains("outcome: 0/0 merged tasks regressed (watched 7d; each carries an outcome_regression packet"),
             "outcome aggregate line missing: {text}"
         );
         // The A2 drift aggregate under the table: one task, nothing
@@ -2189,6 +2293,59 @@ secrets = ["SPEC_REPO_TOKEN"]
         }
     }
 
+    /// M5 review round-1 finding 2: the export ships events/findings/
+    /// verdicts/escalations verbatim, and the store writes those RAW —
+    /// redaction was only ever a TRACE-insert invariant. An inventory
+    /// secret value pasted into a task prompt must not survive into the
+    /// line, and a pattern secret must fall to the deterministic passes
+    /// even with an empty inventory (the line stays parseable JSONL).
+    #[test]
+    fn laya_line_scrubs_secrets_before_the_file_writes() {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let pid = std::process::id();
+        let db_path =
+            std::env::temp_dir().join(format!("factory-cli-export-scrub-{pid}-{n}.sqlite3"));
+        let _ = std::fs::remove_file(&db_path);
+        let store = Store::open(&db_path).expect("open temp store");
+        let secret = "zzzSecretValue123456789";
+        let id = store
+            .create_task(&format!("rotate {secret} and ship it"), "specrepo")
+            .expect("create");
+        let rows = store.all_tasks().expect("rows");
+        let row = rows.iter().find(|r| r.id == id).expect("row");
+        let inv = [("DISCORD_BOT_TOKEN", secret)];
+        let line = laya_line(&store, row, &inv).expect("line");
+        assert!(
+            !line.contains(secret),
+            "inventory value rode raw into the export: {line}"
+        );
+        assert!(
+            line.contains("[redacted:DISCORD_BOT_TOKEN]"),
+            "scrub marker missing: {line}"
+        );
+        serde_json::from_str::<serde_json::Value>(&line).expect("scrubbed line still parses");
+        // Pattern pass needs no inventory: a GitHub-shaped token scrubs
+        // even when the value is nowhere in the env.
+        let id2 = store
+            .create_task("leak ghp_A1b2C3d4E5f6G7h8I9j0Kl here", "specrepo")
+            .expect("create2");
+        let rows2 = store.all_tasks().expect("rows2");
+        let row2 = rows2.iter().find(|r| r.id == id2).expect("row2");
+        let line2 = laya_line(&store, row2, &[]).expect("line2");
+        assert!(
+            !line2.contains("ghp_A1b2C3d4E5f6G7h8I9j0Kl"),
+            "pattern secret survived an empty inventory: {line2}"
+        );
+        assert!(
+            line2.contains("[redacted:pattern]"),
+            "pass-3 marker: {line2}"
+        );
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+        }
+    }
+
     // ── M5 deploy ownership wiring ─────────────────────────────────────────
 
     /// In-process scripted [`Runner`] for the deploy wiring tests (the
@@ -2352,7 +2509,7 @@ secrets = ["SPEC_REPO_TOKEN"]
             user: None,
             key_path: None,
         };
-        let spec = resolve_deploy_spec(&cfg).expect("the self driver needs no DEPLOY_HOST");
+        let spec = resolve_deploy_spec(&cfg, true).expect("the self driver needs no DEPLOY_HOST");
         assert_eq!(spec.driver, Driver::SelfDriver);
         assert!(spec.host.is_none(), "in-place deploy carries no host");
         assert_eq!(
@@ -2457,8 +2614,19 @@ secrets = ["SPEC_REPO_TOKEN"]
             user: None,
             key_path: None,
         };
-        let spec = resolve_deploy_spec(&cfg).expect("DEPLOY_HOST set ⇒ resolves");
+        let spec = resolve_deploy_spec(&cfg, true).expect("DEPLOY_HOST set ⇒ resolves");
         assert_eq!(spec.driver, Driver::DockerSsh);
+        // The --dry-run resolution of the SAME repo with NO host: the
+        // zero-remote-calls promise means the host guard must not fire
+        // here (review round-1 minor; live probe found the exit-2 dead
+        // end). require_host=true on the same env stays exit 2.
+        std::env::remove_var("DEPLOY_HOST");
+        let printed = resolve_deploy_spec(&cfg, false).expect("dry-run prints without a host");
+        assert!(printed.host.is_none());
+        let e = resolve_deploy_spec(&cfg, true)
+            .expect_err("a talking docker-ssh stage still fails closed without the host");
+        assert_eq!(e.exit_code(), 2);
+        std::env::set_var("DEPLOY_HOST", "deploy.example");
         assert_eq!(spec.dir, "/opt/discord-bot", "registry beats env");
         assert_eq!(
             spec.image_repo, "ghcr.io/ajohnson-1/discord-bot",

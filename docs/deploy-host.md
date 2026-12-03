@@ -96,6 +96,33 @@ configuration at all.
   `refs/tags/<ref>`, then the raw ref (bare-init fetch layout), so branch and
   tag deploys both work with no manual checkout.
 
+### One deploy at a time (docker-ssh serialization constraint)
+
+`factory deploy <repo> …` (docker-ssh driver) has **no in-flight marker or
+lock** on the host (round-1 finding 17; documented operator constraint, the
+lock file is deliberately not built). Two deploys racing the same `dir`
+(discordmod: `/opt/discord-bot`):
+
+- both run `docker compose up -d` on the same stack — last writer's image
+  wins per service, invisible to the other deploy's verify pass, which then
+  probes the stack the *other* one moved;
+- both append to `.deploy-history`, and `rollback` bounces to the
+  **second-to-last entry**: with duplicate appends that entry is the
+  just-live sha, so rollback becomes a no-op that reports success —
+  forever, until the ledger accumulates a real older pair;
+- there is a window between compose-up landing and the history `printf >>`
+  where a killed deploy leaves the STACK newer than the HISTORY: history
+  then understates what runs, and the next rollback targets a sha the live
+  stack already replaced. (The C2 crash test pins this only for the `self`
+  driver; docker-ssh's equivalent is untested by construction — the kill
+  window is one ssh round-trip wide.)
+
+Constraint, therefore: **one `factory deploy` per repo at a time**, and do
+not script two against the same dir (the CLI one-shot pattern the daemon and
+the operator use today already satisfies this — the daemon drives deploys
+serially). The `self` driver shares the same append-only ledger and
+history-bounce semantics for its rollback; same rule, same reason.
+
 ## 3. First prod cutover runbook (never both hosts live)
 
 **Why the order matters:** one Discord bot token = one consumer. Two live

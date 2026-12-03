@@ -31,6 +31,13 @@ services:
       FACTORY_PR_AGENT: "true"
       FACTORY_LLM_API_BASE: http://192.168.0.126:12345/v1
       FACTORY_LLM_MODEL: Qwen3.8-Flash-Next-Abliterated-Sushi-3bpw
+      # Deploy-host address passthrough (M5 review round 1): compose reads
+      # the host .env for INTERPOLATION only — a .env DEPLOY_HOST never
+      # reaches a container unless the service names it here. The `${…:-}`
+      # default keeps `docker compose up` happy when it is unset; the
+      # docker-ssh driver still fails closed (exit 2, zero remote calls)
+      # with the forwarding hint in its error text.
+      DEPLOY_HOST: ${DEPLOY_HOST:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - factory-home:/var/lib/factory
@@ -98,7 +105,11 @@ services:
           else
             echo "FACTORY-EVAL FAIL $$(date -u +%FT%TZ): scan exited $$rc — JUDGE drift, API-shape break, or env drift; see docs/drills.md and the lines above" >&2
           fi
-          sleep 86400
+          # Weekly (round-1 finding 13: this sleep was 86400 — DAILY — while
+          # the comment above, Makefile's `make eval` note, and the plan's
+          # Decisions log all documented WEEKLY; the loop is now what the
+          # docs say).
+          sleep 604800
         done
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock

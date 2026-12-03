@@ -283,7 +283,12 @@ pub struct Settings {
     /// leases on tasks that share its suspicion. Human-parked rows and the
     /// `AwaitingMerge` merge-poll are walked without spending credit (they
     /// launch nothing). Bump deliberately, in lockstep with real diagnostic
-    /// bandwidth. `#[serde(default)]` IS permitted: absence removes nothing
+    /// bandwidth. `0` is a documented answer, not an accident: it parks
+    /// task dispatch (every launch-capable row prints the cap line and
+    /// stays open for a later tick) while the daemon keeps sweeping,
+    /// observing, and walking human-parked rows — the pause-claiming knob,
+    /// sibling of `outcome_watch_days = 0` as an explicit opt-out.
+    /// `#[serde(default)]` IS permitted: absence removes nothing
     /// — the getter answers with [`DEFAULT_MAX_PARALLEL_TASKS`], keeping
     /// pre-C5 registries byte-compatible.
     #[serde(default)]
@@ -506,69 +511,20 @@ secrets = ["DISCORD_BOT_TOKEN", "DISCORD_LOGIN_CLIENT_SECRET", "PROVIDER_OPENAI_
 
     #[test]
     fn parses_the_shipped_registry_file() {
-        // Pinned verbatim against config/repos.toml: the runtime file must
-        // load, or the flow dies at startup.
-        const SHIPPED: &str = r#"# Repo registry — the orchestrator's per-repo policy. Outside every worktree,
-# so a task cannot edit the policy that judges it (docs/specs/11A §2).
-# Commands run inside the runner container against /work (the task worktree).
-
-# Daemon-wide gates (11A §2). self_modification = false refuses any task
-# against the entry marked is_factory: true; it flipped to true in the
-# M4 exit-run commit that proved the factory's sandbox, egress, token,
-# protected-path, and redaction enforcement live (2026-12-01).
-[settings]
-self_modification = true
-
-[[repos]]
-name = "discordmod"
-checkout = "/home/factory/DiscordMod"
-base_branch = "master"
-runner_image = "factory-runner-rust:local"
-worktrees_root = "/home/factory/factory-worktrees"
-checks = [
-  "cargo fmt --all -- --check",
-  "cargo clippy --workspace --all-targets -- -D warnings",
-  "cargo test --workspace --all-targets",
-]
-protected_paths = [
-  ".github/workflows/**",
-  "Dockerfile",
-  "Makefile",
-  "deploy/**",
-  "providers/**",
-  "AGENT.MD",
-  "scripts/check_floorplan.py",
-]
-env_allowlist = ["PATH", "HOME", "CARGO_TARGET_DIR", "GIT_TERMINAL_PROMPT", "PI_CODING_AGENT_DIR"]
-required_checks = [
-  "floorplan matches the code (AGENT.MD §10)",
-  "PR details embed images (AGENT.MD §9)",
-  "fmt + clippy + test",
-]
-ci_repro = [
-  { name = "floorplan matches the code (AGENT.MD §10)", command = "python3 scripts/check_floorplan.py" },
-]
-reviewers = ["correctness", "security", "maintainability"]
-# M4 egress + redaction inventory (11A §2/§6): the build registries the
-# firewall opens for cargo, extra Allowlisted destinations (none today), and
-# the secret NAMES whose values are redacted from traces (values stay
-# outside this file — docs/onboarding/discordmod.md §5).
-registries = ["crates.io", "static.crates.io"]
-egress_allow = []
-secrets = [
-  "DISCORD_BOT_TOKEN",
-  "DISCORD_LOGIN_CLIENT_SECRET",
-  "PROVIDER_OPENAI_API_KEY",
-  "PROVIDER_LAYA_API_KEY",
-  "PROVIDER_SUSHI_API_KEY",
-  "ADMIN_SEED_TOKEN",
-]
-
-[repos.github]
-owner = "Ajohnson-1"
-repo = "DiscordMod"
-"#;
-        let repos = parse_registry(SHIPPED).expect("shipped registry parses");
+        // Round-1 finding 7: this test pinned a verbatim LITERAL of
+        // config/repos.toml, and the literal had drifted (it still claimed
+        // `outcome_watch_days` absent while the live file says 7, and it
+        // modeled no `[repos.deploy]` sub-table at all). Read the RUNTIME
+        // file exactly as the sibling bootstrap test does: if the daemon
+        // cannot load its registry this test fails, and every knob the
+        // file carries — deploy sub-tables included — is parsed by the
+        // production parser.
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../config/repos.toml"
+        ))
+        .expect("the shipped registry file loads");
+        let repos = parse_registry(&text).expect("shipped registry parses");
         let cfg = find(&repos, "discordmod").expect("discordmod is registered");
         assert_eq!(cfg.github.owner, "Ajohnson-1");
         assert_eq!(cfg.github.repo, "DiscordMod");
@@ -611,12 +567,41 @@ repo = "DiscordMod"
         // commit flipped self_modification (11A §7 — only after the full
         // enforcement stack was proven live).
         assert!(!cfg.is_factory);
-        assert!(load_settings(SHIPPED).self_modification);
-        // M5 P2: the shipped file carries no `outcome_watch_days` knob; the
-        // getter answers the default window — an absent key is never a
-        // silently unwatched merge.
-        assert_eq!(cfg.outcome_watch_days, None);
-        assert_eq!(cfg.outcome_watch_days(), DEFAULT_OUTCOME_WATCH_DAYS);
+        assert!(load_settings(&text).self_modification);
+        // M5 P2 + round-1 finding 7: the LIVE file spells the watch window
+        // explicitly as 7 days on every entry — a key the drifted literal
+        // claimed was absent.
+        assert_eq!(cfg.outcome_watch_days, Some(7));
+        assert_eq!(cfg.outcome_watch_days(), 7);
+        // M5 deploy ownership: the `[repos.deploy]` sub-table parses from
+        // the live file (the literal modeled none of it). Registry-owned
+        // facts only — `host`/`deploy_actor` have no keys by design, the
+        // env carries them (docs/deploy-host.md).
+        let dm = cfg.deploy.as_ref().expect("discordmod has a deploy table");
+        assert_eq!(dm.driver.as_deref(), Some("docker-ssh"));
+        assert_eq!(dm.dir.as_deref(), Some("/opt/discord-bot"));
+        assert_eq!(
+            dm.repo_url.as_deref(),
+            Some("git@github.com:Ajohnson-1/discord-bot.git")
+        );
+        assert_eq!(
+            dm.image_repo.as_deref(),
+            Some("ghcr.io/ajohnson-1/discord-bot")
+        );
+        assert_eq!(dm.base_branch.as_deref(), Some("master"));
+        let fac = find(&repos, "factory").expect("factory is registered");
+        let fd = fac
+            .deploy
+            .as_ref()
+            .expect("the factory deploys itself (13A)");
+        assert_eq!(fd.driver.as_deref(), Some("self"));
+        assert_eq!(fd.dir.as_deref(), Some("/home/factory/factory"));
+        assert_eq!(
+            fd.repo_url.as_deref(),
+            Some("git@github.com:Ajohnson-1/factory.git")
+        );
+        assert_eq!(fd.image_repo, None, "the self driver builds no image");
+        assert_eq!(fac.outcome_watch_days, Some(7));
     }
 
     #[test]
