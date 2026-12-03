@@ -121,7 +121,7 @@ factory deploy factory self   # self driver, on the host as the factory user
 The target is the registry's `[repos.deploy]` sub-table — `driver`
 (`docker-ssh | self`; an unknown spelling exits 2, never a silent pick),
 `dir` (compose dir / runtime clone), `repo_url`, `image_repo` (docker-ssh
-`build` only), `base_branch`; absence of the sub-table means the deploy
+only), `base_branch`; absence of the sub-table means the deploy
 target is unowned and the command refuses — absence is never a guess.
 Resolution chain: hard-coded defaults < `DEPLOY_*` env overrides
 (`DEPLOY_DRIVER/HOST/USER/KEY/DIR/REPO/IMAGE_REPO/BASE_BRANCH/ACTOR`) <
