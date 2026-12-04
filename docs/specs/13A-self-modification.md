@@ -169,6 +169,20 @@ owned by nobody, and no compose-carrying image today) — were measured and
 declined for this milestone; the daemon's voice and this note carry the
 pending-deploy fact until they are not.
 
+**The pending-deploy fact dies with the boot that consumed it (review round 2,
+#14 design note).** The boot deletes the sentinel before its first lease claim
+whether or not the image was folded forward, so after that boot the only record
+that a merge is waiting for `make daemon` is one line in the container's log —
+and logs rotate. Nothing re-arms it, and `factory status` does not show it: the
+next factory merge is the next chance the loop gets to mention the previous
+one. The instrument that closes this is the same shape as the weekly merge
+count — one status line naming the consumed request and whether the image has
+been folded forward since — which needs one durable record where today there is
+a deleted file. It is deliberately not shipped under owner decision A, which
+kept this milestone's diff to the signal the daemon actually owns; until it
+exists the rule is procedural: **a merged factory PR is deployed by the next
+`make daemon`, not by the restart that announced it.**
+
 ## 3b. What is NOT changed by M6 P1
 
 `compose.yaml` (restart policy already correct), `factory-cli` verbs (no new
