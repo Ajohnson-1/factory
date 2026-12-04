@@ -1859,7 +1859,7 @@ secrets = ["SPEC_REPO_TOKEN"]
         use factory_exec::{EgressDest, EgressSource, NetworkPolicy, TOKEN_CONTAINER_PATH};
         let cfg = spec_repo_cfg();
         let tokens = PathBuf::from("/tokens");
-        let llm = "192.168.0.126:12345";
+        let llm = "192.168.0.126:8088";
         for state in [
             TaskState::Received,
             TaskState::Planning,
@@ -2037,7 +2037,7 @@ secrets = ["SPEC_REPO_TOKEN"]
         let _ = std::fs::remove_file(&db_path);
         std::fs::write(&reg_path, SPEC_REPO_TOML).expect("write fixture registry");
         std::env::set_var("FACTORY_CONFIG", &reg_path);
-        std::env::set_var("FACTORY_LLM_API_BASE", "http://192.168.0.126:12345/v1");
+        std::env::set_var("FACTORY_LLM_API_BASE", "http://192.168.0.126:8088/v1");
         let store = Store::open(&db_path).expect("open temp store");
         let id = store
             .create_task("status probe", "specrepo")
@@ -2063,7 +2063,7 @@ secrets = ["SPEC_REPO_TOKEN"]
         );
         assert!(line.contains("\"worktree_readonly\":true"), "{line}");
         assert!(
-            line.contains("192.168.0.126:12345"),
+            line.contains("192.168.0.126:8088"),
             "the model endpoint is audited: {line}"
         );
         assert!(
