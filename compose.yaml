@@ -29,8 +29,13 @@ services:
       # suggestions on every factory PR via the local LLM endpoint;
       # never feeds merge_ready.
       FACTORY_PR_AGENT: "true"
-      FACTORY_LLM_API_BASE: http://192.168.0.126:12345/v1
-      FACTORY_LLM_MODEL: Qwen3.8-Flash-Next-Abliterated-Sushi-3bpw
+      FACTORY_LLM_API_BASE: http://192.168.0.126:8088/v1
+      FACTORY_LLM_MODEL: Qwen4-35B-A3B-oQ6e-mtp
+      # The local omlx server rejects keyless calls (401) on every route:
+      # the key rides FACTORY_LLM_API_KEY (host .env, interpolation-only)
+      # into the advisor's OPENAI__KEY; "none" keeps the legacy keyless
+      # shape when no key is configured.
+      FACTORY_LLM_API_KEY: ${FACTORY_LLM_API_KEY:-none}
       # Deploy-host address passthrough (M5 review round 1): compose reads
       # the host .env for INTERPOLATION only — a .env DEPLOY_HOST never
       # reaches a container unless the service names it here. The `${…:-}`

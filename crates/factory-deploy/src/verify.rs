@@ -39,8 +39,13 @@
 //     guess) and baked into the payload's first line
 //     `const EMBED_TARGET = <json>;` (JSON.stringify parity: falsy config ⇒
 //     `null`, and the probe names the missing config itself) — the old
-//     stdin mechanism, mirrored. The probe GETs <sushiHost>:12345/v1/models (data
-//     must be a non-empty array) and POSTs the embeddings endpoint, printing
+//     stdin mechanism, mirrored. The probe GETs <sushiHost>/v1/models on
+//     sushiHost's own port — never a 12345 guess (the omlx endpoint moved
+//     off the lmstudio-era port; the guess ECONNREFUSED the 2026-12-04
+//     verify) — and POSTs the embeddings endpoint, each carrying the
+//     config's API key as a bearer token when set (omlx 401s keyless
+//     calls; unset keeps the historical keyless shape). Data must be a
+//     non-empty array; printing
 //     MODELS=/EMBED_DIM=; EMBED_DIM must equal the memory gate's expected dim —
 //     2560 means the sushi chat endpoint is answering /v1/embeddings (the
 //     embedder.js misroute note). INFRA RETRY (card 6aeab42bc4759702f8df2835):
@@ -120,9 +125,12 @@ pub const PROBE_TIMEOUT_MS: u64 = 60_000;
 pub const PROBE_RETRY_LADDER_MS: [u64; 3] = [30_000, 60_000, 120_000];
 /// The node probe executed INSIDE the bot container via `node -` on the ssh
 /// stdin payload (CommonJS: stdin scripts are CJS regardless of package.json
-/// type). Quoted VERBATIM from 4c75b7bc:scripts/verify-deploy.js:80-157
-/// (template-literal content between the backticks). Reads the bind-mounted
-/// host config for sushiHost/memoryEmbeddingModel; the embeddings endpoint
+/// type). Quoted from 4c75b7bc:scripts/verify-deploy.js:80-157 (template-
+/// literal content between the backticks) with two omlx adaptations
+/// (2026-12-04): the models GET uses sushiHost's own port (no 12345
+/// guess) and both fetches carry the config's API key as a bearer token
+/// when set (omlx 401s keyless calls). Reads the bind-mounted host config
+/// for sushiHost/memoryEmbeddingModel and the key fields; the embeddings endpoint
 /// arrives baked-in as EMBED_TARGET by the sole injection adaptation allowed:
 /// the old verify prepended `const EMBED_TARGET = ${JSON.stringify(...)};` to
 /// this exact source and shipped both as the stdin payload — mirrored here.
@@ -172,22 +180,32 @@ async function nonOk(label, r) {
   }
   console.error('probe: ' + label + ' -> HTTP ' + r.status + (b.code !== '-' ? ' code=' + b.code : '') + (text ? ' body=' + text.slice(0, 120) : ''));
 }
+
+// Keyed endpoints (the omlx server 401s keyless calls on every route):
+// attach the config's key as a bearer token when present; unset/empty
+// keeps the historical keyless shape for auth-ignoring servers. The
+// embed key follows the EMBED_TARGET host composition —
+// memoryEmbeddingApiKey for memoryEmbeddingHost, vmlxApiKey for the
+// vmlxHost fallback.
+function bearer(key) {
+  return typeof key === 'string' && key ? { authorization: 'Bearer ' + key } : {};
+}
 (async () => {
   const cfg = JSON.parse(fs.readFileSync('/app/config/config.json', 'utf8'));
   if (!cfg.sushiHost) { console.error('probe: config missing sushiHost'); process.exit(1); }
   if (!cfg.memoryEmbeddingModel) { console.error('probe: config missing memoryEmbeddingModel'); process.exit(1); }
   if (!EMBED_TARGET) { console.error('probe: no embedding host configured (memoryEmbeddingHost/vmlxHost)'); process.exit(1); }
-  const models = new URL(cfg.sushiHost); models.port = '12345'; models.pathname = '/v1/models';
+  const models = new URL(cfg.sushiHost); models.pathname = '/v1/models';
   const embed = EMBED_TARGET;
   try {
-    const r1 = await fetch(models, { signal: AbortSignal.timeout(30000) });
+    const r1 = await fetch(models, { signal: AbortSignal.timeout(30000), headers: bearer(cfg.sushiApiKey) });
     if (!r1.ok) { await nonOk('GET ' + models, r1); process.exit(1); }
     const j1 = await r1.json();
     if (!Array.isArray(j1.data) || j1.data.length === 0) { console.error('probe: models list empty'); process.exit(1); }
     console.log('MODELS=' + j1.data.length);
     const r2 = await fetch(embed, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: Object.assign({ 'content-type': 'application/json' }, bearer(cfg.memoryEmbeddingApiKey || cfg.vmlxApiKey)),
       body: JSON.stringify({ model: cfg.memoryEmbeddingModel, input: 'factory-verify-probe' }),
       signal: AbortSignal.timeout(30000),
     });

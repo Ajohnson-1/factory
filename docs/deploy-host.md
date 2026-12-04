@@ -425,3 +425,24 @@ not a crash) and the verify probe fails on `ECONNREFUSED` — now classified
 **infra-transient**: three backoff'd re-probes (30/60/120 s) before FAIL
 (verify-deploy.js header), so a reboot-shaped outage never rolls back a healthy
 build; a persistent failure still fails the deploy after the budget.
+
+**Known off (2026-12-03):** the Mac is down, and it is down now. A direct
+connect to `192.168.0.159:8123` from this host returns `EHOSTUNREACH`
+("No route to host") — the whole host is unreachable, not a listener that
+refused. Consequences to expect until it is back:
+
+- `factory deploy discordmod verify` FAILs at `ai-hosts-probe`, and that FAIL
+  is honest: the gateway is not answering, so `EMBED_DIM=1024` via 159 cannot
+  be shown. Read it as an environment outage, not as a build defect. Nothing
+  in a verify FAIL while the host is `EHOSTUNREACH` is evidence about the
+  code under review.
+- `EHOSTUNREACH` is the host-down shape; `ECONNREFUSED` is the
+  daemon-not-yet-listening shape the infra-transient re-probe rule above
+  describes. This document records only the `ECONNREFUSED` classification
+  (verify-deploy.js is DiscordMod-repo code, not this repo's); a full host
+  outage fails after that budget regardless of which shape it presents, so the
+  deploy gate stays shut either way.
+- Do not "fix" the verify FAIL by repointing the config or by trusting a
+  re-run. When the Mac returns, prove it — `node scripts/local-embeddings.js
+  status` plus step 3's `once` probe (200 + dim 1024) — then re-run
+  `deploy discordmod verify` and read that result as the first real signal.
