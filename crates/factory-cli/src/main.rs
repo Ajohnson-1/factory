@@ -716,6 +716,13 @@ fn gh_credential_present() -> Option<String> {
 }
 
 fn cmd_status(db: Option<PathBuf>, out: &mut impl Write) {
+    cmd_status_at(db, Utc::now(), out);
+}
+
+/// `cmd_status` with the clock passed in: the weekly-merge window is the one
+/// line whose reading depends on "now", so the test pins the clock instead of
+/// back-dating a merge event behind the store's back.
+fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl Write) {
     let store = open_store(db);
     let rows = match store.all_tasks() {
         Ok(r) => r,
@@ -822,6 +829,37 @@ fn cmd_status(db: Option<PathBuf>, out: &mut impl Write) {
     let _ = writeln!(
         out,
         "outcome: {regressed}/{merged} merged tasks regressed (watched {watched_days}d; each carries an outcome_regression packet — the labels ride `factory export laya`; a Merged row is terminal and no verb reopens it)"
+    );
+    // M6 exit instrument: the weekly merge rate, the number the milestone is
+    // judged on — read from `Merged` event timestamps (`merged_counts_since`),
+    // the same timestamped fact the outcome watcher already walks. Printed
+    // even at zero: a target with no line printed is a target nobody checked.
+    let merged_window_days: i64 = 7;
+    let since =
+        now - chrono::TimeDelta::try_days(merged_window_days).expect("a whole-number window");
+    let merged_week = match store.merged_counts_since(since) {
+        Ok(m) => m,
+        Err(e) => die(format!("cannot read merged counts: {e}")),
+    };
+    let merged_total: usize = merged_week.iter().map(|(_, n)| n).sum();
+    let per_repo = if merged_week.is_empty() {
+        "no merges in the window".to_string()
+    } else {
+        merged_week
+            .iter()
+            .map(|(repo, n)| format!("{repo} {n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    // The label and the target sentence read the constant, both halves of it
+    // (round-2 nit on #16): widening `merged_window_days` used to leave the
+    // line claiming a week it had not measured, and the target still said
+    // "/week" beside an N-day count. 7 days scales the published target exactly,
+    // so the shipped wording is unchanged and no future window can lie.
+    let target_in_window = 3 * merged_window_days / 7;
+    let _ = writeln!(
+        out,
+        "merged {merged_window_days}d: {merged_total} ({per_repo}) — the M6 throughput target is ≥ {target_in_window} per {merged_window_days} days from `Merged` event timestamps"
     );
     // A2: per-repo scope-drift rate, one line per repo with tasks (the
     // planner-quality lever — each drifted task is a re-plan cycle the
@@ -2691,6 +2729,113 @@ secrets = ["SPEC_REPO_TOKEN"]
             text.trim_end(),
             format!("task {unconfigured}: plan approved — bound to hash dw-hash-6"),
             "an unconfigured machine prints the approve and nothing else: {text}"
+        );
+
+        std::env::remove_var("FACTORY_CONFIG");
+        let _ = std::fs::remove_file(&reg_path);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+        }
+    }
+
+    /// Walk a probe task from `Implementing` to `Merged` through the PR
+    /// chain, the same sequence the store's own merged tests walk.
+    fn to_merged_probe(store: &Store, id: u64) {
+        let sha = format!("sha{id}");
+        let steps = [
+            TaskEvent::PrCreated {
+                pr_number: 100 + id,
+                head_sha: sha.clone(),
+            },
+            TaskEvent::CiStarted {
+                head_sha: sha.clone(),
+            },
+            TaskEvent::ReviewStarted {
+                head_sha: sha.clone(),
+            },
+            TaskEvent::FindingsConsolidated {
+                head_sha: sha.clone(),
+                blocking: 0,
+            },
+            TaskEvent::Merged { sha },
+        ];
+        for (i, ev) in steps.iter().enumerate() {
+            assert!(
+                store
+                    .record(id, ev, &format!("probe-{id}-mrg-{i}"))
+                    .expect("record"),
+                "merge step {i}"
+            );
+        }
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::Merged,
+            "the walk lands merged"
+        );
+    }
+
+    /// The M6 exit instrument: `factory status` prints the weekly merge rate
+    /// per repo from `Merged` event timestamps, and the 7-day window is real
+    /// — the same board read eight days later reports zero, and an open PR
+    /// never counts as a merge.
+    #[test]
+    fn cmd_status_prints_the_weekly_merge_line_with_its_window() {
+        use factory_core::tier::RiskTier;
+        let _env = env_guard();
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let pid = std::process::id();
+        let db_path =
+            std::env::temp_dir().join(format!("factory-cli-merged7d-test-{pid}-{n}.sqlite3"));
+        let reg_path =
+            std::env::temp_dir().join(format!("factory-cli-merged7d-test-{pid}-{n}.toml"));
+        let _ = std::fs::remove_file(&db_path);
+        std::fs::write(&reg_path, SPEC_REPO_TOML).expect("write fixture registry");
+        std::env::set_var("FACTORY_CONFIG", &reg_path);
+        let store = Store::open(&db_path).expect("open temp store");
+        for prompt in ["merged probe", "also merged"] {
+            let id = store.create_task(prompt, "specrepo").expect("create");
+            seed_status_probe(&store, id, RiskTier::Tier1, false, &[]);
+            to_merged_probe(&store, id);
+        }
+        let open = store
+            .create_task("open pr probe", "specrepo")
+            .expect("create");
+        seed_status_probe(&store, open, RiskTier::Tier1, false, &[]);
+        store
+            .record(
+                open,
+                &TaskEvent::PrCreated {
+                    pr_number: 9,
+                    head_sha: "open".into(),
+                },
+                &format!("merged7d-open-{open}"),
+            )
+            .expect("open pr");
+
+        let now = Utc::now();
+        let mut buf = Vec::new();
+        cmd_status_at(Some(db_path.clone()), now, &mut buf);
+        let fresh = String::from_utf8(buf).expect("utf8");
+        assert!(
+            fresh.contains("merged 7d: 2 (specrepo 2)"),
+            "the weekly merge line is missing or miscounted: {fresh}"
+        );
+        assert!(
+            !fresh.contains("merged 7d: 3"),
+            "the open PR is not a merge: {fresh}"
+        );
+
+        let mut aged_buf = Vec::new();
+        cmd_status_at(
+            Some(db_path.clone()),
+            now + chrono::TimeDelta::try_days(8).expect("8 days"),
+            &mut aged_buf,
+        );
+        let aged = String::from_utf8(aged_buf).expect("utf8");
+        assert!(
+            aged.contains("merged 7d: 0 (no merges in the window)"),
+            "a window past both merges prints the zero line, not the stale count: {aged}"
         );
 
         std::env::remove_var("FACTORY_CONFIG");
