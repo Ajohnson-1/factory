@@ -85,20 +85,68 @@ pub enum DaemonExit {
 }
 
 /// The lease-idle predicate for the restart gate (M6 P1): a task holds a
-/// LIVE lease when it has an owner and an expiry in the future (the same
-/// freshness reading `Store::claim` uses in its WHERE clause). Timestamps are
-/// parsed, not string-compared: `to_rfc3339` prints seconds or nanoseconds
-/// depending on the clock's sub-second digits, so a lexical compare would
-/// call an expiry inside the current second live or dead by luck.
+/// LIVE lease when it has an owner and an expiry that is not provably in the
+/// past. Timestamps are parsed, not string-compared: `to_rfc3339` prints
+/// seconds or nanoseconds depending on the clock's sub-second digits, so a
+/// lexical compare would call an expiry inside the current second live or
+/// dead by luck.
+///
+/// An expiry that cannot be read counts as LIVE, not dead (M6 review round
+/// 2 on #14, owner decision). `Store::claim` decides the same column by
+/// lexical compare (`lease_expires_at < ?4`), so on a corrupted row the two
+/// surfaces disagree and neither reading is "the" one: `'n' > '2'` makes
+/// `"not-a-timestamp"` unclaimable — `claim` treats it as a live lease —
+/// while `""` sorts before every timestamp and `claim` would steal it. The
+/// store only ever writes `to_rfc3339`, so this fires on tampering or
+/// corruption alone, but it is exactly the case the gate exists for: exiting
+/// on a string we cannot read is how a merged deploy would cut a sibling run
+/// whose lease was merely mangled, and re-attach is not free. Deferring is
+/// the recoverable error — the sentinel stays on disk and
+/// [`unreadable_lease`] names the row a human has to clear — so the gate
+/// takes the side that cannot destroy work, and `run_forever` says which
+/// task is holding it instead of waiting silently.
 fn any_live_lease(rows: &[TaskRow], now: DateTime<Utc>) -> bool {
-    rows.iter().any(|row| {
+    rows.iter().any(
+        |row| match (&row.lease_owner, row.lease_expires_at.as_deref()) {
+            // No owner: nobody holds it and `claim` may steal it (12A §5).
+            (None, _) => false,
+            // An owner with no expiry at all is not a state the store writes
+            // (`claim` and `release` set or clear the pair together), and there
+            // is no timestamp that could prove it dead — so it holds.
+            (Some(_), None) => true,
+            (Some(_), Some(at)) => match DateTime::parse_from_rfc3339(at) {
+                Ok(at) => at.with_timezone(&Utc) > now,
+                // Unreadable is not proof of death: see the doc above.
+                Err(_) => true,
+            },
+        },
+    )
+}
+
+/// The lease that defers the restart and will NOT resolve on its own: an
+/// owner whose expiry is missing or unparseable. A real live lease expires
+/// and the next tick fires; these wait for a human, so `run_forever` names
+/// the row instead of letting the request stall in silence. The first such
+/// row in store order, so the named task is deterministic.
+fn unreadable_lease(rows: &[TaskRow]) -> Option<&TaskRow> {
+    rows.iter().find(|row| {
         row.lease_owner.is_some()
             && row
                 .lease_expires_at
                 .as_deref()
-                .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-                .is_some_and(|at| at.with_timezone(&Utc) > now)
+                .is_none_or(|at| DateTime::parse_from_rfc3339(at).is_err())
     })
+}
+
+/// The line the poll loop prints for that row, extracted so the text is
+/// pinned by a test rather than read in a loop body.
+fn unreadable_lease_notice(row: &TaskRow) -> String {
+    format!(
+        "daemon restart deferred: task {} (owner {}) holds a lease whose expiry {:?} does not parse — an unreadable expiry is read as LIVE, so the restart waits for a human to clear that row; a `make daemon` deploys the merge meanwhile (13A §3)",
+        row.id,
+        row.lease_owner.as_deref().unwrap_or("?"),
+        row.lease_expires_at.as_deref().unwrap_or("")
+    )
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1203,6 +1251,10 @@ impl Worker {
         // only `make daemon` rebuilds it (13A §3, M6 review round 2 finding
         // 1): a policy restart reuses the container's image ID.
         self.consume_restart_request(out)?;
+        // Round-2 review on #14: which unreadable-lease rows the operator has
+        // already been told about, so the deferral line prints once per
+        // blocking task instead of every poll (15 s).
+        let mut reported_unreadable: HashSet<u64> = HashSet::new();
         loop {
             if let Some(force) = self.store.take_stop()? {
                 self.handle_stop(force, out)?;
@@ -1220,13 +1272,25 @@ impl Worker {
             // (recovery re-attaches after boot, but re-attach is not free —
             // in-flight tool runs die). Deferred, never dropped: the
             // sentinel stays on disk until a tick finds zero live leases.
-            if self.restart_is_due(&self.store.all_tasks()?, Utc::now()) {
+            let rows = self.store.all_tasks()?;
+            if self.restart_is_due(&rows, Utc::now()) {
                 writeln!(
                     out,
                     "daemon restart requested — merged factory change waits on an image fold-forward (`make daemon`, 13A §3); exiting at a lease-idle tick with {DAEMON_RESTART_EXIT}, the compose restart policy owns the restart (sentinel {})",
                     self.restart_sentinel.display(),
                 )?;
                 return Ok(DaemonExit::RestartRequested);
+            }
+            // A deferral caused by a lease the gate cannot READ never resolves
+            // on its own — a real lease expires and the next tick fires — so
+            // name the row once per blocking task rather than let the request
+            // stall in silence (round-2 review on #14).
+            if self.restart_sentinel.exists() {
+                if let Some(row) = unreadable_lease(&rows) {
+                    if reported_unreadable.insert(row.id) {
+                        writeln!(out, "{}", unreadable_lease_notice(row))?;
+                    }
+                }
             }
             thread::sleep(Duration::from_secs(self.poll_secs));
         }
@@ -5402,6 +5466,8 @@ spot_audit_every = 1
         ];
         let expired = [leased_row(Some("daemon-peer"), Some(&past))];
         let unparsable = [leased_row(Some("daemon-peer"), Some("not-a-timestamp"))];
+        let ownerless_garbage = [leased_row(None, Some("not-a-timestamp"))];
+        let no_expiry = [leased_row(Some("daemon-peer"), None)];
 
         // Unarmed: nothing to honor, whatever the leases say.
         assert!(
@@ -5423,13 +5489,59 @@ spot_audit_every = 1
             worker.restart_is_due(&expired, now),
             "an expired lease does not hold the restart hostage"
         );
+        // Round-2 review on #14, owner decision: an expiry the gate cannot
+        // READ defers instead of reading the lease dead. `Store::claim`'s
+        // lexical compare makes the same row arbitrary — `"not-a-timestamp"`
+        // sorts after every timestamp, so it is unclaimable, i.e. live — and
+        // exiting on a string we cannot read is how a merged deploy would cut
+        // a sibling run whose lease was merely mangled.
         assert!(
-            worker.restart_is_due(&unparsable, now),
-            "a garbage expiry is treated as expired, the same reading `claim` gives it"
+            !worker.restart_is_due(&unparsable, now),
+            "an unreadable expiry defers the restart rather than reading the lease dead"
+        );
+        assert!(
+            worker.restart_is_due(&ownerless_garbage, now),
+            "a lease with no owner is claimable whatever its expiry says, so it holds nothing"
+        );
+        assert!(
+            !worker.restart_is_due(&no_expiry, now),
+            "an owner with no expiry at all is not provably dead either, and `claim` cannot steal it"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
         clean(&db_path);
+    }
+
+    #[test]
+    fn the_deferral_names_the_row_that_will_never_clear_itself() {
+        // Round-2 review on #14: a real lease expires and the next tick
+        // fires; an unreadable one waits for a human, so the loop must say
+        // which row is holding the restart instead of stalling in silence.
+        let now = Utc::now();
+        let future = (now + TimeDelta::try_seconds(300).expect("300s")).to_rfc3339();
+        let healthy = leased_row(Some("daemon-peer"), Some(&future));
+        assert_eq!(
+            unreadable_lease(std::slice::from_ref(&healthy)).map(|row| row.id),
+            None,
+            "a readable future lease is not the blocker — it resolves on its own"
+        );
+        let corrupt = leased_row(Some("daemon-peer"), Some("not-a-timestamp"));
+        assert_eq!(
+            unreadable_lease(&[healthy, corrupt.clone()]).map(|row| row.id),
+            Some(corrupt.id),
+            "the row a human has to clear is named, deterministically"
+        );
+        let notice = unreadable_lease_notice(&corrupt);
+        assert!(
+            notice.contains("task 7")
+                && notice.contains("daemon-peer")
+                && notice.contains("not-a-timestamp"),
+            "the line names the task, the owner and the unreadable value: {notice}"
+        );
+        assert!(
+            any_live_lease(&[corrupt], now),
+            "the same row is what defers the gate"
+        );
     }
 
     #[test]

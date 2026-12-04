@@ -149,6 +149,22 @@ round 1 finding 2: a protected-path edit buying zero behavior). The boot
 consumes (deletes) the sentinel before its first lease claim, so a request
 is never lost and never replayed.
 
+**An unreadable lease defers the restart (review round 2 on #14, owner
+decision).** `any_live_lease` parses `lease_expires_at`; `Store::claim`
+compares the same column lexically (`lease_expires_at < ?4`), so on a
+corrupted row the two disagree and neither reading is authoritative: `'n' >
+'2'` makes `"not-a-timestamp"` unclaimable — `claim` reads it as a live
+lease — while `""` sorts before every timestamp and `claim` would steal it.
+The store only ever writes `to_rfc3339`, so this fires on tampering or
+corruption alone, but it is exactly the case the gate exists for. The gate
+takes the side that cannot destroy work: an expiry it cannot read counts as
+LIVE, because exiting on a mangled string is how a merged deploy would cut a
+sibling run mid-flight and re-attach is not free. The cost is a deferral that
+never resolves on its own, so the loop names the row once per task
+(`unreadable_lease` / `unreadable_lease_notice`) instead of stalling in
+silence, and `make daemon` stays the human path that deploys the merge in the
+meantime.
+
 **What the restart does NOT do (the correction, with its evidence).** A
 policy restart is a `docker restart`, which reuses the container's pinned
 image ID: on the live host `factory-factory-1` ran `sha256:34e8e44e…` while
