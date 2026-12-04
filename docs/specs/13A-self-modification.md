@@ -148,6 +148,7 @@ on any exit code — so `compose.yaml` is deliberately UNCHANGED (M6 review
 round 1 finding 2: a protected-path edit buying zero behavior). The boot
 consumes (deletes) the sentinel before its first lease claim, so a request
 is never lost and never replayed.
+And a boot whose consume fails for a reason that is not absence — a directory at the path, a persistent unlink failure — closes the gate for the rest of that run (the exit-loop guard under `restart: unless-stopped`): the sentinel stays on disk for the next boot to retry, and a fresh arm re-opens the gate (round-3 review on #14).
 
 **An unreadable lease defers the restart (review round 2 on #14, owner
 decision).** `any_live_lease` parses `lease_expires_at`; `Store::claim`
