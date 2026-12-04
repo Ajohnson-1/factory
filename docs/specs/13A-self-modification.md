@@ -129,6 +129,84 @@ appends, exit codes logged) ran against the real deploy host on
 2026-12-03. The self driver's semantics stay pinned in-crate by unit
 tests, including the C2 crash-window test.
 
+**Restart signal (M6 P1, 2026-12-03; liveness corrected by review round 2,
+finding 1, owner decision A).** Under the directive above the daemon owns
+neither its image build nor its container recreate, so a merged factory PR
+is not deployable by the daemon. What the daemon DOES own is the timing of
+its own unavailability, so P1 shipped the part that is true: the merged hook
+(`worker::finish_drive_outcome`, factory-repo `Merged` only) arms a sentinel
+at `/var/lib/factory/restart-requested` (`FACTORY_RESTART_SENTINEL`
+override; inside the `factory-home` volume, so it survives the container
+that wrote it). The poll loop honors it at the first tick where NO task
+holds a live lease (`worker::restart_is_due`/`any_live_lease` — a sibling
+discordmod implementer is never cut mid-run; the request is deferred, never
+dropped, so liveness is bounded by the longest running sibling task, not by
+a fixed cycle time), prints the restart voice, and exits
+`DAEMON_RESTART_EXIT` = 75 (`EX_TEMPFAIL`). The restart MECHANISM is the
+existing `restart: unless-stopped` policy (`compose.yaml:11`), which restarts
+on any exit code — so `compose.yaml` is deliberately UNCHANGED (M6 review
+round 1 finding 2: a protected-path edit buying zero behavior). The boot
+consumes (deletes) the sentinel before its first lease claim, so a request
+is never lost and never replayed.
+And a boot whose consume fails for a reason that is not absence — a directory at the path, a persistent unlink failure — closes the gate for the rest of that run (the exit-loop guard under `restart: unless-stopped`): the sentinel stays on disk for the next boot to retry, and a fresh arm re-opens the gate (round-3 review on #14).
+
+**An unreadable lease defers the restart (review round 2 on #14, owner
+decision).** `any_live_lease` parses `lease_expires_at`; `Store::claim`
+compares the same column lexically (`lease_expires_at < ?4`), so on a
+corrupted row the two disagree and neither reading is authoritative: `'n' >
+'2'` makes `"not-a-timestamp"` unclaimable — `claim` reads it as a live
+lease — while `""` sorts before every timestamp and `claim` would steal it.
+The store only ever writes `to_rfc3339`, so this fires on tampering or
+corruption alone, but it is exactly the case the gate exists for. The gate
+takes the side that cannot destroy work: an expiry it cannot read counts as
+LIVE, because exiting on a mangled string is how a merged deploy would cut a
+sibling run mid-flight and re-attach is not free. The cost is a deferral that
+never resolves on its own, so the loop names the row once per task
+(`unreadable_lease` / `unreadable_lease_notice`) instead of stalling in
+silence, and `make daemon` stays the human path that deploys the merge in the
+meantime.
+
+**What the restart does NOT do (the correction, with its evidence).** A
+policy restart is a `docker restart`, which reuses the container's pinned
+image ID: on the live host `factory-factory-1` ran `sha256:34e8e44e…` while
+the `factory:local` tag already pointed at `sha256:23f66086a05f`, and
+`Dockerfile:16` bakes the binary in (`COPY .docker-bin/factory`). So a
+sentinel restart re-runs the OLD binary — it does not deploy the merge.
+Recreate, which would pick the new image, is not available to the daemon
+from inside: `docker exec factory-factory-1 docker compose version` → "'compose' is not a docker command"
+(the daemon image carries the docker CLI, not the compose plugin). The
+liveness statement is therefore: **the sentinel guarantees a safe,
+orchestrator-scheduled restart point at a lease-idle tick; the merged change
+is live only at the next image fold-forward (`make daemon`), which stays a
+human act alongside the merge trigger (13A §5).** The alternatives that would
+close the remaining gap — bind-mounting the binary over the image copy (one
+protected `compose.yaml` line plus a daemon-run release build), or a
+daemon-built image with a sibling-driven recreate (a stop/start crash window
+owned by nobody, and no compose-carrying image today) — were measured and
+declined for this milestone; the daemon's voice and this note carry the
+pending-deploy fact until they are not.
+
+**The pending-deploy fact dies with the boot that consumed it (review round 2,
+#14 design note).** The boot deletes the sentinel before its first lease claim
+whether or not the image was folded forward, so after that boot the only record
+that a merge is waiting for `make daemon` is one line in the container's log —
+and logs rotate. Nothing re-arms it, and `factory status` does not show it: the
+next factory merge is the next chance the loop gets to mention the previous
+one. The instrument that closes this is the same shape as the weekly merge
+count — one status line naming the consumed request and whether the image has
+been folded forward since — which needs one durable record where today there is
+a deleted file. It is deliberately not shipped under owner decision A, which
+kept this milestone's diff to the signal the daemon actually owns; until it
+exists the rule is procedural: **a merged factory PR is deployed by the next
+`make daemon`, not by the restart that announced it.**
+
+## 3b. What is NOT changed by M6 P1
+
+`compose.yaml` (restart policy already correct), `factory-cli` verbs (no new
+human command; `daemon` only gained an exit code), and the event/state
+machine (the sentinel is a file, not an event — a merge that already landed
+needs no second fact in the log).
+
 ## 4. The test contract is unchanged and enforced twice
 
 `make fmt` / `make clippy -- -D warnings` / `make test` run as the entry's

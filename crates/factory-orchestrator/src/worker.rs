@@ -35,7 +35,7 @@ use factory_core::repo::{find, load_settings, schedulable, RepoConfig, Settings}
 use factory_core::state::{TaskState, TransitionError};
 use factory_exec::DockerSandbox;
 use factory_github::{detect_outcome_regression, GitHub};
-use factory_store::{RunRow, RunStatusName, Store, StoreError};
+use factory_store::{RunRow, RunStatusName, Store, StoreError, TaskRow};
 
 use crate::flow::{
     drive_implementation, revoke_all_open_tokens, revoke_task_tokens, Deps, FlowError, StepOutcome,
@@ -49,6 +49,113 @@ const HEARTBEAT_SECS: u64 = 15;
 const DEFAULT_POLL_SECS: u64 = 15;
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
 const DEFAULT_DRAIN_SECS: u64 = 300;
+/// The self-deploy restart sentinel (M6 P1, 13A §3): the durable record that
+/// a merged factory PR is waiting to be deployed. The daemon owns neither
+/// its image build nor its recreate, so the sentinel does not claim to make
+/// the merge live — it claims what the daemon CAN do: refuse to be mid-run
+/// when the restart happens. A factory-repo `Merged` writes this file; the
+/// first lease-idle tick exits the loop; the compose `restart:
+/// unless-stopped` policy (`compose.yaml:11`) brings a container back, and
+/// that boot consumes the sentinel before its first lease claim — never lost,
+/// never replayed. The merge itself is live only when the human folds the
+/// image forward (`make daemon`): `docker restart` reuses the container's
+/// image ID, so a policy restart re-runs the OLD binary (M6 review round 2,
+/// finding 1). The env knob is the test/operator override ladder, same shape
+/// as every other daemon path.
+const DEFAULT_RESTART_SENTINEL: &str = "/var/lib/factory/restart-requested";
+/// The daemon's exit code when it leaves the loop for a restart (M6 P1):
+/// `EX_TEMPFAIL` — "failed for a reason a later attempt may fix", which is
+/// exactly what a pending deploy is. The restart MECHANISM is the compose
+/// `unless-stopped` policy, which restarts on any code; 75 is the honest
+/// voice in `docker inspect`/`docker events`, nothing more.
+pub const DAEMON_RESTART_EXIT: i32 = 75;
+
+/// Why `run_forever` left the poll loop. The distinction is operator-visible:
+/// `Stopped` is a `factory stop` request (tasks parked for the next daemon),
+/// `RestartRequested` is the self-deploy path (same store, same lease
+/// discipline, new binary on the next boot).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonExit {
+    /// A stop request was consumed (12A §9).
+    Stopped,
+    /// The restart sentinel was honored at a lease-idle tick (M6 P1): exit
+    /// with [`DAEMON_RESTART_EXIT`] and let the restart policy bring the
+    /// merged code back.
+    RestartRequested,
+}
+
+/// The lease-idle predicate for the restart gate (M6 P1): a task holds a
+/// LIVE lease when it has an owner and an expiry that is not provably in the
+/// past. Timestamps are parsed, not string-compared: `to_rfc3339` prints
+/// seconds or nanoseconds depending on the clock's sub-second digits, so a
+/// lexical compare would call an expiry inside the current second live or
+/// dead by luck.
+///
+/// An expiry that cannot be read counts as LIVE, not dead (M6 review round
+/// 2 on #14, owner decision). `Store::claim` decides the same column by
+/// lexical compare (`lease_expires_at < ?4`), so on a corrupted row the two
+/// surfaces disagree and neither reading is "the" one: `'n' > '2'` makes
+/// `"not-a-timestamp"` unclaimable — `claim` treats it as a live lease —
+/// while `""` sorts before every timestamp and `claim` would steal it. The
+/// store only ever writes `to_rfc3339`, so this fires on tampering or
+/// corruption alone, but it is exactly the case the gate exists for: exiting
+/// on a string we cannot read is how a merged deploy would cut a sibling run
+/// whose lease was merely mangled, and re-attach is not free. Deferring is
+/// the recoverable error — the sentinel stays on disk and
+/// [`unreadable_lease`] names the row a human has to clear — so the gate
+/// takes the side that cannot destroy work, and `run_forever` says which
+/// task is holding it instead of waiting silently.
+fn any_live_lease(rows: &[TaskRow], now: DateTime<Utc>) -> bool {
+    rows.iter().any(
+        |row| match (&row.lease_owner, row.lease_expires_at.as_deref()) {
+            // No owner: nobody holds it and `claim` may steal it (12A §5).
+            (None, _) => false,
+            // An owner with no expiry at all is not a state the store writes
+            // (`claim` and `release` set or clear the pair together), and there
+            // is no timestamp that could prove it dead — so it holds.
+            (Some(_), None) => true,
+            (Some(_), Some(at)) => match DateTime::parse_from_rfc3339(at) {
+                Ok(at) => at.with_timezone(&Utc) > now,
+                // Unreadable is not proof of death: see the doc above.
+                Err(_) => true,
+            },
+        },
+    )
+}
+
+/// The lease that defers the restart and will NOT resolve on its own: an
+/// owner whose expiry is missing or unparseable. A real live lease expires
+/// and the next tick fires; these wait for a human, so `run_forever` names
+/// the row instead of letting the request stall in silence. The first such
+/// row in store order, so the named task is deterministic.
+fn unreadable_lease(rows: &[TaskRow]) -> Option<&TaskRow> {
+    rows.iter().find(|row| {
+        row.lease_owner.is_some()
+            && row
+                .lease_expires_at
+                .as_deref()
+                .is_none_or(|at| DateTime::parse_from_rfc3339(at).is_err())
+    })
+}
+
+/// The line the poll loop prints for that row, extracted so the text is
+/// pinned by a test rather than read in a loop body. Missing is not
+/// unparseable: an owner row with NO expiry says the expiry is MISSING
+/// (round-3 review on #14 — the old line printed `expiry ""` + "does not
+/// parse" for it).
+fn unreadable_lease_notice(row: &TaskRow) -> String {
+    let owner = row.lease_owner.as_deref().unwrap_or("?");
+    match row.lease_expires_at.as_deref() {
+        None => format!(
+            "daemon restart deferred: task {} (owner {}) holds a lease whose expiry is missing — a lease with a missing expiry is read as LIVE, so the restart waits for a human to clear that row; a `make daemon` deploys the merge meanwhile (13A §3)",
+            row.id, owner
+        ),
+        Some(at) => format!(
+            "daemon restart deferred: task {} (owner {}) holds a lease whose expiry {at:?} does not parse — an unreadable expiry is read as LIVE, so the restart waits for a human to clear that row; a `make daemon` deploys the merge meanwhile (13A §3)",
+            row.id, owner
+        ),
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerError {
@@ -1020,6 +1127,21 @@ pub struct Worker {
     /// next tick without a daemon restart; an unreadable file means every
     /// gate CLOSED, never a silent open.
     config_path: PathBuf,
+    /// M6 P1: the self-deploy restart sentinel (see
+    /// [`DEFAULT_RESTART_SENTINEL`]). Written by the merged hook for a
+    /// factory-repo `Merged`, honored at the first lease-idle tick, consumed
+    /// at boot by the NEW binary. A write failure is advisory (printed): a
+    /// merged row is closed either way, and a failed sentinel costs one
+    /// human `make daemon`, never a task.
+    restart_sentinel: PathBuf,
+    /// Latch for the boot consume of the sentinel (round-3 review on #14):
+    /// set when `consume_restart_request` fails for a reason that is not
+    /// absence (a directory at the path, a persistent unlink failure) and
+    /// cleared by a fresh arm — the gate stays closed for the rest of the
+    /// run, because a daemon that cannot clear its own restart flag must
+    /// not exit-loop on it every tick under `restart: unless-stopped`. The
+    /// sentinel stays on disk for the next boot to retry.
+    restart_consume_failed: Cell<bool>,
     /// A3 actuator: the process-latched regulator fault (see [`Regulator`]).
     /// Latched by any anomaly surface — a rejected append in [`append_event`]
     /// or a projection-vs-replay mismatch in `tick`'s verify pass — and it
@@ -1095,6 +1217,8 @@ impl Worker {
             llm_endpoint: daemon_llm_endpoint(),
             gh_credential,
             config_path: daemon_config_path(),
+            restart_sentinel: daemon_restart_sentinel(),
+            restart_consume_failed: Cell::new(false),
             regulator: Regulator::default(),
             owner: daemon_owner(),
             poll_secs: env_num("FACTORY_POLL_SECS", DEFAULT_POLL_SECS),
@@ -1105,8 +1229,12 @@ impl Worker {
 
     /// The poll loop: consume any stop request, run one tick, sleep.
     /// Exits cleanly when a stop request is consumed (12A §9); tasks stay
-    /// parked in their stored states for the next daemon.
-    pub fn run_forever(&self, out: &mut impl Write) -> Result<(), WorkerError> {
+    /// parked in their stored states for the next daemon. Exits with
+    /// [`DaemonExit::RestartRequested`] when the self-deploy sentinel is
+    /// honored at a lease-idle tick (M6 P1) — same parked-task discipline,
+    /// the caller exits [`DAEMON_RESTART_EXIT`] so the restart policy brings
+    /// the merged binary back.
+    pub fn run_forever(&self, out: &mut impl Write) -> Result<DaemonExit, WorkerError> {
         writeln!(
             out,
             "daemon {}: {} repo(s), poll {} s, lease ttl {} s, drain {} s",
@@ -1132,17 +1260,138 @@ impl Worker {
             out,
             "boot revoke: {revoked} stale task token(s) from a previous daemon"
         )?;
+        // M6 P1: consume a pending restart request at boot, BEFORE the
+        // first lease claim. Deleting here is what makes the request
+        // non-replayable (a stale sentinel would exit this healthy daemon
+        // again at its first idle tick). It says nothing about whether THIS
+        // boot carries the merged code — that is the image's business, and
+        // only `make daemon` rebuilds it (13A §3, M6 review round 2 finding
+        // 1): a policy restart reuses the container's image ID.
+        self.consume_restart_request(out)?;
+        // Round-2 review on #14: which unreadable-lease rows the operator has
+        // already been told about, so the deferral line prints once per
+        // blocking task instead of every poll (15 s).
+        let mut reported_unreadable: HashSet<u64> = HashSet::new();
         loop {
             if let Some(force) = self.store.take_stop()? {
                 self.handle_stop(force, out)?;
                 writeln!(out, "daemon {} stopped", self.owner)?;
-                return Ok(());
+                return Ok(DaemonExit::Stopped);
             }
             let report = self.tick(out)?;
             if report.stop_requested.is_some() {
-                return Ok(());
+                return Ok(DaemonExit::Stopped);
+            }
+            // M6 P1: the self-deploy exit, gated on LEASE IDLE. A factory
+            // merge must not kill sibling runs: every repo's drives are
+            // synchronous under a lease in this same loop, so an immediate
+            // exit would cut a multi-hour discordmod implementer mid-run
+            // (recovery re-attaches after boot, but re-attach is not free —
+            // in-flight tool runs die). Deferred, never dropped: the
+            // sentinel stays on disk until a tick finds zero live leases.
+            let rows = self.store.all_tasks()?;
+            if self.restart_is_due(&rows, Utc::now()) {
+                writeln!(
+                    out,
+                    "daemon restart requested — merged factory change waits on an image fold-forward (`make daemon`, 13A §3); exiting at a lease-idle tick with {DAEMON_RESTART_EXIT}, the compose restart policy owns the restart (sentinel {})",
+                    self.restart_sentinel.display(),
+                )?;
+                return Ok(DaemonExit::RestartRequested);
+            }
+            // A deferral caused by a lease the gate cannot READ never resolves
+            // on its own — a real lease expires and the next tick fires — so
+            // name the row once per blocking task rather than let the request
+            // stall in silence (round-2 review on #14).
+            if self.restart_armed() {
+                if let Some(row) = unreadable_lease(&rows) {
+                    if reported_unreadable.insert(row.id) {
+                        writeln!(out, "{}", unreadable_lease_notice(row))?;
+                    }
+                }
             }
             thread::sleep(Duration::from_secs(self.poll_secs));
+        }
+    }
+
+    /// Whether a restart request is armed for THIS run: a regular file at
+    /// the sentinel path and this run's boot consume did not fail (round-3
+    /// review on #14). `is_file`, not `exists`: a directory at the sentinel
+    /// path could not have been produced by `fs::write` and is never an
+    /// armed request — and its consume fails forever, which is exactly the
+    /// exit-loop the latch exists to break.
+    fn restart_armed(&self) -> bool {
+        self.restart_sentinel.is_file() && !self.restart_consume_failed.get()
+    }
+
+    /// M6 P1: the restart gate. Due means ARMED (see [`restart_armed`])
+    /// and IDLE (no task holds a live lease — see [`any_live_lease`]).
+    /// Every tick re-reads both from disk and the store, so the request
+    /// survives a deferred stretch of sibling runs and fires on the first
+    /// tick that is safe: liveness is bounded by the longest running
+    /// sibling task, not by a fixed cycle time.
+    fn restart_is_due(&self, rows: &[TaskRow], now: DateTime<Utc>) -> bool {
+        self.restart_armed() && !any_live_lease(rows, now)
+    }
+
+    /// M6 P1: the merged hook's write. Only a factory-repo `Merged` calls
+    /// this — a discordmod merge changes nothing about the daemon's binary,
+    /// so restarting for one would be a stall with no payload. A failed
+    /// write prints and returns `Ok`: the row is closed and its credential
+    /// revoked regardless, and the cost of a missing sentinel is one human
+    /// `make daemon` (the pre-M6 path), not a lost task.
+    fn request_daemon_restart(&self, out: &mut impl Write) -> Result<(), WorkerError> {
+        if let Some(dir) = self.restart_sentinel.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        match std::fs::write(&self.restart_sentinel, b"restart-requested\n") {
+            Ok(()) => {
+                // A fresh arm re-opens the gate (round-3 review on #14): if
+                // the next boot's consume fails again the latch re-sets, so
+                // restarts stay bounded — never an exit-loop.
+                self.restart_consume_failed.set(false);
+                writeln!(
+                    out,
+                    "daemon restart armed: {} — honored at the first lease-idle tick (M6 P1)",
+                    self.restart_sentinel.display(),
+                )?
+            }
+            Err(e) => writeln!(
+                out,
+                "daemon restart sentinel {} unwritable ({e}) — a human `make daemon` is needed to deploy this merge",
+                self.restart_sentinel.display(),
+            )?,
+        }
+        Ok(())
+    }
+
+    /// M6 P1: the boot half — delete the sentinel if present, report whether
+    /// this boot was the restart a previous process asked for. Absence is
+    /// the ordinary case (every boot after a non-self-modifying stretch). A
+    /// non-NotFound failure (a directory at the path, a persistent unlink
+    /// failure) prints, latches the gate closed for the rest of this run,
+    /// and leaves the sentinel on disk for the next boot to retry: a daemon
+    /// that cannot clear its own restart flag must not exit-loop on it every
+    /// tick under `restart: unless-stopped`, and `make daemon` remains the
+    /// human path meanwhile.
+    fn consume_restart_request(&self, out: &mut impl Write) -> Result<bool, WorkerError> {
+        match std::fs::remove_file(&self.restart_sentinel) {
+            Ok(()) => {
+                writeln!(
+                    out,
+                    "boot: restart request consumed — this boot is the restart a factory merge asked for; the change is live only if this container came from the rebuilt image (`make daemon`, 13A §3)"
+                )?;
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => {
+                self.restart_consume_failed.set(true);
+                writeln!(
+                    out,
+                    "boot: restart sentinel {} unlinkable ({e}); the gate stays closed for this run — the sentinel stays on disk for the next boot to retry, and `make daemon` remains the human path",
+                    self.restart_sentinel.display(),
+                )?;
+                Ok(false)
+            }
         }
     }
 
@@ -1536,20 +1785,24 @@ impl Worker {
                 let effective =
                     force || drive_start.elapsed() > Duration::from_secs(self.drain_timeout_secs);
                 report.stop_requested = Some(force);
-                self.finish_drive_outcome(id, outcome, &mut report, out)?;
+                self.finish_drive_outcome(id, cfg.is_factory, outcome, &mut report, out)?;
                 self.handle_stop(effective, out)?;
                 return Ok(report);
             }
-            self.finish_drive_outcome(id, outcome, &mut report, out)?;
+            self.finish_drive_outcome(id, cfg.is_factory, outcome, &mut report, out)?;
             self.store.release(id, &self.owner)?;
         }
         Ok(report)
     }
 
     /// Map one drive result to counters + §5 events, whatever the outcome.
+    /// `is_factory` is the task's registry flag: a factory-repo `Merged` is
+    /// the only outcome that also arms the self-deploy restart (M6 P1),
+    /// because it is the only one whose merged diff is the daemon's own code.
     fn finish_drive_outcome(
         &self,
         task_id: u64,
+        is_factory: bool,
         outcome: Result<StepOutcome, FlowError>,
         report: &mut TickReport,
         out: &mut impl Write,
@@ -1569,6 +1822,15 @@ impl Worker {
             }
             Ok(StepOutcome::Merged) => {
                 report.merged += 1;
+                // M6 P1 (13A §3): the merged diff was the daemon's own code
+                // ⇒ arm the restart. Written here, after the closeout ran
+                // inside the drive (credential revoked, row terminal), so an
+                // exit on the next idle tick can never find half-closed
+                // bookkeeping. A non-factory merge writes nothing: restarting
+                // for a discordmod PR would stall the lane for no payload.
+                if is_factory {
+                    self.request_daemon_restart(out)?;
+                }
             }
             Err(err) => {
                 report.failed += 1;
@@ -2282,6 +2544,16 @@ fn daemon_config_path() -> PathBuf {
                 .find(|p| p.exists())
                 .unwrap_or_else(|| PathBuf::from("config/repos.toml"))
         })
+}
+
+/// M6 P1: the restart sentinel path (`FACTORY_RESTART_SENTINEL` knob, then
+/// [`DEFAULT_RESTART_SENTINEL`]). The default is inside the `factory-home`
+/// volume (`compose.yaml`), so the request survives the container it is
+/// written by and is readable by the container that replaces it.
+fn daemon_restart_sentinel() -> PathBuf {
+    std::env::var("FACTORY_RESTART_SENTINEL")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(DEFAULT_RESTART_SENTINEL))
 }
 
 /// One tick's read of the `[settings]` gates: the same file text the repos
@@ -5154,5 +5426,280 @@ spot_audit_every = 1
         ] {
             assert!(!launch_eligible(s), "{s:?} claims never launch");
         }
+    }
+
+    /// A `TaskRow` with the lease columns set by hand — the lease-idle
+    /// predicate reads nothing else.
+    fn leased_row(owner: Option<&str>, expiry: Option<&str>) -> TaskRow {
+        TaskRow {
+            id: 7,
+            repo: "discordmod".into(),
+            state: TaskState::Implementing,
+            pr_url: None,
+            tier: None,
+            lease_owner: owner.map(str::to_string),
+            lease_expires_at: expiry.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_factory_merge_arms_the_restart_sentinel_a_foreign_merge_does_not() {
+        // M6 P1 (13A §3): the merged hook is repo-scoped by the registry
+        // flag, not by hope. A discordmod merge leaves the daemon's binary
+        // unchanged, so arming a restart for it would stall the lane for
+        // nothing; a factory PR that has not merged yet arms nothing either.
+        let (_store, db_path) = temp_store("restart-arm");
+        let (mut worker, dir) = worker_on(&db_path, "restart-arm");
+        let sentinel = dir.join("restart-requested");
+        worker.restart_sentinel = sentinel.clone();
+        let mut report = TickReport::default();
+        let mut out = Vec::new();
+
+        worker
+            .finish_drive_outcome(1, false, Ok(StepOutcome::Merged), &mut report, &mut out)
+            .expect("map merged");
+        assert_eq!(report.merged, 1, "the counter is unchanged by the hook");
+        assert!(
+            !sentinel.exists(),
+            "a non-factory merge arms no restart: {sentinel:?}"
+        );
+
+        worker
+            .finish_drive_outcome(2, true, Ok(StepOutcome::PrCreated), &mut report, &mut out)
+            .expect("map pr");
+        assert!(!sentinel.exists(), "an unmerged factory PR arms no restart");
+
+        worker
+            .finish_drive_outcome(3, true, Ok(StepOutcome::Merged), &mut report, &mut out)
+            .expect("map factory merged");
+        assert!(sentinel.exists(), "a factory merge arms the restart");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(
+            text.contains("daemon restart armed"),
+            "the arming is voiced for the operator: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn the_restart_gate_fires_only_armed_and_lease_idle() {
+        // M6 P1: both halves of the gate, through the method the poll loop
+        // actually calls. An unexpired lease anywhere (this daemon's or a
+        // peer's) defers; an expired one is crash evidence and must not
+        // hold the restart forever, or a crashed sibling would block
+        // self-deploy indefinitely.
+        let (_store, db_path) = temp_store("restart-gate");
+        let (mut worker, dir) = worker_on(&db_path, "restart-gate");
+        let sentinel = dir.join("restart-requested");
+        worker.restart_sentinel = sentinel.clone();
+        let now = Utc::now();
+        let future = (now + TimeDelta::try_seconds(300).expect("300s")).to_rfc3339();
+        let past = (now - TimeDelta::try_seconds(300).expect("300s")).to_rfc3339();
+        let idle = [leased_row(None, None)];
+        let live = [
+            leased_row(None, None),
+            leased_row(Some("daemon-peer"), Some(&future)),
+        ];
+        let expired = [leased_row(Some("daemon-peer"), Some(&past))];
+        let unparsable = [leased_row(Some("daemon-peer"), Some("not-a-timestamp"))];
+        let ownerless_garbage = [leased_row(None, Some("not-a-timestamp"))];
+        let no_expiry = [leased_row(Some("daemon-peer"), None)];
+
+        // Unarmed: nothing to honor, whatever the leases say.
+        assert!(
+            !worker.restart_is_due(&idle, now),
+            "an idle board with no request does not restart"
+        );
+        assert!(!worker.restart_is_due(&live, now), "same, unleased");
+
+        std::fs::write(&sentinel, b"restart-requested\n").expect("write sentinel");
+        assert!(
+            worker.restart_is_due(&idle, now),
+            "armed + idle: the restart is due"
+        );
+        assert!(
+            !worker.restart_is_due(&live, now),
+            "a live sibling lease defers the restart, never drops it"
+        );
+        assert!(
+            worker.restart_is_due(&expired, now),
+            "an expired lease does not hold the restart hostage"
+        );
+        // Round-2 review on #14, owner decision: an expiry the gate cannot
+        // READ defers instead of reading the lease dead. `Store::claim`'s
+        // lexical compare makes the same row arbitrary — `"not-a-timestamp"`
+        // sorts after every timestamp, so it is unclaimable, i.e. live — and
+        // exiting on a string we cannot read is how a merged deploy would cut
+        // a sibling run whose lease was merely mangled.
+        assert!(
+            !worker.restart_is_due(&unparsable, now),
+            "an unreadable expiry defers the restart rather than reading the lease dead"
+        );
+        assert!(
+            worker.restart_is_due(&ownerless_garbage, now),
+            "a lease with no owner is claimable whatever its expiry says, so it holds nothing"
+        );
+        assert!(
+            !worker.restart_is_due(&no_expiry, now),
+            "an owner with no expiry at all is not provably dead either, and `claim` cannot steal it"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn the_deferral_names_the_row_that_will_never_clear_itself() {
+        // Round-2 review on #14: a real lease expires and the next tick
+        // fires; an unreadable one waits for a human, so the loop must say
+        // which row is holding the restart instead of stalling in silence.
+        let now = Utc::now();
+        let future = (now + TimeDelta::try_seconds(300).expect("300s")).to_rfc3339();
+        let healthy = leased_row(Some("daemon-peer"), Some(&future));
+        assert_eq!(
+            unreadable_lease(std::slice::from_ref(&healthy)).map(|row| row.id),
+            None,
+            "a readable future lease is not the blocker — it resolves on its own"
+        );
+        let corrupt = leased_row(Some("daemon-peer"), Some("not-a-timestamp"));
+        assert_eq!(
+            unreadable_lease(&[healthy, corrupt.clone()]).map(|row| row.id),
+            Some(corrupt.id),
+            "the row a human has to clear is named, deterministically"
+        );
+        let notice = unreadable_lease_notice(&corrupt);
+        assert!(
+            notice.contains("task 7")
+                && notice.contains("daemon-peer")
+                && notice.contains("not-a-timestamp"),
+            "the line names the task, the owner and the unreadable value: {notice}"
+        );
+        assert!(
+            any_live_lease(&[corrupt], now),
+            "the same row is what defers the gate"
+        );
+        // Round-3 review on #14: missing is not unparseable. The old line
+        // printed `expiry ""` + "does not parse" for an owner row with NO
+        // expiry; the notice now says the expiry is missing. The row still
+        // names the task and the owner, and it still defers the gate.
+        let missing = leased_row(Some("daemon-peer"), None);
+        assert_eq!(
+            unreadable_lease(std::slice::from_ref(&missing)).map(|row| row.id),
+            Some(missing.id),
+            "the missing-expiry row is named as the blocker too"
+        );
+        let missing_notice = unreadable_lease_notice(&missing);
+        assert!(
+            missing_notice.contains("missing")
+                && missing_notice.contains("task 7")
+                && missing_notice.contains("daemon-peer"),
+            "the line names the task and the owner and says the expiry is missing: {missing_notice}"
+        );
+        assert!(
+            any_live_lease(&[missing], now),
+            "the same row is what defers the gate"
+        );
+    }
+
+    #[test]
+    fn the_restart_request_is_consumed_exactly_once_at_boot() {
+        // M6 P1: the boot half. Deleting here is what makes the request
+        // non-replayable — a surviving sentinel would exit this (already
+        // updated) daemon again at its first idle tick, forever.
+        let (_store, db_path) = temp_store("restart-consume");
+        let (mut worker, dir) = worker_on(&db_path, "restart-consume");
+        let sentinel = dir.join("lib").join("restart-requested");
+        worker.restart_sentinel = sentinel.clone();
+        let mut out = Vec::new();
+
+        assert!(
+            !worker
+                .consume_restart_request(&mut out)
+                .expect("absent sentinel"),
+            "an ordinary boot reports no pending restart"
+        );
+        std::fs::create_dir_all(sentinel.parent().expect("parent")).expect("dir");
+        std::fs::write(&sentinel, b"restart-requested\n").expect("write");
+        assert!(
+            worker
+                .consume_restart_request(&mut out)
+                .expect("present sentinel"),
+            "the boot that carries the merged change reports it"
+        );
+        assert!(
+            !sentinel.exists(),
+            "the request is deleted — it can never be replayed"
+        );
+        assert!(
+            !worker
+                .consume_restart_request(&mut out)
+                .expect("second consume"),
+            "a second consume is the ordinary no-request case"
+        );
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(
+            text.contains("boot: restart request consumed"),
+            "the consumption is voiced: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn a_boot_that_cannot_unlink_the_sentinel_latches_the_gate_closed() {
+        // Round-3 review on #14: `restart: unless-stopped` restarts on ANY
+        // exit, so a boot that cannot clear the sentinel (a directory at
+        // the path, a persistent unlink failure) must not exit 75 at every
+        // idle tick. The consume failure latches the gate closed for the
+        // rest of the run; the sentinel stays on disk for the next boot; a
+        // fresh arm re-opens the gate.
+        let (_store, db_path) = temp_store("restart-latch");
+        let (mut worker, dir) = worker_on(&db_path, "restart-latch");
+        let sentinel = dir.join("restart-requested");
+        worker.restart_sentinel = sentinel.clone();
+        let now = Utc::now();
+        let idle = [leased_row(None, None)];
+        let mut out = Vec::new();
+
+        // A directory at the sentinel path: no `fs::write` could have
+        // produced it, and the unlink fails forever — the exact shape the
+        // latch exists for. The assertions are on the returned value and
+        // the voiced line, never on the OS error kind.
+        std::fs::create_dir_all(&sentinel).expect("dir sentinel");
+        assert!(
+            !worker
+                .consume_restart_request(&mut out)
+                .expect("unlink failure is handled"),
+            "a failed consume reports no restart"
+        );
+        let text = String::from_utf8(out.clone()).expect("utf8");
+        assert!(text.contains("unlinkable"), "the failure is voiced: {text}");
+        assert!(
+            !worker.restart_is_due(&idle, now),
+            "a boot that cannot clear the sentinel must not exit-loop on it"
+        );
+
+        // A REGULAR file at the path (the sentinel present again) does not
+        // re-open the gate mid-run: the latch holds.
+        std::fs::remove_dir_all(&sentinel).expect("remove dir sentinel");
+        std::fs::write(&sentinel, b"restart-requested\n").expect("write sentinel");
+        assert!(
+            !worker.restart_is_due(&idle, now),
+            "the latch stays closed even with the sentinel on disk"
+        );
+
+        // A fresh arm re-opens the gate: the next boot's consume retries,
+        // and if it fails again the flag re-sets, so restarts stay bounded.
+        worker
+            .request_daemon_restart(&mut out)
+            .expect("arm restart");
+        assert!(
+            worker.restart_is_due(&idle, now),
+            "a fresh arm re-opens the gate on an idle board"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
     }
 }

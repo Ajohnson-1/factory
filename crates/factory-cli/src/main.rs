@@ -24,7 +24,7 @@ use factory_exec::DockerSandbox;
 use factory_github::GitHub;
 use factory_orchestrator::effective_spec;
 use factory_orchestrator::flow::{run_task, Deps};
-use factory_orchestrator::worker::Worker;
+use factory_orchestrator::worker::{DaemonExit, Worker, DAEMON_RESTART_EXIT};
 use factory_store::{Store, StoreError, TaskRow};
 use factory_verify::readiness;
 
@@ -1270,8 +1270,15 @@ fn cmd_daemon(db: Option<PathBuf>) {
         Ok(w) => w,
         Err(e) => die(format!("worker: {e}")),
     };
-    if let Err(e) = worker.run_forever(&mut io::stdout()) {
-        die(format!("worker: {e}"));
+    match worker.run_forever(&mut io::stdout()) {
+        // The self-deploy exit (M6 P1, 13A §3): 75 = EX_TEMPFAIL. The
+        // compose `restart: unless-stopped` policy is the mechanism that
+        // brings a fresh container up (it restarts on any code); 75 is the
+        // honest record of WHY the daemon left, readable in
+        // `docker inspect --format '{{.State.ExitCode}}'` and the event log.
+        Ok(DaemonExit::RestartRequested) => std::process::exit(DAEMON_RESTART_EXIT),
+        Ok(DaemonExit::Stopped) => {}
+        Err(e) => die(format!("worker: {e}")),
     }
 }
 
