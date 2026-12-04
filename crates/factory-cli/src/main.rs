@@ -714,7 +714,8 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
     // the same timestamped fact the outcome watcher already walks. Printed
     // even at zero: a target with no line printed is a target nobody checked.
     let merged_window_days: i64 = 7;
-    let since = now - chrono::TimeDelta::try_days(merged_window_days).expect("7 days");
+    let since =
+        now - chrono::TimeDelta::try_days(merged_window_days).expect("a whole-number window");
     let merged_week = match store.merged_counts_since(since) {
         Ok(m) => m,
         Err(e) => die(format!("cannot read merged counts: {e}")),
@@ -729,9 +730,15 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
             .collect::<Vec<_>>()
             .join(", ")
     };
+    // The label and the target sentence read the constant, both halves of it
+    // (round-2 nit on #16): widening `merged_window_days` used to leave the
+    // line claiming a week it had not measured, and the target still said
+    // "/week" beside an N-day count. 7 days scales the published target exactly,
+    // so the shipped wording is unchanged and no future window can lie.
+    let target_in_window = 3 * merged_window_days / 7;
     let _ = writeln!(
         out,
-        "merged 7d: {merged_total} ({per_repo}) — the M6 throughput target is ≥ 3/week from `Merged` event timestamps"
+        "merged {merged_window_days}d: {merged_total} ({per_repo}) — the M6 throughput target is ≥ {target_in_window} per {merged_window_days} days from `Merged` event timestamps"
     );
     // A2: per-repo scope-drift rate, one line per repo with tasks (the
     // planner-quality lever — each drifted task is a re-plan cycle the
