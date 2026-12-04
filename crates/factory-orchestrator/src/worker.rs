@@ -2345,6 +2345,19 @@ mod tests {
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+    /// Process-wide serialization for tests that mutate the environment
+    /// (the CLI's M4-review nit 22 guard, adopted here): `set_var` is
+    /// process-global, so a worker built while a peer was setting its knob
+    /// ladder resolves `FACTORY_CONFIG` — and therefore `config_path`, the
+    /// file `tick` re-reads every pass — to the PEER's directory. Two tests
+    /// then read and write one settings file: whichever wrote last decides
+    /// both verdicts. Poisoned lock = a holder panicked mid-mutation; every
+    /// holder sets what it needs first, so proceed.
+    static ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+        ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Temp store with a unique name; same convention as the store tests.
     fn temp_store(tag: &str) -> (Store, std::path::PathBuf) {
         let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
@@ -2943,7 +2956,10 @@ mod tests {
 
     #[test]
     fn env_knobs_parse_and_fall_back() {
-        // Fresh values only: these tests share one process env.
+        // Fresh values only, and the guard: these tests share one process
+        // env, and a peer's `remove_var` can land between a `set_var` and
+        // the read it was meant to feed.
+        let _env = env_guard();
         assert_eq!(env_num::<u64>("FACTORY_NO_SUCH_KNOB", 15), 15);
         std::env::set_var("FACTORY_POLL_SECS_TEST", "7");
         assert_eq!(env_num::<u64>("FACTORY_POLL_SECS_TEST", 15), 7);
@@ -3531,23 +3547,11 @@ is_factory = true
             !store.verify_projection(bad).unwrap(),
             "the forged row is detectably anomalous"
         );
-        let dir = std::env::temp_dir().join(format!(
-            "factory-worker-test-{}-tick-anomaly",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("dir");
-        std::env::set_var("FACTORY_TRACES_DIR", dir.join("traces"));
-        std::env::set_var("FACTORY_PROMPTS_DIR", dir.join("prompts"));
-        std::env::set_var("FACTORY_TOKENS_DIR", dir.join("tokens"));
-        std::env::set_var("FACTORY_CONFIG", dir.join("repos.toml"));
-        let worker = Worker::new(
-            Vec::new(),
-            Store::open(db_path.as_path()).expect("second store"),
-            GitHub::from_token(String::new()),
-            dir.join("id_ed25519"),
-            dir.join("known_hosts"),
-        )
-        .expect("worker");
+        // One worker on the same db, built through the single guarded ladder
+        // (`worker_on`): the inline copy of that ladder used to set the four
+        // knobs here unguarded, which is what let a peer's `Worker::new` read
+        // this test's `FACTORY_CONFIG` mid-flight.
+        let (worker, dir) = worker_on(db_path.as_path(), "tick-anomaly");
         let mut out = Vec::new();
         let report = worker.tick(&mut out).expect("tick");
         let log = String::from_utf8(out).expect("utf8");
@@ -3564,8 +3568,18 @@ is_factory = true
     }
 
     /// A worker on the same db file as `store`, with the standard knob
-    /// ladder (same construction as the anomaly test above).
+    /// ladder — the single guarded construction every worker test uses.
     fn worker_on(db_path: &std::path::Path, tag: &str) -> (Worker, std::path::PathBuf) {
+        // The whole ladder + construction is the critical section (the CLI's
+        // M4-review nit 22 guard, same reasoning): `Worker::new` resolves its
+        // paths from the process env, so a peer test's `set_var` landing
+        // between these lines and `Worker::new` hands THIS worker another
+        // test's `config_path` — and a test that then writes its settings
+        // file writes a file it no longer reads. That is how
+        // `cap_zero_parks_dispatch_loudly…` went red on an unrelated tree:
+        // the cap line never printed because the settings it wrote had been
+        // re-pointed at a peer's empty registry.
+        let _env = env_guard();
         let dir =
             std::env::temp_dir().join(format!("factory-worker-test-{}-{tag}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
