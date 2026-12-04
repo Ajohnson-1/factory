@@ -41,6 +41,15 @@ ci_repro = [
 reviewers = ["correctness", "security", "maintainability"]
 # M5 P2: post-merge outcome watch window, days (12A §2); `0` opts a repo out.
 outcome_watch_days = 7
+# The M6 P2 scope-drift sensor (docs/specs/8A §4): at or above this rate the
+# repo's drift rate prints when `factory approve` is typed, and the implementer
+# prompt gains the scope-discipline block. Informational only — the mechanical
+# gate is `plan::scope_drift` on the approved paths, which never reads this
+# number. 0.4 is also the shipped default (`DEFAULT_DRIFT_WARN_THRESHOLD`); it
+# is spelled out here so the knob sits where the human reads it. The M6 exit
+# instrument is under 30% of tasks drifting: this line marks "act on it now",
+# above the band that means the loop is healthy.
+drift_warn_threshold = 0.4
 # M4 egress + redaction inventory (11A §2/§6): the build registries the
 # firewall opens for cargo, extra Allowlisted destinations (none today), and
 # the secret NAMES whose values are redacted from traces (values stay
@@ -124,6 +133,10 @@ ci_repro = [
 reviewers = ["correctness", "security", "maintainability"]
 # M5 P2: post-merge outcome watch window, days (12A §2); `0` opts a repo out.
 outcome_watch_days = 7
+# The M6 P2 scope-drift sensor (docs/specs/8A §4): the shipped default, written
+# out for the same reason as the discordmod entry — the number belongs where
+# the human reads it. Informational; the gate is `plan::scope_drift`.
+drift_warn_threshold = 0.4
 registries = ["crates.io", "static.crates.io"]
 egress_allow = []
 secrets = []

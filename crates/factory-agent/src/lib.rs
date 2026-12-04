@@ -1182,7 +1182,7 @@ mod tests {
         let mut l = launch("factory-task9-implementer-1", false);
         l.egress = vec![
             factory_exec::EgressDest {
-                destination: "192.168.0.126:12345".into(),
+                destination: "192.168.0.126:8088".into(),
                 source: factory_exec::EgressSource::RuntimeLlm,
             },
             factory_exec::EgressDest {

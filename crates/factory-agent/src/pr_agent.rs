@@ -31,11 +31,15 @@ pub const DEFAULT_IMAGE: &str = "pragent/pr-agent:latest";
 /// `FACTORY_PR_AGENT=true` and points it at the local OpenAI-completions
 /// endpoint; the model id arrives bare and gains the `openai/` provider
 /// prefix here, so `CONFIG__MODEL` is exactly one prefixed id either way.
+/// The model key is a knob too: `FACTORY_LLM_API_KEY` rides `OPENAI__KEY`
+/// (the local omlx server rejects keyless calls); unset keeps the legacy
+/// `"none"` placeholder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrAgentCfg {
     pub image: String,
     pub model: String,
     pub api_base: String,
+    pub api_key: String,
 }
 
 impl PrAgentCfg {
@@ -71,6 +75,13 @@ impl PrAgentCfg {
         } else {
             format!("openai/{model}")
         };
+        // The local omlx server rejects keyless calls (401) on every route:
+        // the key is an optional knob — unset (or blank) keeps the legacy
+        // keyless shape ("none"), which only auth-ignoring servers accept.
+        let api_key = get("FACTORY_LLM_API_KEY")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "none".to_string());
         let image = get("FACTORY_PR_AGENT_IMAGE")
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
@@ -79,6 +90,7 @@ impl PrAgentCfg {
             image,
             model,
             api_base,
+            api_key,
         }))
     }
 }
@@ -96,8 +108,8 @@ fn pr_agent_script(pr_url: &str) -> String {
 
 /// `host[:port]` from an OpenAI-completions base URL (11A §2): the egress
 /// firewall speaks bare host literals, so the scheme and everything from
-/// the first path segment down are stripped — `http://192.168.0.126:12345/v1`
-/// declares exactly `192.168.0.126:12345`. An empty result (bare scheme,
+/// the first path segment down are stripped — `http://192.168.0.126:8088/v1`
+/// declares exactly `192.168.0.126:8088`. An empty result (bare scheme,
 /// path-only knob) stays empty on purpose: it fails `spec_violations`'s
 /// destination-shape gate at launch, loud not silent.
 fn llm_host_port(api_base: &str) -> String {
@@ -135,7 +147,7 @@ pub fn pr_agent_spec(
     let env_assignments = vec![
         // Token CONTENT in env, never in argv (documented 11A deviation).
         ("GITHUB__USER_TOKEN".to_string(), github_token.to_string()),
-        ("OPENAI__KEY".to_string(), "none".to_string()),
+        ("OPENAI__KEY".to_string(), cfg.api_key.clone()),
         ("OPENAI__API_BASE".to_string(), cfg.api_base.clone()),
         ("CONFIG__MODEL".to_string(), cfg.model.clone()),
         (
@@ -259,7 +271,8 @@ mod tests {
         PrAgentCfg {
             image: DEFAULT_IMAGE.to_string(),
             model: "openai/Sushi".to_string(),
-            api_base: "http://192.168.0.126:12345/v1".to_string(),
+            api_base: "http://192.168.0.126:8088/v1".to_string(),
+            api_key: "none".to_string(),
         }
     }
 
@@ -312,16 +325,13 @@ mod tests {
     fn from_lookup_full_env_prefixes_bare_model_once() {
         let c = PrAgentCfg::from_lookup(env(&[
             ("FACTORY_PR_AGENT", "true"),
-            ("FACTORY_LLM_API_BASE", "http://192.168.0.126:12345/v1"),
-            (
-                "FACTORY_LLM_MODEL",
-                "Qwen3.8-Flash-Next-Abliterated-Sushi-3bpw",
-            ),
+            ("FACTORY_LLM_API_BASE", "http://192.168.0.126:8088/v1"),
+            ("FACTORY_LLM_MODEL", "Qwen4-35B-A3B-oQ6e-mtp"),
         ]))
         .unwrap()
         .unwrap();
-        assert_eq!(c.api_base, "http://192.168.0.126:12345/v1");
-        assert_eq!(c.model, "openai/Qwen3.8-Flash-Next-Abliterated-Sushi-3bpw");
+        assert_eq!(c.api_base, "http://192.168.0.126:8088/v1");
+        assert_eq!(c.model, "openai/Qwen4-35B-A3B-oQ6e-mtp");
         assert_eq!(c.image, DEFAULT_IMAGE);
         let prefixed = PrAgentCfg::from_lookup(env(&[
             ("FACTORY_PR_AGENT", "true"),
@@ -340,6 +350,42 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(custom.image, "registry.local/pragent:pinned");
+    }
+
+    #[test]
+    fn from_lookup_key_knob_rides_openai_key() {
+        let c = PrAgentCfg::from_lookup(env(&[
+            ("FACTORY_PR_AGENT", "true"),
+            ("FACTORY_LLM_API_BASE", "http://h/v1"),
+            ("FACTORY_LLM_MODEL", "m"),
+            ("FACTORY_LLM_API_KEY", "sk-live"),
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(c.api_key, "sk-live");
+        let spec = pr_agent_spec(
+            &c,
+            "tok",
+            "https://github.com/o/r/pull/1",
+            60,
+            "factory-task1-pragent-abc",
+            std::path::Path::new("/w"),
+        );
+        assert_eq!(
+            spec.env_assignments[1],
+            ("OPENAI__KEY".to_string(), "sk-live".to_string()),
+            "the key rides OPENAI__KEY, never argv"
+        );
+        // Unset (or blank) keeps the legacy keyless shape: PR-Agent's
+        // documented "none" placeholder, which auth-ignoring servers accept.
+        let d = PrAgentCfg::from_lookup(env(&[
+            ("FACTORY_PR_AGENT", "true"),
+            ("FACTORY_LLM_API_BASE", "http://h/v1"),
+            ("FACTORY_LLM_MODEL", "m"),
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(d.api_key, "none");
     }
 
     #[test]
@@ -409,7 +455,7 @@ mod tests {
         assert_eq!(
             spec.egress,
             vec![EgressDest {
-                destination: "192.168.0.126:12345".to_string(),
+                destination: "192.168.0.126:8088".to_string(),
                 source: EgressSource::RuntimeLlm,
             }]
         );
@@ -419,15 +465,15 @@ mod tests {
     #[test]
     fn llm_host_port_strips_scheme_and_path() {
         assert_eq!(
-            llm_host_port("http://192.168.0.126:12345/v1"),
-            "192.168.0.126:12345"
+            llm_host_port("http://192.168.0.126:8088/v1"),
+            "192.168.0.126:8088"
         );
         assert_eq!(
             llm_host_port("https://llm.example.com/v1/"),
             "llm.example.com"
         );
         assert_eq!(llm_host_port("http://localhost:8080"), "localhost:8080");
-        assert_eq!(llm_host_port("192.168.0.126:12345"), "192.168.0.126:12345");
+        assert_eq!(llm_host_port("192.168.0.126:8088"), "192.168.0.126:8088");
         // Malformed knobs stay loud failures downstream (destination-shape
         // gate), never silently become an empty host literal.
         assert_eq!(llm_host_port("http://"), "");

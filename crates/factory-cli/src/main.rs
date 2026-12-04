@@ -259,16 +259,33 @@ fn open_store(db: Option<PathBuf>) -> Store {
     }
 }
 
+/// Where the registry lives: the explicit flag, then `$FACTORY_CONFIG`, then
+/// the two installed locations (the last doubled as the name to print when no
+/// file exists at all). One resolver for every reader, so an advisory print can
+/// never name a different file than the command acted against (round-2 review
+/// on #18); `read_registry_text` and `load_registry_advisory` both call it.
+fn registry_path(config: Option<PathBuf>) -> PathBuf {
+    pick(
+        config,
+        "FACTORY_CONFIG",
+        &["/opt/factory/config/repos.toml", "config/repos.toml"],
+    )
+}
+
+/// Whether a human pointed at a registry explicitly (flag or env). If they
+/// did, a file that cannot be read is worth printing even when nothing
+/// exists: a typo'd `$FACTORY_CONFIG` must not look like a repo with no
+/// threshold to compare against.
+fn registry_named_by_operator(config: Option<PathBuf>) -> bool {
+    config.is_some() || std::env::var_os("FACTORY_CONFIG").is_some()
+}
+
 /// The registry knob ladder (`pick`) file text; every read failure dies.
 /// One read feeds both the repos parse and the `[settings]` gate — the
 /// self-modification flag must come from the same bytes the repos were
 /// judged on, never a re-read that could race a config edit (11A §2).
 fn read_registry_text(config: Option<PathBuf>) -> String {
-    let config_path = pick(
-        config,
-        "FACTORY_CONFIG",
-        &["/opt/factory/config/repos.toml", "config/repos.toml"],
-    );
+    let config_path = registry_path(config);
     match std::fs::read_to_string(&config_path) {
         Ok(t) => t,
         Err(e) => die(format!(
@@ -455,7 +472,91 @@ fn cmd_run(
     }
 }
 
-fn cmd_approve(db: Option<PathBuf>, task: u64) {
+/// The M6 P2 sensor at the actuator (cybernetic A2): the repo's drift rate,
+/// rendered when it is at or above that repo's `drift_warn_threshold`. The
+/// status aggregate reports drift after the fact; this is the same number at
+/// the one moment a human can still act on it — before the implementer runs,
+/// with the declared scope in front of them. S3* informational: it never
+/// refuses an approve (a drifted task re-parks itself anyway, 8A §7), it makes
+/// the next scope tighter. Silence is a case, not a fallback: a repo with no
+/// tasks has no denominator, and a repo missing from the registry has no knob
+/// to name — neither gets a line.
+fn drift_warning(store: &Store, repos: &[RepoConfig], task: u64) -> Option<String> {
+    let row = store.all_tasks().ok()?.into_iter().find(|r| r.id == task)?;
+    let cfg = find(repos, &row.repo)?;
+    let (drifted, total) = store
+        .drift_stats()
+        .ok()?
+        .into_iter()
+        .find(|(repo, _, _)| *repo == row.repo)
+        .map(|(_, drifted, total)| (drifted, total))?;
+    let (rate, threshold) = cfg.drift_warns(drifted, total)?;
+    Some(format!(
+        "task {task}: DRIFT-WARN {} drifts {drifted}/{total} tasks (rate {rate:.2}, threshold {threshold:.2} {}) — name the exact files this plan may touch: every drifted task spends a full planner+implementer+review round being re-approved",
+        row.repo,
+        cfg.drift_warn_threshold_source()
+    ))
+}
+
+/// The registry read for an advisory print: same path resolution as the
+/// command that acts (`registry_path`, shared with `read_registry_text` so the
+/// annotation can never name a different file than the approve read), but no
+/// failure here ends the process, and no failure goes unsaid when the human
+/// could act on it (round-2 review on #18). `cmd_approve`'s verdict is the
+/// store write it already made plus its exit code: dying after the approval
+/// line reported a failed approve for a plan that genuinely approved, and
+/// printing nothing made a broken registry look exactly like a healthy board.
+enum RegistryAdvice {
+    /// Read and parsed: the sensor may print a rate.
+    Read(Vec<RepoConfig>),
+    /// A registry was found, or the operator named one, and it could not be
+    /// used — which is blindness, not health, and gets its own line. `reason`
+    /// separates the two fixable shapes: bytes that will not parse, and a file
+    /// that could not be read at all.
+    Unusable { path: PathBuf, reason: &'static str },
+    /// Nothing exists and nobody named a registry: no number to show, and
+    /// nobody who could act on hearing that.
+    Absent,
+}
+
+impl RegistryAdvice {
+    /// The line blindness prints, or `None` when there is nothing to say. Kept
+    /// as a method so the notice and the variant that warrants it cannot drift
+    /// apart in the caller.
+    fn notice(&self) -> Option<String> {
+        match self {
+            RegistryAdvice::Unusable { path, reason } => Some(format!(
+                "drift-warn: no rate — registry {reason} at {}",
+                path.display()
+            )),
+            RegistryAdvice::Read(_) | RegistryAdvice::Absent => None,
+        }
+    }
+}
+
+fn load_registry_advisory(config: Option<PathBuf>) -> RegistryAdvice {
+    let named = registry_named_by_operator(config.clone());
+    let path = registry_path(config);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match parse_registry(&text) {
+            Ok(repos) => RegistryAdvice::Read(repos),
+            Err(_) => RegistryAdvice::Unusable {
+                path,
+                reason: "unparseable",
+            },
+        },
+        // A path the operator named that is not there is a typo worth printing;
+        // a default path that is not there is a machine with no registry
+        // installed, which is the absence the command already tolerates.
+        Err(_) if named || path.exists() => RegistryAdvice::Unusable {
+            path,
+            reason: "unreadable",
+        },
+        Err(_) => RegistryAdvice::Absent,
+    }
+}
+
+fn cmd_approve(db: Option<PathBuf>, task: u64, out: &mut impl Write) {
     let store = open_store(db);
     let approved = match store.approve_plan(task, "human") {
         Ok(a) => a,
@@ -467,9 +568,29 @@ fn cmd_approve(db: Option<PathBuf>, task: u64) {
             Ok(None) => die(format!("task {task}: approved but no plan version stored")),
             Err(e) => die(format!("task {task}: {e}")),
         };
-        println!("task {task}: plan approved — bound to hash {hash}");
+        let _ = writeln!(out, "task {task}: plan approved — bound to hash {hash}");
     } else {
-        println!("task {task}: nothing pending");
+        let _ = writeln!(out, "task {task}: nothing pending");
+    }
+    // The warning rides the approve voice unconditionally — printed whether
+    // this approve bound a plan or found nothing pending, because the number
+    // describes the repo, not this invocation. The registry read never dies:
+    // the approval is already committed here, so a registry nobody can use
+    // removes the rate line and prints that it could not read one, leaving the
+    // exit code — the verdict a wrapping script reads — alone.
+    match load_registry_advisory(None) {
+        RegistryAdvice::Read(repos) => {
+            if let Some(line) = drift_warning(&store, &repos, task) {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+        // Blindness gets its own line: silence from the sensor is exactly what
+        // a healthy repo prints, and a reader cannot tell the two apart.
+        advice => {
+            if let Some(notice) = advice.notice() {
+                let _ = writeln!(out, "{notice}");
+            }
+        }
     }
 }
 
@@ -1475,7 +1596,7 @@ fn main() {
             traces_dir,
             cli.db,
         ),
-        Command::Approve { task } => cmd_approve(cli.db, task),
+        Command::Approve { task } => cmd_approve(cli.db, task, &mut io::stdout()),
         Command::Answer { task, text } => cmd_answer(cli.db, task, text),
         Command::Escalate { task, abandon } => cmd_escalate(cli.db, task, abandon),
         Command::Ack { task } => cmd_ack(cli.db, task),
@@ -1658,6 +1779,7 @@ mod tests {
             is_factory: false,
             outcome_watch_days: None,
             verification_overhead_ratio_max: None,
+            drift_warn_threshold: None,
             spot_audit_every: None,
             deploy: None,
         };
@@ -1897,7 +2019,7 @@ secrets = ["SPEC_REPO_TOKEN"]
         use factory_exec::{EgressDest, EgressSource, NetworkPolicy, TOKEN_CONTAINER_PATH};
         let cfg = spec_repo_cfg();
         let tokens = PathBuf::from("/tokens");
-        let llm = "192.168.0.126:12345";
+        let llm = "192.168.0.126:8088";
         for state in [
             TaskState::Received,
             TaskState::Planning,
@@ -2075,7 +2197,7 @@ secrets = ["SPEC_REPO_TOKEN"]
         let _ = std::fs::remove_file(&db_path);
         std::fs::write(&reg_path, SPEC_REPO_TOML).expect("write fixture registry");
         std::env::set_var("FACTORY_CONFIG", &reg_path);
-        std::env::set_var("FACTORY_LLM_API_BASE", "http://192.168.0.126:12345/v1");
+        std::env::set_var("FACTORY_LLM_API_BASE", "http://192.168.0.126:8088/v1");
         let store = Store::open(&db_path).expect("open temp store");
         let id = store
             .create_task("status probe", "specrepo")
@@ -2101,7 +2223,7 @@ secrets = ["SPEC_REPO_TOKEN"]
         );
         assert!(line.contains("\"worktree_readonly\":true"), "{line}");
         assert!(
-            line.contains("192.168.0.126:12345"),
+            line.contains("192.168.0.126:8088"),
             "the model endpoint is audited: {line}"
         );
         assert!(
@@ -2285,6 +2407,337 @@ secrets = ["SPEC_REPO_TOKEN"]
         }
     }
 
+    /// The M6 P2 sensor at the actuator: `factory approve` prints the repo's
+    /// drift rate when it is at or above that repo's `drift_warn_threshold`,
+    /// reads the DEFAULT when the registry omits the knob and says so, names
+    /// `config/repos.toml` when the repo declares it, goes quiet when the repo
+    /// raises the knob above the rate, and — the round-2 finding — cannot fail
+    /// the approve it decorates: an unreadable or unparseable registry removes
+    /// the line and leaves the command's verdict alone.
+    #[test]
+    fn approve_voice_prints_the_drift_rate_at_the_decision_point() {
+        use factory_core::repo::DEFAULT_DRIFT_WARN_THRESHOLD;
+        use factory_core::tier::RiskTier;
+
+        /// A `specrepo` task parked in `AwaitingPlanApproval` with a stored
+        /// plan version, so `cmd_approve` has something real to bind.
+        fn mk_pending(store: &Store, tag: &str, hash: &str) -> u64 {
+            let id = store.create_task(tag, "specrepo").expect("create");
+            store
+                .record(
+                    id,
+                    &TaskEvent::PlanningStarted {
+                        run_id: format!("p-{hash}"),
+                    },
+                    &format!("dw-plan-start-{id}"),
+                )
+                .expect("planning");
+            store
+                .record(
+                    id,
+                    &TaskEvent::PlanGenerated {
+                        plan_version_id: 1,
+                        hash: hash.into(),
+                        tier: RiskTier::Tier1,
+                    },
+                    &format!("dw-plan-gen-{id}"),
+                )
+                .expect("plan");
+            store
+                .insert_plan_version(
+                    id,
+                    hash,
+                    "## Touch src/c.rs only\n",
+                    RiskTier::Tier1,
+                    &["src/c.rs".into()],
+                    &["tests pass".into()],
+                    &[],
+                )
+                .expect("plan version");
+            id
+        }
+
+        let _env = env_guard();
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let pid = std::process::id();
+        let db_path =
+            std::env::temp_dir().join(format!("factory-cli-driftwarn-test-{pid}-{n}.sqlite3"));
+        let reg_path =
+            std::env::temp_dir().join(format!("factory-cli-driftwarn-test-{pid}-{n}.toml"));
+        let _ = std::fs::remove_file(&db_path);
+        let store = Store::open(&db_path).expect("open temp store");
+        // Board: two `specrepo` tasks, one of them drifted ⇒ rate 0.5.
+        let drifted = store
+            .create_task("drifted probe", "specrepo")
+            .expect("create");
+        seed_status_probe(&store, drifted, RiskTier::Tier1, true, &[]);
+        let pending = store
+            .create_task("pending probe", "specrepo")
+            .expect("create");
+        store
+            .record(
+                pending,
+                &TaskEvent::PlanningStarted {
+                    run_id: "p-pending".into(),
+                },
+                &format!("dw-plan-start-{pending}"),
+            )
+            .expect("planning");
+        store
+            .record(
+                pending,
+                &TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "dw-hash-1".into(),
+                    tier: RiskTier::Tier1,
+                },
+                &format!("dw-plan-gen-{pending}"),
+            )
+            .expect("plan");
+        store
+            .insert_plan_version(
+                pending,
+                "dw-hash-1",
+                "## Touch src/a.rs only\n",
+                RiskTier::Tier1,
+                &["src/a.rs".into()],
+                &["tests pass".into()],
+                &[],
+            )
+            .expect("plan version");
+        assert_eq!(
+            store.drift_stats().expect("drift stats"),
+            vec![("specrepo".to_string(), 1, 2)],
+            "the fixture board drifts one task in two"
+        );
+
+        // Registry without the knob: the shipped default governs.
+        std::fs::write(&reg_path, SPEC_REPO_TOML).expect("write fixture registry");
+        std::env::set_var("FACTORY_CONFIG", &reg_path);
+        assert_eq!(
+            spec_repo_cfg().drift_warn_threshold(),
+            DEFAULT_DRIFT_WARN_THRESHOLD,
+            "absence is the shipped threshold, never an unmonitored repo"
+        );
+        let mut buf = Vec::new();
+        cmd_approve(Some(db_path.clone()), pending, &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(
+            text.contains(&format!(
+                "task {pending}: plan approved — bound to hash dw-hash-1"
+            )),
+            "the approve itself is unchanged: {text}"
+        );
+        assert!(
+            text.contains(
+                "DRIFT-WARN specrepo drifts 1/2 tasks (rate 0.50, threshold 0.40 the built-in default)"
+            ),
+            "the default-threshold warning is missing from the approve voice, and it must name \
+             the default rather than a registry line that is not there: {text}"
+        );
+
+        // The same board, the repo raising its own threshold above the rate:
+        // quiet, and the approve still binds. The board is topped up to 2/4
+        // first so the rate (0.5) sits between the default (0.4) and the
+        // override (0.9): silence here can only come from reading the field.
+        std::fs::write(
+            &reg_path,
+            SPEC_REPO_TOML.replace(
+                "secrets = [\"SPEC_REPO_TOKEN\"]",
+                "secrets = [\"SPEC_REPO_TOKEN\"]\ndrift_warn_threshold = 0.9",
+            ),
+        )
+        .expect("write overridden registry");
+        for tag in ["overridden probe", "one more drifted"] {
+            let id = store.create_task(tag, "specrepo").expect("create");
+            let drifted = tag != "overridden probe";
+            seed_status_probe(&store, id, RiskTier::Tier1, drifted, &[]);
+        }
+        assert_eq!(
+            store.drift_stats().expect("drift stats"),
+            vec![("specrepo".to_string(), 2, 4)],
+            "the rate now sits between the default and the override"
+        );
+        let second = store
+            .create_task("second pending", "specrepo")
+            .expect("create");
+        store
+            .record(
+                second,
+                &TaskEvent::PlanningStarted {
+                    run_id: "p-second".into(),
+                },
+                &format!("dw-plan-start-{second}"),
+            )
+            .expect("planning");
+        store
+            .record(
+                second,
+                &TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "dw-hash-2".into(),
+                    tier: RiskTier::Tier1,
+                },
+                &format!("dw-plan-gen-{second}"),
+            )
+            .expect("plan");
+        store
+            .insert_plan_version(
+                second,
+                "dw-hash-2",
+                "## Touch src/b.rs only\n",
+                RiskTier::Tier1,
+                &["src/b.rs".into()],
+                &["tests pass".into()],
+                &[],
+            )
+            .expect("plan version");
+        let mut buf = Vec::new();
+        cmd_approve(Some(db_path.clone()), second, &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(
+            text.contains(&format!(
+                "task {second}: plan approved — bound to hash dw-hash-2"
+            )),
+            "the approve bound its plan while staying quiet: {text}"
+        );
+        assert!(
+            !text.to_lowercase().contains("drift-warn"),
+            "a repo above its own threshold stays quiet — no rate line and no blindness notice: {text}"
+        );
+
+        // A task whose repo is not in the registry has no knob to name: no
+        // line, not a guessed one. The registry itself was readable, so the
+        // sensor is not blind and prints nothing at all.
+        let foreign = store
+            .create_task("unregistered", "nowhere")
+            .expect("create");
+        seed_status_probe(&store, foreign, RiskTier::Tier1, true, &[]);
+        let mut buf = Vec::new();
+        cmd_approve(Some(db_path.clone()), foreign, &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(
+            !text.to_lowercase().contains("drift-warn"),
+            "an unregistered repo prints no rate and no notice: {text}"
+        );
+
+        // The mirror case of the wording nit: a DECLARED knob warns, and then
+        // the line names the file the reader can actually edit. The board is
+        // 3/6 (rate 0.50) with the knob lowered to 0.3, so the only thing that
+        // changed since the quiet case is which threshold the repo declared.
+        std::fs::write(
+            &reg_path,
+            SPEC_REPO_TOML.replace(
+                "secrets = [\"SPEC_REPO_TOKEN\"]",
+                "secrets = [\"SPEC_REPO_TOKEN\"]\ndrift_warn_threshold = 0.3",
+            ),
+        )
+        .expect("write lowered registry");
+        let more = store
+            .create_task("third drifted", "specrepo")
+            .expect("create");
+        seed_status_probe(&store, more, RiskTier::Tier1, true, &[]);
+        assert_eq!(
+            store.drift_stats().expect("drift stats"),
+            vec![
+                ("nowhere".to_string(), 1, 1),
+                ("specrepo".to_string(), 3, 6)
+            ],
+            "specrepo now drifts three of six (and the unregistered probe still has its row)"
+        );
+        let declared = mk_pending(&store, "declared pending", "dw-hash-3");
+        let mut buf = Vec::new();
+        cmd_approve(Some(db_path.clone()), declared, &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(
+            text.contains(
+                "DRIFT-WARN specrepo drifts 3/7 tasks (rate 0.43, threshold 0.30 in `config/repos.toml`)"
+            ),
+            "a declared knob must name the file that declares it (the rate counts the very task \
+             being approved, since it is on the board when the number is read): {text}"
+        );
+
+        // The finding itself, now with the blindness made audible: a registry
+        // the approve cannot use must not change what the approve did, nor the
+        // code it exits with, and must not fall silent like a healthy board. A
+        // `die` is not a catchable panic — process::exit takes the whole test
+        // binary down — so reaching these assertions is the proof the death is
+        // gone; the notice line is the proof the silence is not.
+        std::fs::write(&reg_path, "]] not a registry at all\n").expect("write broken registry");
+        let broken = mk_pending(&store, "broken-registry pending", "dw-hash-4");
+        let mut buf = Vec::new();
+        cmd_approve(Some(db_path.clone()), broken, &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(
+            text.contains(&format!(
+                "task {broken}: plan approved — bound to hash dw-hash-4"
+            )),
+            "an unparseable registry cannot undo the approve it decorates: {text}"
+        );
+        assert!(
+            !text.contains("DRIFT-WARN"),
+            "no rate is claimed from a registry that could not be parsed: {text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "drift-warn: no rate — registry unparseable at {}",
+                reg_path.display()
+            )),
+            "the sensor must say it could not read the registry, naming the file the approve \
+             itself acted against: {text}"
+        );
+
+        // A path the operator named that does not exist is the same blindness,
+        // spelled `unreadable`, and still cannot fail the approve.
+        let gone = std::env::temp_dir().join(format!("factory-cli-absent-registry-{pid}-{n}.toml"));
+        std::env::set_var("FACTORY_CONFIG", &gone);
+        let absent = mk_pending(&store, "absent-registry pending", "dw-hash-5");
+        let mut buf = Vec::new();
+        cmd_approve(Some(db_path.clone()), absent, &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(
+            text.contains(&format!(
+                "task {absent}: plan approved — bound to hash dw-hash-5"
+            )),
+            "a named registry that is not there cannot fail a committed approve: {text}"
+        );
+        assert!(
+            !text.contains("DRIFT-WARN"),
+            "no rate is claimed from a registry that is not there: {text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "drift-warn: no rate — registry unreadable at {}",
+                gone.display()
+            )),
+            "a typo'd knob must not look like a repo with nothing to warn about: {text}"
+        );
+
+        // And the honest absence: nothing named, nothing installed on this
+        // machine (the runner container has no `/opt/factory/config/repos.toml`
+        // and a crate directory has no `config/repos.toml` beside it). Silence
+        // is right here — there is no threshold to compare against and no knob
+        // that could be mistyped — so this is the one advisory case that prints
+        // nothing but the approve itself.
+        std::env::remove_var("FACTORY_CONFIG");
+        let unconfigured = mk_pending(&store, "no-registry pending", "dw-hash-6");
+        let mut buf = Vec::new();
+        cmd_approve(Some(db_path.clone()), unconfigured, &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert_eq!(
+            text.trim_end(),
+            format!("task {unconfigured}: plan approved — bound to hash dw-hash-6"),
+            "an unconfigured machine prints the approve and nothing else: {text}"
+        );
+
+        std::env::remove_var("FACTORY_CONFIG");
+        let _ = std::fs::remove_file(&reg_path);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+        }
+    }
+
     /// Walk a probe task from `Implementing` to `Merged` through the PR
     /// chain, the same sequence the store's own merged tests walk.
     fn to_merged_probe(store: &Store, id: u64) {
@@ -2392,8 +2845,6 @@ secrets = ["SPEC_REPO_TOKEN"]
         }
     }
 
-    /// `factory export laya` writes one parseable JSONL line per task
-    /// (M5 dataset): the temp-store seeding the takeover tests use, then
     /// the command's file is read back — task identity, the full event log
     /// as `Recorded` JSON, and every collection present as an array.
     #[test]
