@@ -283,6 +283,18 @@ impl RepoConfig {
             .unwrap_or(DEFAULT_DRIFT_WARN_THRESHOLD)
     }
 
+    /// Where the warn threshold came from, for the sentence that prints it
+    /// (round-2 review on #18): a default is not a registry fact, so telling
+    /// the reader it lives in `config/repos.toml` would send them editing a
+    /// line that does not exist. Both surfaces print this phrase.
+    pub fn drift_warn_threshold_source(&self) -> &'static str {
+        if self.drift_warn_threshold.is_some() {
+            "in `config/repos.toml`"
+        } else {
+            "the built-in default"
+        }
+    }
+
     /// The spot-audit cadence: the registry's `spot_audit_every` when
     /// present, [`DEFAULT_SPOT_AUDIT_EVERY`] when absent (A4: absence is a
     /// default rhythm, never a silently unaudited repo).
@@ -890,6 +902,20 @@ secrets = ["DISCORD_BOT_TOKEN", "DISCORD_LOGIN_CLIENT_SECRET", "PROVIDER_OPENAI_
         let repos = parse_registry(&text).expect("explicit drift_warn_threshold parses");
         assert_eq!(repos[0].drift_warn_threshold, Some(0.9));
         assert_eq!(repos[0].drift_warn_threshold(), 0.9);
+        // The printed sentence must say where the number came from: the
+        // default is not a registry fact, so naming the file for it would
+        // send the reader to a line that does not exist.
+        let absent = parse_registry(EXAMPLE).expect("registry parses");
+        assert_eq!(
+            absent[0].drift_warn_threshold_source(),
+            "the built-in default",
+            "an absent knob names its real source"
+        );
+        assert_eq!(
+            repos[0].drift_warn_threshold_source(),
+            "in `config/repos.toml`",
+            "a declared knob names the file that declares it"
+        );
     }
 
     #[test]

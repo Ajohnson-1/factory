@@ -134,7 +134,12 @@ Rule, always and with no exceptions:
   at the two points where scope is decided, both keyed to one predicate (`RepoConfig::drift_warns`) and one registry
   field (`drift_warn_threshold`, default `DEFAULT_DRIFT_WARN_THRESHOLD` = 0.4): `factory approve` prints the repo's
   rate as the approval is typed, and the implementer prompt gains a scope-discipline block naming the measured rate
-  and the paths it may touch. Neither print can change a state, a launch, or a verdict. The exit instrument is the
+  and the paths it may touch; both say where the threshold came from — `config/repos.toml` when the repo declares it,
+  "the built-in default" when it does not, so a reader is never sent to edit a line that is not there. Neither print
+  can change a state, a launch, or a verdict: the approve voice reads the
+  registry *advisory*, so a registry that cannot be read or parsed removes the sentence instead of failing the command
+  it decorates — the approval is a store write that has already happened, and the exit code a calling script reads as
+  the verdict must not depend on a file that only annotates it. The exit instrument is the
   review's human-readable target — **below 30% of tasks drifting** — and the 0.4 warn line sits above it deliberately:
   it marks "act on it now", while 30% marks "the loop is healthy". The measurement is `Store::drift_stats` (tasks with
   ≥ 1 `ScopeDriftDetected` ÷ all tasks in the repo), reported by `factory status`.

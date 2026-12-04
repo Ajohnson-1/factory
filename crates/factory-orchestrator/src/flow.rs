@@ -2271,11 +2271,12 @@ fn scope_discipline_note(cfg: &RepoConfig, drifted: usize, total: usize) -> Opti
     let (rate, threshold) = cfg.drift_warns(drifted, total)?;
     Some(format!(
         "## Scope discipline (read before you touch anything)\n\n\
-         This repo has drifted on {drifted} of {total} tasks (rate {rate:.2}, threshold {threshold} \
-         in `config/repos.toml`). Touch ONLY the paths the approved plan declares: a single path \
+         This repo has drifted on {drifted} of {total} tasks (rate {rate:.2}, threshold {threshold:.2} \
+         {}). Touch ONLY the paths the approved plan declares: a single path \
          outside them revokes the approval and parks the task for a fresh plan, approve and review \
          round. If the work genuinely needs another file, do not touch it — say so in your summary \
-         and let the human widen the scope.\n\n"
+         and let the human widen the scope.\n\n",
+        cfg.drift_warn_threshold_source()
     ))
 }
 
@@ -2655,50 +2656,57 @@ secrets = []
         // through the same core predicate. At/above it the implementer is
         // told which paths are its contract; below it the prompt is what it
         // was before this milestone, byte for byte. A repo with no tasks has
-        // no rate to claim, so it gets no sentence either.
+        // no rate to claim, so it gets no sentence either. The phrase naming
+        // the threshold distinguishes the built-in default from a declared
+        // knob, so a reader is never sent to a registry line that is not
+        // there.
         let (store, path) = temp_store("drift-note");
-        seed_drift(&store, "drifty", 1, 2); // 0.50 ≥ default 0.4
-        seed_drift(&store, "tidy", 1, 2); // 0.50 < its own 0.9
-        seed_drift(&store, "clean", 0, 2); // 0.00 < default 0.4
+        seed_drift(&store, "drifty", 1, 2); // 0.50 ≥ the default 0.4
+        seed_drift(&store, "tidy", 2, 2); // 1.00 ≥ its own declared 0.9
+        seed_drift(&store, "clean", 0, 2); // 0.00 < the default 0.4
         let base = "ROLE TEXT";
         let plain = implementer_prompt(base, "h1", "PLAN BODY", "TASK", "", None);
         assert_eq!(
             plain, "ROLE TEXT\n\n## Approved plan (hash `h1`)\n\nPLAN BODY\n\n## Task\n\nTASK\n",
             "the no-note prompt is the pre-M6 format unchanged"
         );
-        for (repo, want_note) in [("drifty", true), ("tidy", false), ("clean", false)] {
+        let cases: [(&str, &str); 3] = [
+            ("drifty", "rate 0.50, threshold 0.40 the built-in default"),
+            ("tidy", "rate 1.00, threshold 0.90 in `config/repos.toml`"),
+            ("clean", ""),
+        ];
+        for (repo, expect) in cases {
             let cfg = drift_repo(repo);
             let drift = repo_drift(&store, repo).expect("repo has tasks, so it has a rate");
             let note = scope_discipline_note(&cfg, drift.0, drift.1);
-            assert_eq!(
-                note.is_some(),
-                want_note,
-                "{repo} at {drift:?} (threshold {}) must {} warn",
-                cfg.drift_warn_threshold(),
-                if want_note { "" } else { "not" }
-            );
             let prompt = implementer_prompt(base, "h1", "PLAN BODY", "TASK", "", note.as_deref());
-            if want_note {
-                let note = note.expect("warned above");
-                assert!(
-                    note.contains("1 of 2 tasks") && note.contains("rate 0.50, threshold 0.4"),
-                    "the sentence names the measured rate and its knob: {note}"
+            if expect.is_empty() {
+                assert_eq!(
+                    note,
+                    None,
+                    "{repo} at {drift:?} under its {} must stay quiet",
+                    cfg.drift_warn_threshold()
                 );
-                assert!(
-                    prompt.find("Scope discipline").expect("note present")
-                        < prompt.find("## Approved plan").expect("plan block"),
-                    "the rule reads before the scope it governs: {prompt}"
-                );
-                assert!(
-                    prompt.starts_with("ROLE TEXT\n\n## Scope discipline"),
-                    "the role text keeps the head of the prompt: {prompt}"
-                );
-            } else {
                 assert_eq!(
                     prompt, plain,
                     "{repo} below its threshold gets the unchanged prompt"
                 );
+                continue;
             }
+            let note = note.unwrap_or_else(|| panic!("{repo} at {drift:?} must warn"));
+            assert!(
+                note.contains(expect),
+                "the sentence names the measured rate and where its knob came from: {note}"
+            );
+            assert!(
+                prompt.find("Scope discipline").expect("note present")
+                    < prompt.find("## Approved plan").expect("plan block"),
+                "the rule reads before the scope it governs: {prompt}"
+            );
+            assert!(
+                prompt.starts_with("ROLE TEXT\n\n## Scope discipline"),
+                "the role text keeps the head of the prompt: {prompt}"
+            );
         }
         // A repo the store knows nothing about: no row, no rate, no note.
         assert!(repo_drift(&store, "unseen").is_none());
