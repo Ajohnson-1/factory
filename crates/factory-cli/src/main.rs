@@ -259,16 +259,33 @@ fn open_store(db: Option<PathBuf>) -> Store {
     }
 }
 
+/// Where the registry lives: the explicit flag, then `$FACTORY_CONFIG`, then
+/// the two installed locations (the last doubled as the name to print when no
+/// file exists at all). One resolver for every reader, so an advisory print can
+/// never name a different file than the command acted against (round-2 review
+/// on #18); `read_registry_text` and `load_registry_advisory` both call it.
+fn registry_path(config: Option<PathBuf>) -> PathBuf {
+    pick(
+        config,
+        "FACTORY_CONFIG",
+        &["/opt/factory/config/repos.toml", "config/repos.toml"],
+    )
+}
+
+/// Whether a human pointed at a registry explicitly (flag or env). If they
+/// did, a file that cannot be read is worth printing even when nothing
+/// exists: a typo'd `$FACTORY_CONFIG` must not look like a repo with no
+/// threshold to compare against.
+fn registry_named_by_operator(config: Option<PathBuf>) -> bool {
+    config.is_some() || std::env::var_os("FACTORY_CONFIG").is_some()
+}
+
 /// The registry knob ladder (`pick`) file text; every read failure dies.
 /// One read feeds both the repos parse and the `[settings]` gate — the
 /// self-modification flag must come from the same bytes the repos were
 /// judged on, never a re-read that could race a config edit (11A §2).
 fn read_registry_text(config: Option<PathBuf>) -> String {
-    let config_path = pick(
-        config,
-        "FACTORY_CONFIG",
-        &["/opt/factory/config/repos.toml", "config/repos.toml"],
-    );
+    let config_path = registry_path(config);
     match std::fs::read_to_string(&config_path) {
         Ok(t) => t,
         Err(e) => die(format!(
@@ -481,22 +498,62 @@ fn drift_warning(store: &Store, repos: &[RepoConfig], task: u64) -> Option<Strin
     ))
 }
 
-/// The registry read for an advisory print: the same ladder as
-/// `read_registry_text` (explicit flag, `FACTORY_CONFIG`, the two default
-/// paths), but an unreadable or unparseable file removes the print instead of
-/// ending the command (round-2 review on #18). `cmd_approve`'s verdict is the
-/// store write it already made plus its exit code; calling `load_registry`
-/// here would have died AFTER printing "plan approved", so a script wrapping
-/// `factory approve` would have read a failed exit for a plan that genuinely
-/// approved. An informational sensor must not be able to flip that.
-fn load_registry_advisory(config: Option<PathBuf>) -> Option<Vec<RepoConfig>> {
-    let path = pick(
-        config,
-        "FACTORY_CONFIG",
-        &["/opt/factory/config/repos.toml", "config/repos.toml"],
-    );
-    let text = std::fs::read_to_string(&path).ok()?;
-    parse_registry(&text).ok()
+/// The registry read for an advisory print: same path resolution as the
+/// command that acts (`registry_path`, shared with `read_registry_text` so the
+/// annotation can never name a different file than the approve read), but no
+/// failure here ends the process, and no failure goes unsaid when the human
+/// could act on it (round-2 review on #18). `cmd_approve`'s verdict is the
+/// store write it already made plus its exit code: dying after the approval
+/// line reported a failed approve for a plan that genuinely approved, and
+/// printing nothing made a broken registry look exactly like a healthy board.
+enum RegistryAdvice {
+    /// Read and parsed: the sensor may print a rate.
+    Read(Vec<RepoConfig>),
+    /// A registry was found, or the operator named one, and it could not be
+    /// used — which is blindness, not health, and gets its own line. `reason`
+    /// separates the two fixable shapes: bytes that will not parse, and a file
+    /// that could not be read at all.
+    Unusable { path: PathBuf, reason: &'static str },
+    /// Nothing exists and nobody named a registry: no number to show, and
+    /// nobody who could act on hearing that.
+    Absent,
+}
+
+impl RegistryAdvice {
+    /// The line blindness prints, or `None` when there is nothing to say. Kept
+    /// as a method so the notice and the variant that warrants it cannot drift
+    /// apart in the caller.
+    fn notice(&self) -> Option<String> {
+        match self {
+            RegistryAdvice::Unusable { path, reason } => Some(format!(
+                "drift-warn: no rate — registry {reason} at {}",
+                path.display()
+            )),
+            RegistryAdvice::Read(_) | RegistryAdvice::Absent => None,
+        }
+    }
+}
+
+fn load_registry_advisory(config: Option<PathBuf>) -> RegistryAdvice {
+    let named = registry_named_by_operator(config.clone());
+    let path = registry_path(config);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match parse_registry(&text) {
+            Ok(repos) => RegistryAdvice::Read(repos),
+            Err(_) => RegistryAdvice::Unusable {
+                path,
+                reason: "unparseable",
+            },
+        },
+        // A path the operator named that is not there is a typo worth printing;
+        // a default path that is not there is a machine with no registry
+        // installed, which is the absence the command already tolerates.
+        Err(_) if named || path.exists() => RegistryAdvice::Unusable {
+            path,
+            reason: "unreadable",
+        },
+        Err(_) => RegistryAdvice::Absent,
+    }
 }
 
 fn cmd_approve(db: Option<PathBuf>, task: u64, out: &mut impl Write) {
@@ -517,12 +574,22 @@ fn cmd_approve(db: Option<PathBuf>, task: u64, out: &mut impl Write) {
     }
     // The warning rides the approve voice unconditionally — printed whether
     // this approve bound a plan or found nothing pending, because the number
-    // describes the repo, not this invocation. The registry read is advisory:
-    // the approval is already committed at this point, so a registry nobody
-    // can read removes the sentence and leaves the exit code alone.
-    if let Some(repos) = load_registry_advisory(None) {
-        if let Some(line) = drift_warning(&store, &repos, task) {
-            let _ = writeln!(out, "{line}");
+    // describes the repo, not this invocation. The registry read never dies:
+    // the approval is already committed here, so a registry nobody can use
+    // removes the rate line and prints that it could not read one, leaving the
+    // exit code — the verdict a wrapping script reads — alone.
+    match load_registry_advisory(None) {
+        RegistryAdvice::Read(repos) => {
+            if let Some(line) = drift_warning(&store, &repos, task) {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+        // Blindness gets its own line: silence from the sensor is exactly what
+        // a healthy repo prints, and a reader cannot tell the two apart.
+        advice => {
+            if let Some(notice) = advice.notice() {
+                let _ = writeln!(out, "{notice}");
+            }
         }
     }
 }
@@ -2498,12 +2565,13 @@ secrets = ["SPEC_REPO_TOKEN"]
             "the approve bound its plan while staying quiet: {text}"
         );
         assert!(
-            !text.contains("DRIFT-WARN"),
-            "a repo above its own threshold stays quiet: {text}"
+            !text.to_lowercase().contains("drift-warn"),
+            "a repo above its own threshold stays quiet — no rate line and no blindness notice: {text}"
         );
 
         // A task whose repo is not in the registry has no knob to name: no
-        // line, not a guessed one.
+        // line, not a guessed one. The registry itself was readable, so the
+        // sensor is not blind and prints nothing at all.
         let foreign = store
             .create_task("unregistered", "nowhere")
             .expect("create");
@@ -2512,8 +2580,8 @@ secrets = ["SPEC_REPO_TOKEN"]
         cmd_approve(Some(db_path.clone()), foreign, &mut buf);
         let text = String::from_utf8(buf).expect("utf8");
         assert!(
-            !text.contains("DRIFT-WARN"),
-            "an unregistered repo prints no rate: {text}"
+            !text.to_lowercase().contains("drift-warn"),
+            "an unregistered repo prints no rate and no notice: {text}"
         );
 
         // The mirror case of the wording nit: a DECLARED knob warns, and then
@@ -2552,11 +2620,12 @@ secrets = ["SPEC_REPO_TOKEN"]
              being approved, since it is on the board when the number is read): {text}"
         );
 
-        // The finding itself: an unreadable registry must not change what the
-        // approve did, nor the code the command exits with. A `die` here is
-        // not a catchable panic — process::exit takes the whole test binary
-        // down — so reaching these assertions is the proof. Unparseable file
-        // first, then a path that does not exist at all.
+        // The finding itself, now with the blindness made audible: a registry
+        // the approve cannot use must not change what the approve did, nor the
+        // code it exits with, and must not fall silent like a healthy board. A
+        // `die` is not a catchable panic — process::exit takes the whole test
+        // binary down — so reaching these assertions is the proof the death is
+        // gone; the notice line is the proof the silence is not.
         std::fs::write(&reg_path, "]] not a registry at all\n").expect("write broken registry");
         let broken = mk_pending(&store, "broken-registry pending", "dw-hash-4");
         let mut buf = Vec::new();
@@ -2572,10 +2641,19 @@ secrets = ["SPEC_REPO_TOKEN"]
             !text.contains("DRIFT-WARN"),
             "no rate is claimed from a registry that could not be parsed: {text}"
         );
-        std::env::set_var(
-            "FACTORY_CONFIG",
-            std::env::temp_dir().join(format!("factory-cli-absent-registry-{pid}-{n}.toml")),
+        assert!(
+            text.contains(&format!(
+                "drift-warn: no rate — registry unparseable at {}",
+                reg_path.display()
+            )),
+            "the sensor must say it could not read the registry, naming the file the approve \
+             itself acted against: {text}"
         );
+
+        // A path the operator named that does not exist is the same blindness,
+        // spelled `unreadable`, and still cannot fail the approve.
+        let gone = std::env::temp_dir().join(format!("factory-cli-absent-registry-{pid}-{n}.toml"));
+        std::env::set_var("FACTORY_CONFIG", &gone);
         let absent = mk_pending(&store, "absent-registry pending", "dw-hash-5");
         let mut buf = Vec::new();
         cmd_approve(Some(db_path.clone()), absent, &mut buf);
@@ -2584,11 +2662,35 @@ secrets = ["SPEC_REPO_TOKEN"]
             text.contains(&format!(
                 "task {absent}: plan approved — bound to hash dw-hash-5"
             )),
-            "an absent registry cannot fail a committed approve: {text}"
+            "a named registry that is not there cannot fail a committed approve: {text}"
         );
         assert!(
             !text.contains("DRIFT-WARN"),
             "no rate is claimed from a registry that is not there: {text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "drift-warn: no rate — registry unreadable at {}",
+                gone.display()
+            )),
+            "a typo'd knob must not look like a repo with nothing to warn about: {text}"
+        );
+
+        // And the honest absence: nothing named, nothing installed on this
+        // machine (the runner container has no `/opt/factory/config/repos.toml`
+        // and a crate directory has no `config/repos.toml` beside it). Silence
+        // is right here — there is no threshold to compare against and no knob
+        // that could be mistyped — so this is the one advisory case that prints
+        // nothing but the approve itself.
+        std::env::remove_var("FACTORY_CONFIG");
+        let unconfigured = mk_pending(&store, "no-registry pending", "dw-hash-6");
+        let mut buf = Vec::new();
+        cmd_approve(Some(db_path.clone()), unconfigured, &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert_eq!(
+            text.trim_end(),
+            format!("task {unconfigured}: plan approved — bound to hash dw-hash-6"),
+            "an unconfigured machine prints the approve and nothing else: {text}"
         );
 
         std::env::remove_var("FACTORY_CONFIG");

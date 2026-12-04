@@ -2271,11 +2271,13 @@ fn scope_discipline_note(cfg: &RepoConfig, drifted: usize, total: usize) -> Opti
     let (rate, threshold) = cfg.drift_warns(drifted, total)?;
     Some(format!(
         "## Scope discipline (read before you touch anything)\n\n\
-         This repo has drifted on {drifted} of {total} tasks (rate {rate:.2}, threshold {threshold:.2} \
-         {}). Touch ONLY the paths the approved plan declares: a single path \
-         outside them revokes the approval and parks the task for a fresh plan, approve and review \
-         round. If the work genuinely needs another file, do not touch it — say so in your summary \
-         and let the human widen the scope.\n\n",
+         Across all recorded tasks in this repo, {drifted} of {total} drifted out of their approved \
+         scope (rate {rate:.2}, threshold {threshold:.2} {}). That denominator is every task the \
+         store has ever held for the repo, not a recent window — it is the repo's record, and this \
+         is the round it is asking you to keep off it. Touch ONLY the paths the approved plan \
+         declares: a single path outside them revokes the approval and parks the task for a fresh \
+         plan, approve and review round. If the work genuinely needs another file, do not touch it \
+         — say so in your summary and let the human widen the scope.\n\n",
         cfg.drift_warn_threshold_source()
     ))
 }
@@ -2671,8 +2673,14 @@ secrets = []
             "the no-note prompt is the pre-M6 format unchanged"
         );
         let cases: [(&str, &str); 3] = [
-            ("drifty", "rate 0.50, threshold 0.40 the built-in default"),
-            ("tidy", "rate 1.00, threshold 0.90 in `config/repos.toml`"),
+            (
+                "drifty",
+                "Across all recorded tasks in this repo, 1 of 2 drifted out of their approved scope (rate 0.50, threshold 0.40 the built-in default)",
+            ),
+            (
+                "tidy",
+                "Across all recorded tasks in this repo, 2 of 2 drifted out of their approved scope (rate 1.00, threshold 0.90 in `config/repos.toml`)",
+            ),
             ("clean", ""),
         ];
         for (repo, expect) in cases {
