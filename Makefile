@@ -14,7 +14,7 @@ CARGO := $(DOCKER) run --rm \
 	-v $(REGISTRY_VOL):/usr/local/cargo/registry \
 	--entrypoint cargo $(RUST_IMAGE)
 
-.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs egress-smoke judge eval
+.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs egress-smoke judge eval sync-vault push-vault
 
 # M5 operator-side LLM judge: score an exported laya dataset through the live
 # laya sidecar (127.0.0.1:8788 — a host fact, see docs/onboarding/discordmod.md).
@@ -112,3 +112,27 @@ egress-smoke:
 cli: image
 	mkdir -p $(HOME)/factory-worktrees $(HOME)/factory-traces
 	docker compose run --rm -e GITHUB_TOKEN factory $(ARGS)
+
+# Obsidian vault upkeep (M6): the vault at ~/vault-stack/vault is the read
+# surface synced to devices over self-hosted LiveSync (E2EE, CouchDB). Repo
+# docs are canonical. `sync-vault` mirrors managed .md trees repo -> vault
+# (scripts/sync_vault.py, edit-safe: notes edited on a device are skipped and
+# reported, never clobbered); `push-vault` reflects the vault folder into the
+# headless livesync local db and replicates it to CouchDB (mirror then sync —
+# the db state is root-owned, so these run as the container default user).
+# The full upkeep loop after a docs-affecting change: `make sync-vault push-vault`.
+VAULT_DIR ?= $(HOME)/vault-stack/vault
+
+sync-vault:
+	$(DOCKER) run --rm -u $(shell id -u):$(shell id -g) \
+		-v $(CURDIR):$(CURDIR) -w $(CURDIR) \
+		-v $(VAULT_DIR):/vault \
+		--entrypoint python3 $(RUST_IMAGE) \
+		scripts/sync_vault.py --vault /vault
+
+push-vault:
+	$(DOCKER) run --rm \
+		-v $(HOME)/vault-stack/cli-data:/data -v $(VAULT_DIR):/vault \
+		livesync-cli:local mirror /vault
+	$(DOCKER) run --rm -v $(HOME)/vault-stack/cli-data:/data \
+		livesync-cli:local sync

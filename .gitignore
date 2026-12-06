@@ -26,3 +26,7 @@ eval/judge-report-*.tsv
 # dirty the tree the self-driver dirty-check reads (round-2 major).
 __pycache__/
 *.pyc
+
+# vault sync state (scripts/sync_vault.py, `make sync-vault`): regenerated
+# bookkeeping, never rides the tree into the self-driver dirty-check.
+.vault-sync-state.json
