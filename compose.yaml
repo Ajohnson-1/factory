@@ -53,6 +53,10 @@ services:
       # ever mutates refs/objects inside .git (fetch/worktree), never the
       # working tree it shares with the human editor.
       - ${HOME}/factory:${HOME}/factory
+      # myQmanager checkout (registry `checkout`): same reason as the two
+      # above — the daemon runs `git fetch` + `worktree add` inside it for
+      # myQmanager tasks; path-identical sibling bind.
+      - ${HOME}/myQmanager:${HOME}/myQmanager
       - ${HOME}/factory-worktrees:${HOME}/factory-worktrees
       - ${HOME}/factory-traces:${HOME}/factory-traces
       # Minted per-launch task tokens (factory-github mint_token, 11A §5):
