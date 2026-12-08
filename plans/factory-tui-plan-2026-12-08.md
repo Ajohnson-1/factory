@@ -224,3 +224,32 @@ Acceptance criteria:
    there; parallel tasks would conflict on the same files).
 4. Later, optional and human-only (Makefile is protected from tasks): a
    `make tui` one-word alias for `make cli ARGS=tui`.
+
+## 9. Execution log (2026-12-08)
+
+- **Task 18** (first submission): the planner burned its full 1800 s cap
+  exploring — it tried fetching docs.rs (blocked by design; the task network
+  is github-only) and hung network probes instead of emitting a verdict. No
+  plan row; cancelled (terminal).
+- **Task 19** (second submission): plan v1 approved (Tier2, hash
+  `b4223eb9…`, scope clean). The implementer then exhausted the token budget
+  inside its single 30-minute run: 62.5M tokens used (the Tier2 cap is 10M;
+  caps are checked at run boundaries, so one run can overshoot). Trace shape:
+  96 `cargo check` cycles, 39 failed compiles, and every error at just two
+  fixture-code locations — `insert_plan_version` given `&str` where the
+  signature wants `String` (lib.rs:211, 23×) and a partial move of
+  `snap.detail` in a test assertion (lib.rs:330, 17×+). The model diagnosed
+  the correct fixes in-trace (`.to_string()`, `.as_ref()`) and still did not
+  converge. Abandoned (Rejected).
+- **Lessons applied to the resubmission:**
+  1. Split Task 1: **1a** = crate skeleton + `tui` subcommand + poll thread +
+     board pane + basic keys; **1b** = five detail tabs + mouse + filters +
+     help overlay + the legality function. Smaller runs fit the 1800 s window
+     with margin, and one stuck run cannot sink the whole feature.
+  2. Fixture minimalism: tests seed with `create_task` + `record` (+
+     `write_escalation` for the packet test) only — never
+     `insert_plan_version`; the acceptance criteria do not need it.
+  3. Anti-loop rule carried in the task prompt: `cargo check -p factory-tui`
+     after each file; if the same error appears twice at the same location,
+     change the approach instead of re-checking; at most three check cycles
+     per error; simplify types instead of thrashing.
