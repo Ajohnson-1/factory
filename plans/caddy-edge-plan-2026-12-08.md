@@ -265,3 +265,17 @@ decision pending):
   `edge-ca.sh issue` → distribute root-ca.pem to devices (README table) →
   Technitium flip (TECHNITIUM.md) → verification matrix. Landing-page link
   to root-ca.pem to be added at flip time.
+
+CA flip (2026-12-08 21:56 UTC, owner: "go CA"):
+- pangolin.env: CERT_MODE=ca (timer dispatches to `edge-ca.sh renew`).
+- `edge-ca.sh issue`: real leaf at the production paths (issuer
+  "CN=stirmmy.com internal edge CA (caddy-edge)", Dec 8 → Mar 8 2027, SANs
+  stirmmy.com + *.stirmmy.com + 192.168.0.240), root-ca.pem copied to the
+  landing webroot, caddy reloaded clean.
+- Verified over the LAN from DiscordBot: s_client at .240 shows the CA
+  leaf; https://stirmmy.com/root-ca.pem serves. Landing footer updated
+  (internal CA wording + root-download link).
+- root-ca.pem pulled to edge-stack/ on DiscordBot for device distribution.
+- Next (owner): install root on devices → Technitium flip (TECHNITIUM.md) →
+  factory verification matrix + phone-chain check → retire vault-caddy +
+  phone Setup URI handover.
