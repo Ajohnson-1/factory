@@ -212,3 +212,56 @@ CA + mock API): acme.sh calls `dns_pangolin_add` positionally
 RRset merge produced ONE record holding both values (PUT then POST
 merge). The auto path is contract-verified end-to-end minus the gated
 Pangolin write itself.
+
+Deploy log + cert-route evidence (2026-12-08):
+- LXC 109 `caddy-edge` created by owner on spaceship (Debian 13 trixie,
+  unprivileged, 1c/512m, local-lvm:4, vmbr0, static 192.168.0.240, ns
+  192.168.0.150). Factory deployed over SSH (handoff key): stack copy,
+  setup.sh, pangolin.env filled (root 600).
+- Gotcha found + fixed in staging AND live: the Debian caddy package runs
+  as uid caddy; the root-700 cert dir gave "permission denied" on load.
+  Dir now 750 root:caddy, pair 640 root:caddy; setup.sh + edge-cert.sh
+  install_pair enforce it on every run.
+- Edge verified serving (throwaway cert, expires Dec 11): landing 200,
+  couchdb 401, jellyfin 302, immich/agentdvr/dockage/cups/floorplan 200,
+  omlx /health 200, discordmod 401 — from both the LXC itself and over the
+  LAN (DiscordBot → .240). Renewal timer active. Technitium zone flip HELD
+  until a real cert exists (no cert-warning window for clients).
+- "Reuse Pangolin's wildcard cert" — ruled out with evidence: the public
+  edge (74.208.225.168) serves PER-SERVICE LE certs (*.jellyfin.stirmmy.com
+  + jellyfin.stirmmy.com, issued Nov 12; *.immich.stirmmy.com, Nov 13) —
+  there is no *.stirmmy.com wildcard to reuse, and TLS private keys are not
+  exportable (the API certificate route 404s on this deployment; keys never
+  leave Pangolin's edge). Owner declined the subscription (probe re-confirmed
+  the write gate minutes before).
+- Remaining cert routes: (A) internal CA on the edge — auto-rotating leaves,
+  Caddyfile unchanged (file-based cert, same paths), root profile onto client
+  devices (phones/desktops; TV-class clients can stay on direct http);
+  (B) Cloudflare DNS-01 — B1 move zone (breaks Pangolin public features for
+  the zone) or B2 NS-delegate `_acme-challenge.stirmmy.com` to a CF sub-zone
+  IF Pangolin allows NS record adds (30s dashboard test; TXT adds blocked);
+  (C) ask Pangolin support — long shot. Owner decision pending.
+
+Route A (internal CA) — built + verified on LXC 109 (2026-12-08, owner
+decision pending):
+- `edge-ca.sh` (init/issue/renew/status): root RSA-4096 10y at
+  /etc/ssl/stirmmy-ca (root 700; key never leaves the box); leaf ECDSA
+  P-256, 90d, SANs stirmmy.com + *.stirmmy.com + 192.168.0.240; served
+  pair lands at the SAME /etc/ssl/stirmmy paths (Caddyfile untouched);
+  production issuance also copies root-ca.pem to the landing webroot for
+  device-trust download.
+- Timer dispatch: edge-cert.sh timer honors CERT_MODE=ca → edge-ca.sh
+  renew (reissues when <30d remain). setup.sh installs edge-ca.sh and
+  documents the mode.
+- Bug found in the first LXC test: `openssl x509 -set_serial` parses bare
+  digits as DECIMAL — the 32-hex-char serial failed (s2i_ASN1_INTEGER
+  bn dec2bn); fixed with a 0x prefix. The signing step's stderr
+  suppression was removed so failures are visible.
+- Verified on the box (production untouched): CA initialized; scratch
+  issuance rc=0; `openssl verify -CAfile root-ca.pem leaf` → OK; leaf
+  extensions CA:FALSE + serverAuth + correct SANs; `caddy validate`
+  accepts the CA-issued pair; workdirs cleaned.
+- Flip when owner picks A: set CERT_MODE=ca in pangolin.env →
+  `edge-ca.sh issue` → distribute root-ca.pem to devices (README table) →
+  Technitium flip (TECHNITIUM.md) → verification matrix. Landing-page link
+  to root-ca.pem to be added at flip time.
