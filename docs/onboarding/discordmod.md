@@ -24,21 +24,22 @@ task worktree.
 
 ## 2. Language and build tooling
 
-**One language: Rust** (edition 2024), plus one Python sidecar. **No Node/JS frontend.**
+**One language: Rust** (edition 2024); the Python sidecar was retired 2026-12-08. **No Node/JS frontend.**
 
 - Workspace (`Cargo.toml:5-10`): members `./backend`, `./frontend`, `./shared`.
   - `backend` — axum 0.8 HTTP API + admin web UI (askama compile-time templates),
     sqlx/sqlite, twilight Discord gateway+http behind the `discord` feature
     (`backend/Cargo.toml` `[features]`: `default = ["sqlite", "discord"]`). Migrations in
-    `backend/migrations/0001..0007`.
+    `backend/migrations/0001..0008`.
   - `frontend` — a **ratatui/crossterm terminal TUI** (`frontend/Cargo.toml` deps: ratatui
     0.30.2, crossterm 0.29.0), NOT a web bundle. `backend`/`tokio`/`axum` are dev-only,
     enforced by an invariant-34 `cargo tree -p frontend -e normal` gate
     (`frontend/Cargo.toml` `[dev-dependencies]` comments).
   - `shared` — wire types shared by both crates (`shared/Cargo.toml`).
 - Root `src/main.rs` exists but is not a workspace member (`Cargo.toml` members exclude `.`).
-- `providers/laya-sidecar/` — Python FastAPI/uvicorn sidecar (`app.py`, `requirements.txt`,
-  `run.sh`, own `Dockerfile`); run via venv, listens on `127.0.0.1:8788` (`run.sh:12-13`).
+- (Retired 2026-12-08) `providers/laya-sidecar/` — the Python FastAPI sidecar that backed
+  moderation model calls is gone; the decision-model adapter now lives in Rust
+  (`backend/src/providers/systemone.rs`, omlx `/v1/systemone`).
 - `deploy/docker-compose.yml` — host deploy: builds `/home/factory/DiscordMod`, publishes
   `127.0.0.1:3400:3000`, `./data:/data` volume, `env_file: .env` (required: false).
 - `Dockerfile` — two-stage `rust:1-slim-bookworm` → `debian:bookworm-slim`, builds
@@ -60,11 +61,11 @@ SRC := /home/factory/DiscordMod; VOL := discordmod-test-target;
 RUST := rust:1-slim-bookworm; ENV := -e CARGO_TARGET_DIR=/target;
 MOUNTS := -v $(SRC):/src -v $(VOL):/target -w /src
 
-make test-discord  # Makefile:20 → docker run --rm $(MOUNTS) $(ENV) $(RUST) \
+make test-discord  # Makefile:24 → docker run --rm $(MOUNTS) $(ENV) $(RUST) \
                    #     cargo test -p backend --features discord
-make test-web      # Makefile:23 → docker run ... cargo test -p backend --lib web::tests
-make smoke         # Makefile:16-17 → docker run ... --network host -e LAYA_SIDECAR_URL=... \
-                   #     cargo test -p backend --test laya_sidecar_smoke -- --nocapture
+make test-web      # Makefile:27 → docker run ... cargo test -p backend --lib web::tests
+make smoke         # Makefile:17-21 → docker run ... --network host -e OPENJEV_BASE_URL=... \
+                   #     cargo test -p backend --test systemone_smoke -- --nocapture
 ```
 
 CI's full gate (what "green" means, `ci.yml` steps): `cargo fmt --all -- --check`,
@@ -103,9 +104,9 @@ controls, not just code.
 - `deploy/**` — host topology and secret-loading contract: loopback-only port publish and
   the `/opt/discordmod/.env` env_file contract (`deploy/docker-compose.yml:2-3,18-20`);
   a careless edit can expose the admin UI beyond loopback (`docker-compose.yml:12`).
-- `providers/**` — the Python laya sidecar that backs moderation model calls; it has its
-  own Dockerfile/requirements and contract smoke test, so behavior can change here without
-  any Rust change (`providers/laya-sidecar/run.sh`, `backend/tests/laya_sidecar_smoke.rs`).
+- (Removed 2026-12-08) `providers/**` — the Python laya sidecar is retired; the
+  decision-model adapter lives in `backend/src/providers/systemone.rs` (ordinary Rust,
+  ordinary review flow; its contract smoke test is `backend/tests/systemone_smoke.rs`).
 - (Additional, recommended) `AGENT.MD` + `scripts/check_floorplan.py` — the rulebook the
   CI gates quote, and the checker itself; editing either redefines §9/§10. `floorplan/**`
   is agent-editable by design (the floorplan job *expects* map updates with code changes),
@@ -117,29 +118,27 @@ controls, not just code.
   does NOT list `.env` (only `*/target`, `/target`, `*/*/.venv/`, `pelicanOnABike.svg`) —
   if a task ever creates a repo-local `.env` it is committable-by-accident.
 - **Where secrets live:** the deploy host's `/opt/discordmod/.env` —
-  `deploy/docker-compose.yml:2-3` names `PROVIDER_OPENAI_API_KEY`, `PROVIDER_LAYA_API_KEY`
+  `deploy/docker-compose.yml:2-3` names `PROVIDER_OPENAI_API_KEY`, `PROVIDER_OPENJEV_API_KEY`
   as its contents; loaded via `env_file` (required: false, `docker-compose.yml:18-20`).
 - **How loaded:** the backend reads everything from process env via `std::env::var`
   (`backend/src/config.rs:265-303`); a module-doc table documents each var
   (`backend/src/config.rs:24-33`). No dotenv, no secret files in-repo.
 - **Secret-valued names** (never log/echo values): `DISCORD_BOT_TOKEN` (config.rs:124),
   `DISCORD_LOGIN_CLIENT_SECRET` (config.rs:199), `PROVIDER_OPENAI_API_KEY` (config.rs:371),
-  `PROVIDER_LAYA_API_KEY` (config.rs:375), `PROVIDER_SUSHI_API_KEY` (config.rs:379),
+  `PROVIDER_OPENJEV_API_KEY` (config.rs:374), `PROVIDER_SUSHI_API_KEY` (config.rs:378),
   `ADMIN_SEED_TOKEN` (`backend/src/main.rs:229`).
 - **Non-secret config names** (config.rs:124-204, 345-384): `DISCORD_ALLOWED_GUILDS`,
   `DISCORD_COMMAND_PREFIX`, `DISCORD_LOGIN_CLIENT_ID`, `DISCORD_LOGIN_REDIRECT_URI`,
   `DISCORD_LOGIN_BASE_URL`, `REPOSITORY`, `BIND_ADDR`, `DATABASE_PATH`,
   `RETENTION_RAW_DAYS`, `RETENTION_METADATA_DAYS`, `RETENTION_SWEEP_SECS`,
   `PROVIDER_TIMEOUT_MS`, `PROVIDER_MAX_RETRIES`, `PROVIDER_BACKOFF_MS`,
-  `PROVIDER_OPENAI_BASE_URL`, `PROVIDER_LAYA_BASE_URL`, `PROVIDER_SUSHI_BASE_URL`,
+  `PROVIDER_OPENAI_BASE_URL`, `PROVIDER_OPENJEV_BASE_URL`, `PROVIDER_SUSHI_BASE_URL`,
   `LOG_LEVEL`, `ADMIN_COOKIE_SECURE`; seed labels `ADMIN_SEED_LABEL`,
   `ADMIN_SEED_ACCOUNT_ID` (`main.rs:228,230`).
-- **Test/live-only names:** `LAYA_SIDECAR_URL` (`Makefile:16`,
-  `backend/tests/laya_sidecar_smoke.rs:13`); live Discord smoke reads `DISCORD_BOT_TOKEN`,
+- **Test/live-only names:** `OPENJEV_BASE_URL`/`OPENJEV_API_KEY` (`Makefile:18-20`,
+  `backend/tests/systemone_smoke.rs`); live Discord smoke reads `DISCORD_BOT_TOKEN`,
   `DISCORD_TEST_GUILD_ID`, `DISCORD_TEST_CHANNEL_ID`, `DISCORD_TEST_MEMBER_ID` and
-  self-skips without them (`backend/tests/discord_live_smoke.rs:89-92`). Sidecar runner:
-  `LAYA_HOST`, `LAYA_PORT` (`run.sh:12-13`). The sidecar itself reads no secrets
-  (`app.py` env usage = `USE_TF` only).
+  self-skips without them (`backend/tests/discord_live_smoke.rs:89-92`).
 - **CI secret:** built-in `secrets.GITHUB_TOKEN` for the pr-images gist/body check
   (`ci.yml` pr-images `env:`).
 - `Dockerfile` sets non-secret runtime defaults `BIND_ADDR`, `DATABASE_PATH`,
@@ -177,12 +176,12 @@ controls, not just code.
    commit via the checks API before calling merge.
 2. **Deploy-key write scope** — first push will reveal it (§6).
 3. **Running deployment drift:** live containers exist (`docker ps`):
-   `discordmod-backend-1` (`discordmod-backend:local`, healthy, 2 days, published
-   **0.0.0.0**:3400) and `discordmod-laya-1` (healthy). The repo compose pins
-   `127.0.0.1:3400` (`docker-compose.yml:12`) — so the deployed
-   `/opt/discordmod/docker-compose.yml` differs from the repo copy (or predates it);
-   `[needs-human-check]` read the live compose file before touching deploy/**, and confirm
-   whether 0.0.0.0 publish is intended.
+   `discordmod-backend-1` (`discordmod-backend:local`, healthy, published
+   **0.0.0.0**:3400). The repo compose pins `127.0.0.1:3400`
+   (`docker-compose.yml:12`) — so the deployed `/opt/discordmod/docker-compose.yml`
+   differs from the repo copy; `[needs-human-check]` read the live compose file before
+   touching deploy/**, and confirm whether 0.0.0.0 publish is intended. The retired
+   laya container (`discordmod-laya-1`) was removed 2026-12-08 with the sidecar cutover.
 4. **Ad-hoc runner containers leak:** `discordmod-rust-gate:latest` ×2 with random names on
    ports 18085/3807, up ~35-37 h — someone's gate runs with `--rm`-less `docker run`; the
    factory MUST name its containers and clean up (`docker ps` output).
@@ -192,16 +191,18 @@ controls, not just code.
    portal registration **exactly**" (`config.rs:31`); portal config is invisible statically
    — a task touching login needs the portal (or a human) to confirm.
 7. **Live-credential tests:** the `DISCORD_TEST_*` guild/channel/member ids and a working
-   laya sidecar URL are host facts, not repo facts; preflight whether to run
-   `make smoke`/`discord_live_smoke` against the live sidecar (`LAYA_SIDECAR_URL` is set at
-   deploy time only).
+   OpenJev endpoint (`OPENJEV_BASE_URL` + `OPENJEV_API_KEY`) are host facts, not repo
+   facts; preflight whether to run `make smoke`/`discord_live_smoke` against the live
+   model server (the bearer key lives in `/opt/discordmod/.env` at deploy time only).
 8. **Merge mechanics:** squash-vs-merge not provable (§1 INFERENCE); confirm with owner
    before first merge, and whether the factory merges at all or stops at green PR.
 
-**Judge rides this sidecar (M5):** the factory's operator-side dataset judge
-(`scripts/judge_laya.py`, run via `make judge`) posts task-record digests to the
-live laya sidecar at `127.0.0.1:8788` — the URL is a host fact like the sidecar
-notes above (§5/§7 item 7), so the judge takes `--base-url` instead of hardcoding
-topology, and its one-shot container runs with `--network=host` to reach loopback.
-The scores it writes (`eval/judge-report-*.tsv`) are operator-side and
-informational only: they never gate a factory run.
+**Judge rides the same endpoint (M5):** the factory's operator-side dataset judge
+(`scripts/judge_openjev.py`, run via `make judge`) posts task-record digests to the
+live OpenJev decision model over omlx `/v1/systemone` (LAN host 192.168.0.126:8088 —
+a host fact like the notes above, §5/§7 item 7), so the judge takes `--base-url`
+instead of hardcoding topology, and its one-shot container runs with `--network=host`.
+The scores it writes (`eval/judge-report-*.tsv`) are operator-side and informational
+only: they never gate a factory run. The laya-era judge (`scripts/judge_laya.py`,
+fallback risk×10 mapping) was retired 2026-12-08; typed score/choice questions
+replaced it.

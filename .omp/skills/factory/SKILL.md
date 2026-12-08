@@ -38,8 +38,8 @@ All gates run in `factory-runner-rust:local` with named volumes
 | `make daemon` | `docker compose up -d factory` (creates `~/factory-worktrees`, `~/factory-traces`) |
 | `make daemon-logs` | `docker compose logs -f factory` |
 | `make cli ARGS='...'` | one-shot CLI against the daemon's shared SQLite volume (below) |
-| `make eval` | standing eval scan: fixtures (offline canaries), env (toolchain drift), cases (live laya judge) |
-| `make judge ARGS='<file>.jsonl [--post-hoc --weights q,p,r]'` | score an exported laya dataset through the live sidecar (127.0.0.1:8788); bare `make judge` judges the newest `eval/laya-*.jsonl` |
+| `make eval` | standing eval scan: fixtures (offline canaries), env (toolchain drift), cases (live OpenJev judge) |
+| `make judge ARGS='<file>.jsonl [--post-hoc --weights q,p,r]'` | score an exported laya dataset through the live OpenJev decision model (omlx `/v1/systemone`, 192.168.0.126:8088); bare `make judge` judges the newest `eval/laya-*.jsonl` |
 | `make egress-smoke PROBE=<script.py>` | launch a container on `factory-task-net` behind the FACTORY-Egress chain and print what a task agent can see |
 | `make sync-vault` | mirror repo docs → Obsidian vault (edit-safe, see below) |
 | `make push-vault` | vault folder → headless livesync db → CouchDB (mirror + sync) |

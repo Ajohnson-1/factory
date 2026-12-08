@@ -85,11 +85,13 @@ services:
   # talks to dockerd through the mounted socket. Weekly loop: `make eval`,
   # with the recipe inlined because the factory:local image ships the docker
   # CLI but no `make` binary; the scan itself runs as a one-shot sibling in
-  # the runner image (python3), host network so the 127.0.0.1:8788 laya
-  # sidecar is reached. set +e + the loud FAIL marker: a scan FAIL must NOT
-  # kill the loop, but must be greppable in `docker compose logs
-  # factory-eval`. No secrets, no PAT: every scan mode is local-files +
-  # sidecar + socket only (11A §2). Drill schedule in docs/drills.md.
+  # the runner image (python3), host network so the OpenJev decision model
+  # on the LAN omlx server (192.168.0.126:8088) is reached. set +e + the
+  # loud FAIL marker: a scan FAIL must NOT kill the loop, but must be
+  # greppable in `docker compose logs factory-eval`. No PAT: every scan mode
+  # is local-files + model endpoint + socket only; the judge's bearer key
+  # rides a read-only /opt/discordmod/.env mount when present (11A §2).
+  # Drill schedule in docs/drills.md.
   factory-eval:
     image: factory:local
     restart: unless-stopped
@@ -103,9 +105,16 @@ services:
         while :; do
           echo "factory-eval: scan start $$(date -u +%FT%TZ)"
           # == make eval (recipe inlined; image ships docker CLI, not make) ==
+          judge_env=""
+          if [ -f /opt/discordmod/.env ]; then
+            judge_env="-v /opt/discordmod/.env:/opt/discordmod/.env:ro"
+          fi
           docker run --rm --network=host \
             -v ${HOME}/factory:${HOME}/factory \
             -v /var/run/docker.sock:/var/run/docker.sock \
+            $judge_env \
+            -e OPENJEV_BASE_URL=$${OPENJEV_BASE_URL:-} \
+            -e OPENJEV_API_KEY=$${OPENJEV_API_KEY:-} \
             --entrypoint python3 factory-runner-rust:local \
             ${HOME}/factory/scripts/run_eval.py all
           rc=$$?

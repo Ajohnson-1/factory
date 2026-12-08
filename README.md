@@ -60,7 +60,7 @@ make cli ARGS='status'    # one-shot CLI against the daemon's shared SQLite volu
 # DiscordMod checkout, worktrees root, factory-home volume (the event DB),
 # deploy key + known_hosts, omp config.
 make eval      # M5 S4 standing capacity (cybernetic plan A5): the scheduled eval
-               # scan — eval/cases.jsonl through the laya judge (detects JUDGE
+               # scan — eval/cases.jsonl through the OpenJev decision-model judge (detects JUDGE
                # drift), environment drift (runner image, policy script, repos.toml),
                # and GitHub API-shape canaries (eval/fixtures/). The compose
                # `factory-eval` service reruns it weekly; dormant-control drills

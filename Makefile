@@ -17,10 +17,13 @@ CARGO := $(DOCKER) run --rm \
 .PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs egress-smoke judge eval sync-vault push-vault
 
 # M5 operator-side LLM judge: score an exported laya dataset through the live
-# laya sidecar (127.0.0.1:8788 — a host fact, see docs/onboarding/discordmod.md).
-# One-shot python3 in the runner image (python3 present — egress-smoke above),
-# repo mounted path-identically, host network so the loopback sidecar is
-# reachable. Scoring is informational, never gating.
+# OpenJev decision model (omlx /v1/systemone on 192.168.0.126:8088 — a host
+# fact, see docs/onboarding/discordmod.md). One-shot python3 in the runner
+# image (python3 present — egress-smoke above), repo mounted path-identically,
+# host network so the LAN model server is reachable. Scoring is informational,
+# never gating. The bearer key rides OPENJEV_API_KEY; when unset the judge
+# falls back to PROVIDER_SUSHI_API_KEY in /opt/discordmod/.env (the same omlx
+# server serves both), so that file is mounted read-only when present.
 # ARGS='<file>.jsonl [--post-hoc --weights q,p,r]'; bare `make judge` judges
 # the newest eval/laya-*.jsonl export if present.
 LAST_LAYA_EXPORT := $(shell ls -t eval/laya-*.jsonl 2>/dev/null | head -n1)
@@ -29,25 +32,33 @@ judge:
 		echo 'judge: no dataset; pass ARGS=<file>.jsonl or export one to eval/laya-*.jsonl' >&2; exit 1; fi
 	$(DOCKER) run --rm --network=host \
 		-v $(CURDIR):$(CURDIR) -w $(CURDIR) \
+		$(if $(wildcard /opt/discordmod/.env),-v /opt/discordmod/.env:/opt/discordmod/.env:ro,) \
+		-e OPENJEV_BASE_URL=$${OPENJEV_BASE_URL:-} \
+		-e OPENJEV_API_KEY=$${OPENJEV_API_KEY:-} \
 		--entrypoint python3 $(RUST_IMAGE) \
-		scripts/judge_laya.py $(if $(ARGS),$(ARGS),$(LAST_LAYA_EXPORT))
+		scripts/judge_openjev.py $(if $(ARGS),$(ARGS),$(LAST_LAYA_EXPORT))
 
 # M5 S4 standing capacity (cybernetic plan A5): the scheduled eval scan.
 # Three modes, one entry: fixtures (GitHub API-shape canaries, offline),
 # env (toolchain/config drift, no network), cases (eval/cases.jsonl verdict
-# cards through the live laya judge — detects the JUDGE drifting, not the
+# cards through the live OpenJev judge — detects the JUDGE drifting, not the
 # code). One-shot python3 in the runner image (python3 present — egress-smoke
-# above), repo mounted path-identically, host network so the loopback sidecar
+# above), repo mounted path-identically, host network so the LAN model server
 # (cases) is reached, docker socket passed through for the env mode's image
 # probe — inside the runner image there is no docker CLI so that probe SKIPs
 # with a note, which is honest: the scan is already running inside the image
 # it probes, so `docker run` failing on a missing image gates it upstream.
 # Any FAIL exits nonzero; compose.yaml's factory-eval service keeps it weekly
 # (docs/drills.md).
+# The judge key rides OPENJEV_API_KEY with the same /opt/discordmod/.env
+# fallback as `judge` (mounted read-only when present).
 eval:
 	$(DOCKER) run --rm --network=host \
 		-v $(CURDIR):$(CURDIR) -w $(CURDIR) \
 		-v /var/run/docker.sock:/var/run/docker.sock \
+		$(if $(wildcard /opt/discordmod/.env),-v /opt/discordmod/.env:/opt/discordmod/.env:ro,) \
+		-e OPENJEV_BASE_URL=$${OPENJEV_BASE_URL:-} \
+		-e OPENJEV_API_KEY=$${OPENJEV_API_KEY:-} \
 		--entrypoint python3 $(RUST_IMAGE) \
 		scripts/run_eval.py all
 
