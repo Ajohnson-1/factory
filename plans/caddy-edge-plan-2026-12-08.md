@@ -293,3 +293,19 @@ CA flip (2026-12-08 21:56 UTC, owner: "go CA"):
   end-to-end, 3 issuer, CORS preflight 204 single allow-origin); the 22
   DNS fails are the expected pre-flip baseline (public records for
   jellyfin/immich, NXDOMAIN elsewhere). TECHNITIUM.md §3 corrected.
+
+DNS flip verified + cutover (2026-12-08 22:18–22:22 UTC):
+- Owner flipped Technitium (wildcard local zone, both resolvers).
+- verify-edge.sh: **37/37** — 22 DNS (all names → .240 on .150/.151),
+  11 end-to-end, 3 cert-issuer, phone-chain preflight (204, single
+  allow-origin).
+- vault-caddy retired: caddy service + named volumes removed from
+  vault-stack/compose.yaml (pre-retirement copy archived);
+  `up -d --remove-orphans`; :443 freed on .157 (connection refused);
+  CouchDB :5984 LAN bind intact — desktop path 401 OK; edge path
+  401 via .240 with NO --resolve (live DNS).
+- Archived: vault-stack/{certs,acme-sh-home,caddy} → archive-2026-12-08/.
+- Phone Setup URI handed over (phone-setup/, hostname unchanged).
+- Remaining owner chore: rotate the Pangolin API key (crossed chat during
+  setup; CERT_MODE=ca → timer no longer uses it) and update
+  /etc/ssl/stirmmy/pangolin.env on the LXC.
