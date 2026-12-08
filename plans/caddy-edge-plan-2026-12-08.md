@@ -279,3 +279,7 @@ CA flip (2026-12-08 21:56 UTC, owner: "go CA"):
 - Next (owner): install root on devices → Technitium flip (TECHNITIUM.md) →
   factory verification matrix + phone-chain check → retire vault-caddy +
   phone Setup URI handover.
+- Follow-up (2026-12-08 22:06 UTC): the landing site also answers on the
+  bare IP (cert carries the IP SAN) — `https://192.168.0.240/root-ca.pem`
+  bootstraps device trust before any DNS exists. Caddyfile updated +
+  deployed; hostname paths re-verified (landing 200, couchdb 401).
