@@ -789,6 +789,9 @@ pub fn escalation_summary(
         EscalationReason::InfraFault => {
             format!("heal the environment (dns/docker/github/git), then `factory resume` with EscalationResume — reason: {reason_name}")
         }
+        EscalationReason::PrClosedUnmerged => format!(
+            "reopen the PR on GitHub (or push a replacement on the task branch), then `factory escalate resume` to continue the watch; `factory escalate abandon` rejects — reason: {reason_name}"
+        ),
     };
     s.push_str(&format!("- {recommendation}\n"));
     s

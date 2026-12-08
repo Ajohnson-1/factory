@@ -44,6 +44,10 @@ pub struct PrState {
     pub number: u64,
     pub head_sha: String,
     pub merged: bool,
+    /// GitHub's `state` field: a closed, UNMERGED PR is dead — the watch
+    /// parks instead of waiting on it forever (12A §9). A merged PR is
+    /// also `closed` on GitHub; `merged` remains the merge signal.
+    pub closed: bool,
     pub merge_sha: Option<String>,
 }
 
@@ -721,6 +725,10 @@ fn map_pr_state(resp: &serde_json::Value) -> Result<Option<PrState>, GhError> {
 /// `merge_commit_sha` (a branch test-merge sha) for open PRs too, so it is
 /// nulled when unmerged — an open row watches `head_sha`, never a phantom
 /// merge commit.
+/// `closed` follows the same never-guess rule from the entry's `state`
+/// field: a closed-unmerged PR is dead and the watch parks on it (12A §9)
+/// instead of waiting forever — guessing `open` here is exactly the task-4
+/// failure (7 days of `merge_ready` against a PR closed on GitHub).
 fn map_pr_entry(entry: &serde_json::Value) -> Result<PrState, GhError> {
     let PrHead { number, head_sha } = map_pr_head(entry)?;
     let merged = match entry.get("merged_at") {
@@ -731,10 +739,20 @@ fn map_pr_entry(entry: &serde_json::Value) -> Result<PrState, GhError> {
             )));
         }
     };
+    let closed = match entry.get("state").and_then(|v| v.as_str()) {
+        Some("open") => false,
+        Some("closed") => true,
+        _ => {
+            return Err(GhError::Api(format!(
+                "pull {number} response missing or unknown state"
+            )));
+        }
+    };
     Ok(PrState {
         number,
         head_sha,
         merged,
+        closed,
         merge_sha: if merged {
             entry
                 .get("merge_commit_sha")
@@ -1391,7 +1409,7 @@ mod tests {
     fn map_pr_state_merged_with_merge_sha() {
         // Real list-endpoint shape: `merged_at` timestamp, NO `merged` bool.
         let resp = serde_json::json!([
-            {"number": 7, "merged_at": "2026-12-01T02:22:28Z", "merge_commit_sha": "m456",
+            {"number": 7, "state": "closed", "merged_at": "2026-12-01T02:22:28Z", "merge_commit_sha": "m456",
              "head": {"sha": "abc123"}},
         ]);
         assert_eq!(
@@ -1400,6 +1418,7 @@ mod tests {
                 number: 7,
                 head_sha: "abc123".into(),
                 merged: true,
+                closed: true,
                 merge_sha: Some("m456".into()),
             })
         );
@@ -1408,7 +1427,7 @@ mod tests {
     #[test]
     fn map_pr_state_merged_without_merge_sha_is_none_sha() {
         let resp = serde_json::json!([
-            {"number": 7, "merged_at": "2026-12-01T02:22:28Z", "merge_commit_sha": null,
+            {"number": 7, "state": "closed", "merged_at": "2026-12-01T02:22:28Z", "merge_commit_sha": null,
              "head": {"sha": "abc123"}},
         ]);
         let s = map_pr_state(&resp).unwrap().unwrap();
@@ -1422,9 +1441,9 @@ mod tests {
         // `merge_commit_sha` (branch test-merge) which must NOT leak as a
         // merge sha — an open row watches head_sha.
         let resp = serde_json::json!([
-            {"number": 9, "merged_at": null, "merge_commit_sha": "testmerge",
+            {"number": 9, "state": "open", "merged_at": null, "merge_commit_sha": "testmerge",
              "head": {"sha": "head9"}},
-            {"number": 8, "merged_at": "2026-12-01T02:22:28Z", "merge_commit_sha": "old",
+            {"number": 8, "state": "closed", "merged_at": "2026-12-01T02:22:28Z", "merge_commit_sha": "old",
              "head": {"sha": "stale"}},
         ]);
         assert_eq!(
@@ -1433,9 +1452,37 @@ mod tests {
                 number: 9,
                 head_sha: "head9".into(),
                 merged: false,
+                closed: false,
                 merge_sha: None,
             })
         );
+    }
+
+    #[test]
+    fn map_pr_state_closed_unmerged_is_closed_not_open() {
+        // The task-4 shape: closed on GitHub, never merged (`state:
+        // closed` + `merged_at: null`). The watch must see `closed` —
+        // treating a dead PR as open is what parked task 4 in
+        // AwaitingMerge for 7 days while the board said merge_ready.
+        let resp = serde_json::json!([
+            {"number": 19, "state": "closed", "merged_at": null, "merge_commit_sha": null,
+             "head": {"sha": "4158df6"}},
+        ]);
+        let s = map_pr_state(&resp).unwrap().unwrap();
+        assert!(s.closed, "closed-unmerged must report closed");
+        assert!(!s.merged);
+        assert_eq!(s.merge_sha, None);
+    }
+
+    #[test]
+    fn map_pr_state_missing_state_is_a_shape_failure() {
+        // Never guess open-vs-closed: a response without `state` is a
+        // shape failure, the same rule `merged_at` follows.
+        let resp = serde_json::json!([
+            {"number": 7, "merged_at": null, "merge_commit_sha": null,
+             "head": {"sha": "abc123"}},
+        ]);
+        assert!(map_pr_state(&resp).is_err());
     }
 
     #[test]

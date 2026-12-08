@@ -164,6 +164,11 @@ pub enum EscalationReason {
     /// launch/egress/git faults retried in place forever is a silent spin —
     /// this parks the task with a packet when the streak crosses the bound.
     InfraFault,
+    /// The watched PR was closed on GitHub without merging (12A §9): the
+    /// factory never merges and a closed PR carries no closeout, so the
+    /// watch parks — resume continues only once the PR is open again
+    /// (reopened or replaced on the task branch), abandon rejects.
+    PrClosedUnmerged,
 }
 
 /// The stored form of an event. `dedup_key` carries a UNIQUE index so
