@@ -271,3 +271,14 @@ Acceptance criteria:
   (`nameserver 192.168.0.1`, `1.1.1.1`, `timeout:2 attempts:2`) — DNS
   verified (`getent hosts github.com`). Row cancelled and resubmitted. If the
   truncation recurs, the durable fix is host-side (PVE), not in this guest.
+- **Task 22** (1a, fifth submission): the planner container died in 6 s —
+  `ENOSPC: no space left on device` while the omp binary extracted its native
+  addon. Host root was **100% full** (71M free of 48G). Reclaimed ~16GB of
+  rebuildable cargo build-cache volumes (`factory-discordmod-target` 10.2G,
+  `factory-cargo-target` 2.9G, `factory-factory-target` 2.6G) + build cache;
+  the production DB volume (`factory_factory-home`) and the crate-registry
+  caches were NOT touched. Disk back to 65%. Next task builds pay a one-time
+  full dependency compile. Row cancelled and resubmitted. Follow-up for the
+  owner: two 9-day-old `discordmod-rust-gate` containers hold a 6.8G
+  `discordmod-test-target` volume — reclaimable once those test containers
+  are gone.
