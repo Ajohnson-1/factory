@@ -253,3 +253,11 @@ Acceptance criteria:
      after each file; if the same error appears twice at the same location,
      change the approach instead of re-checking; at most three check cycles
      per error; simplify types instead of thrashing.
+- **Task 20** (third submission, the 1a split): the planner produced a
+  verdict but its LAST `json` fence was malformed — the strict parser
+  (`extract_verdict_json`, factory-agent) takes the last fence only and a
+  malformed one is a hard Parse error: "trailing characters at line 2
+  column 1" (duplicate fences / content after the verdict). Run aborted,
+  row cancelled. Countermeasure carried in the task prompt: verdict-hygiene
+  rules — exactly one fence, last thing in the message, no example fences,
+  compact summary (< 6000 chars) with escaped newlines.
