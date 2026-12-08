@@ -30,7 +30,7 @@ services:
       # never feeds merge_ready.
       FACTORY_PR_AGENT: "true"
       FACTORY_LLM_API_BASE: http://192.168.0.126:8088/v1
-      FACTORY_LLM_MODEL: Qwen4-35B-A3B-oQ6e-mtp
+      FACTORY_LLM_MODEL: Qwen4-35B-A3B-8bit
       # The local omlx server rejects keyless calls (401) on every route:
       # the key rides FACTORY_LLM_API_KEY (host .env, interpolation-only)
       # into the advisor's OPENAI__KEY; "none" keeps the legacy keyless

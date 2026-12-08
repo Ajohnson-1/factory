@@ -326,12 +326,12 @@ mod tests {
         let c = PrAgentCfg::from_lookup(env(&[
             ("FACTORY_PR_AGENT", "true"),
             ("FACTORY_LLM_API_BASE", "http://192.168.0.126:8088/v1"),
-            ("FACTORY_LLM_MODEL", "Qwen4-35B-A3B-oQ6e-mtp"),
+            ("FACTORY_LLM_MODEL", "Qwen4-35B-A3B-8bit"),
         ]))
         .unwrap()
         .unwrap();
         assert_eq!(c.api_base, "http://192.168.0.126:8088/v1");
-        assert_eq!(c.model, "openai/Qwen4-35B-A3B-oQ6e-mtp");
+        assert_eq!(c.model, "openai/Qwen4-35B-A3B-8bit");
         assert_eq!(c.image, DEFAULT_IMAGE);
         let prefixed = PrAgentCfg::from_lookup(env(&[
             ("FACTORY_PR_AGENT", "true"),
