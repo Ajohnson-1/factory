@@ -283,3 +283,13 @@ CA flip (2026-12-08 21:56 UTC, owner: "go CA"):
   bare IP (cert carries the IP SAN) — `https://192.168.0.240/root-ca.pem`
   bootstraps device trust before any DNS exists. Caddyfile updated +
   deployed; hostname paths re-verified (landing 200, couchdb 401).
+- Pre-flip probe (2026-12-08 22:12 UTC): the old `couchdb.stirmmy.com`
+  local zone is ABSENT on both resolvers (NXDOMAIN + upstream SOA) — the
+  earlier handoff note was stale. Implications: (1) the flip needs no
+  deletion step; the wildcard local zone supersedes the public zone for
+  every name including couchdb; (2) vault-caddy on .157:443 is already
+  orphaned name-wise (no LAN resolution reaches it) — retirement is pure
+  cleanup. verify-edge.sh dry-run: 15/15 non-DNS checks pass (11
+  end-to-end, 3 issuer, CORS preflight 204 single allow-origin); the 22
+  DNS fails are the expected pre-flip baseline (public records for
+  jellyfin/immich, NXDOMAIN elsewhere). TECHNITIUM.md §3 corrected.
