@@ -261,3 +261,13 @@ Acceptance criteria:
   row cancelled. Countermeasure carried in the task prompt: verdict-hygiene
   rules — exactly one fence, last thing in the message, no example fences,
   compact summary (< 6000 chars) with escaped newlines.
+- **Task 21** (1a, fourth submission): flow aborted before the planner
+  launched — egress arming failed: `resolve egress github.com:443: failed to
+  lookup address information`. Host-side cause: `/etc/resolv.conf` was a
+  0-byte file (mtime 23:36; systemd-resolved inactive, no resolvconf backup).
+  Nothing on the factory side mounts the host `/etc` (daemon and task
+  containers bind only their own paths), so this is a host/LXC event, not a
+  sandbox leak. Repair: restored the file through a root container
+  (`nameserver 192.168.0.1`, `1.1.1.1`, `timeout:2 attempts:2`) — DNS
+  verified (`getent hosts github.com`). Row cancelled and resubmitted. If the
+  truncation recurs, the durable fix is host-side (PVE), not in this guest.
