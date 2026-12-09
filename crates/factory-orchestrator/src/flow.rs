@@ -28,7 +28,10 @@ use factory_exec::{
     CacheVolume, DockerSandbox, EgressDest, EgressSource, ExecError, Mount, NetworkPolicy,
     TaskSpec, TOKEN_CONTAINER_PATH,
 };
-use factory_github::{pr_body, GitHub, PrHead};
+use factory_github::{
+    host_pr_image, pr_body, resolve_gist_token, screenshots_section, GitHub, OctoGist, PrHead,
+    PrImageAsset,
+};
 use factory_store::{PlanRow, RunStatusName, Store, StoreError};
 
 /// Hard loop cap for the planner Q&A + plan-change cycle (v0 §8): the 4th
@@ -127,6 +130,14 @@ pub enum FlowError {
     AgentRun { run_id: String, failed: bool },
     #[error("github: {0}")]
     Github(#[from] factory_github::GhError),
+    /// DiscordMod AGENT.MD §9: the PR image asset is missing from the
+    /// branch — a hard drive failure, not a soft skip (§9 is absolute:
+    /// no asset, no PR). Rides the bounded infra-fault surface:
+    /// `record_drive_error`'s `_` arm maps it to in-place retry, then
+    /// `Escalated { InfraFault }` at `INFRA_FAULT_BOUND`, same as a
+    /// `create_pr` API failure.
+    #[error("pr image: {0}")]
+    PrImage(String),
     #[error("unusable plan verdict: {0}")]
     Plan(String),
     #[error("json codec: {0}")]
@@ -1116,6 +1127,65 @@ pub fn run_task(
     Ok(outcome)
 }
 
+/// The §9 image asset on the branch (DiscordMod AGENT.MD §9): a recursive
+/// scan of `<worktree>/pr-assets/` for `.png`/`.svg` (case-insensitive
+/// extension), sorted by repo-relative path, FIRST wins — deterministic
+/// across replays (plan decision 7; multiple assets: the first sorted path).
+/// The directory absent, empty, or holding only other extensions =>
+/// `Ok(None)`; the create_pr arm turns that into [`FlowError::PrImage`] —
+/// §9 is absolute: no asset, no PR. `commit_all` runs before the push, so
+/// the scan sees exactly what GitHub sees on the branch.
+fn pr_image_asset(worktree: &Path) -> Result<Option<PrImageAsset>, FlowError> {
+    let root = worktree.join("pr-assets");
+    if !root.is_dir() {
+        return Ok(None);
+    }
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+    collect_image_assets(&root, "pr-assets", &mut candidates)?;
+    candidates.sort();
+    let Some((repo_path, path)) = candidates.into_iter().next() else {
+        return Ok(None);
+    };
+    Ok(Some(PrImageAsset {
+        repo_path,
+        bytes: std::fs::read(&path)?,
+    }))
+}
+
+/// Recursive collector for [`pr_image_asset`]: `rel` carries the
+/// repo-relative path (both the deterministic sort key and the blob-view
+/// fallback path — the §9 spec keeps the original asset path there); the
+/// absolute `dir` entry is what the bytes get read from.
+fn collect_image_assets(
+    dir: &Path,
+    rel: &str,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), FlowError> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = format!("{rel}/{name}");
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            collect_image_assets(&path, &rel, out)?;
+        } else if file_type.is_file() {
+            let is_image = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| {
+                    let ext = ext.to_ascii_lowercase();
+                    ext == "png" || ext == "svg"
+                })
+                .unwrap_or(false);
+            if is_image {
+                out.push((rel, path));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The daemon's resumable post-approval chain — one pass over the whole
 /// 6-step sequence, each step check-exists-before-create so a crash replays
 /// it from the store and lands on the existing artifact (docs/specs/12A
@@ -1637,40 +1707,72 @@ pub fn drive_implementation(
             )?;
             open
         }
-        None => gh.create_pr(
-            &cfg.github.owner,
-            &cfg.github.repo,
-            &title,
-            &branch,
-            &cfg.base_branch,
-            &pr_body(
-                &plan.body,
-                &evidence,
-                &plan.hash,
-                // The CI declaration payload (finding 6): the approved
-                // decls UNION the registry patterns this diff actually
-                // hits. The judge demands every matched pattern after its
-                // marker; a planner declaring the path `deploy/x.sh` would
-                // otherwise pass the daemon gate (pattern matcher covers
-                // it) yet fail the independent re-check (pattern text
-                // missing). Unioning here keeps both judges speaking to the
-                // same facts, from the daemon's view of the diff.
-                &{
-                    let mut declared = decls.clone();
-                    for pat in
-                        factory_verify::matched_protected_patterns(&touched, &cfg.protected_paths)
-                    {
-                        if !declared.iter().any(|d| d == &pat) {
-                            declared.push(pat);
+        None => {
+            // DiscordMod AGENT.MD §9 (plan item 5): the implementer captures or
+            // generates a meaningful visual of the observable result per task
+            // (rendered CLI or gate output, before/after, or an SVG diagram —
+            // the runner image has no SVG-to-PNG rasterizer), and the pipeline
+            // is generic over the asset bytes. §9 is absolute: no asset, no PR
+            // — the drive fails with `FlowError::PrImage` and rides the bounded
+            // infra-fault surface.
+            let asset = pr_image_asset(&worktree)?.ok_or_else(|| {
+                FlowError::PrImage(format!(
+                    "task {task_id}: no .png/.svg asset under pr-assets/ on the branch — \
+                     §9 requires the implementer to commit a visual of the observable result"
+                ))
+            })?;
+            // Gist token ladder (env override, else the mcp.json compose.yaml
+            // mounts path-identically): the token rides only inside the octocrab
+            // client's memory for this POST — never an out line, event, store
+            // row, or error string, never .git/config (the push above already
+            // went out over the SSH deploy key; the push path is unchanged).
+            let raw_url = host_pr_image(&OctoGist::new(resolve_gist_token()?), &asset)?;
+            // Blob view at the pushed head sha: a LINK, not an image — the
+            // fallback §9 pairs with the gist embed.
+            let blob_url = format!(
+                "https://github.com/{}/{}/blob/{}/{}",
+                cfg.github.owner, cfg.github.repo, pushed_sha, asset.repo_path
+            );
+            let screenshots = screenshots_section(&raw_url, &blob_url);
+            gh.create_pr(
+                &cfg.github.owner,
+                &cfg.github.repo,
+                &title,
+                &branch,
+                &cfg.base_branch,
+                &pr_body(
+                    &plan.body,
+                    &evidence,
+                    &plan.hash,
+                    // The CI declaration payload (finding 6): the approved
+                    // decls UNION the registry patterns this diff actually
+                    // hits. The judge demands every matched pattern after its
+                    // marker; a planner declaring the path `deploy/x.sh` would
+                    // otherwise pass the daemon gate (pattern matcher covers
+                    // it) yet fail the independent re-check (pattern text
+                    // missing). Unioning here keeps both judges speaking to the
+                    // same facts, from the daemon's view of the diff.
+                    &{
+                        let mut declared = decls.clone();
+                        for pat in factory_verify::matched_protected_patterns(
+                            &touched,
+                            &cfg.protected_paths,
+                        ) {
+                            if !declared.iter().any(|d| d == &pat) {
+                                declared.push(pat);
+                            }
                         }
-                    }
-                    declared
-                },
-                // The pre-merge checklist is THIS repo's gate list
-                // (round-2 item 10), never another repo's prose.
-                &cfg.pr_checklist(),
-            ),
-        )?,
+                        declared
+                    },
+                    // The pre-merge checklist is THIS repo's gate list
+                    // (round-2 item 10), never another repo's prose.
+                    &cfg.pr_checklist(),
+                    // §9: the body ENDS with the Screenshots section — the
+                    // gist embed plus the blob-view fallback link.
+                    &screenshots,
+                ),
+            )?
+        }
     };
     // M4-review finding 14: the catch-all merge observer may have landed a
     // human's head push THROUGH THIS DRIVE (`PrUpdated` is the legal
@@ -2846,7 +2948,19 @@ secrets = []
         // The delta's decls (paths ∪ patterns) are what step 6 unions into
         // the PR body; the judge then finds every matched pattern.
         let delta_decls: Vec<String> = undeclared.iter().chain(patterns.iter()).cloned().collect();
-        let pr = pr_body(&delta, "EVIDENCE", "h", &delta_decls, &["g".to_string()]);
+        // The §9 embed the drive now produces (gist raw URL + blob fallback).
+        let screenshots = screenshots_section(
+            "https://gist.githubusercontent.com/factory/abc/raw/v/shot.svg",
+            "https://github.com/Ajohnson-1/factory/blob/v/pr-assets/shot/shot.png",
+        );
+        let pr = pr_body(
+            &delta,
+            "EVIDENCE",
+            "h",
+            &delta_decls,
+            &["g".to_string()],
+            &screenshots,
+        );
         let seg = pr
             .split(factory_verify::PROTECTED_DECL_MARKER)
             .nth(1)
@@ -2859,7 +2973,7 @@ secrets = []
         }
         // And the old path-only language genuinely FAILED those rules:
         // `deploy/**` is not a substring of `deploy/docker-compose.yml`.
-        let old_style = pr_body("P", "E", "h", &undeclared, &["g".to_string()]);
+        let old_style = pr_body("P", "E", "h", &undeclared, &["g".to_string()], &screenshots);
         let seg = old_style
             .split(factory_verify::PROTECTED_DECL_MARKER)
             .nth(1)
@@ -2868,6 +2982,37 @@ secrets = []
             patterns.iter().any(|pat| !seg.contains(pat)),
             "path-only declarations must not satisfy the judge: {seg}"
         );
+    }
+
+    #[test]
+    fn pr_image_asset_picks_deterministically_or_reports_absent() {
+        // §9 asset scan (DiscordMod AGENT.MD §9): the deterministic
+        // first-sorted pick under pr-assets/, and honest absence — the
+        // drive turns `None` into `FlowError::PrImage` (no asset, no PR).
+        let dir =
+            std::env::temp_dir().join(format!("factory-flow-prasset-pick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("pr-assets/diagram")).expect("dirs");
+        std::fs::create_dir_all(dir.join("pr-assets/shot")).expect("dirs");
+        std::fs::write(dir.join("pr-assets/shot/b.png"), b"png-bytes").expect("png");
+        std::fs::write(dir.join("pr-assets/diagram/a.svg"), b"<svg/>").expect("svg");
+        std::fs::write(dir.join("pr-assets/notes.md"), b"not an image").expect("md");
+        // Sorted by repo-relative path: `diagram/a.svg` before `shot/b.png`.
+        let asset = pr_image_asset(&dir).expect("scan").expect("pick");
+        assert_eq!(asset.repo_path, "pr-assets/diagram/a.svg");
+        assert_eq!(asset.bytes, b"<svg/>");
+        // No pr-assets/ at all => None.
+        let empty =
+            std::env::temp_dir().join(format!("factory-flow-prasset-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&empty);
+        std::fs::create_dir_all(&empty).expect("dir");
+        assert!(pr_image_asset(&empty).expect("scan").is_none());
+        // Only other extensions => None.
+        std::fs::create_dir_all(empty.join("pr-assets")).expect("dir");
+        std::fs::write(empty.join("pr-assets/notes.md"), b"x").expect("md");
+        assert!(pr_image_asset(&empty).expect("scan").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty);
     }
 
     #[test]
