@@ -242,6 +242,55 @@ mod tests {
     }
 
     #[test]
+    fn board_view_rolls_with_scroll_not_selection() {
+        let rows: Vec<TaskRow> = (1..=15)
+            .map(|i| row(i, "repo-a", TaskState::Received))
+            .collect();
+        let mut app = App::default();
+        app.set_snapshot(rows, None);
+        app.board_scroll = 5; // The selection stays on row 0.
+        let area = ratatui::layout::Rect::new(0, 0, 160, 24);
+        let a = layout::areas(area);
+        let mut terminal = Terminal::new(TestBackend::new(160, 24)).expect("test backend");
+        // The board pane's FIRST data row must be visible[5] (id 6):
+        // TableState carries no selection, so ratatui honors board_scroll
+        // exactly. Before the fix-batch change, TableState::select(Some(0))
+        // pinned the rendered window to the selection and froze wheel/PgDn
+        // board scrolling (and desynced board_row_at's click mapping).
+        let mut first_id = String::new();
+        terminal
+            .draw(|f| {
+                crate::draw(f, &app);
+                first_id = f.buffer_mut()[(a.board.x + 1, a.board.y + 2)]
+                    .symbol()
+                    .to_string();
+            })
+            .expect("draw");
+        assert_eq!(
+            first_id, "6",
+            "the view starts at board_scroll, not the selection"
+        );
+        // The selection renders through the row's OWN style (REVERSED),
+        // on the selected row only.
+        app.board_scroll = 0;
+        let mut highlighted = [false; 2];
+        terminal
+            .draw(|f| {
+                crate::draw(f, &app);
+                for (slot, flag) in highlighted.iter_mut().enumerate() {
+                    let y = a.board.y + 2 + slot as u16;
+                    *flag = f.buffer_mut()[(a.board.x + 1, y)]
+                        .style()
+                        .add_modifier
+                        .contains(ratatui::style::Modifier::REVERSED);
+                }
+            })
+            .expect("draw");
+        assert!(highlighted[0], "the selected row carries the highlight");
+        assert!(!highlighted[1], "only the selected row is highlighted");
+    }
+
+    #[test]
     fn zero_write() {
         let db = TempDb::new("zero-write");
         let store = Store::open(&db.0).expect("open store");

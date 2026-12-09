@@ -6,6 +6,7 @@
 
 use ratatui::{
     layout::{Constraint, Layout, Rect},
+    style::Style,
     widgets::{Block, Cell, Paragraph, Row, Table, TableState},
     Frame,
 };
@@ -33,14 +34,16 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
     // Inside the border: the table above the one-line filter strip.
     let [main, strip] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
 
+    // Selection is rendered through the selected row's OWN style, never
+    // through TableState::select: ratatui 0.29's get_row_bounds scrolls
+    // the rendered window until a SELECTED row is visible, which would
+    // override `board_scroll` on every draw (freezing wheel/PgDn board
+    // scrolling) and desync layout::board_row_at's click mapping. With
+    // selected = None the offset is honored exactly; keep_selection_in_view
+    // (app.rs) drags the scroll along selection moves instead.
     let mut state = TableState::default();
-    if !app.visible.is_empty() {
-        state.select(Some(app.selected));
-    }
     *state.offset_mut() = app.board_scroll as usize;
-    let table = Table::new(visible_rows(app), WIDTHS)
-        .header(Row::new(HEADER))
-        .row_highlight_style(theme::highlight_style());
+    let table = Table::new(visible_rows(app), WIDTHS).header(Row::new(HEADER));
     f.render_stateful_widget(table, main, &mut state);
     f.render_widget(Paragraph::new(strip_text(app)), strip);
 }
@@ -49,8 +52,14 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
 fn visible_rows(app: &App) -> Vec<Row<'_>> {
     app.visible
         .iter()
-        .filter_map(|&i| app.rows.get(i))
-        .map(|row| {
+        .enumerate()
+        .filter_map(|(vis, &i)| app.rows.get(i).map(|row| (vis, row)))
+        .map(|(vis, row)| {
+            let style = if vis == app.selected {
+                theme::highlight_style()
+            } else {
+                Style::default()
+            };
             Row::new([
                 Cell::from(row.id.to_string()),
                 Cell::from(row.repo.as_str()),
@@ -59,6 +68,7 @@ fn visible_rows(app: &App) -> Vec<Row<'_>> {
                 Cell::from(row.pr_url.as_deref().unwrap_or("-")),
                 Cell::from(row.lease_owner.as_deref().unwrap_or("-")),
             ])
+            .style(style)
         })
         .collect()
 }

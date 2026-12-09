@@ -95,8 +95,8 @@ impl App {
     }
 
     /// Recompute `visible` from the active filters and clamp the selection
-    /// and board scroll into range; returns the visible index list.
-    pub fn refilter(&mut self) -> Vec<usize> {
+    /// and board scroll into range.
+    pub fn refilter(&mut self) {
         self.visible = filter_indices(
             &self.rows,
             self.state_filter.as_ref(),
@@ -109,14 +109,15 @@ impl App {
             self.selected = last;
         }
         if self.selected != prev {
-            // The detail pane now belongs to another task: start at top.
+            // The detail pane now belongs to another task: start at top,
+            // and keep the (new) selection inside the board's window.
             self.detail_scroll = 0;
+            self.keep_selection_in_view();
         }
         let max_scroll = last.saturating_sub(1) as u16;
         if self.board_scroll > max_scroll {
             self.board_scroll = max_scroll;
         }
-        self.visible.clone()
     }
 
     /// The selected task's id (None when nothing is visible).
@@ -132,11 +133,33 @@ impl App {
     }
 
     /// Move the selection (index into `visible`); a change resets the
-    /// detail scroll — the pane now shows another task.
+    /// detail scroll — the pane now shows another task — and drags the
+    /// board scroll so the selected row stays inside the pane's window.
     fn select(&mut self, vis: usize) {
         if vis != self.selected {
             self.selected = vis;
             self.detail_scroll = 0;
+            self.keep_selection_in_view();
+        }
+    }
+
+    /// Keep `selected` inside the board's visible window. The draw path
+    /// lets `board_scroll` own the table's offset (TableState stays
+    /// unselected so ratatui honors it exactly), so selection moves must
+    /// move the scroll with them: PAGE stands in for the pane height,
+    /// which the pure handler does not know. View moves (wheel, PgUp/PgDn)
+    /// deliberately do NOT call this — scrolling away from the selection
+    /// is the point of those keys.
+    fn keep_selection_in_view(&mut self) {
+        let sel = self.selected as u16;
+        if sel < self.board_scroll {
+            self.board_scroll = sel;
+        } else if sel >= self.board_scroll.saturating_add(PAGE) {
+            self.board_scroll = sel + 1 - PAGE;
+        }
+        let max_scroll = self.visible.len().saturating_sub(1) as u16;
+        if self.board_scroll > max_scroll {
+            self.board_scroll = max_scroll;
         }
     }
 
@@ -650,5 +673,70 @@ mod tests {
         assert_eq!(app.detail_scroll, PAGE);
         app.handle_key(KeyCode::PageUp);
         assert_eq!(app.detail_scroll, 0);
+    }
+
+    #[test]
+    fn f_and_r_walk_their_full_cycles() {
+        let mut app = app_with(vec![
+            row(1, "zeta", TaskState::Received),
+            row(2, "alpha", TaskState::Implementing),
+            row(3, "zeta", TaskState::Escalated),
+            row(4, "mid", TaskState::Received),
+        ]);
+        // f: None -> each of the 14 states in STATE_CYCLE order -> None,
+        // with refilter() running every step (visible tracks the filter).
+        assert_eq!(app.state_filter, None);
+        for (i, state) in STATE_CYCLE.iter().enumerate() {
+            app.handle_key(KeyCode::Char('f'));
+            assert_eq!(app.state_filter, Some(*state), "f step {i}");
+            let expected: Vec<usize> = app
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.state == *state)
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(app.visible, expected, "f step {i} visible");
+        }
+        app.handle_key(KeyCode::Char('f'));
+        assert_eq!(app.state_filter, None, "the 15th f clears the filter");
+        assert_eq!(app.visible.len(), 4);
+        // r: None -> each repo sorted+deduped -> None.
+        for repo in ["alpha", "mid", "zeta"] {
+            app.handle_key(KeyCode::Char('r'));
+            assert_eq!(app.repo_filter.as_deref(), Some(repo));
+            let expected: Vec<usize> = app
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.repo == repo)
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(app.visible, expected, "r {repo} visible");
+        }
+        app.handle_key(KeyCode::Char('r'));
+        assert_eq!(app.repo_filter, None, "the 4th r clears the filter");
+        assert_eq!(app.visible.len(), 4);
+    }
+
+    #[test]
+    fn selection_moves_drag_the_board_scroll() {
+        let rows: Vec<TaskRow> = (1..=30).map(|i| row(i, "a", TaskState::Received)).collect();
+        let mut app = app_with(rows);
+        // G jumps the selection to the bottom: the scroll must follow so
+        // the selection stays inside the window (PAGE stand-in).
+        app.handle_key(KeyCode::Char('G'));
+        assert_eq!(app.selected, 29);
+        assert_eq!(app.board_scroll, 29 + 1 - PAGE);
+        // Wheeling away is allowed (the view owns the offset), but a
+        // selection move back up drags the scroll with it.
+        app.board_scroll = 25;
+        app.handle_key(KeyCode::Char('k'));
+        assert_eq!(app.selected, 28);
+        assert_eq!(app.board_scroll, 25, "still inside the window");
+        app.board_scroll = 0;
+        app.handle_key(KeyCode::Char('k'));
+        assert_eq!(app.selected, 27);
+        assert_eq!(app.board_scroll, 27 + 1 - PAGE, "scroll dragged up");
     }
 }

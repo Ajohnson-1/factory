@@ -380,6 +380,11 @@ fn findings(f: &mut Frame, content: Rect, app: &App, d: &DetailData) {
     f.render_widget(Paragraph::new(verdicts.join("\n")), verdict_area);
 }
 
+/// snake_case names matching factory-core's `#[serde(rename_all =
+/// "snake_case")]` vocabularies (the same strings the verdict JSON and
+/// review pipeline use); the matches are exhaustive, so a new variant
+/// forces an update here. Lifting the vocabulary into factory-core is
+/// out of this crate's scope.
 fn class_name(c: FindingClass) -> &'static str {
     match c {
         FindingClass::BlockingDefect => "blocking_defect",

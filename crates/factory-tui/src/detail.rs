@@ -67,8 +67,11 @@ pub fn load(store: &Store, task_id: u64, repo: &str) -> Result<DetailData, Store
 }
 
 /// The registry text, best-effort: `$FACTORY_CONFIG` when set, else the
-/// first existing installed location (the same ladder `factory status`
-/// resolves). Any read failure degrades to the next candidate, then to
+/// first readable installed location. The candidate LIST mirrors
+/// factory-cli's registry resolver, which is private to that binary
+/// crate and applies a stricter named-wins policy, so it cannot be
+/// reused here; this policy is deliberately simpler (first readable
+/// wins). Any read failure degrades to the next candidate, then to
 /// None — CI renders `-`, never an error.
 fn registry_text() -> Option<String> {
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
