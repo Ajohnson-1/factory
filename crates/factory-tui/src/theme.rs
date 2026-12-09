@@ -42,3 +42,21 @@ pub fn state_style(state: TaskState) -> Style {
 pub fn highlight_style() -> Style {
     Style::default().add_modifier(Modifier::REVERSED)
 }
+
+/// The ACTIVE tab: bold accent so the selected tab reads at a glance.
+pub fn tab_active() -> Style {
+    Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD)
+}
+
+/// An INACTIVE tab: dim grey — visible, never competing with the active one.
+pub fn tab_inactive() -> Style {
+    Style::default().fg(Color::DarkGray)
+}
+
+/// Every action chip in Task 1b is DISABLED (execution lands in Task 2):
+/// dim reads as "present but not armed".
+pub fn action_disabled() -> Style {
+    Style::default().add_modifier(Modifier::DIM)
+}
