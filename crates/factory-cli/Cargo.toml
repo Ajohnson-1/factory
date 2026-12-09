@@ -20,3 +20,4 @@ factory-agent = { path = "../factory-agent" }
 factory-orchestrator = { path = "../factory-orchestrator" }
 factory-verify = { path = "../factory-verify" }
 factory-deploy = { path = "../factory-deploy" }
+factory-tui = { path = "../factory-tui" }

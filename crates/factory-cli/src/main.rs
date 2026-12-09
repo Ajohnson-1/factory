@@ -99,6 +99,8 @@ enum Command {
     },
     /// Tasks, states, and what is waiting on the human.
     Status,
+    /// Live read-only task board.
+    Tui,
     /// Machine-readable exports for operator-side analysis.
     Export {
         #[command(subcommand)]
@@ -713,6 +715,16 @@ fn gh_credential_present() -> Option<String> {
         .ok()
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
+}
+
+/// `factory tui`: the live read-only board over the shared store
+/// (docs/factory-tui.md). Same open path as every other command (WAL +
+/// busy_timeout); the crate itself only ever reads.
+fn cmd_tui(db: Option<PathBuf>) {
+    let store = open_store(db);
+    if let Err(e) = factory_tui::run(store) {
+        die(format!("tui: {e}"));
+    }
 }
 
 fn cmd_status(db: Option<PathBuf>, out: &mut impl Write) {
@@ -1612,6 +1624,7 @@ fn main() {
             cmd_finding(cli.db, id)
         }
         Command::Status => cmd_status(cli.db, &mut io::stdout()),
+        Command::Tui => cmd_tui(cli.db),
         Command::Export {
             dataset: ExportDataset::Laya { out },
         } => cmd_export(cli.db, out),
