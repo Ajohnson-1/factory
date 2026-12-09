@@ -36,6 +36,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # HEAD = the PR's own branch tip, NOT GitHub's test-merge ref
+          # (factory PR #22, 2026-12-09): base.sha lags the base tip — on #22
+          # it was 74 min stale at event time — and the test-merge ref
+          # CONTAINS the base-side commits since the branch point, so
+          # `base...HEAD` swept in master's own changes and PR #21's
+          # review.rs gate change failed task 27's PR as UNDECLARED although
+          # the PR never touched it. With HEAD = head.sha, `base...head` =
+          # diff(merge-base, head) = exactly the branch's changes — GitHub
+          # Files Changed semantics (actions/checkout README: "Checkout pull
+          # request HEAD commit instead of merge commit"; a 40-hex ref is
+          # fetched as a commit and checked out detached). Judge, registry,
+          # and judge tests still come from BASE below — the PR cannot
+          # rewrite its judge; only the diffed HEAD moves.
+          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
       - name: protected-path re-check (judge + data + judge tests from BASE)
         env:

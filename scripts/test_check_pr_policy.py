@@ -6,8 +6,8 @@ against the BASE copy of the judge — the workflow extracts
 `git show $BASE_SHA:scripts/test_check_pr_policy.py > /tmp/test_judge_base.py`
 next to `/tmp/judge_base.py` and runs it before the judge itself, so the
 base judge's semantics are proven before any verdict is trusted (M4-review
-finding 16's scoping logic, finding 6's marker discipline, and the matching
-rules both sides twin).
+finding 16's scoping logic, finding 6's marker discipline, the matching
+rules both sides twin, and the behind-base diff contract (factory PR #22)).
 
 Judge discovery: the sibling `judge_base.py` (workflow extraction) first,
 else `check_pr_policy.py` beside this file (a plain checkout run). Same
@@ -108,6 +108,7 @@ class SeededRepo:
         git(["add", "-A"], self.dir)
         git(["commit", "-q", "-m", "base"], self.dir)
         self.base = git(["rev-parse", "HEAD"], self.dir).strip()
+        self.default = git(["symbolic-ref", "--short", "HEAD"], self.dir).strip()
         git(["checkout", "-q", "-b", "pr"], self.dir)
         return self
 
@@ -167,6 +168,21 @@ def verdict(seed, body, owner="Ajohnson-1", name="factory"):
         finally:
             judge.base_sibling = real_sibling
             assert os.getcwd() == repo_dir
+
+
+def behind_base(seed, head_paths, master_paths):
+    """The PR #22 topology: the PR branch descends from the base commit and
+    touches `head_paths`; the base branch then ADVANCES with a commit touching
+    `master_paths` (master moving while the PR is in flight); finally the
+    test-merge ref (merge of the branch into the base-branch tip) is built,
+    like GitHub's refs/pull/N/merge. Returns (head_sha, merge_sha)."""
+    seed.touch(*head_paths)  # on the PR branch
+    head = git(["rev-parse", "HEAD"], seed.dir).strip()
+    git(["checkout", "-q", seed.default], seed.dir)
+    seed.touch(*master_paths)  # master-side change after the branch point
+    git(["merge", "--no-ff", "-q", "-m", "test merge", "pr"], seed.dir)
+    merge = git(["rev-parse", "HEAD"], seed.dir).strip()
+    return head, merge
 
 
 class ScopedEntry(unittest.TestCase):
@@ -289,6 +305,53 @@ class JudgeDecisions(unittest.TestCase):
             code, out = verdict(seed, "body", name=None)
             self.assertEqual(code, 2, f"PR_REPO unset is infra, not a verdict: {out}")
             code, out = verdict(seed, "body")  # control: full env passes
+            self.assertEqual(code, 0, out)
+
+
+class BehindBase(unittest.TestCase):
+    """The factory PR #22 regression (2026-12-09): the workflow left HEAD on
+    GitHub's test-merge ref while BASE_SHA stayed the PR-creation base sha,
+    so `base...HEAD` swept in master's own commits — a protected file master
+    changed while the PR was in flight failed the PR as UNDECLARED even
+    though the PR never touched it. The fix checks out the PR head
+    (ref: github.event.pull_request.head.sha); these tests pin the contract
+    on the behind-base topology: HEAD = branch tip judges the branch's own
+    changes (GitHub Files Changed semantics), and the old wiring's false
+    positive stays pinned so the mechanism cannot silently return."""
+
+    def test_master_side_change_not_flagged(self):
+        with SeededRepo() as seed:
+            head, merge = behind_base(
+                seed, head_paths=("README.md",),
+                master_paths=("scripts/review_gate.py",),
+            )
+            # Fixed wiring: HEAD = the PR head sha the workflow checks out.
+            git(["checkout", "-q", "--detach", head], seed.dir)
+            code, out = verdict(seed, "body")
+            self.assertEqual(code, 0, out)
+            self.assertIn("no protected touch", out)
+            self.assertNotIn("scripts/review_gate.py", out)
+            # Old wiring: HEAD = the test-merge ref — the #22 false positive,
+            # pinned: the merge ref contains the master-side change.
+            git(["checkout", "-q", "--detach", merge], seed.dir)
+            code, out = verdict(seed, "body")
+            self.assertEqual(code, 1, out)
+            self.assertIn("scripts/review_gate.py", out)
+            self.assertIn("scripts/**", out)
+
+    def test_head_side_change_still_flagged(self):
+        with SeededRepo() as seed:
+            head, _merge = behind_base(
+                seed, head_paths=("scripts/head_tool.py", "README.md"),
+                master_paths=("scripts/review_gate.py",),
+            )
+            git(["checkout", "-q", "--detach", head], seed.dir)
+            code, out = verdict(seed, "body")
+            self.assertEqual(code, 1, out)
+            self.assertIn("scripts/head_tool.py", out)
+            self.assertNotIn("scripts/review_gate.py", out)
+            # Declaration discipline unchanged under the fixed wiring.
+            code, out = verdict(seed, "changes\nProtected paths: scripts/**")
             self.assertEqual(code, 0, out)
 
 
