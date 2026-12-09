@@ -1862,22 +1862,23 @@ fn run_implementer_attempt(
     }
 }
 
-/// The first exhausted budget for the task's tier, if any. Tier comes from
-/// the plan row's stored tier (contract: default tier 1 when unparseable —
-/// in practice the column is always `enc(RiskTier)`).
+/// The first exhausted budget for the task's tier — DISABLED (owner
+/// directive 2026-12-09): hard budget caps are removed; usage is tracked as
+/// a metric only (agent_runs rows, the `factory status` overhead lines, the
+/// laya export). Both dispatch gates (implementer, reviewer) call this, so
+/// both now launch unconditionally. The machinery stays wired and dormant —
+/// `default_budgets`, `escalate_budget`, the `BudgetExhausted` event and its
+/// state arms — so enforcement returns by deleting this early return.
+/// Why: task 23 — a 14.97M-token cold-cache implementer run tripped the 10M
+/// Tier2 `tokens` cap and parked a done task (CI green, PR open) behind the
+/// review gate. The caps remain the source of the gh-token TTL
+/// (`wall_clock_secs` in the launch plumbing) and the numbers to restore.
 pub(crate) fn budget_exhausted(
-    store: &Store,
-    task_id: u64,
-    tier: RiskTier,
+    _store: &Store,
+    _task_id: u64,
+    _tier: RiskTier,
 ) -> Result<Option<&'static str>, FlowError> {
-    let usage = store.usage(task_id)?;
-    let budgets = default_budgets();
-    let caps = match tier {
-        RiskTier::Tier1 => &budgets.0,
-        RiskTier::Tier2 => &budgets.1,
-        RiskTier::Tier3 => &budgets.2,
-    };
-    Ok(usage.first_exhausted(caps))
+    Ok(None)
 }
 
 /// Record budget exhaustion + its decision packet. From
@@ -2909,6 +2910,38 @@ secrets = []
             2,
             "both escalations are log facts, not swallowed collisions"
         );
+        clean(&db_path);
+    }
+
+    #[test]
+    fn budget_caps_disabled_usage_never_gates() {
+        // Owner directive 2026-12-09: hard caps removed, usage tracked as a
+        // metric only. A task whose usage blows past every old cap must
+        // still gate nothing — and the usage must still be recorded (the
+        // metric survives the gate's death).
+        let (store, db_path) = temp_store("budget-disabled");
+        let id = store.create_task("cap-free", "r").expect("create");
+        to_implementing(&store, id);
+        store
+            .start_run(id, "factory-task{id}-implementer-1", 1, "implementer")
+            .expect("start");
+        store
+            .finish_run(
+                "factory-task{id}-implementer-1",
+                RunStatusName::Completed,
+                None,
+                None,
+                Some(50_000_000), // 10x the old Tier1 tokens cap
+                Some(10_000),     // 25x the old Tier1 tool_calls cap
+            )
+            .expect("finish");
+        assert_eq!(store.usage(id).expect("usage").tokens, 50_000_000);
+        for tier in [RiskTier::Tier1, RiskTier::Tier2, RiskTier::Tier3] {
+            assert!(
+                budget_exhausted(&store, id, tier).expect("gate").is_none(),
+                "caps disabled: {tier:?} must never gate"
+            );
+        }
         clean(&db_path);
     }
 

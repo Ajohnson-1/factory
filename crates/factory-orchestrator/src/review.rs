@@ -905,7 +905,9 @@ fn dispatch_round(
     }
 
     // Budget gate BEFORE dispatch (12A §10), mirroring the implementer:
-    // a spent budget launches nothing.
+    // a spent budget launches nothing. DORMANT since 2026-12-09 (owner
+    // directive): `budget_exhausted` returns None — caps removed, usage is
+    // a tracked metric — so this gate never fires; the machinery stays.
     let first_run_id = format!(
         "factory-task{task_id}-{}-{}",
         pending[0].0,

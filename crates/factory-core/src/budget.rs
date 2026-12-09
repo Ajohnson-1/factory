@@ -1,6 +1,11 @@
 //! Per-tier budgets (v0 §8 + review P1: caps beyond tokens). Exhaustion must
 //! never prevent reporting/escalation: `CLEANUP_RESERVE` is spent only on
 //! summary, cleanup, and escalation work.
+//!
+//! 2026-12-09 (owner directive): the caps no longer ENFORCE — the
+//! orchestrator's `budget_exhausted` gate is disabled and usage is tracked
+//! as a metric only. The numbers below remain the restore point and the
+//! gh-token TTL source (`wall_clock_secs`).
 
 use serde::{Deserialize, Serialize};
 
