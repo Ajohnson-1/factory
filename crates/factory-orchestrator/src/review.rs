@@ -387,12 +387,22 @@ pub fn drive_review_cycle(
     }
 }
 
-/// The merge observer (contract §7 `observe_merge`): for `AwaitingMerge` —
-/// and for stale `PrOpen`/`ChecksAndReview` rows whose PR got merged —
+/// The merge observer (contract §7 `observe_merge`): polls GitHub for the
+/// branch's PR, then `apply_merge_observation` decides. For `AwaitingMerge`
+/// — and for stale `PrOpen`/`ChecksAndReview` rows whose PR got merged —
 /// reconcile the head, then close out. A merged PR whose log still watches
 /// appends the observed facts in order under their CANONICAL keys so the
 /// replay stays exact (12A §9 human merge; the exit-run closeout of tasks
 /// 1 and 3).
+///
+/// STALE-HEAD GATE (task-17 incident, 2026-12-08, discordmod PR #37):
+/// the merged closeout certifies `Merged` ONLY when the head GitHub
+/// reports equals the head the daemon last recorded/pushed
+/// (`store.latest_head`). That day a fix batch pushed 77aed57 onto PR #37
+/// at 22:01:08Z; the PR was merged moments later against the pre-fix head
+/// b6bca65 (squash 7e16f0d), dropping the fix from master — recovered by
+/// hand as 86df14d. A mismatch (or no recorded head) DEFERS: warn every
+/// tick, write nothing, stay `AwaitingMerge` until a human acts.
 pub fn observe_merge(
     cfg: &RepoConfig,
     deps: &mut Deps,
@@ -446,6 +456,46 @@ fn apply_merge_observation(
         return Ok(StepOutcome::Waiting);
     }
     let sha = pr.merge_sha.clone().unwrap_or_else(|| pr.head_sha.clone());
+    // Stale-head gate (task-17 incident, 2026-12-08, discordmod PR #37):
+    // the closeout below IS the daemon's merge — it certifies the row
+    // `Merged` and revokes its mints — so it may only ever certify the
+    // head the daemon last recorded/pushed (`store.latest_head`). That
+    // day a fix batch pushed 77aed57 onto PR #37 at 22:01:08Z (recorded
+    // as `PrUpdated`), and moments later the PR was merged against the
+    // pre-fix head b6bca65 (squash 7e16f0d) — the fix left master, and
+    // the pre-gate closeout certified the stale merge anyway. A mismatch
+    // (or no recorded head at all) DEFERS: one loud warning, nothing
+    // written, the row stays where it is. The warning repeats per tick
+    // on purpose (15s poll — a stuck integrity anomaly must not go
+    // quiet; the latched restart gate's keeps-printing precedent,
+    // worker.rs): transient GitHub head lag converges on a later poll,
+    // a permanent mismatch stays loud until a human acts
+    // (takeover/resume/cancel). The gate runs BEFORE the factory guard:
+    // the guard's packet promises "resume applies this closeout" — a lie
+    // on a stale head — so a factory repo with a mismatched head defers
+    // too, with no park.
+    let recorded = store.latest_head(task_id)?;
+    let verified = recorded
+        .as_ref()
+        .is_some_and(|(_, head)| *head == pr.head_sha);
+    if !verified {
+        let recorded_head = recorded
+            .as_ref()
+            .map(|(_, head)| head.as_str())
+            .unwrap_or("<none recorded>");
+        writeln!(
+            out,
+            "task {task_id}: PR #{} merged at head {}{} — STALE HEAD: the daemon last recorded/pushed {recorded_head}; the merged head is NOT the verified head, so the closeout is DEFERRED — no events written, the row stays {:?} until a human reconciles (takeover/resume/cancel)",
+            pr.number,
+            pr.head_sha,
+            pr.merge_sha
+                .as_deref()
+                .map(|m| format!(" (merge commit {m})"))
+                .unwrap_or_default(),
+            store.project(task_id)?.state,
+        )?;
+        return Ok(StepOutcome::Waiting);
+    }
     // Observe-only on the factory's own repo (M4-review defect 9, owner
     // policy 2026-12-02): a human merged a factory PR on GitHub — do NOT
     // walk the row terminal. The task parks `Escalated { reason:
@@ -2248,13 +2298,7 @@ mod tests {
         let stale = sha40("b6bca65"); // the head the merge consumed
         let pushed = sha40("77aed57"); // the fix batch the daemon pushed
         let squash = sha40("7e16f0d"); // the merge commit
-        walk_heads_to_awaiting_merge(
-            &store,
-            id,
-            37,
-            &[stale.clone(), pushed.clone()],
-            &[1, 0],
-        );
+        walk_heads_to_awaiting_merge(&store, id, 37, &[stale.clone(), pushed.clone()], &[1, 0]);
         assert_eq!(
             store.project(id).expect("project").state,
             TaskState::AwaitingMerge
@@ -2271,8 +2315,7 @@ mod tests {
             merge_sha: Some(squash.clone()),
         };
         let mut out = Vec::new();
-        let outcome =
-            apply_merge_observation(cfg, &store, id, &pr, &mut out).expect("defer");
+        let outcome = apply_merge_observation(cfg, &store, id, &pr, &mut out).expect("defer");
         assert_eq!(outcome, StepOutcome::Waiting, "a stale head must defer");
         assert_eq!(
             store.project(id).expect("project").state,
@@ -2281,7 +2324,9 @@ mod tests {
         );
         let replay = store.replay(id).expect("replay");
         assert!(
-            !replay.iter().any(|r| matches!(r.event, TaskEvent::Merged { .. })),
+            !replay
+                .iter()
+                .any(|r| matches!(r.event, TaskEvent::Merged { .. })),
             "no Merged event may certify a stale head"
         );
         let log = String::from_utf8(out).expect("utf8");
@@ -2297,6 +2342,167 @@ mod tests {
             log.contains("DEFERRED"),
             "the warning names the deferral: {log}"
         );
+        gate_clean(&path);
+    }
+
+    #[test]
+    fn matching_head_at_merge_closes_the_row_exactly_as_today() {
+        // The happy path pins today's behavior behind the gate: heads
+        // match → the closeout runs exactly as before — `StepOutcome::
+        // Merged`, the row terminal, the closeout + revoke lines printed,
+        // the replay ending in `Merged { sha }`.
+        use factory_core::repo::parse_registry;
+        let repos = parse_registry(TRI_REVIEWER_REGISTRY).expect("registry parses");
+        let cfg = repos.iter().find(|r| r.name == "demo").expect("demo entry");
+        let (store, path) = gate_store("match");
+        let id = store.create_task("merge match", "demo").expect("create");
+        let head = sha40("aaaaaaa");
+        let merge = sha40("ccccccc");
+        walk_heads_to_awaiting_merge(&store, id, 37, std::slice::from_ref(&head), &[0]);
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::AwaitingMerge
+        );
+        let pr = PrState {
+            number: 37,
+            head_sha: head.clone(),
+            merged: true,
+            merge_sha: Some(merge.clone()),
+        };
+        let mut out = Vec::new();
+        let outcome = apply_merge_observation(cfg, &store, id, &pr, &mut out).expect("close");
+        assert_eq!(outcome, StepOutcome::Merged);
+        assert_eq!(store.project(id).expect("project").state, TaskState::Merged);
+        let log = String::from_utf8(out).expect("utf8");
+        assert!(
+            log.contains(&format!("PR merged at {merge} — task closed")),
+            "the closeout line still prints: {log}"
+        );
+        assert!(
+            log.contains("revoked"),
+            "the token revoke still prints: {log}"
+        );
+        let replay = store.replay(id).expect("replay");
+        assert!(
+            matches!(
+                replay.last().map(|r| &r.event),
+                Some(TaskEvent::Merged { sha }) if sha == &merge
+            ),
+            "the replay ends in Merged {{ sha }}: {:?}",
+            replay.last().map(|r| &r.event)
+        );
+        gate_clean(&path);
+    }
+
+    #[test]
+    fn no_recorded_head_at_merge_defers_too() {
+        // Fail-closed defense (unreachable in production — the worker
+        // gates headless rows out of `observe_merge`): a row with no
+        // recorded head cannot verify the merge, so it defers and writes
+        // nothing.
+        use factory_core::repo::parse_registry;
+        let repos = parse_registry(TRI_REVIEWER_REGISTRY).expect("registry parses");
+        let cfg = repos.iter().find(|r| r.name == "demo").expect("demo entry");
+        let (store, path) = gate_store("nohead");
+        let id = store.create_task("merge nohead", "demo").expect("create");
+        for (e, k) in [
+            (
+                TaskEvent::PlanningStarted {
+                    run_id: "r1".into(),
+                },
+                format!("planning:{id}"),
+            ),
+            (
+                TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h".into(),
+                    tier: RiskTier::Tier2,
+                },
+                format!("plan_generated:{id}:1"),
+            ),
+            (
+                TaskEvent::PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+                format!("plan_approved:{id}:1"),
+            ),
+            (
+                TaskEvent::ImplementationStarted {
+                    run_id: format!("factory-task{id}-implementer-1"),
+                },
+                format!("impl:{id}"),
+            ),
+        ] {
+            store.record(id, &e, &k).expect("walk");
+        }
+        assert!(store.latest_head(id).expect("latest_head").is_none());
+        let pr = PrState {
+            number: 37,
+            head_sha: sha40("b6bca65"),
+            merged: true,
+            merge_sha: Some(sha40("7e16f0d")),
+        };
+        let mut out = Vec::new();
+        let outcome = apply_merge_observation(cfg, &store, id, &pr, &mut out).expect("defer");
+        assert_eq!(outcome, StepOutcome::Waiting);
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::Implementing
+        );
+        let replay = store.replay(id).expect("replay");
+        assert!(!replay
+            .iter()
+            .any(|r| matches!(r.event, TaskEvent::Merged { .. })));
+        let log = String::from_utf8(out).expect("utf8");
+        assert!(log.contains("<none recorded>"), "{log}");
+        gate_clean(&path);
+    }
+
+    #[test]
+    fn factory_repo_with_a_stale_head_defers_without_parking() {
+        // The gate fires BEFORE the factory merge guard: the guard's
+        // packet promises "resume applies this closeout" — a lie on a
+        // stale head — so a factory repo with a mismatched merged head
+        // defers with a warning and NO Escalated park. (With matching
+        // heads the guard is untouched — the cycle test above covers it.)
+        use factory_core::repo::parse_registry;
+        let mut text = TRI_REVIEWER_REGISTRY.to_string();
+        text.push_str("is_factory = true\n");
+        let repos = parse_registry(&text).expect("registry parses");
+        let cfg = repos.iter().find(|r| r.name == "demo").expect("demo entry");
+        assert!(cfg.is_factory);
+        let (store, path) = gate_store("factory");
+        let id = store.create_task("merge factory", "demo").expect("create");
+        let stale = sha40("b6bca65");
+        let pushed = sha40("77aed57");
+        walk_heads_to_awaiting_merge(&store, id, 37, &[stale.clone(), pushed.clone()], &[1, 0]);
+        let pr = PrState {
+            number: 37,
+            head_sha: stale.clone(),
+            merged: true,
+            merge_sha: Some(sha40("7e16f0d")),
+        };
+        let mut out = Vec::new();
+        let outcome = apply_merge_observation(cfg, &store, id, &pr, &mut out).expect("defer");
+        assert_eq!(outcome, StepOutcome::Waiting);
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::AwaitingMerge,
+            "no park: the row stays AwaitingMerge"
+        );
+        let replay = store.replay(id).expect("replay");
+        assert!(
+            !replay
+                .iter()
+                .any(|r| matches!(r.event, TaskEvent::Escalated { .. })),
+            "the guard must not park on a stale head"
+        );
+        assert!(!replay
+            .iter()
+            .any(|r| matches!(r.event, TaskEvent::Merged { .. })));
+        let log = String::from_utf8(out).expect("utf8");
+        assert!(log.contains("STALE HEAD"), "{log}");
         gate_clean(&path);
     }
 
