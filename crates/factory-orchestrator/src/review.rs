@@ -27,7 +27,7 @@ use factory_core::repo::RepoConfig;
 use factory_core::state::TaskState;
 use factory_core::tier::RiskTier;
 use factory_exec::{DockerSandbox, NetworkPolicy};
-use factory_github::GitHub;
+use factory_github::{GitHub, PrState};
 use factory_store::{CheckObservation, PlanRow, RunStatusName, Store, StoreError};
 use factory_verify::{consolidate, readiness, security_triggers, SecurityTrigger};
 
@@ -406,6 +406,23 @@ pub fn observe_merge(
     let Some(pr) = gh.pr_for_branch(&cfg.github.owner, &cfg.github.repo, &branch)? else {
         return Ok(StepOutcome::Waiting); // no PR on GitHub: nothing to observe
     };
+    apply_merge_observation(cfg, store, task_id, &pr, out)
+}
+
+/// Everything `observe_merge` decides after the poll: the open-PR head
+/// reconcile, the merged closeout behind the stale-head gate, and the
+/// factory merge guard. The IO shell above does the one GitHub poll; this
+/// half is the replayable decision (the module's own convention — "the IO
+/// drivers below do nothing a decision core could not replay"), driven
+/// directly by `mod tests` over a scripted `PrState`, the way the guard
+/// tests drive the closeout.
+fn apply_merge_observation(
+    cfg: &RepoConfig,
+    store: &Store,
+    task_id: u64,
+    pr: &PrState,
+    out: &mut dyn Write,
+) -> Result<StepOutcome, FlowError> {
     if !pr.merged {
         // Open PR: reconcile the head — the human may have pushed (12A §9).
         if let Some((_, recorded)) = &store.latest_head(task_id)? {
@@ -2105,6 +2122,182 @@ mod tests {
         let replay = store.replay(id2).expect("replay");
         assert_eq!(merge_guard_phase(&replay, id2, 25), GuardPhase::Parked);
         clean(&path);
+    }
+
+    // ---- stale-head gate (task-17 incident, 2026-12-08 PR #37) ----
+
+    fn gate_store(tag: &str) -> (Store, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "factory-review-gate-{}-{}.sqlite3",
+            std::process::id(),
+            tag
+        ));
+        let _ = std::fs::remove_file(&path);
+        (Store::open(&path).expect("open"), path)
+    }
+
+    fn gate_clean(path: &std::path::Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// A 40-char sha from a 7-char prefix (incident-realistic).
+    fn sha40(prefix: &str) -> String {
+        format!("{prefix}{}", "0".repeat(40 - prefix.len()))
+    }
+
+    /// Walk a fresh task to `AwaitingMerge` through the canonical watch
+    /// path, one head per round: head 0 gets `PrCreated`, each later head
+    /// a `PrUpdated` (fix/CI batch push), every head CI → round →
+    /// consolidation with that round's `blocking` count. The last round's
+    /// `blocking` must be 0 for the walk to land in `AwaitingMerge`.
+    fn walk_heads_to_awaiting_merge(
+        store: &Store,
+        id: u64,
+        pr_number: u64,
+        heads: &[String],
+        blocking: &[usize],
+    ) {
+        let mut evs: Vec<(TaskEvent, String)> = vec![
+            (
+                TaskEvent::PlanningStarted {
+                    run_id: "r1".into(),
+                },
+                format!("planning:{id}"),
+            ),
+            (
+                TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h".into(),
+                    tier: RiskTier::Tier2,
+                },
+                format!("plan_generated:{id}:1"),
+            ),
+            (
+                TaskEvent::PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+                format!("plan_approved:{id}:1"),
+            ),
+            (
+                TaskEvent::ImplementationStarted {
+                    run_id: format!("factory-task{id}-implementer-1"),
+                },
+                format!("impl:{id}"),
+            ),
+        ];
+        for (i, head) in heads.iter().enumerate() {
+            let (pr_event, pr_key) = if i == 0 {
+                (
+                    TaskEvent::PrCreated {
+                        pr_number,
+                        head_sha: head.clone(),
+                    },
+                    format!("pr:{id}:{pr_number}"),
+                )
+            } else {
+                (
+                    TaskEvent::PrUpdated {
+                        head_sha: head.clone(),
+                    },
+                    format!("m3:prupd:{id}:{head}"),
+                )
+            };
+            evs.push((pr_event, pr_key));
+            evs.push((
+                TaskEvent::CiStarted {
+                    head_sha: head.clone(),
+                },
+                format!("m3:ci:{id}:{head}"),
+            ));
+            evs.push((
+                TaskEvent::ReviewStarted {
+                    head_sha: head.clone(),
+                },
+                format!("m3:rev:{id}:{head}:{}", i + 1),
+            ));
+            evs.push((
+                TaskEvent::FindingsConsolidated {
+                    head_sha: head.clone(),
+                    blocking: blocking[i],
+                },
+                format!("m3:cons:{id}:{head}:{}", i + 1),
+            ));
+        }
+        for (e, k) in &evs {
+            store.record(id, e, k).expect("walk");
+        }
+    }
+
+    #[test]
+    fn stale_head_at_merge_defers_the_closeout() {
+        // The task-17 race end to end: the daemon's last recorded head is
+        // the fix batch (77aed57), GitHub reports the PR merged at the
+        // PRE-fix head (b6bca65, squash 7e16f0d) — the closeout must NOT
+        // certify that merge. Without the stale-head gate the row walks
+        // to `Merged` here and the lost fix is buried (PR #37's exact
+        // fate); with it the row stays `AwaitingMerge`, nothing is
+        // written, and the warning names both heads.
+        use factory_core::repo::parse_registry;
+        let repos = parse_registry(TRI_REVIEWER_REGISTRY).expect("registry parses");
+        let cfg = repos.iter().find(|r| r.name == "demo").expect("demo entry");
+        let (store, path) = gate_store("race");
+        let id = store.create_task("merge race", "demo").expect("create");
+        let stale = sha40("b6bca65"); // the head the merge consumed
+        let pushed = sha40("77aed57"); // the fix batch the daemon pushed
+        let squash = sha40("7e16f0d"); // the merge commit
+        walk_heads_to_awaiting_merge(
+            &store,
+            id,
+            37,
+            &[stale.clone(), pushed.clone()],
+            &[1, 0],
+        );
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::AwaitingMerge
+        );
+        assert_eq!(
+            store.latest_head(id).expect("latest_head"),
+            Some((37, pushed.clone())),
+            "the daemon's last recorded head is the fix batch"
+        );
+        let pr = PrState {
+            number: 37,
+            head_sha: stale.clone(),
+            merged: true,
+            merge_sha: Some(squash.clone()),
+        };
+        let mut out = Vec::new();
+        let outcome =
+            apply_merge_observation(cfg, &store, id, &pr, &mut out).expect("defer");
+        assert_eq!(outcome, StepOutcome::Waiting, "a stale head must defer");
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::AwaitingMerge,
+            "the row stays AwaitingMerge"
+        );
+        let replay = store.replay(id).expect("replay");
+        assert!(
+            !replay.iter().any(|r| matches!(r.event, TaskEvent::Merged { .. })),
+            "no Merged event may certify a stale head"
+        );
+        let log = String::from_utf8(out).expect("utf8");
+        assert!(
+            log.contains(stale.as_str()),
+            "the warning names the merged head: {log}"
+        );
+        assert!(
+            log.contains(pushed.as_str()),
+            "the warning names the recorded head: {log}"
+        );
+        assert!(
+            log.contains("DEFERRED"),
+            "the warning names the deferral: {log}"
+        );
+        gate_clean(&path);
     }
 
     // ---- M5 P1: the maintainability reviewer drives the same round ----
