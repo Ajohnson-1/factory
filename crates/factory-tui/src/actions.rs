@@ -59,24 +59,13 @@ pub fn allowed(state: TaskState, ctx: &Ctx) -> Vec<Action> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::STATE_CYCLE;
 
-    /// Every `TaskState` variant, in the board's cycle order.
-    const ALL_STATES: [TaskState; 14] = [
-        TaskState::Received,
-        TaskState::Planning,
-        TaskState::AwaitingAnswer,
-        TaskState::AwaitingPlanApproval,
-        TaskState::Approved,
-        TaskState::Implementing,
-        TaskState::PrOpen,
-        TaskState::ChecksAndReview,
-        TaskState::AwaitingMerge,
-        TaskState::Escalated,
-        TaskState::HumanTakeover,
-        TaskState::Merged,
-        TaskState::Cancelled,
-        TaskState::Rejected,
-    ];
+    /// Every `TaskState` variant, in the board's cycle order — app.rs's
+    /// [`STATE_CYCLE`], the crate's single source of truth; the length
+    /// assertion in the tests below tripwires a variant silently dropping
+    /// out of both the filter cycle and this table.
+    const ALL_STATES: [TaskState; 14] = STATE_CYCLE;
 
     /// The design §5 table: state → offered actions (no findings ctx).
     fn expected(state: TaskState) -> Vec<Action> {

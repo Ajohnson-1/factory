@@ -22,8 +22,11 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 /// pure key handler, so pages are a fixed slice.
 const PAGE: u16 = 10;
 
-/// The `f` filter cycle order — every `TaskState` variant, board order.
-pub const STATE_CYCLE: [TaskState; 14] = [
+/// The `f` filter cycle order — every `TaskState` variant, board order; the
+/// crate's single source of truth for the full variant list (the legality
+/// tests in actions.rs iterate it, so a new variant cannot silently drop
+/// out of the filter cycle OR the legality table).
+pub(crate) const STATE_CYCLE: [TaskState; 14] = [
     TaskState::Received,
     TaskState::Planning,
     TaskState::AwaitingAnswer,
@@ -114,7 +117,7 @@ impl App {
             self.detail_scroll = 0;
             self.keep_selection_in_view();
         }
-        let max_scroll = last.saturating_sub(1) as u16;
+        let max_scroll = self.board_scroll_max();
         if self.board_scroll > max_scroll {
             self.board_scroll = max_scroll;
         }
@@ -157,10 +160,18 @@ impl App {
         } else if sel >= self.board_scroll.saturating_add(PAGE) {
             self.board_scroll = sel + 1 - PAGE;
         }
-        let max_scroll = self.visible.len().saturating_sub(1) as u16;
+        let max_scroll = self.board_scroll_max();
         if self.board_scroll > max_scroll {
             self.board_scroll = max_scroll;
         }
+    }
+
+    /// The maximum `board_scroll`: the index of the last visible row (0
+    /// when nothing is visible). ONE bound, expressed once — the wheel,
+    /// paging, the selection drags, and the post-filter clamp all use it;
+    /// the view owns the offset, so the last row is always reachable.
+    fn board_scroll_max(&self) -> u16 {
+        self.visible.len().saturating_sub(1) as u16
     }
 
     /// Key handling. `q` quits in every mode except search input; `Esc`
@@ -269,7 +280,7 @@ impl App {
     fn scroll_focused(&mut self, dir: i32) {
         match self.focus {
             Focus::Board => {
-                let max = self.visible.len().saturating_sub(1) as i32;
+                let max = self.board_scroll_max() as i32;
                 let next = (self.board_scroll as i32 + dir).clamp(0, max);
                 self.board_scroll = next as u16;
             }
@@ -323,7 +334,7 @@ impl App {
         match self.focus {
             Focus::Board => {
                 let next = (self.board_scroll as i32 + dir * PAGE as i32).max(0) as u16;
-                let max = self.visible.len().saturating_sub(1) as u16;
+                let max = self.board_scroll_max();
                 self.board_scroll = next.min(max);
             }
             Focus::Detail => {

@@ -165,8 +165,9 @@ fn overview(f: &mut Frame, content: Rect, app: &App, d: &DetailData) {
             .unwrap_or_else(|| "-".to_string())
     ));
     lines.push(format!("lease: {}", lease_text(row)));
+    let scroll = paragraph_scroll(app.detail_scroll, lines.len(), content.height);
     f.render_widget(
-        Paragraph::new(lines.join("\n")).scroll((app.detail_scroll, 0)),
+        Paragraph::new(lines.join("\n")).scroll((scroll, 0)),
         content,
     );
 }
@@ -229,6 +230,15 @@ fn short_sha(sha: &str) -> String {
     sha[..sha.len().min(12)].to_string()
 }
 
+/// The Paragraph scroll offset for a `detail_scroll` value: G parks the
+/// sentinel at u16::MAX (the pure handler cannot know the content height),
+/// and past-the-end offsets render blank — clip to the last line. The extra
+/// bound keeps ratatui's `pane_height + offset` u16 sum from overflowing.
+fn paragraph_scroll(scroll: u16, line_count: usize, pane_height: u16) -> u16 {
+    let last_line = u16::try_from(line_count.saturating_sub(1)).unwrap_or(u16::MAX);
+    scroll.min(last_line).min(u16::MAX - pane_height)
+}
+
 // ---- Tab 2: Events ------------------------------------------------------
 
 /// The replay timeline: seq | at | name | fields. The name and fields come
@@ -255,12 +265,13 @@ fn events(f: &mut Frame, content: Rect, app: &App, d: &DetailData) {
             ])
         })
         .collect();
+    // The offset only reaches a Table through the stateful render path
+    // (the board.rs pattern); Frame::render_widget takes no state and
+    // would silently drop it.
     let mut state = TableState::default();
     *state.offset_mut() = app.detail_scroll as usize;
-    f.render_widget(
-        Table::new(rows, widths).header(Row::new(["seq", "at", "name", "fields"])),
-        content,
-    );
+    let table = Table::new(rows, widths).header(Row::new(["seq", "at", "name", "fields"]));
+    f.render_stateful_widget(table, content, &mut state);
 }
 
 fn event_name_fields(event: &TaskEvent) -> (String, String) {
@@ -315,8 +326,9 @@ fn escalation(f: &mut Frame, content: Rect, app: &App, d: &DetailData) {
         }
     }
     // No `.wrap()`: the Paragraph renders each line verbatim, clipped.
+    let scroll = paragraph_scroll(app.detail_scroll, lines.len(), content.height);
     f.render_widget(
-        Paragraph::new(lines.join("\n")).scroll((app.detail_scroll, 0)),
+        Paragraph::new(lines.join("\n")).scroll((scroll, 0)),
         content,
     );
 }
@@ -359,13 +371,13 @@ fn findings(f: &mut Frame, content: Rect, app: &App, d: &DetailData) {
         "rationale",
     ]));
     if d.verdicts.is_empty() {
-        f.render_widget(table, content);
+        f.render_stateful_widget(table, content, &mut state);
         return;
     }
     let verdict_h = d.verdicts.len().min(u16::MAX as usize) as u16;
     let [table_area, verdict_area] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(verdict_h)]).areas(content);
-    f.render_widget(table, table_area);
+    f.render_stateful_widget(table, table_area, &mut state);
     let verdicts: Vec<String> = d
         .verdicts
         .iter()
@@ -380,29 +392,23 @@ fn findings(f: &mut Frame, content: Rect, app: &App, d: &DetailData) {
     f.render_widget(Paragraph::new(verdicts.join("\n")), verdict_area);
 }
 
-/// snake_case names matching factory-core's `#[serde(rename_all =
-/// "snake_case")]` vocabularies (the same strings the verdict JSON and
-/// review pipeline use); the matches are exhaustive, so a new variant
-/// forces an update here. Lifting the vocabulary into factory-core is
-/// out of this crate's scope.
-fn class_name(c: FindingClass) -> &'static str {
-    match c {
-        FindingClass::BlockingDefect => "blocking_defect",
-        FindingClass::NonBlockingSuggestion => "non_blocking_suggestion",
-        FindingClass::HumanQuestion => "human_question",
-        FindingClass::FalsePositive => "false_positive",
-        FindingClass::Maintainability => "maintainability",
-    }
+/// snake_case names resolved through the SAME serde vocabulary factory-core
+/// serializes with (`#[serde(rename_all = "snake_case")]` on both enums —
+/// the strings the status JSON emits), via serde_json exactly like the
+/// Events tab resolves event names: the tab cannot drift from the store's
+/// serialized shape.
+fn class_name(c: FindingClass) -> String {
+    serde_json::to_value(c)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| "?".to_string())
 }
 
-fn severity_name(s: Severity) -> &'static str {
-    match s {
-        Severity::Info => "info",
-        Severity::Minor => "minor",
-        Severity::Major => "major",
-        Severity::Blocking => "blocking",
-        Severity::Security => "security",
-    }
+fn severity_name(s: Severity) -> String {
+    serde_json::to_value(s)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| "?".to_string())
 }
 
 // ---- Tab 5: Runs ---------------------------------------------------------
@@ -445,12 +451,10 @@ fn runs(f: &mut Frame, content: Rect, app: &App, d: &DetailData) {
         .collect();
     let mut state = TableState::default();
     *state.offset_mut() = app.detail_scroll as usize;
-    f.render_widget(
-        Table::new(rows, widths).header(Row::new([
-            "run_id", "role", "status", "tokens", "started", "finished",
-        ])),
-        content,
-    );
+    let table = Table::new(rows, widths).header(Row::new([
+        "run_id", "role", "status", "tokens", "started", "finished",
+    ]));
+    f.render_stateful_widget(table, content, &mut state);
 }
 
 // ---- Action bar ----------------------------------------------------------
@@ -861,5 +865,156 @@ mod tests {
         // x = (100-78)/2 = 11, y = (24-20)/2 = 2 — the top-left border
         // corner sits exactly there.
         assert_eq!(frame.buffer[(11u16, 2u16)].symbol(), "┌");
+    }
+
+    /// A detail bundle with `n` rows in each table-backed list, ordered so
+    /// the first visible row is identifiable (seq/id/run-<n>).
+    fn synthetic_rows(n: usize) -> DetailData {
+        let events = (1..=n as i64)
+            .map(|seq| Recorded {
+                seq,
+                task_id: 41,
+                dedup_key: format!("tui-test:{seq}"),
+                at: Utc::now(),
+                event: TaskEvent::TaskCreated {
+                    prompt: "p".to_string(),
+                    repo: "discordmod".to_string(),
+                },
+            })
+            .collect();
+        let findings = (1..=n as i64)
+            .map(|id| {
+                (
+                    id,
+                    "deadbeef".to_string(),
+                    Finding {
+                        reviewer: "correctness".to_string(),
+                        head_sha: "deadbeef".to_string(),
+                        file: "src/main.rs".to_string(),
+                        line: 1,
+                        severity: Severity::Info,
+                        class: FindingClass::Maintainability,
+                        rationale: format!("finding {id}"),
+                        suggested_fix: None,
+                    },
+                )
+            })
+            .collect();
+        let runs = (1..=n)
+            .map(|i| RunRow {
+                run_id: format!("run-{i}"),
+                task_id: 41,
+                attempt: 1,
+                role: "implementer".to_string(),
+                status: "succeeded".to_string(),
+                detail: None,
+                trace_path: None,
+                tokens: Some(i as i64),
+                tool_calls: Some(1),
+                started_at: "2026-12-08T00:00:00Z".to_string(),
+                finished_at: Some("2026-12-08T00:01:00Z".to_string()),
+            })
+            .collect();
+        DetailData {
+            task_id: 41,
+            projection: None,
+            events,
+            escalation: None,
+            escalation_history: vec![],
+            findings,
+            verdicts: vec![],
+            runs,
+            live_runs: vec![],
+            usage: None,
+            head: None,
+            ci: None,
+            approved_plan: None,
+            latest_plan: None,
+        }
+    }
+
+    fn app_with_detail(tab: usize, detail: DetailData) -> App {
+        let mut app = App::default();
+        app.set_snapshot(vec![task_row(41, TaskState::Escalated)], Some(detail));
+        app.tab = tab;
+        app.focus = Focus::Detail;
+        app
+    }
+
+    /// The first `width` cells of the detail pane's first visible data row.
+    /// Pane geometry: border (1) + tab bar (1) + table header (1) put the
+    /// first data row at y = 3; the first column starts at x = 1.
+    fn first_data_cell(app: &App, width: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(160, 20)).expect("test backend");
+        let mut cell = String::new();
+        terminal
+            .draw(|f| {
+                draw(f, f.area(), app);
+                for x in 1..1 + width {
+                    cell.push_str(f.buffer_mut()[(x, 3)].symbol());
+                }
+            })
+            .expect("draw");
+        cell.trim_end().to_string()
+    }
+
+    /// The three TABLE tabs (Events, Findings, Runs) must scroll with
+    /// detail_scroll: the offset rides the TableState through
+    /// render_stateful_widget, exactly like board.rs. A regression here
+    /// silently dead-writes app.detail_scroll (the pre-fix-batch bug).
+    #[test]
+    fn table_tabs_scroll_with_detail_scroll() {
+        // (tab, first-column width, cell at detail_scroll=5, cell at G's
+        // u16::MAX sentinel — ratatui clamps a table offset to the last
+        // row, so the window ends at row 29 without panicking).
+        for (tab, width, at_5, at_max) in [
+            (1usize, 6u16, "6", "30"),  // Events: seq
+            (3, 5, "6", "30"),          // Findings: id
+            (4, 20, "run-6", "run-30"), // Runs: run_id
+        ] {
+            let mut app = app_with_detail(tab, synthetic_rows(30));
+            app.detail_scroll = 5;
+            assert_eq!(
+                first_data_cell(&app, width),
+                at_5,
+                "tab {tab} must start at row 5 with detail_scroll=5"
+            );
+            app.detail_scroll = u16::MAX;
+            assert_eq!(
+                first_data_cell(&app, width),
+                at_max,
+                "tab {tab} must clip to the last row at u16::MAX"
+            );
+        }
+    }
+
+    /// The two PARAGRAPH tabs (Overview, Escalation) must clip the u16::MAX
+    /// sentinel to their last line: ratatui's Paragraph adds the scroll
+    /// offset to the pane height in u16 arithmetic, so an unclamped sentinel
+    /// overflows (debug panic) and past-the-end offsets render blank.
+    #[test]
+    fn paragraph_tabs_clip_scroll_to_last_line() {
+        let mut app = app_with(0, TaskState::Escalated);
+        app.detail_scroll = u16::MAX;
+        let text = rendered(&app);
+        assert!(
+            text.contains("lease: worker-1"),
+            "overview must clip to its last line:\n{text:?}"
+        );
+        assert!(
+            !text.contains("review_round: 2"),
+            "overview must not render clipped-away lines:\n{text:?}"
+        );
+        let mut app = app_with(2, TaskState::Escalated);
+        app.detail_scroll = u16::MAX;
+        let text = rendered(&app);
+        assert!(
+            text.contains("pr_closed_unmerged: ## Escalation: pr_closed_unmerged"),
+            "escalation must clip to its last line:\n{text:?}"
+        );
+        assert!(
+            !text.contains("line two"),
+            "escalation must not render clipped-away lines:\n{text:?}"
+        );
     }
 }
