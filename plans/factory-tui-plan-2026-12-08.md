@@ -282,3 +282,14 @@ Acceptance criteria:
   owner: two 9-day-old `discordmod-rust-gate` containers hold a 6.8G
   `discordmod-test-target` volume — reclaimable once those test containers
   are gone.
+- **Task 23** (1a, sixth submission — SUCCESS): plan approved (Tier2,
+  `e9036bb1…`), implementer converged in one run, PR [#20](https://github.com/Ajohnson-1/factory/pull/20)
+  opened with CI green. Then the budget gate bit: the implementer's single
+  run used 14.97M tokens (cold-cache dependency build) vs the 10M Tier2 cap
+  → `BudgetExhausted` → `Escalated` before reviewers ran. Owner merged the
+  PR; the factory-repo merge guard parked the row a second time (owner-gated
+  master: first observe parks, resume applies the closeout — the two-step
+  documented in review.rs). Second resume applied `merged_closeout` →
+  `Merged`. Hard budget caps were removed owner-directive afterwards
+  (commit `ceab896028`): usage is now a tracked metric only; the caps stay
+  wired and dormant as the restore point.
