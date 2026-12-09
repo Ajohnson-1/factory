@@ -1,10 +1,11 @@
-//! The single board pane: a titled block around one table — id/repo/state/
-//! tier/pr/lease — with the selected row highlighted and a one-line error
-//! strip at the bottom when the last snapshot failed. Fixed column
-//! constraints; overflowing cells truncate.
+//! The board pane: a titled block around the FILTERED task table —
+//! id/repo/state/tier/pr/lease — with the selected row highlighted,
+//! `board_scroll` as the first visible row, and a one-line filter strip at
+//! the bottom. Fixed column constraints (Task 1a); overflowing cells
+//! truncate.
 
 use ratatui::{
-    layout::{Constraint, Layout},
+    layout::{Constraint, Layout, Rect},
     widgets::{Block, Cell, Paragraph, Row, Table, TableState},
     Frame,
 };
@@ -25,29 +26,30 @@ const WIDTHS: [Constraint; 6] = [
 
 const HEADER: [&str; 6] = ["id", "repo", "state", "tier", "pr", "lease"];
 
-pub fn draw(f: &mut Frame, app: &App) {
+pub fn draw(f: &mut Frame, area: Rect, app: &App) {
+    let block = Block::bordered().title("factory tasks (read-only)");
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    // Inside the border: the table above the one-line filter strip.
+    let [main, strip] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+
     let mut state = TableState::default();
-    if !app.rows.is_empty() {
+    if !app.visible.is_empty() {
         state.select(Some(app.selected));
     }
-    let table = Table::new(task_rows(app), WIDTHS)
+    *state.offset_mut() = app.board_scroll as usize;
+    let table = Table::new(visible_rows(app), WIDTHS)
         .header(Row::new(HEADER))
-        .row_highlight_style(theme::highlight_style())
-        .block(Block::bordered().title("factory tasks (read-only)"));
-    match &app.error {
-        Some(error) => {
-            let [main, err] =
-                Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(f.area());
-            f.render_stateful_widget(table, main, &mut state);
-            f.render_widget(Paragraph::new(error.as_str()), err);
-        }
-        None => f.render_stateful_widget(table, f.area(), &mut state),
-    }
+        .row_highlight_style(theme::highlight_style());
+    f.render_stateful_widget(table, main, &mut state);
+    f.render_widget(Paragraph::new(strip_text(app)), strip);
 }
 
-fn task_rows(app: &App) -> Vec<Row<'_>> {
-    app.rows
+/// The rows passing the active filters, in row order.
+fn visible_rows(app: &App) -> Vec<Row<'_>> {
+    app.visible
         .iter()
+        .filter_map(|&i| app.rows.get(i))
         .map(|row| {
             Row::new([
                 Cell::from(row.id.to_string()),
@@ -59,4 +61,29 @@ fn task_rows(app: &App) -> Vec<Row<'_>> {
             ])
         })
         .collect()
+}
+
+/// The bottom strip: the active filters and the visible/total counts, or
+/// the filter key hints when nothing is filtered.
+fn strip_text(app: &App) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(s) = app.state_filter {
+        parts.push(format!("f:{}", theme::state_name(s)));
+    }
+    if let Some(r) = app.repo_filter.as_deref() {
+        parts.push(format!("r:{r}"));
+    }
+    if !app.query.is_empty() {
+        parts.push(format!("/{}", app.query));
+    }
+    if parts.is_empty() {
+        "no filters — f state · r repo · / search".to_string()
+    } else {
+        format!(
+            "{} — {} of {} tasks",
+            parts.join(" · "),
+            app.visible.len(),
+            app.rows.len()
+        )
+    }
 }

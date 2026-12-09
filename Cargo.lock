@@ -599,10 +599,12 @@ dependencies = [
 name = "factory-tui"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "crossterm",
  "factory-core",
  "factory-store",
  "ratatui",
+ "serde_json",
 ]
 
 [[package]]

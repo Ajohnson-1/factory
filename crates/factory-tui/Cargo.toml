@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 factory-core.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
 factory-store = { path = "../factory-store" }
 ratatui.workspace = true
 crossterm.workspace = true
