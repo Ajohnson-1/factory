@@ -34,8 +34,10 @@ use factory_store::{PlanRow, RunStatusName, Store, StoreError};
 /// Hard loop cap for the planner Q&A + plan-change cycle (v0 §8): the 4th
 /// round asks a human, not the model, to resolve it.
 pub const MAX_PLAN_CYCLES: u64 = 3;
-/// Wall-time cap handed to `omp --max-time` per agent run.
-pub const AGENT_TIMEOUT_SECS: u64 = 1800;
+/// Wall-time cap handed to `omp --max-time` per agent run. Raised from
+/// 30 minutes to 6h after complex planning runs (multi-crate tasks) were
+/// killed mid-exploration at the old cap.
+pub const AGENT_TIMEOUT_SECS: u64 = 21600;
 /// How much failing-check stderr a fixer batch sees.
 pub const CHECK_TAIL_BYTES: usize = 8 * 1024;
 
