@@ -62,7 +62,9 @@ verdict instead of guessing silently.
 ## Output contract
 
 End your final message with **exactly one** fenced ` ```json ` block —
-the last thing in the message, nothing after it. Two shapes.
+the last thing in the message, nothing after it. Once the closing fence
+is written you are done: emit no further characters of any kind — no
+commentary, no tool calls, no tool-call markup.
 
 A plan:
 
