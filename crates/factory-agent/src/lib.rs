@@ -607,6 +607,12 @@ pub struct PlannerVerdict {
     #[serde(default)]
     pub questions: Vec<String>,
     pub tier: Option<String>,
+    /// The PR/commit title: one line, imperative, ≤72 chars — "this becomes
+    /// the PR title; the plan details stay in `summary`". The orchestrator
+    /// binds it into the plan body as its first heading (approval covers the
+    /// exact title that ships) and normalizes/truncates it mechanically, so
+    /// a chatty planner can never ship a paragraph as a title.
+    pub title: Option<String>,
     pub summary: Option<String>,
     pub scope_paths: Option<Vec<String>>,
     pub protected_path_decls: Option<Vec<String>>,
@@ -621,6 +627,35 @@ pub struct ImplementerVerdict {
     pub evidence: Option<String>,
     pub risk: Option<String>,
     pub how_to_revert: Option<String>,
+    /// Visual-evidence claims: mermaid diagram source or committed image
+    /// paths. Every claim is validated by the orchestrator against the
+    /// worktree before it renders anywhere (the claim is never trusted);
+    /// invalid claims are dropped, never fail the stage.
+    #[serde(default)]
+    pub visuals: Option<Vec<VisualEvidence>>,
+}
+
+/// One visual-evidence item from the implementer verdict. Lenient on
+/// purpose: `kind` missing or unknown, an empty `source`/`path`, or an
+/// image path outside the task's record-doc images directory (or absent
+/// from the worktree) all mean the item is DROPPED with a warning —
+/// visuals decorate the PR, they never gate it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VisualEvidence {
+    /// `"mermaid"` or `"image"`.
+    #[serde(default)]
+    pub kind: String,
+    /// Mermaid diagram source (kind = `"mermaid"`); renders as a fenced
+    /// block — GitHub renders mermaid natively on PR pages.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Repo-relative path (kind = `"image"`), under
+    /// `docs/factory/task-<id>/images/`; the file MUST exist in the
+    /// worktree at PR-build time.
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub caption: Option<String>,
 }
 
 pub fn parse_planner(text: &str) -> Result<PlannerVerdict, RuntimeError> {
@@ -860,7 +895,8 @@ mod tests {
     #[test]
     fn parse_planner_plan_variant() {
         let text = "Here is my plan.\n```json\n{\"status\":\"plan\",\"tier\":\"tier2\",\
-            \"summary\":\"## Plan\\nstep 1\",\"scope_paths\":[\"src/**\"],\
+            \"title\":\"Add a dark-mode toggle\",\"summary\":\"## Plan\\nstep 1\",\
+            \"scope_paths\":[\"src/**\"],\
             \"protected_path_decls\":[\"Makefile\"],\"acceptance_criteria\":[\"cargo test green\"],\
             \"extra_model_field\":\"ignored\"}\n```";
         let v = parse_planner(text).unwrap();
@@ -870,12 +906,22 @@ mod tests {
                 status: "plan".into(),
                 questions: vec![],
                 tier: Some("tier2".into()),
+                title: Some("Add a dark-mode toggle".into()),
                 summary: Some("## Plan\nstep 1".into()),
                 scope_paths: Some(vec!["src/**".into()]),
                 protected_path_decls: Some(vec!["Makefile".into()]),
                 acceptance_criteria: Some(vec!["cargo test green".into()]),
             }
         );
+        // A verdict WITHOUT title still parses (None) — the orchestrator
+        // derives a fallback title mechanically; the contract never fails
+        // a stage over a missing cosmetic field.
+        let no_title = parse_planner(
+            "```json\n{\"status\":\"plan\",\"tier\":\"tier1\",\
+            \"summary\":\"s\",\"scope_paths\":[\"src/**\"],\"acceptance_criteria\":[\"green\"]}\n```",
+        )
+        .unwrap();
+        assert_eq!(no_title.title, None);
     }
 
     #[test]
@@ -913,6 +959,35 @@ mod tests {
             parse_implementer("```json\n{\"status\":\"wip\"}\n```"),
             Err(RuntimeError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn parse_implementer_visuals_lenient() {
+        // A well-formed visuals array parses; a verdict WITHOUT visuals
+        // still parses (None) — visuals decorate the PR, they never gate
+        // the stage.
+        let with = "```json\n{\"status\":\"done\",\"summary\":\"built it\",\
+            \"evidence\":\"green\",\"risk\":\"none\",\"how_to_revert\":\"revert\",\
+            \"visuals\":[\
+            {\"kind\":\"mermaid\",\"source\":\"graph TD; A-->B\",\"caption\":\"flow\"},\
+            {\"kind\":\"image\",\"path\":\"docs/factory/task-1/images/shot.png\",\"caption\":\"UI\"}]}\n```";
+        let v = parse_implementer(with).unwrap();
+        let visuals = v.visuals.expect("visuals");
+        assert_eq!(visuals.len(), 2);
+        assert_eq!(visuals[0].kind, "mermaid");
+        assert_eq!(visuals[0].source.as_deref(), Some("graph TD; A-->B"));
+        assert_eq!(visuals[1].kind, "image");
+        assert_eq!(
+            visuals[1].path.as_deref(),
+            Some("docs/factory/task-1/images/shot.png")
+        );
+        // Missing visuals key entirely => None, not a parse error.
+        let bare = parse_implementer(
+            "```json\n{\"status\":\"done\",\"summary\":\"x\",\"evidence\":\"y\",\
+            \"risk\":\"z\",\"how_to_revert\":\"w\"}\n```",
+        )
+        .unwrap();
+        assert_eq!(bare.visuals, None);
     }
 
     const FROZEN_SHA: &str = "aa11bb22cc";

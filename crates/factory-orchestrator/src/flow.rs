@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use factory_agent::{
     parse_implementer, parse_planner, ImplementerVerdict, OmpAdapter, OmpLaunch, RunStatus,
-    RuntimeError,
+    RuntimeError, VisualEvidence,
 };
 use factory_core::budget::default_budgets;
 use factory_core::event::{EscalationReason, FailureKind, InterruptReason, TaskEvent};
@@ -28,7 +28,7 @@ use factory_exec::{
     CacheVolume, DockerSandbox, EgressDest, EgressSource, ExecError, Mount, NetworkPolicy,
     TaskSpec, TOKEN_CONTAINER_PATH,
 };
-use factory_github::{pr_body, GitHub, PrHead};
+use factory_github::{pr_body, render_visuals, GitHub, PrHead, PrVisual};
 use factory_store::{PlanRow, RunStatusName, Store, StoreError};
 
 /// Hard loop cap for the planner Q&A + plan-change cycle (v0 §8): the 4th
@@ -252,14 +252,17 @@ pub fn map_tier(tier: &str) -> Result<RiskTier, FlowError> {
 
 /// The approval-bound plan body: deterministic markdown from the verdict
 /// fields. Same input, same bytes, same hash — that property is what makes
-/// the approval binding checkable.
+/// the approval binding checkable. The title is the body's FIRST heading:
+/// it rides inside the hash, so approving the plan approves the exact
+/// PR/commit title that ships ([`plan_title`] reads it back out).
 pub fn assemble_plan_md(
+    title: &str,
     summary: &str,
     scope_paths: &[String],
     protected_path_decls: &[String],
     acceptance_criteria: &[String],
 ) -> String {
-    let mut md = format!("# Plan\n\n{summary}\n\n## Scope\n\n");
+    let mut md = format!("# {title}\n\n## Plan\n\n{summary}\n\n## Scope\n\n");
     for p in scope_paths {
         md.push_str(&format!("- `{p}`\n"));
     }
@@ -1316,15 +1319,17 @@ pub fn drive_implementation(
         }
         AttemptOutcome::Done { verdict } => verdict,
     };
-    let evidence = format!(
-        "{}\n\nrisk: {}\nhow to revert: {}",
-        verdict
-            .evidence
-            .unwrap_or_else(|| "(no evidence reported)".into()),
-        verdict.risk.unwrap_or_else(|| "unspecified".into()),
-        verdict
-            .how_to_revert
-            .unwrap_or_else(|| "git revert the task commit".into()),
+    // Visual-evidence claims, validated against the worktree right here
+    // (the claim is never trusted): mermaid passes through as fenced
+    // markdown, images must exist under the task's record-doc images dir.
+    // Invalid claims drop with a warning — visuals never gate the drive.
+    let visuals = collect_visuals(
+        &worktree,
+        task_id,
+        &cfg.github.owner,
+        &cfg.github.repo,
+        verdict.visuals.as_deref().unwrap_or_default(),
+        out,
     );
 
     // Deterministic gate, one fixer batch on red, escalate on second red.
@@ -1403,13 +1408,21 @@ pub fn drive_implementation(
     // 5. Commit first: scope drift is a committed-tree question
     // (touched_paths diffs `origin/<base>...HEAD`), so the drift gate runs
     // post-commit and only the push waits on it.
-    let first_summary_line = approved_first_summary_line(&plan.body);
+    // 5.1 The record docs (approved plan + implementation evidence) ride
+    // the commit: the PR body links to them instead of carrying them.
+    write_record_docs(&worktree, task_id, &plan, tier, &verdict, &visuals)?;
+    let short_title = plan_title(&plan.body);
     factory_git::commit_all(
         &worktree,
-        &format!("factory(task-{task_id}): impl — {first_summary_line}"),
+        &format!("factory(task-{task_id}): impl — {short_title}"),
     )?;
     let touched = factory_git::touched_paths(&worktree, &cfg.base_branch)?;
-    let drift = scope_drift(&plan.scope_paths, &touched);
+    // The record docs are factory metadata, never scope drift: the
+    // `docs/factory/**` prefix is exempt by construction — a constant,
+    // never planner-declared (an agent cannot widen its own scope).
+    let mut scope = plan.scope_paths.clone();
+    scope.push(factory_github::RECORD_DOCS_SCOPE.to_string());
+    let drift = scope_drift(&scope, &touched);
     if !drift.is_empty() {
         // Content-addressed dedup key: a crash replay that rediscovers the
         // same drift appends nothing twice (12A §6).
@@ -1596,7 +1609,7 @@ pub fn drive_implementation(
         known_hosts,
         &branch,
     )?;
-    let title = format!("factory(task-{task_id}): {first_summary_line}");
+    let title = format!("factory(task-{task_id}): {short_title}");
     // M3 §7: when the task ALREADY has a recorded head, this push is a
     // fix-batch re-push, not a creation: `PrUpdated { sha }` (which re-enters
     // the watch loop via its `apply` arm) replaces the `PrCreated` append —
@@ -1644,8 +1657,17 @@ pub fn drive_implementation(
             &branch,
             &cfg.base_branch,
             &pr_body(
-                &plan.body,
-                &evidence,
+                &short_title,
+                // The body's one-line summary: the implementer's verdict
+                // summary, collapsed + hard-bound — the human opener is
+                // one or two sentences, never a paragraph.
+                &summary_line(&verdict),
+                &factory_github::task_doc_links(
+                    &cfg.github.owner,
+                    &cfg.github.repo,
+                    &branch,
+                    task_id,
+                ),
                 &plan.hash,
                 // The CI declaration payload (finding 6): the approved
                 // decls UNION the registry patterns this diff actually
@@ -1669,6 +1691,7 @@ pub fn drive_implementation(
                 // The pre-merge checklist is THIS repo's gate list
                 // (round-2 item 10), never another repo's prose.
                 &cfg.pr_checklist(),
+                &visuals,
             ),
         )?,
     };
@@ -1988,12 +2011,194 @@ fn task_prompt(store: &Store, task_id: u64) -> Result<String, FlowError> {
 }
 
 /// The commit/PR subject line derived from the plan body: first prose line
-/// after the heading (M1's rule, byte-identical).
+/// after the heading (M1's rule, byte-identical). The legacy-title fallback.
 fn approved_first_summary_line(body: &str) -> String {
     body.lines()
         .find(|l| !l.trim().is_empty() && !l.starts_with('#'))
         .unwrap_or("")
         .to_string()
+}
+
+/// The longest title a factory PR carries, in chars: one clear sentence,
+/// never a paragraph (plans/pr-humanization-plan-2026-12-10.md).
+const TITLE_MAX_CHARS: usize = 72;
+
+/// The longest one-line body summary, in chars — the implementer's verdict
+/// summary collapsed and hard-bound (the full text lives in the committed
+/// evidence doc).
+const SUMMARY_LINE_MAX_CHARS: usize = 240;
+
+/// One line of title text: whitespace and newlines collapsed, leading
+/// heading/bullet/quote markers stripped (a chatty planner may paste a
+/// markdown heading into `title`).
+fn normalize_title(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_start_matches(['#', '>', '-', '*', ' '])
+        .trim()
+        .to_string()
+}
+
+/// Hard bound: cut past the cap at the last space (never mid-word) and
+/// mark the cut with an ellipsis.
+fn truncate_at(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut cut: String = s.chars().take(max_chars - 1).collect();
+    if let Some(sp) = cut.rfind(' ') {
+        cut.truncate(sp);
+    }
+    format!("{cut}…")
+}
+
+/// The title bound into a plan body at assembly: the planner's `title`
+/// field when present and non-empty, else the summary's first prose line.
+/// Normalized + truncated — every plan gets a one-line title, never a
+/// paragraph.
+fn plan_title_from_summary(summary: &str, verdict_title: Option<&str>) -> String {
+    if let Some(t) = verdict_title.map(normalize_title).filter(|t| !t.is_empty()) {
+        return truncate_at(&t, TITLE_MAX_CHARS);
+    }
+    truncate_at(
+        &normalize_title(&approved_first_summary_line(summary)),
+        TITLE_MAX_CHARS,
+    )
+}
+
+/// The PR/commit title read back out of an approved plan body: the
+/// `# {title}` heading `assemble_plan_md` binds. Legacy bodies (the old
+/// `# Plan` heading) fall back to the first prose line, truncated — every
+/// stored plan gets a one-line title.
+fn plan_title(body: &str) -> String {
+    if let Some(line) = body.lines().find(|l| l.starts_with("# ")) {
+        let t = normalize_title(&line[2..]);
+        if !t.is_empty() && t != "Plan" {
+            return truncate_at(&t, TITLE_MAX_CHARS);
+        }
+    }
+    truncate_at(
+        &normalize_title(&approved_first_summary_line(body)),
+        TITLE_MAX_CHARS,
+    )
+}
+
+/// The PR body's one-line summary: the implementer's `summary` verdict
+/// field (what was actually built), collapsed to one line and hard-bound.
+/// Empty stays empty — the title alone carries the body then.
+fn summary_line(verdict: &ImplementerVerdict) -> String {
+    let raw = verdict.summary.as_deref().unwrap_or("").trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    truncate_at(&normalize_title(raw), SUMMARY_LINE_MAX_CHARS)
+}
+
+/// The record docs written into the worktree before `commit_all` so they
+/// ride the task commit: the approved plan VERBATIM (`plan.md`) and the
+/// implementation evidence (`evidence.md`). They are the durable record
+/// the PR body links to instead of carrying — agents and humans both read
+/// them from the repo, and they survive the merge.
+fn write_record_docs(
+    worktree: &Path,
+    task_id: u64,
+    plan: &PlanRow,
+    tier: RiskTier,
+    verdict: &ImplementerVerdict,
+    visuals: &[PrVisual],
+) -> Result<(), FlowError> {
+    let dir = worktree.join(factory_github::task_docs_dir(task_id));
+    std::fs::create_dir_all(&dir)?;
+    let plan_md = format!(
+        "<!-- factory task {task_id} · plan-hash {} · tier {tier:?} -->\n\n{}\n",
+        plan.hash, plan.body
+    );
+    std::fs::write(dir.join("plan.md"), plan_md)?;
+    let mut evidence_md = format!(
+        "<!-- factory task {task_id} · plan-hash {} -->\n\n\
+         # Implementation evidence\n\n\
+         ## Evidence\n\n{}\n\n\
+         ## Risk\n\n{}\n\n\
+         ## How to revert\n\n{}\n",
+        plan.hash,
+        verdict
+            .evidence
+            .as_deref()
+            .unwrap_or("(no evidence reported)"),
+        verdict.risk.as_deref().unwrap_or("unspecified"),
+        verdict
+            .how_to_revert
+            .as_deref()
+            .unwrap_or("git revert the task commit"),
+    );
+    if !visuals.is_empty() {
+        evidence_md.push_str("\n## Visual evidence\n\n");
+        evidence_md.push_str(&render_visuals(visuals));
+    }
+    std::fs::write(dir.join("evidence.md"), evidence_md)?;
+    Ok(())
+}
+
+/// The implementer's visual claims, validated against the worktree: an
+/// image MUST exist under the task's record-doc images directory (the
+/// claim is never trusted), mermaid source passes through as fenced
+/// markdown. Invalid claims are dropped with a warning on `out` — visuals
+/// decorate the PR, they never gate it.
+fn collect_visuals(
+    worktree: &Path,
+    task_id: u64,
+    owner: &str,
+    repo: &str,
+    claims: &[VisualEvidence],
+    out: &mut dyn Write,
+) -> Vec<PrVisual> {
+    let branch = factory_git::branch_name(task_id);
+    let images_prefix = format!("{}/images/", factory_github::task_docs_dir(task_id));
+    let mut visuals = Vec::new();
+    for c in claims {
+        match c.kind.trim() {
+            "mermaid" => match c.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(src) => visuals.push(PrVisual::Mermaid {
+                    source: src.to_string(),
+                }),
+                None => {
+                    let _ = writeln!(
+                        out,
+                        "task {task_id}: dropping visual — mermaid claim has no source"
+                    );
+                }
+            },
+            "image" => {
+                let Some(rel) = c.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) else {
+                    let _ = writeln!(
+                        out,
+                        "task {task_id}: dropping visual — image claim has no path"
+                    );
+                    continue;
+                };
+                let inside = rel.starts_with(&images_prefix);
+                if !inside || !worktree.join(rel).is_file() {
+                    let _ = writeln!(
+                        out,
+                        "task {task_id}: dropping visual — image `{rel}` is outside the task images dir or absent from the worktree"
+                    );
+                    continue;
+                }
+                visuals.push(PrVisual::Image {
+                    url: factory_github::task_raw_url(owner, repo, &branch, rel),
+                    caption: c.caption.clone(),
+                });
+            }
+            other => {
+                let _ = writeln!(
+                    out,
+                    "task {task_id}: dropping visual — unknown kind `{other}`"
+                );
+            }
+        }
+    }
+    visuals
 }
 
 /// The acceptance lines of an assembled/extended plan body, so a drift
@@ -2140,6 +2345,9 @@ fn plan_and_approve(
         // status == "plan": assemble the approval-bound body.
         let tier = map_tier(verdict.tier.as_deref().unwrap_or(""))?;
         let summary = verdict.summary.clone().unwrap_or_default();
+        // The PR/commit title, bound into the body as its first heading:
+        // approving the plan approves the exact title that ships.
+        let title = plan_title_from_summary(&summary, verdict.title.as_deref());
         let scope_paths = verdict.scope_paths.clone().unwrap_or_default();
         let protected = verdict.protected_path_decls.clone().unwrap_or_default();
         let criteria = verdict.acceptance_criteria.clone().unwrap_or_default();
@@ -2149,7 +2357,7 @@ fn plan_and_approve(
             ));
         }
         version += 1;
-        let body = assemble_plan_md(&summary, &scope_paths, &protected, &criteria);
+        let body = assemble_plan_md(&title, &summary, &scope_paths, &protected, &criteria);
         let hash = hash_body(&body);
         // The plan body becomes a stored row BEFORE it is an event: approval
         // binds to `(row id, hash)` and the daemon reads the implementation
@@ -2424,13 +2632,40 @@ mod tests {
         let scope = s(&["src/api/**"]);
         let protected = s(&["Dockerfile"]);
         let criteria = s(&["cargo test green"]);
-        let a = assemble_plan_md("add a field", &scope, &protected, &criteria);
-        let b = assemble_plan_md("add a field", &scope, &protected, &criteria);
+        let a = assemble_plan_md(
+            "Add the field",
+            "add a field",
+            &scope,
+            &protected,
+            &criteria,
+        );
+        let b = assemble_plan_md(
+            "Add the field",
+            "add a field",
+            &scope,
+            &protected,
+            &criteria,
+        );
         assert_eq!(hash_body(&a), hash_body(&b));
         assert_eq!(hash_body(&a).len(), 64);
+        // The title is the FIRST heading — approval binds the exact title
+        // that ships, and `plan_title` reads it back out.
+        assert!(a.starts_with("# Add the field\n"), "{a}");
+        assert_eq!(plan_title(&a), "Add the field");
+        // A different title is a different approval.
+        assert_ne!(
+            hash_body(&a),
+            hash_body(&assemble_plan_md(
+                "Ship the field",
+                "add a field",
+                &scope,
+                &protected,
+                &criteria
+            ))
+        );
         assert!(a.contains("add a field") && a.contains("src/api/**") && a.contains("Dockerfile"));
         assert!(a.contains("cargo test green"));
-        let no_protected = assemble_plan_md("x", &scope, &[], &criteria);
+        let no_protected = assemble_plan_md("Add the field", "x", &scope, &[], &criteria);
         assert!(no_protected.contains("- none"));
         assert_ne!(hash_body(&a), hash_body(&no_protected));
     }
@@ -2443,7 +2678,7 @@ mod tests {
         // emphasis is approval-bound, not a log line (11A §3, 8A §4). The
         // patterns ride the body because the hash must bind what the CI
         // judge will read (finding 6).
-        let base = assemble_plan_md("add a field", &s(&["src/api/**"]), &[], &s(&["green"]));
+        let base = assemble_plan_md("T", "add a field", &s(&["src/api/**"]), &[], &s(&["green"]));
         let paths = s(&["Makefile", ".github/workflows/ci.yml"]);
         let patterns = s(&["Makefile", ".github/workflows/**"]);
         let extended = extend_plan_md_protected(&base, &paths, &patterns);
@@ -2847,7 +3082,16 @@ secrets = []
         // The delta's decls (paths ∪ patterns) are what step 6 unions into
         // the PR body; the judge then finds every matched pattern.
         let delta_decls: Vec<String> = undeclared.iter().chain(patterns.iter()).cloned().collect();
-        let pr = pr_body(&delta, "EVIDENCE", "h", &delta_decls, &["g".to_string()]);
+        let docs = factory_github::task_doc_links("o", "R", "b", 1);
+        let pr = pr_body(
+            "Delta",
+            "",
+            &docs,
+            "h",
+            &delta_decls,
+            &["g".to_string()],
+            &[],
+        );
         let seg = pr
             .split(factory_verify::PROTECTED_DECL_MARKER)
             .nth(1)
@@ -2860,7 +3104,7 @@ secrets = []
         }
         // And the old path-only language genuinely FAILED those rules:
         // `deploy/**` is not a substring of `deploy/docker-compose.yml`.
-        let old_style = pr_body("P", "E", "h", &undeclared, &["g".to_string()]);
+        let old_style = pr_body("P", "", &docs, "h", &undeclared, &["g".to_string()], &[]);
         let seg = old_style
             .split(factory_verify::PROTECTED_DECL_MARKER)
             .nth(1)
@@ -3028,5 +3272,199 @@ secrets = []
             "both escalations are log facts, not swallowed collisions"
         );
         clean(&db_path);
+    }
+
+    #[test]
+    fn plan_title_is_one_line_never_a_paragraph() {
+        // The human fix: a chatty planner's first prose line used to
+        // become the whole PR title.
+        let chatty = "This task implements a dark-mode toggle by extending the existing theme \
+                      infrastructure in the settings panel, including new CSS custom properties, \
+                      a persistence layer in local storage, and a respect-for-system-preference \
+                      media query fallback.";
+        let body = assemble_plan_md(
+            "Add the dark-mode toggle",
+            chatty,
+            &s(&["src/**"]),
+            &[],
+            &s(&["green"]),
+        );
+        assert_eq!(plan_title(&body), "Add the dark-mode toggle");
+        // No title heading at all (legacy `# Plan` body): first prose
+        // line, truncated at the cap.
+        let legacy = format!("# Plan\n\n{chatty}\n");
+        let lt = plan_title(&legacy);
+        assert!(lt.chars().count() <= 73, "{lt}"); // 72 + the ellipsis
+        assert!(lt.ends_with('…'), "{lt}");
+        // A heading-shaped verdict title is normalized, not shipped raw.
+        assert_eq!(
+            plan_title_from_summary("whatever", Some("## Add the thing")),
+            "Add the thing"
+        );
+        // Empty/whitespace verdict title falls back to the summary's
+        // first prose line.
+        assert_eq!(
+            plan_title_from_summary("Ship it\n\nmore", Some("   ")),
+            "Ship it"
+        );
+        // Over-long verdict titles truncate at the last space.
+        let long = "word ".repeat(40);
+        let tt = plan_title_from_summary("x", Some(long.trim_end()));
+        assert!(tt.chars().count() <= 73 && tt.ends_with('…'), "{tt}");
+        assert!(!tt.contains("  "), "{tt}");
+    }
+
+    #[test]
+    fn summary_line_is_one_bound_line() {
+        let mut v = ImplementerVerdict {
+            status: "done".into(),
+            summary: Some("Built it.\n\nWith details.".into()),
+            evidence: None,
+            risk: None,
+            how_to_revert: None,
+            visuals: None,
+        };
+        assert_eq!(summary_line(&v), "Built it. With details.");
+        v.summary = None;
+        assert_eq!(summary_line(&v), "");
+        v.summary = Some("word ".repeat(100));
+        let sl = summary_line(&v);
+        assert!(sl.chars().count() <= 241 && sl.ends_with('…'), "{sl}");
+    }
+
+    #[test]
+    fn record_docs_carry_the_approved_words_and_evidence() {
+        let dir = std::env::temp_dir().join(format!("factory-flow-{}-docs", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tmp");
+        let plan_body = assemble_plan_md("T", "the summary", &s(&["src/**"]), &[], &s(&["green"]));
+        let plan = PlanRow {
+            id: 1,
+            hash: "deadbeef".into(),
+            body: plan_body.clone(),
+            tier: "tier1".into(),
+            scope_paths: s(&["src/**"]),
+            protected_path_decls: vec![],
+        };
+        let verdict = ImplementerVerdict {
+            status: "done".into(),
+            summary: Some("built it".into()),
+            evidence: Some("cargo test: 42 passed".into()),
+            risk: Some("none".into()),
+            how_to_revert: Some("git revert".into()),
+            visuals: None,
+        };
+        let visuals = vec![PrVisual::Mermaid {
+            source: "graph TD; A-->B".into(),
+        }];
+        write_record_docs(&dir, 1, &plan, RiskTier::Tier1, &verdict, &visuals).expect("docs");
+        let plan_md =
+            std::fs::read_to_string(dir.join("docs/factory/task-1/plan.md")).expect("plan.md");
+        // The approved words ride VERBATIM (the hash binds them).
+        assert!(plan_md.contains(&plan_body));
+        assert!(plan_md.contains("plan-hash deadbeef"));
+        let evidence_md = std::fs::read_to_string(dir.join("docs/factory/task-1/evidence.md"))
+            .expect("evidence.md");
+        assert!(evidence_md.contains("cargo test: 42 passed"));
+        assert!(evidence_md.contains("## Risk"));
+        assert!(evidence_md.contains("## How to revert"));
+        assert!(evidence_md.contains("```mermaid\ngraph TD; A-->B\n```"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_visuals_trusts_the_worktree_not_the_claim() {
+        let dir = std::env::temp_dir().join(format!("factory-flow-{}-vis", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let imgs = dir.join("docs/factory/task-1/images");
+        std::fs::create_dir_all(&imgs).expect("tmp");
+        std::fs::write(imgs.join("shot.png"), b"png").expect("image");
+        let claims = vec![
+            VisualEvidence {
+                kind: "mermaid".into(),
+                source: Some("graph TD; A-->B".into()),
+                path: None,
+                caption: None,
+            },
+            VisualEvidence {
+                kind: "image".into(),
+                source: None,
+                path: Some("docs/factory/task-1/images/shot.png".into()),
+                caption: Some("UI".into()),
+            },
+            // outside the task images dir
+            VisualEvidence {
+                kind: "image".into(),
+                source: None,
+                path: Some("images/elsewhere.png".into()),
+                caption: None,
+            },
+            // inside the dir but absent from the worktree
+            VisualEvidence {
+                kind: "image".into(),
+                source: None,
+                path: Some("docs/factory/task-1/images/ghost.png".into()),
+                caption: None,
+            },
+            // mermaid without source
+            VisualEvidence {
+                kind: "mermaid".into(),
+                source: None,
+                path: None,
+                caption: None,
+            },
+            // unknown kind
+            VisualEvidence {
+                kind: "video".into(),
+                source: None,
+                path: None,
+                caption: None,
+            },
+        ];
+        let mut sink: Vec<u8> = Vec::new();
+        let visuals = collect_visuals(&dir, 1, "o", "R", &claims, &mut sink);
+        assert_eq!(visuals.len(), 2, "{visuals:?}");
+        assert!(matches!(
+            &visuals[0],
+            PrVisual::Mermaid { source } if source == "graph TD; A-->B"
+        ));
+        match &visuals[1] {
+            PrVisual::Image { url, caption } => {
+                assert_eq!(
+                    url,
+                    "https://github.com/o/R/raw/factory/task-1/docs/factory/task-1/images/shot.png"
+                );
+                assert_eq!(caption.as_deref(), Some("UI"));
+            }
+            other => panic!("expected image, got {other:?}"),
+        }
+        // Every invalid claim dropped WITH a warning — silently dropped
+        // claims are how an agent's picture silently never renders.
+        let log = String::from_utf8(sink).expect("log");
+        assert_eq!(log.matches("dropping visual").count(), 4, "{log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_docs_are_never_scope_drift() {
+        let touched = s(&[
+            "docs/factory/task-1/plan.md",
+            "docs/factory/task-1/evidence.md",
+            "src/lib.rs",
+        ]);
+        let scope = s(&["src/**"]);
+        // Without the exemption the record docs WOULD be drift.
+        assert_eq!(
+            scope_drift(&scope, &touched),
+            s(&[
+                "docs/factory/task-1/plan.md",
+                "docs/factory/task-1/evidence.md"
+            ])
+        );
+        // With the constant exemption they are factory metadata, never
+        // drift — and the exemption is a constant, not planner input.
+        let mut scoped = scope.clone();
+        scoped.push(factory_github::RECORD_DOCS_SCOPE.to_string());
+        assert_eq!(scope_drift(&scoped, &touched), Vec::<String>::new());
     }
 }

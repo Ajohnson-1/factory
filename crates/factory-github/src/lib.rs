@@ -957,10 +957,113 @@ pub fn detect_outcome_regression(
     ))
 }
 
-/// The PR body: plan, evidence, the plan hash the implementer was bound to,
-/// the CI-facing declaration line, and a checklist naming exactly the
-/// onboarding §3 gate checks so the human reviewer confirms the same three
-/// things CI does.
+/// The record-doc directory for a task on its task branch: the approved
+/// plan (`plan.md`) and the implementation evidence (`evidence.md`) live
+/// here, committed with the task's work. The PR body LINKS to these docs
+/// instead of carrying their text — the body is the human surface, the
+/// docs are the durable record agents and humans both read.
+pub fn task_docs_dir(task_id: u64) -> String {
+    format!("docs/factory/task-{task_id}")
+}
+
+/// The scope-exempt prefix the record docs live under: factory metadata
+/// committed with every task, never scope drift. A CONSTANT in the
+/// orchestrator's drift check, never planner-declared — an agent cannot
+/// widen its own scope by naming a path inside it.
+pub const RECORD_DOCS_SCOPE: &str = "docs/factory/**";
+
+/// Proxy-safe raw URL for a file committed on the task branch.
+/// `raw.githubusercontent.com` is a HARD FAIL on a private repo (the image
+/// proxy fetches without auth); `github.com/.../raw/<ref>/...` rides the
+/// proxy and renders.
+pub fn task_raw_url(owner: &str, repo: &str, git_ref: &str, path: &str) -> String {
+    format!("https://github.com/{owner}/{repo}/raw/{git_ref}/{path}")
+}
+
+/// One record doc: the repo-relative display path a human reads, and the
+/// blob URL it links to. A RELATIVE link in a PR body resolves against
+/// the BASE branch, where the task's docs do not exist yet — the link
+/// must be absolute against the task branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocLink {
+    pub path: String,
+    pub url: String,
+}
+
+/// The task's two record docs, linked from the PR body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskDocs {
+    pub plan: DocLink,
+    pub evidence: DocLink,
+}
+
+pub fn task_doc_links(owner: &str, repo: &str, git_ref: &str, task_id: u64) -> TaskDocs {
+    let dir = task_docs_dir(task_id);
+    let blob =
+        |file: &str| format!("https://github.com/{owner}/{repo}/blob/{git_ref}/{dir}/{file}");
+    TaskDocs {
+        plan: DocLink {
+            path: format!("{dir}/plan.md"),
+            url: blob("plan.md"),
+        },
+        evidence: DocLink {
+            path: format!("{dir}/evidence.md"),
+            url: blob("evidence.md"),
+        },
+    }
+}
+
+/// One rendered visual-evidence item for a PR body / evidence doc.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum PrVisual {
+    /// A mermaid diagram (fenced source — GitHub renders mermaid
+    /// natively on PR pages).
+    Mermaid { source: String },
+    /// An image committed on the task branch, referenced by its
+    /// proxy-safe raw URL ([`task_raw_url`]).
+    Image {
+        url: String,
+        caption: Option<String>,
+    },
+}
+
+/// The shared visual-evidence renderer: mermaid blocks and inline images
+/// as markdown. [`pr_body`] and the orchestrator's evidence doc render
+/// through it, so both carry identical visuals.
+pub fn render_visuals(visuals: &[PrVisual]) -> String {
+    let mut out = String::new();
+    for v in visuals {
+        match v {
+            PrVisual::Mermaid { source } => {
+                out.push_str(&format!("```mermaid\n{}\n```\n\n", source.trim_end()));
+            }
+            PrVisual::Image { url, caption } => {
+                // Alt text: single line, `]` escaped (it would close the
+                // alt attribute early).
+                let alt = caption
+                    .as_deref()
+                    .unwrap_or("visual evidence")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .replace(']', "\\]");
+                out.push_str(&format!("![{alt}]({url})\n\n"));
+            }
+        }
+    }
+    out
+}
+
+/// The PR body: HUMAN-FIRST. One image at the top (the `pr-images` shape
+/// rule: inline `![...]()` required, `raw.githubusercontent.com` a hard
+/// fail — private repo, the proxy fetches without auth; placeholder until
+/// the M3 committed-PNG pipeline), the title and a one-line summary, links
+/// to the task's record docs ([`TaskDocs`] — the full plan and evidence
+/// live THERE, committed on the branch, never in this body), the plan
+/// hash, the CI-facing declaration line, the visual evidence, and the
+/// checklist naming exactly the repo's own gate checks so the human
+/// reviewer confirms the same things CI does.
 ///
 /// The `Protected paths:` line is the layer-3 contract (13A §2): the CI
 /// judge (`scripts/check_pr_policy.py`) demands the marker PLUS every
@@ -970,19 +1073,17 @@ pub fn detect_outcome_regression(
 /// protected touch then fails CI, which is the honest verdict: nothing
 /// was declared.
 ///
-/// The trailing image satisfies the `pr-images` shape rule (inline `![...]()`
-/// required, `raw.githubusercontent.com` a hard fail — private repo, the
-/// proxy fetches without auth). The real committed-PNG pipeline lands with
-/// M3; until then this is the placeholder reference.
 /// `checklist` is the repo's own gate list — `RepoConfig::pr_checklist()`
 /// (round-2 item 10): DiscordMod's floorplan rules used to be hardcoded
 /// here and rode every factory PR as fiction.
 pub fn pr_body(
-    plan_summary_md: &str,
-    evidence_md: &str,
+    title: &str,
+    summary_line: &str,
+    docs: &TaskDocs,
     plan_hash: &str,
     protected_path_decls: &[String],
     checklist: &[String],
+    visuals: &[PrVisual],
 ) -> String {
     let decls = if protected_path_decls.is_empty() {
         "none".to_string()
@@ -994,18 +1095,37 @@ pub fn pr_body(
         .map(|gate| format!("- [ ] {gate}"))
         .collect::<Vec<_>>()
         .join("\n");
-    format!(
-        "## Plan\n\n{plan_summary_md}\n\n## Evidence\n\n{evidence_md}\n\n\
-         plan-hash: {plan_hash}\n\n\
-         Protected paths: {decls}\n\n\
-         ### Pre-merge checklist\n\n{items}\n\n\
-         ![factory-task](https://github.com/Ajohnson-1/factory/raw/master/images/pr-placeholder.svg)\n"
-    )
+    let mut md = String::new();
+    // Image FIRST: the visual anchor of a human scanning the PR list.
+    md.push_str("![factory-task](https://github.com/Ajohnson-1/factory/raw/master/images/pr-placeholder.svg)\n\n");
+    md.push_str(title.trim());
+    md.push('\n');
+    let summary = summary_line.trim();
+    if !summary.is_empty() {
+        md.push('\n');
+        md.push_str(summary);
+        md.push('\n');
+    }
+    md.push_str(&format!(
+        "\nPlan: [{}]({}) · Evidence: [{}]({}) · plan-hash `{plan_hash}`\n",
+        docs.plan.path, docs.plan.url, docs.evidence.path, docs.evidence.url
+    ));
+    md.push_str(&format!("\nProtected paths: {decls}\n"));
+    if !visuals.is_empty() {
+        md.push_str("\n### Visual evidence\n\n");
+        md.push_str(&render_visuals(visuals));
+    }
+    md.push_str(&format!("\n### Pre-merge checklist\n\n{items}\n"));
+    md
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_docs() -> TaskDocs {
+        task_doc_links("o", "R", "factory/task-1", 1)
+    }
 
     #[test]
     fn pr_body_carries_all_gate_artifacts() {
@@ -1019,13 +1139,21 @@ mod tests {
         .iter()
         .map(|s| s.to_string())
         .collect();
-        let body = pr_body("PLAN SUMMARY", "EVIDENCE MD", "abc123", &[], &gates);
+        let body = pr_body(
+            "Add the toggle",
+            "Ships it.",
+            &test_docs(),
+            "abc123",
+            &[],
+            &gates,
+            &[],
+        );
         // §3 check names, verbatim.
         assert!(body.contains("floorplan matches the code (AGENT.MD §10)"));
         assert!(body.contains("PR details embed images (AGENT.MD §9)"));
         assert!(body.contains("fmt + clippy + test"));
         // The head-binding hash.
-        assert!(body.contains("plan-hash: abc123"));
+        assert!(body.contains("plan-hash `abc123`"));
         // pr-images gate: inline image syntax present...
         assert!(body.contains("!["));
         // ...and no raw.githubusercontent link (hard fail on the private repo).
@@ -1035,7 +1163,15 @@ mod tests {
     #[test]
     fn pr_body_checklist_is_the_repos_own_gates() {
         // A factory PR carries factory gates and none of DiscordMod's.
-        let body = pr_body("P", "E", "h", &[], &["policy-recheck".to_string()]);
+        let body = pr_body(
+            "P",
+            "E",
+            &test_docs(),
+            "h",
+            &[],
+            &["policy-recheck".to_string()],
+            &[],
+        );
         assert!(body.contains("- [ ] policy-recheck"), "{body}");
         assert!(!body.contains("floorplan"), "{body}");
         assert!(!body.contains("embed images"), "{body}");
@@ -1051,13 +1187,15 @@ mod tests {
         let declared = pr_body(
             "P",
             "E",
+            &test_docs(),
             "h",
             &["crates/factory-orchestrator/**".to_string()],
             &["g".to_string()],
+            &[],
         );
         let seg = declared.split("Protected paths:").nth(1).expect("marker");
         assert!(seg.contains("crates/factory-orchestrator/**"), "{declared}");
-        let none = pr_body("P", "E", "h", &[], &["g".to_string()]);
+        let none = pr_body("P", "E", &test_docs(), "h", &[], &["g".to_string()], &[]);
         let seg = none.split("Protected paths:").nth(1).expect("marker");
         assert!(seg.trim_start().starts_with("none"), "{none}");
         // The marker sits before the checklist so both humans and the
@@ -1069,12 +1207,113 @@ mod tests {
 
     #[test]
     fn pr_body_sections_in_order() {
-        let body = pr_body("S", "E", "h", &[], &["g".to_string()]);
+        // Human-first: image FIRST, then title, summary, doc links +
+        // hash, the CI declaration, the checklist. (The old body ended
+        // with the image after two document dumps — this is the fix.)
+        let body = pr_body(
+            "ZZTITLE",
+            "ZZSUMMARY",
+            &test_docs(),
+            "h",
+            &[],
+            &["g".to_string()],
+            &[],
+        );
         let at = |s: &str| body.find(s).expect("section missing");
-        assert!(at("## Plan") < at("## Evidence"));
-        assert!(at("## Evidence") < at("plan-hash:"));
-        assert!(at("plan-hash:") < at("### Pre-merge checklist"));
-        assert!(at("### Pre-merge checklist") < at("!["));
+        assert!(body.starts_with("![factory-task]("), "{body}");
+        assert!(at("![factory-task](") < at("ZZTITLE"));
+        assert!(at("ZZTITLE") < at("ZZSUMMARY"));
+        assert!(at("ZZSUMMARY") < at("Plan: ["));
+        assert!(at("Plan: [") < at("Protected paths:"));
+        assert!(at("Protected paths:") < at("### Pre-merge checklist"));
+        // An empty summary omits the paragraph, never an empty line.
+        let no_summary = pr_body(
+            "ZZTITLE",
+            "",
+            &test_docs(),
+            "h",
+            &[],
+            &["g".to_string()],
+            &[],
+        );
+        assert!(!no_summary.contains("ZZSUMMARY"));
+        assert!(no_summary.contains("ZZTITLE\n\nPlan: ["));
+    }
+
+    #[test]
+    fn pr_body_carries_no_plan_or_evidence_dump() {
+        // The plan and evidence live in the committed record docs; the
+        // human body LINKS to them and stays compact.
+        let body = pr_body("T", "S", &test_docs(), "h", &[], &["g".to_string()], &[]);
+        assert!(!body.contains("## Plan\n"));
+        assert!(!body.contains("## Evidence"));
+        assert!(body.contains("[docs/factory/task-1/plan.md]("));
+        assert!(body.contains("[docs/factory/task-1/evidence.md]("));
+        assert!(
+            body.len() < 2000,
+            "human body must stay compact: {} bytes",
+            body.len()
+        );
+    }
+
+    #[test]
+    fn pr_body_renders_visuals_above_the_checklist() {
+        let visuals = vec![
+            PrVisual::Mermaid {
+                source: "graph TD; A-->B".to_string(),
+            },
+            PrVisual::Image {
+                url: "https://github.com/o/R/raw/b/docs/factory/task-1/images/x.png".to_string(),
+                caption: Some("the UI".to_string()),
+            },
+        ];
+        let body = pr_body(
+            "T",
+            "S",
+            &test_docs(),
+            "h",
+            &[],
+            &["g".to_string()],
+            &visuals,
+        );
+        assert!(body.contains("### Visual evidence"));
+        assert!(body.contains("```mermaid\ngraph TD; A-->B\n```"));
+        assert!(body
+            .contains("![the UI](https://github.com/o/R/raw/b/docs/factory/task-1/images/x.png)"));
+        assert!(
+            body.find("### Visual evidence").unwrap()
+                < body.find("### Pre-merge checklist").unwrap()
+        );
+        // No raw.githubusercontent link (hard fail on the private repo).
+        assert!(!body.contains("raw.githubusercontent.com"));
+    }
+
+    #[test]
+    fn render_visuals_empty_and_alt_escaping() {
+        assert_eq!(render_visuals(&[]), "");
+        let v = vec![PrVisual::Image {
+            url: "u".to_string(),
+            caption: Some("a ] b\nc".to_string()),
+        }];
+        let out = render_visuals(&v);
+        // Caption collapses to one line; `]` escaped (it would close the
+        // alt attribute early).
+        assert!(out.contains("![a \\] b c](u)"), "{out}");
+    }
+
+    #[test]
+    fn task_doc_links_and_raw_url_shape() {
+        let d = task_doc_links("o", "R", "factory/task-9", 9);
+        assert_eq!(d.plan.path, "docs/factory/task-9/plan.md");
+        assert_eq!(
+            d.plan.url,
+            "https://github.com/o/R/blob/factory/task-9/docs/factory/task-9/plan.md"
+        );
+        assert_eq!(d.evidence.path, "docs/factory/task-9/evidence.md");
+        assert_eq!(
+            task_raw_url("o", "R", "b", "docs/factory/task-9/images/x.png"),
+            "https://github.com/o/R/raw/b/docs/factory/task-9/images/x.png"
+        );
     }
 
     #[test]

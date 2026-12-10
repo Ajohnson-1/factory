@@ -104,6 +104,14 @@ Declaration format: every matched pattern appears, verbatim, after a
 `Protected paths:` marker — in the approved plan row (layers 1–2) or the
 human-written PR body (layer 3). Substring, per pattern.
 
+The daemon-generated body carries the marker as ONE line of a
+human-first PR body (title, one-sentence summary, record-doc links,
+visuals, checklist); the full plan and evidence live in the record docs
+committed on the task branch — `docs/factory/task-<id>/plan.md` and
+`evidence.md` — which the body links to instead of carrying. The marker
+never moves into those docs: the judge runs from the BASE commit and
+reads only the body (plans/pr-humanization-plan-2026-12-10.md).
+
 ## 3. The bootstrap
 
 The paradox (M4-review §7#2): the PR that ADDS the factory entry defines

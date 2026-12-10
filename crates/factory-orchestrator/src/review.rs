@@ -2653,6 +2653,9 @@ mod tests {
             number: 37,
             head_sha: stale.clone(),
             merged: true,
+            // merged PRs are closed on GitHub too; the field is only read
+            // on the !merged branch, but the fixture must be honest.
+            closed: true,
             merge_sha: Some(squash.clone()),
         };
         let mut out = Vec::new();
@@ -2708,6 +2711,7 @@ mod tests {
             number: 37,
             head_sha: head.clone(),
             merged: true,
+            closed: true,
             merge_sha: Some(merge.clone()),
         };
         let mut out = Vec::new();
@@ -2782,6 +2786,7 @@ mod tests {
             number: 37,
             head_sha: sha40("b6bca65"),
             merged: true,
+            closed: true,
             merge_sha: Some(sha40("7e16f0d")),
         };
         let mut out = Vec::new();
@@ -2822,6 +2827,7 @@ mod tests {
             number: 37,
             head_sha: stale.clone(),
             merged: true,
+            closed: true,
             merge_sha: Some(sha40("7e16f0d")),
         };
         let mut out = Vec::new();
