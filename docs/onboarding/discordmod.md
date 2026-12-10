@@ -182,9 +182,12 @@ controls, not just code.
    differs from the repo copy; `[needs-human-check]` read the live compose file before
    touching deploy/**, and confirm whether 0.0.0.0 publish is intended. The retired
    laya container (`discordmod-laya-1`) was removed 2026-12-08 with the sidecar cutover.
-4. **Ad-hoc runner containers leak:** `discordmod-rust-gate:latest` ×2 with random names on
-   ports 18085/3807, up ~35-37 h — someone's gate runs with `--rm`-less `docker run`; the
-   factory MUST name its containers and clean up (`docker ps` output).
+4. ~~Ad-hoc runner containers leak~~ CLEANED 2026-12-10: the two stale
+   `discordmod-rust-gate:latest` containers (`hopeful_bhaskara`, `gifted_joliot`;
+   ports 18085/3807, up 10-11 days) were `docker rm -f`'d along with the
+   `discordmod-test-target` volume (~6.8 GB). Root cause stands: someone's gate
+   runs with `--rm`-less `docker run`; the factory MUST name its containers and
+   clean up (`docker ps` output).
 5. **Stale local state:** local `master` behind origin (§1); two leftover worktrees in
    `/tmp` (§1). Ask whether to prune them; always `git fetch` before branching.
 6. **Discord OAuth portal state:** `DISCORD_LOGIN_REDIRECT_URI` "must match the Discord dev
