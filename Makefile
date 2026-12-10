@@ -93,6 +93,15 @@ runner:
 	$(DOCKER) build -t factory-runner-rust:local images/runner-rust
 	rm images/runner-rust/.omp-binary
 
+# Agent runner for Node.js repos (discord-bot): node 22 + git + the omp agent
+# binary, same staged-build shape as `runner`. The repo gates (`npm ci`,
+# `npm test`) run inside it; npm registry egress rides the repo's
+# `registries` allowlist (registry.npmjs.org).
+runner-node:
+	cp $(HOME)/.local/bin/omp images/runner-node/.omp-binary
+	$(DOCKER) build -t factory-runner-node:local images/runner-node
+	rm images/runner-node/.omp-binary
+
 # The daemon: same compose service the host runs in production (sibling task
 # launches through the mounted socket; DB on the shared factory-home volume).
 daemon: image

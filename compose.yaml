@@ -61,6 +61,10 @@ services:
       # above — the daemon runs `git fetch` + `worktree add` inside it for
       # myQmanager tasks; path-identical sibling bind.
       - ${HOME}/myQmanager:${HOME}/myQmanager
+      # discord-bot checkout (registry `checkout`): same path-identical bind
+      # reason as the two above — the daemon runs `git fetch` + `worktree add`
+      # inside it for discord-bot tasks.
+      - ${HOME}/discord-bot:${HOME}/discord-bot
       - ${HOME}/factory-worktrees:${HOME}/factory-worktrees
       - ${HOME}/factory-traces:${HOME}/factory-traces
       # Minted per-launch task tokens (factory-github mint_token, 11A §5):
@@ -78,6 +82,13 @@ services:
       # second discordmod mount exists (round-2 item 13: the duplicate was
       # dead — nothing referenced its path).
       - ${HOME}/.ssh/factory_github_deploy_factory_ed25519:/run/secrets/github_deploy_key_factory:ro
+      # discord-bot entry's deploy_key: the host-default github identity —
+      # the only mounted key with push access to Ajohnson-1/discord-bot.
+      - ${HOME}/.ssh/factory_github_deploy_ed25519:/run/secrets/github_deploy_key_host:ro
+      # docker-ssh deploy key at the path the daemon resolves for
+      # DEFAULT_KEY_PATH (HOME=/root inside this container); the ssh runner
+      # uses BatchMode + StrictHostKeyChecking=accept-new (factory-deploy ssh.rs).
+      - ${HOME}/.ssh/factory_deploy_ed25519:/root/.ssh/factory_deploy_ed25519:ro
       - ${HOME}/factory-secrets/github_token:/run/secrets/github_token:ro
       - ${HOME}/.ssh/known_hosts:/run/secrets/discordmod_known_hosts:ro
     # omp auth files default to their host paths (factory-agent launch); the
