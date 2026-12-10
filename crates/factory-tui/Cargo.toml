@@ -1,0 +1,17 @@
+[package]
+name = "factory-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+factory-core.workspace = true
+serde_json.workspace = true
+factory-store = { path = "../factory-store" }
+ratatui.workspace = true
+crossterm.workspace = true
+
+[dev-dependencies]
+# Test fixtures only: Recorded.at is a chrono DateTime; production code
+# reaches chrono through factory-core's public types without naming it.
+chrono.workspace = true
