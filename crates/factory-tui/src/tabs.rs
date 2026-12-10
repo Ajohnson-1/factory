@@ -1,4 +1,4 @@
-//! The detail pane: the five-tab bar, the active tab's content (scrolled
+//! The detail pane: the six-tab bar, the active tab's content (scrolled
 //! by `detail_scroll`), the action bar (every offered action DISABLED —
 //! execution lands in Task 2), and the help overlay. Tab geometry comes
 //! from `layout::TAB_WIDTH` so hit-testing and drawing agree; the Events
@@ -7,7 +7,7 @@
 
 use ratatui::{
     layout::{Constraint, Layout, Rect},
-    text::{Line, Span},
+    text::{Line, Span, Text},
     widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState},
     Frame,
 };
@@ -21,15 +21,17 @@ use crate::actions;
 use crate::app::App;
 use crate::detail::DetailData;
 use crate::layout::TAB_WIDTH;
+use crate::md;
 use crate::theme;
 
-/// The five tabs, in order; the labels double as the tab-bar cells.
-pub const TAB_LABELS: [&str; 5] = [
+/// The six tabs, in order; the labels double as the tab-bar cells.
+pub const TAB_LABELS: [&str; 6] = [
     "[1 Overview]",
     "[2 Events]",
     "[3 Escalation]",
     "[4 Findings]",
     "[5 Runs]",
+    "[6 Plan]",
 ];
 
 /// Draw the detail pane: bordered block, tab bar on the first inner line,
@@ -41,12 +43,13 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
     let [bar, content] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
     draw_tab_bar(f, bar, app.tab);
     match app.detail.as_ref() {
-        Some(d) => match app.tab.min(4) {
+        Some(d) => match app.tab.min(5) {
             0 => overview(f, content, app, d),
             1 => events(f, content, app, d),
             2 => escalation(f, content, app, d),
             3 => findings(f, content, app, d),
-            _ => runs(f, content, app, d),
+            4 => runs(f, content, app, d),
+            _ => plan(f, content, app, d),
         },
         None => {
             let text = match app.selected_task_id() {
@@ -457,6 +460,51 @@ fn runs(f: &mut Frame, content: Rect, app: &App, d: &DetailData) {
     f.render_stateful_widget(table, content, &mut state);
 }
 
+// ---- Tab 6: Plan ---------------------------------------------------------
+
+/// The approved plan — the binding the running implementer is under (the
+/// `approvals` join, 11A §3) — rendered as markdown: the version/hash/tier
+/// header, then the body with headings styled, bullets, and dim code. When
+/// nothing is approved, the pending newest renders instead, marked, so the
+/// operator sees what a `factory approve` would bind. Reads only
+/// `DetailData` (the store calls live in detail.rs's zero-write load).
+fn plan(f: &mut Frame, content: Rect, app: &App, d: &DetailData) {
+    let (plan, pending) = match (&d.approved_plan, &d.latest_plan) {
+        (Some(p), _) => (Some(p), false),
+        (None, Some(p)) => (Some(p), true),
+        (None, None) => (None, false),
+    };
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    match plan {
+        None => lines.push(Line::from(Span::styled(
+            "(no plan version for this task)",
+            theme::md_dim(),
+        ))),
+        Some(p) => {
+            let marker = if pending { " · PENDING APPROVAL" } else { "" };
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "plan v{} · {} · {} · scope {} paths{} · {} protected decls",
+                    p.id,
+                    short_sha(&p.hash),
+                    p.tier,
+                    p.scope_paths.len(),
+                    marker,
+                    p.protected_path_decls.len()
+                ),
+                theme::tab_inactive(),
+            )));
+            lines.push(Line::from(""));
+            lines.extend(md::render(&p.body));
+        }
+    }
+    let scroll = paragraph_scroll(app.detail_scroll, lines.len(), content.height);
+    f.render_widget(
+        Paragraph::new(Text::from(lines)).scroll((scroll, 0)),
+        content,
+    );
+}
+
 // ---- Action bar ----------------------------------------------------------
 
 /// The action bar: the actions legal for the selected task's state, ALL
@@ -499,12 +547,12 @@ factory tui — help (press ? to close)
   g / G            top / bottom
   PgUp / PgDn      page up / down
   Enter / Tab      toggle board <-> detail focus
-  1-5              jump to detail tab (focus detail)
+  1-6              jump to detail tab (focus detail)
   Esc              close help / clear search / detail -> board
   /                text search (id repo state tier pr lease)
   f                cycle state filter
   r                cycle repo filter
-  q                quit (never while typing in search)
+  q / Ctrl-C       quit (q never while typing in search)
 
   mouse: click row/tab · double-click row opens detail · wheel scrolls
 
@@ -642,7 +690,7 @@ mod tests {
             approved_plan: Some(PlanRow {
                 id: 1,
                 hash: "approvedhash".to_string(),
-                body: String::new(),
+                body: "# TUI 1b: detail tabs\n\n## Scope\n\n- crates/factory-tui/**\n- docs/factory-tui.md\n\n```rust\nfn main() {}\n```\n\n**Approved** under the drift gate.\n".to_string(),
                 tier: "Tier2".to_string(),
                 scope_paths: vec![],
                 protected_path_decls: vec![],
@@ -668,7 +716,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_bar_renders_all_five_tabs() {
+    fn tab_bar_renders_all_six_tabs() {
         let app = app_with(0, TaskState::Escalated);
         let text = rendered(&app);
         for label in TAB_LABELS {
@@ -785,6 +833,64 @@ mod tests {
         }
         // The live run's stored status is replaced by the LIVE marker.
         assert!(!text.contains("running"), "runs:\n{text:?}");
+    }
+
+    #[test]
+    fn plan_tab_renders_title_body_and_metadata() {
+        let app = app_with(5, TaskState::Implementing);
+        let text = rendered(&app);
+        for expected in [
+            "plan v1 · approvedhash · Tier2",
+            "TUI 1b: detail tabs",
+            "Scope",
+            "• crates/factory-tui/**",
+            "fn main() {}",
+            "Approved under the drift gate.",
+        ] {
+            assert!(
+                text.contains(expected),
+                "plan tab missing {expected:?}:\n{text:?}"
+            );
+        }
+        assert!(
+            !text.contains("PENDING"),
+            "an approved plan must not read pending:\n{text:?}"
+        );
+    }
+
+    #[test]
+    fn plan_tab_falls_back_to_the_pending_plan_marked() {
+        let mut d = synthetic();
+        d.approved_plan = None;
+        d.latest_plan = Some(PlanRow {
+            id: 3,
+            hash: "pendinghash".to_string(),
+            body: "# Pending extension\n\n- more scope".to_string(),
+            tier: "Tier2".to_string(),
+            scope_paths: vec!["src/**".to_string()],
+            protected_path_decls: vec![],
+        });
+        let mut app = App::default();
+        app.set_snapshot(vec![task_row(41, TaskState::AwaitingPlanApproval)], Some(d));
+        app.tab = 5;
+        app.focus = Focus::Detail;
+        let text = rendered(&app);
+        assert!(text.contains("PENDING APPROVAL"), "{text:?}");
+        assert!(text.contains("Pending extension"), "{text:?}");
+        assert!(text.contains("plan v3 · pendinghash"), "{text:?}");
+    }
+
+    #[test]
+    fn plan_tab_no_plan_renders_the_placeholder() {
+        let mut d = synthetic();
+        d.approved_plan = None;
+        d.latest_plan = None;
+        let mut app = App::default();
+        app.set_snapshot(vec![task_row(41, TaskState::Received)], Some(d));
+        app.tab = 5;
+        app.focus = Focus::Detail;
+        let text = rendered(&app);
+        assert!(text.contains("(no plan version for this task)"), "{text:?}");
     }
 
     #[test]

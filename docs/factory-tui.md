@@ -1,7 +1,7 @@
 # factory tui — the live read-only task board
 
 `factory tui` renders the whole task board — the same rows `factory status`
-prints — as a live terminal pane with five per-task detail tabs. It is
+prints — as a live terminal pane with six per-task detail tabs. It is
 strictly read-only: the board crate's only store calls are reads (the full
 list under [Read-only guarantee](#read-only-guarantee)). No key, no poll
 tick, no render path writes anything; actions (approve, escalate, takeover,
@@ -32,7 +32,7 @@ board reads exactly the database the daemon writes.
   name is always rendered as text (color is never the only signal). A
   one-line filter strip at the bottom shows the active filters and the
   visible/total counts.
-- **Detail pane (60%)** — five tabs for the selected task:
+- **Detail pane (60%)** — six tabs for the selected task:
   1. **Overview** — state, `pre_escalation`, `pre_takeover`, review round,
      tier, PR, approved/pending plan hashes, head + CI rollup, token usage,
      lease (from the board row).
@@ -47,6 +47,10 @@ board reads exactly the database the daemon writes.
      rationale head) and the reviewer verdicts.
   5. **Runs** — agent runs (run id, role, status, tokens, started,
      finished); a run still open in the store is marked `LIVE`.
+  6. **Plan** — the approved plan the implementer is under (or the pending
+     newest, marked `PENDING APPROVAL`): a version/hash/tier/scope header,
+     then the body rendered as markdown — headings styled (H1 = the plan's
+     short title), bullets, dim code fences.
 - **Header** — poll cadence, visible/total task counts, focused pane.
 - **Action bar** — the actions the selected task's state offers (design §5
   table), all disabled, plus the reason line and any store error verbatim.
@@ -63,13 +67,14 @@ A store error, if a snapshot ever fails, prints in the action bar verbatim
 | `g` / `G` | top / bottom of the focused pane |
 | `PgUp` / `PgDn` | page the focused pane |
 | `Enter` / `Tab` | toggle board ↔ detail focus |
-| `1`–`5` | jump to detail tab (focuses detail) |
+| `1`–`6` | jump to detail tab (focuses detail) |
 | `Esc` | close help → clear search → detail back to board |
 | `/` | text search (id, repo, state, tier, pr, lease; case-insensitive) |
 | `f` | cycle the state filter (None → 14 states → None) |
 | `r` | cycle the repo filter (None → sorted repos → None) |
 | `?` | toggle the help overlay |
 | `q` | quit — in every mode **except** search input, where it types |
+| `Ctrl-C` | quit — from **every** mode, search input included (crossterm's raw mode clears ISIG, so the byte arrives as a key, never as SIGINT) |
 
 ## Mouse
 

@@ -60,3 +60,21 @@ pub fn tab_inactive() -> Style {
 pub fn action_disabled() -> Style {
     Style::default().add_modifier(Modifier::DIM)
 }
+
+/// Markdown heading styles for the Plan tab (colors live HERE, nowhere
+/// else — the theme rule): H1 is the plan's short title, the accent the
+/// tab leads with; H2 bold; deeper levels bold + dim.
+pub fn md_heading(level: usize) -> Style {
+    match level {
+        1 => Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+        2 => Style::default().add_modifier(Modifier::BOLD),
+        _ => Style::default().add_modifier(Modifier::BOLD | Modifier::DIM),
+    }
+}
+
+/// Markdown decoration: code fences, rules, quotes, table separators.
+pub fn md_dim() -> Style {
+    Style::default().add_modifier(Modifier::DIM)
+}

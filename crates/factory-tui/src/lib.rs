@@ -1,9 +1,12 @@
 //! The read-only live task board (`factory tui`): a board pane over
-//! `Store::all_tasks` plus five per-task detail tabs, refreshed by a poll
+//! `Store::all_tasks` plus six per-task detail tabs (Overview, Events,
+//! Escalation, Findings, Runs, Plan), refreshed by a poll
 //! thread every 500 ms (`FACTORY_TUI_POLL_MS` overrides). Keyboard
-//! (j/k/g/G/arrows/PgUp/PgDn, Enter/Tab focus, 1-5 tabs, f/r filters,
-//! `/` search, `?` help, `q` quit) and mouse (click row/tab, double-click
-//! opens detail, wheel scrolls the focused pane) both drive it.
+//! (j/k/g/G/arrows/PgUp/PgDn, Enter/Tab focus, 1-6 tabs, f/r filters,
+//! `/` search, `?` help, `q`/Ctrl-C quit) and mouse (click row/tab,
+//! double-click opens detail, wheel scrolls the focused pane) both drive
+//! it. Ctrl-C quits from every mode: crossterm's raw mode clears ISIG, so
+//! the byte arrives as a key, never as SIGINT.
 //!
 //! Zero-write contract: the crate's only store calls are reads —
 //! `all_tasks`, `project`, `replay`, `latest_escalation`,
@@ -19,6 +22,7 @@ pub mod app;
 pub mod board;
 pub mod detail;
 pub mod layout;
+pub mod md;
 pub mod poll;
 pub mod tabs;
 pub mod theme;
@@ -61,7 +65,7 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal, store: Store) -> io::Result
         }
         if event::poll(TICK).unwrap_or(false) {
             match event::read() {
-                Ok(Event::Key(key)) => app.handle_key(key.code),
+                Ok(Event::Key(key)) => app.handle_key_event(key),
                 Ok(Event::Mouse(m)) => {
                     let size = terminal.size()?;
                     app.handle_mouse(m, Rect::new(0, 0, size.width, size.height));

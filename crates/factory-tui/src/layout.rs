@@ -93,7 +93,7 @@ pub fn tab_at(a: &Areas, x: u16, y: u16) -> Option<usize> {
         return None;
     }
     let idx = (x - d.x - 1) as usize / TAB_WIDTH as usize;
-    if idx < 5 {
+    if idx < crate::tabs::TAB_LABELS.len() {
         Some(idx)
     } else {
         None
@@ -145,13 +145,14 @@ mod tests {
     #[test]
     fn tab_at_maps_cells_to_tabs() {
         // 160 cols like the render tests: the detail pane starts at 64 and
-        // all five 15-wide tab cells fit inside it.
+        // all six 15-wide tab cells fit inside it.
         let a = areas(Rect::new(0, 0, 160, 24));
         let d = a.detail;
         // Only the first inner line is the tab bar.
         assert_eq!(tab_at(&a, d.x + 1, d.y + 1), Some(0));
         assert_eq!(tab_at(&a, d.x + 1 + TAB_WIDTH, d.y + 1), Some(1));
         assert_eq!(tab_at(&a, d.x + 1 + 4 * TAB_WIDTH, d.y + 1), Some(4));
+        assert_eq!(tab_at(&a, d.x + 1 + 5 * TAB_WIDTH, d.y + 1), Some(5));
         assert_eq!(tab_at(&a, d.x + 1, d.y + 2), None);
         assert_eq!(tab_at(&a, d.x, d.y + 1), None);
     }
