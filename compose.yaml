@@ -57,12 +57,8 @@ services:
       # a human pull — git's own guards mean uncommitted work is never
       # overwritten (a dirty tree blocks the sync; a conflict aborts it).
       - ${HOME}/factory:${HOME}/factory
-      # myQmanager checkout (registry `checkout`): same reason as the two
-      # above — the daemon runs `git fetch` + `worktree add` inside it for
-      # myQmanager tasks; path-identical sibling bind.
-      - ${HOME}/myQmanager:${HOME}/myQmanager
       # discord-bot checkout (registry `checkout`): same path-identical bind
-      # reason as the two above — the daemon runs `git fetch` + `worktree add`
+      # reason as the factory bind above — the daemon runs `git fetch` + `worktree add`
       # inside it for discord-bot tasks.
       - ${HOME}/discord-bot:${HOME}/discord-bot
       - ${HOME}/factory-worktrees:${HOME}/factory-worktrees
