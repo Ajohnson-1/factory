@@ -5517,6 +5517,131 @@ spot_audit_every = 1
     }
 
     #[test]
+    fn claim_cap_finishes_in_flight_rows_before_starting_new_ones() {
+        // Owner decision 2026-12-10: with the cap raised to 4, the tick
+        // walk spends its credit on the OLDEST launch-capable rows first —
+        // in-flight tasks (Implementing, PrOpen) before freshly Approved
+        // ones — so the float finishes what it started instead of spraying
+        // new dispatches while old rows wait. `open_tasks()` is ORDER BY
+        // id; this pins that the credit order follows it, at the production
+        // value. The worker's registry is empty (worker_on), so every
+        // claimed row logs "repo ... not in registry; releasing" AFTER
+        // spending its credit — the claim trace without a container launch.
+        let (store, db_path) = temp_store("cap-finish-first");
+        let approve_to = |store: &Store, id: u64, impl_started: bool| {
+            store
+                .record(
+                    id,
+                    &TaskEvent::PlanningStarted {
+                        run_id: format!("factory-task{id}-planner-1"),
+                    },
+                    &format!("planning:{id}"),
+                )
+                .expect("planning");
+            store
+                .record(
+                    id,
+                    &TaskEvent::PlanGenerated {
+                        plan_version_id: 1,
+                        hash: "h".into(),
+                        tier: RiskTier::Tier2,
+                    },
+                    &format!("plan_generated:{id}:1"),
+                )
+                .expect("plan");
+            store
+                .record(
+                    id,
+                    &TaskEvent::PlanApproved {
+                        plan_version_id: 1,
+                        actor: "human".into(),
+                    },
+                    &format!("plan_approved:{id}:1"),
+                )
+                .expect("approve");
+            if impl_started {
+                store
+                    .record(
+                        id,
+                        &TaskEvent::ImplementationStarted {
+                            run_id: format!("factory-task{id}-implementer-1"),
+                        },
+                        &format!("impl:{id}"),
+                    )
+                    .expect("impl");
+            }
+        };
+        // Two in-flight rows (oldest ids): Implementing, then PrOpen.
+        let a = store.create_task("finish me first", "r").expect("create a");
+        approve_to(&store, a, true);
+        let b = store
+            .create_task("finish me second", "r")
+            .expect("create b");
+        approve_to(&store, b, true);
+        store
+            .record(
+                b,
+                &TaskEvent::PrCreated {
+                    pr_number: 1,
+                    head_sha: "abc".into(),
+                },
+                &format!("pr:{b}"),
+            )
+            .expect("pr");
+        // Three fresh Approved rows behind them.
+        let mut fresh = Vec::new();
+        for i in 0..3u64 {
+            let id = store
+                .create_task(&format!("fresh {i}"), "r")
+                .expect("create fresh");
+            approve_to(&store, id, false);
+            fresh.push(id);
+        }
+        let (worker, dir) = worker_on(&db_path, "cap-finish-first");
+        std::fs::write(
+            &worker.config_path,
+            "[settings]\nself_modification = false\nmax_parallel_tasks = 4\n",
+        )
+        .expect("registry settings");
+        let mut out = Vec::new();
+        let report = worker.tick(&mut out).expect("tick");
+        let log = String::from_utf8(out).expect("utf8");
+        // The 4th credit goes to the 4th-oldest row: the newest row is
+        // the one that waits — the in-flight rows and the older fresh
+        // rows all spent credit first.
+        let e = fresh[2];
+        assert!(
+            log.contains(&format!(
+                "task {e}: launch cap 4 reached (max_parallel_tasks)"
+            )),
+            "the newest row waits for the cap: {log}"
+        );
+        assert_eq!(
+            log.matches("launch cap").count(),
+            1,
+            "exactly one row hits the cap: {log}"
+        );
+        // Credit order follows id order: every older row's trace precedes
+        // the cap line.
+        let cap_at = log
+            .find(&format!("task {e}: launch cap"))
+            .expect("cap line");
+        for id in [a, b, fresh[0], fresh[1]] {
+            let at = log
+                .find(&format!("task {id}:"))
+                .unwrap_or_else(|| panic!("task {id} left no trace: {log}"));
+            assert!(at < cap_at, "task {id} must precede the cap line: {log}");
+        }
+        assert_eq!(
+            report.claimed, 0,
+            "nothing dispatches (empty registry): {log}"
+        );
+        assert_eq!(report.skipped, 5, "4 released + 1 capped: {log}");
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
     fn launch_eligible_credits_only_container_launches() {
         // The C5 credit predicate: implementation drives and review-cycle
         // watch launch containers and spend credit; the AwaitingMerge
