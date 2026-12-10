@@ -8,6 +8,17 @@
 # protected-path, and redaction enforcement live (2026-12-01).
 [settings]
 self_modification = true
+# Parallel-task float (C5): the owner raised the per-tick launch-claim cap
+# from the conservative default of 1 to 4 (owner decision 2026-12-10). The
+# walk is ORDER BY id, so credit is spent on in-flight rows first — finish
+# what is started, then fill. Pinned by the worker test
+# `claim_cap_finishes_in_flight_rows_before_starting_new_ones`.
+max_parallel_tasks = 4
+# Deployment note: the daemon reads its registry from the image-baked
+# /opt/factory/config/repos.toml (compose sets no FACTORY_CONFIG), so a
+# host-side edit reaches a running daemon via `docker cp` into the
+# container — or the next image rebuild bakes it in. The per-tick re-read
+# (11A §2) makes either delivery live within one poll, no restart.
 
 [[repos]]
 name = "discordmod"
