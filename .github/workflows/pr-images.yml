@@ -1,0 +1,65 @@
+# PR body image gate — the factory twin of DiscordMod ci.yml's pr-images
+# job (docs/onboarding/discordmod.md §3, DiscordMod AGENT.MD §9): every PR
+# body must END with a ## Screenshots section embedding at least one image.
+#
+# ADVISORY: this job is deliberately NOT in config/repos.toml's
+# required_checks — the daemon's ci_rollup only gates required checks, and
+# GitHub Free has no server-side enforcement anyway, so a red pr-images run
+# is visible but cannot block a factory PR before the gist pipeline is
+# proven. Promotion path: after the first renderable factory PRs, add
+# "pr-images" to the factory entry's required_checks (one-line human
+# registry edit).
+#
+# The body rides as a plain env var (BODY), never interpolated into the
+# script — the recheck.yml heredoc lesson: PR body text is
+# attacker-controlled and must not become executable shell. The quoted
+# 'PY' heredoc delimiter keeps the check itself free of shell expansion.
+#
+# Shape rules (all three reference DiscordMod AGENT.MD §9):
+#   (a) at least one inline ![...](...) image in the body;
+#   (b) hard fail on any image URL containing raw.githubusercontent.com
+#       (the auth-less GitHub image proxy cannot fetch it on a private
+#       repo — it never renders);
+#   (c) hard fail on any image URL matching github.com/<owner>/<repo>/raw/
+#       — the exact defect shape of the old placeholder (a 404 file, and a
+#       private-repo redirect to raw.githubusercontent.com). Gist URLs
+#       (gist.githubusercontent.com) contain neither banned substring.
+name: pr-images
+on:
+  pull_request:
+jobs:
+  pr-images:
+    name: pr-images
+    runs-on: ubuntu-24.04
+    steps:
+      - name: PR body embeds a renderable image (AGENT.MD §9)
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          body = os.environ.get("BODY", "")
+          images = re.findall(r"!\[[^\]]*\]\(([^)\s]+)\)", body)
+          if not images:
+              sys.exit(
+                  "FAIL §9 (DiscordMod AGENT.MD): PR body has no inline ![...](...) image — "
+                  "every factory PR body must end with a ## Screenshots section embedding at "
+                  "least one image"
+              )
+          for url in images:
+              if "raw.githubusercontent.com" in url:
+                  sys.exit(
+                      f"FAIL §9 (DiscordMod AGENT.MD): image URL {url!r} is "
+                      "raw.githubusercontent.com — the auth-less GitHub image proxy cannot "
+                      "fetch it on a private repo; host the asset as a secret gist instead"
+                  )
+              if re.search(r"github\.com/[^/]+/[^/]+/raw/", url):
+                  sys.exit(
+                      f"FAIL §9 (DiscordMod AGENT.MD): image URL {url!r} is a "
+                      "github.com/<owner>/<repo>/raw/ URL — it 404s or redirects to "
+                      "raw.githubusercontent.com on a private repo; use the gist raw URL "
+                      "with the revision hash pinned"
+                  )
+          print(f"pr-images: OK — {len(images)} inline image(s), none on a banned raw host")
+          PY

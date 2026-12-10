@@ -17,6 +17,12 @@ use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod pr_image;
+
+pub use pr_image::{
+    host_pr_image, resolve_gist_token, screenshots_section, OctoGist, PrImageAsset,
+};
+
 /// Everything review/CI judgment is bound to: the PR and its exact head.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrHead {
@@ -940,9 +946,10 @@ pub fn detect_outcome_regression(
 }
 
 /// The PR body: plan, evidence, the plan hash the implementer was bound to,
-/// the CI-facing declaration line, and a checklist naming exactly the
-/// onboarding §3 gate checks so the human reviewer confirms the same three
-/// things CI does.
+/// the CI-facing declaration line, a checklist naming exactly the onboarding
+/// §3 gate checks so the human reviewer confirms the same three things CI
+/// does, and — last, per DiscordMod AGENT.MD §9 — the `## Screenshots`
+/// section body the caller supplies.
 ///
 /// The `Protected paths:` line is the layer-3 contract (13A §2): the CI
 /// judge (`scripts/check_pr_policy.py`) demands the marker PLUS every
@@ -952,10 +959,16 @@ pub fn detect_outcome_regression(
 /// protected touch then fails CI, which is the honest verdict: nothing
 /// was declared.
 ///
-/// The trailing image satisfies the `pr-images` shape rule (inline `![...]()`
-/// required, `raw.githubusercontent.com` a hard fail — private repo, the
-/// proxy fetches without auth). The real committed-PNG pipeline lands with
-/// M3; until then this is the placeholder reference.
+/// The trailing `## Screenshots` section is the DiscordMod AGENT.MD §9
+/// contract: the body ENDS with an embedded image, always, and the
+/// gist-hosted raw URL (revision hash pinned) is the only form that renders
+/// in a private-repo PR body — `raw.githubusercontent.com` is a hard CI
+/// fail (the auth-less image proxy cannot fetch it), and the repo blob view
+/// at the head sha rides as a fallback link. The caller supplies the section
+/// body: the flow enforces the asset upstream (no committed `pr-assets/`
+/// asset fails the drive; §9 is absolute — no asset, no PR). The old
+/// hardcoded placeholder (a `github.com/<owner>/<repo>/raw/` URL to a file
+/// that never existed) is gone from the source for good.
 /// `checklist` is the repo's own gate list — `RepoConfig::pr_checklist()`
 /// (round-2 item 10): DiscordMod's floorplan rules used to be hardcoded
 /// here and rode every factory PR as fiction.
@@ -965,6 +978,7 @@ pub fn pr_body(
     plan_hash: &str,
     protected_path_decls: &[String],
     checklist: &[String],
+    screenshots_md: &str,
 ) -> String {
     let decls = if protected_path_decls.is_empty() {
         "none".to_string()
@@ -981,13 +995,23 @@ pub fn pr_body(
          plan-hash: {plan_hash}\n\n\
          Protected paths: {decls}\n\n\
          ### Pre-merge checklist\n\n{items}\n\n\
-         ![factory-task](https://github.com/Ajohnson-1/factory/raw/master/images/pr-placeholder.svg)\n"
+         ## Screenshots\n\n{screenshots_md}\n"
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The canned §9 embed the flow produces: a gist raw URL with the
+    /// revision hash pinned, plus the repo blob view at the head sha as the
+    /// fallback link.
+    fn canned_screenshots() -> String {
+        screenshots_section(
+            "https://gist.githubusercontent.com/factory/abc123/raw/def456/shot.svg",
+            "https://github.com/Ajohnson-1/factory/blob/def456/pr-assets/shot/shot.png",
+        )
+    }
 
     #[test]
     fn pr_body_carries_all_gate_artifacts() {
@@ -1001,7 +1025,15 @@ mod tests {
         .iter()
         .map(|s| s.to_string())
         .collect();
-        let body = pr_body("PLAN SUMMARY", "EVIDENCE MD", "abc123", &[], &gates);
+        let screenshots = canned_screenshots();
+        let body = pr_body(
+            "PLAN SUMMARY",
+            "EVIDENCE MD",
+            "abc123",
+            &[],
+            &gates,
+            &screenshots,
+        );
         // §3 check names, verbatim.
         assert!(body.contains("floorplan matches the code (AGENT.MD §10)"));
         assert!(body.contains("PR details embed images (AGENT.MD §9)"));
@@ -1012,12 +1044,27 @@ mod tests {
         assert!(body.contains("!["));
         // ...and no raw.githubusercontent link (hard fail on the private repo).
         assert!(!body.contains("raw.githubusercontent.com"));
+        // §9: the Screenshots section is present and carries the gist embed.
+        assert!(body.contains("## Screenshots"), "{body}");
+        assert!(
+            body.contains("https://gist.githubusercontent.com/factory/abc123/raw/def456/shot.svg"),
+            "{body}"
+        );
+        // The placeholder is gone: no input produces it again.
+        assert!(!body.contains("pr-placeholder.svg"), "{body}");
     }
 
     #[test]
     fn pr_body_checklist_is_the_repos_own_gates() {
         // A factory PR carries factory gates and none of DiscordMod's.
-        let body = pr_body("P", "E", "h", &[], &["policy-recheck".to_string()]);
+        let body = pr_body(
+            "P",
+            "E",
+            "h",
+            &[],
+            &["policy-recheck".to_string()],
+            &canned_screenshots(),
+        );
         assert!(body.contains("- [ ] policy-recheck"), "{body}");
         assert!(!body.contains("floorplan"), "{body}");
         assert!(!body.contains("embed images"), "{body}");
@@ -1030,16 +1077,18 @@ mod tests {
         // substring after the marker. Declared globs ride verbatim; an
         // empty decl list says `none` — an undeclared protected touch
         // then FAILS CI (the honest verdict), a declared one passes.
+        let screenshots = canned_screenshots();
         let declared = pr_body(
             "P",
             "E",
             "h",
             &["crates/factory-orchestrator/**".to_string()],
             &["g".to_string()],
+            &screenshots,
         );
         let seg = declared.split("Protected paths:").nth(1).expect("marker");
         assert!(seg.contains("crates/factory-orchestrator/**"), "{declared}");
-        let none = pr_body("P", "E", "h", &[], &["g".to_string()]);
+        let none = pr_body("P", "E", "h", &[], &["g".to_string()], &screenshots);
         let seg = none.split("Protected paths:").nth(1).expect("marker");
         assert!(seg.trim_start().starts_with("none"), "{none}");
         // The marker sits before the checklist so both humans and the
@@ -1051,12 +1100,45 @@ mod tests {
 
     #[test]
     fn pr_body_sections_in_order() {
-        let body = pr_body("S", "E", "h", &[], &["g".to_string()]);
+        let body = pr_body(
+            "S",
+            "E",
+            "h",
+            &[],
+            &["g".to_string()],
+            &canned_screenshots(),
+        );
         let at = |s: &str| body.find(s).expect("section missing");
         assert!(at("## Plan") < at("## Evidence"));
         assert!(at("## Evidence") < at("plan-hash:"));
         assert!(at("plan-hash:") < at("### Pre-merge checklist"));
-        assert!(at("### Pre-merge checklist") < at("!["));
+        // §9: the Screenshots section is LAST, and the image line sits
+        // inside it.
+        assert!(at("### Pre-merge checklist") < at("## Screenshots"));
+        assert!(at("## Screenshots") < at("!["));
+    }
+
+    #[test]
+    fn pr_body_never_carries_the_placeholder() {
+        // The defect pin: the old body appended
+        // `![factory-task](https://github.com/Ajohnson-1/factory/raw/master/images/pr-placeholder.svg)`
+        // — a file that never existed (404), and a github.com raw URL a
+        // private repo redirects to raw.githubusercontent.com, which the
+        // auth-less image proxy cannot fetch. No input may reintroduce
+        // that shape.
+        let body = pr_body(
+            "P",
+            "E",
+            "h",
+            &[],
+            &["g".to_string()],
+            &canned_screenshots(),
+        );
+        assert!(!body.contains("pr-placeholder"), "{body}");
+        assert!(
+            !body.contains("github.com/Ajohnson-1/factory/raw/"),
+            "{body}"
+        );
     }
 
     #[test]
