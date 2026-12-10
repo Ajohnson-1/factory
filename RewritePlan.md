@@ -19,7 +19,7 @@ is available for full cutover).
 | 8 | Reviewers | Correctness + security first. Maintainability at M5. |
 | 9 | Notifications | Terminal only. |
 | 10 | Budgets | Conservative per-tier defaults, tunable in config; reserved cleanup budget on exhaustion. |
-| 11 | Laya | Existing container at `127.0.0.1:8788` (`laya-typed-decisions`). v1 = record the dataset from day one; scoring via deterministic metrics + LLM judge. Laya adapter is a thin HTTP client, not an architectural dependency. |
+| 11 | Laya | Existing container at `127.0.0.1:8788` (`laya-typed-decisions`). v1 = record the dataset from day one; scoring via deterministic metrics + LLM judge. Laya adapter is a thin HTTP client, not an architectural dependency. **Retired 2026-12-08: replaced by OpenJev-Flash-9B-MLX served on omlx (192.168.0.126:8088) via `/v1/systemone`; the factory judge moved to `scripts/judge_openjev.py`.** |
 | 12 | Factory deployment | Factory daemon runs as a docker service on this host (same pattern as the discordmod compose stack), so the sandbox mechanism and the daemon runtime are the same thing. |
 | 13 | Toolchain | **Nothing is installed on the host.** cargo/rustc run in `rust:1-slim` containers (mounted workspace + cached target volume); the daemon and CLI ship as images; agent execution uses a per-language runner image with toolchain + `omp` + git baked in (DiscordMod: `factory-runner-rust`). The host needs only what it already has: docker, git, the omp binary (baked into the runner image at build time). |
 

@@ -35,7 +35,10 @@ and **overrides your harness role defaults**.
    reviews.
 3. Write the full plan into the `summary` field of your verdict (see
    Output): complete markdown, not a pointer to a file — nothing you
-   write to disk survives this run.
+   write to disk survives this run. Give the plan a one-line `title`
+   (Output): the imperative PR title, ≤72 chars, no trailing period —
+   the plan details stay in `summary`. Mermaid diagrams in `summary`
+   are welcome: they render in the plan record doc on GitHub.
 
 ## Ask when ambiguous
 
@@ -59,12 +62,14 @@ verdict instead of guessing silently.
 ## Output contract
 
 End your final message with **exactly one** fenced ` ```json ` block —
-the last thing in the message, nothing after it. Two shapes.
+the last thing in the message, nothing after it. Once the closing fence
+is written you are done: emit no further characters of any kind — no
+commentary, no tool calls, no tool-call markup.
 
 A plan:
 
 ```json
-{"status":"plan","tier":"tier1|tier2|tier3","summary":"<full plan markdown>","scope_paths":["glob/pattern/**"],"protected_path_decls":["glob/pattern"],"acceptance_criteria":["observable check","..."]}
+{"status":"plan","tier":"tier1|tier2|tier3","title":"<one-line PR title>","summary":"<full plan markdown>","scope_paths":["glob/pattern/**"],"protected_path_decls":["glob/pattern"],"acceptance_criteria":["observable check","..."]}
 ```
 
 or an ask:
@@ -73,6 +78,10 @@ or an ask:
 {"status":"ask","questions":["First question?","Second question?"]}
 ```
 
+- `title` — the PR title: ONE line, imperative, ≤72 chars, no trailing
+  period ("Add the dark-mode toggle"). It becomes the PR title and the
+  commit subject, and the approval binds it. Never a paragraph — the
+  plan details belong in `summary`.
 - `summary` — the entire plan as markdown: context, design, files to
   touch, test strategy, assumptions.
 - `scope_paths` — glob patterns of the paths you expect the change to

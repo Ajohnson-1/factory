@@ -28,6 +28,18 @@ CI-green PRs. Read `RewritePlan.md` before changing anything architectural.
 - Per-repo facts (build/test commands, protected paths): `docs/onboarding/`
 - Reviewer ground truth: `review-guide/`
 
+## Docs & the Obsidian vault
+
+- Repo docs are canonical (`docs/`, `review-guide/`, `plans/`, `research/`,
+  `RewritePlan.md`); the Obsidian vault at `~/vault-stack/vault` mirrors
+  them and syncs to devices over self-hosted LiveSync (M6).
+- When a change alters behavior or documented facts, update the repo doc in
+  the same change, then run `make sync-vault push-vault` to refresh the
+  vault. The mirror is edit-safe: notes edited on a device are skipped and
+  reported, never clobbered; `push-vault` replicates the vault to CouchDB.
+- Interactive architecture map: `http://192.168.0.157:4378/` (built with
+  the floorplan skill; regenerate after significant code changes).
+
 ## Milestones
 
 M0 done (this tree). M1: end-to-end single task → PR on DiscordMod, in-memory

@@ -14,6 +14,11 @@
 //! enforcement. Pushes are daemon-side with the ssh deploy key, never from
 //! task containers (the agent could `git push --force` master otherwise).
 
+//! Checkout sync (owner directive 2026-12-10) is the one operation that
+//! moves a checkout's OWN base branch: [`sync_base_branch`] keeps it at
+//! `origin/<base>` (fast-forward, or a merge commit when diverged) — never
+//! a push, never a rebase, never a force.
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -77,6 +82,45 @@ fn run_git(dir: &Path, args: &[&str], ssh_cmd: Option<&str>) -> Result<String, G
     }
 }
 
+/// Like [`run_git`], but a failure's text carries BOTH streams: the merge
+/// family reports its conflict/refusal narrative on stdout (git 2.39,
+/// verified in-container), and an operator-facing `Blocked` reason built
+/// from an empty stderr is noise. Success returns stdout exactly as
+/// [`run_git`] does.
+fn run_git_both(dir: &Path, args: &[&str], ssh_cmd: Option<&str>) -> Result<String, GitError> {
+    let cmd = format!("git -C {} {}", dir.display(), args.join(" "));
+    let mut command = Command::new("git");
+    command
+        .arg("-c")
+        .arg("safe.directory=*")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(ssh) = ssh_cmd {
+        command.env("GIT_SSH_COMMAND", ssh);
+    }
+    let out = command.output().map_err(|e| GitError::Failed {
+        cmd: cmd.clone(),
+        stderr: e.to_string(),
+    })?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        let mut text = String::from_utf8_lossy(&out.stderr).into_owned();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !stdout.trim().is_empty() {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(stdout.trim());
+        }
+        Err(GitError::Failed { cmd, stderr: text })
+    }
+}
+
 /// Refresh `origin/*` in the primary checkout from an EXPLICIT url before
 /// any branch point is cut. Daemon fetches never rely on the remote name
 /// or user-level git config: the checkout's `origin` may be a plain https
@@ -111,6 +155,192 @@ pub fn fetch_ssh(
     fetch_url(
         checkout,
         ssh_url,
+        Some(&ssh_identity(key_path, known_hosts)),
+    )
+}
+
+/// What one [`sync_base_branch`] pass did, or why it deliberately moved
+/// nothing. The daemon loop prints every non-`UpToDate` outcome verbatim:
+/// a sync that cannot finish is an operator fact (a dirty tree, a conflict,
+/// a missing branch), never a silent no-op.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncOutcome {
+    /// The local base branch is already at `origin/<base>`.
+    UpToDate,
+    /// Origin is fully contained in the local branch (the local branch
+    /// carries unpushed commits): nothing to do — the daemon never pushes,
+    /// so this is the quiet steady state of a human-first workflow.
+    LocalAhead,
+    /// The checkout has no local `<base>` branch: nothing to sync (the
+    /// daemon never creates one — a missing branch is a human fact).
+    NoLocalBranch,
+    /// The fetch brought no `origin/<base>`: the registry names a branch
+    /// that does not exist on the remote (or the remote moved it).
+    NoRemoteBranch,
+    /// The local branch was strictly behind and fast-forwarded to
+    /// `origin/<base>`; `from`/`to` are the shas either side of the move.
+    FastForwarded { from: String, to: String },
+    /// The local branch had DIVERGED (unpushed local commits) and
+    /// `origin/<base>` was merged into it: the merge commit records the
+    /// reconciliation, both sides' work is kept, nothing is rewritten.
+    Merged { local: String, remote: String },
+    /// Diverged and the merge conflicted: the merge was ABORTED whole —
+    /// branch, index, and working tree are exactly as before. A human
+    /// resolves; the daemon never picks a side.
+    Conflict,
+    /// Git refused the update (uncommitted changes the update would touch,
+    /// a lock, an unfinished merge): nothing moved; `reason` is git's own
+    /// text.
+    Blocked { reason: String },
+}
+
+/// Keep the checkout's local `<base_branch>` at `origin/<base_branch>`
+/// (owner directive 2026-12-10): fetch from the EXPLICIT `url` (same
+/// discipline as [`fetch_url`]), then fast-forward when the local branch is
+/// strictly behind, or MERGE `origin/<base>` into it when the two have
+/// diverged — the daemon's own merged PRs plus unpushed local commits is
+/// exactly this shape. The safety envelope is mechanical: git refuses an
+/// update that would dirty over uncommitted work (`Blocked`), a conflicted
+/// merge is aborted whole (`Conflict`), and the daemon never pushes,
+/// rebases, force-updates, or creates the branch — master moves only by
+/// human hands, the checkout only ever GAINS commits. The merge commit
+/// carries the daemon identity (never the checkout owner's) so the record
+/// is honest.
+pub fn sync_base_branch(
+    checkout: &Path,
+    url: &str,
+    base_branch: &str,
+    ssh_cmd: Option<&str>,
+) -> Result<SyncOutcome, GitError> {
+    // A merge already in progress belongs to a human (or to a pass that
+    // crashed mid-resolution — sync cannot tell, and `merge --abort` would
+    // destroy that resolution work): sync never touches an in-progress
+    // merge. The 2026-12-10 field edge: the daemon's own sync aborted an
+    // unresolved merge that was not its own.
+    if run_git(
+        checkout,
+        &["rev-parse", "-q", "--verify", "MERGE_HEAD"],
+        ssh_cmd,
+    )
+    .is_ok()
+    {
+        return Ok(SyncOutcome::Blocked {
+            reason: "a merge is already in progress (MERGE_HEAD) — sync leaves it alone"
+                .to_string(),
+        });
+    }
+    fetch_url(checkout, url, ssh_cmd)?;
+    let local_ref = format!("refs/heads/{base_branch}");
+    let remote_ref = format!("refs/remotes/origin/{base_branch}");
+    let local = match git_workdir(checkout, &["rev-parse", "--verify", &local_ref]) {
+        Ok(sha) => sha.trim().to_string(),
+        Err(_) => return Ok(SyncOutcome::NoLocalBranch),
+    };
+    let remote = match git_workdir(checkout, &["rev-parse", "--verify", &remote_ref]) {
+        Ok(sha) => sha.trim().to_string(),
+        Err(_) => return Ok(SyncOutcome::NoRemoteBranch),
+    };
+    if local == remote {
+        return Ok(SyncOutcome::UpToDate);
+    }
+    // Origin fully contained (local strictly ahead with unpushed commits):
+    // the sync's job — origin's content reaches the checkout — is already
+    // done, and the daemon never pushes, so this is a quiet steady state.
+    if run_git(
+        checkout,
+        &["merge-base", "--is-ancestor", &remote, &local],
+        ssh_cmd,
+    )
+    .is_ok()
+    {
+        return Ok(SyncOutcome::LocalAhead);
+    }
+    // Strictly behind (local is an ancestor of origin): fast-forward only —
+    // git itself refuses when uncommitted changes sit under the update.
+    if run_git(
+        checkout,
+        &["merge-base", "--is-ancestor", &local, &remote],
+        ssh_cmd,
+    )
+    .is_ok()
+    {
+        return match run_git_both(checkout, &["merge", "--ff-only", &remote], ssh_cmd) {
+            Ok(_) => Ok(SyncOutcome::FastForwarded {
+                from: local,
+                to: remote,
+            }),
+            Err(e) => Ok(SyncOutcome::Blocked {
+                reason: e.to_string(),
+            }),
+        };
+    }
+    // Diverged: merge origin/<base> into the local branch under the daemon
+    // identity. A conflict rolls the merge back whole; any other refusal
+    // (dirty tree, lock) moves nothing.
+    let msg = format!("factory: sync {base_branch} with origin/{base_branch}");
+    let merge = run_git_both(
+        checkout,
+        &[
+            "-c",
+            "user.name=factory daemon",
+            "-c",
+            "user.email=factory-daemon@localhost",
+            "merge",
+            "--no-edit",
+            "-m",
+            &msg,
+            &remote,
+        ],
+        ssh_cmd,
+    );
+    match merge {
+        Ok(_) => Ok(SyncOutcome::Merged { local, remote }),
+        Err(e) => {
+            let reason = e.to_string();
+            // RACE guard: a merge git refused because one is already
+            // UNCONCLUDED belongs to a human (started between the pre-check
+            // and this call) — `merge --abort` would destroy their
+            // resolution work. Leave it entirely alone.
+            if reason.contains("not concluded your merge") {
+                return Ok(SyncOutcome::Blocked { reason });
+            }
+            // Classification is STATE-based, not text-based: a conflicted
+            // merge leaves MERGE_HEAD behind (git's narrative lives on
+            // stdout, which only `run_git_both` folds into the reason),
+            // while a refused merge (dirty tree, lock) never started one.
+            // `--abort` restores the exact pre-merge state on a conflict
+            // and is a no-op error otherwise — the tree is never left
+            // mid-conflict for the next pass (or the human) to trip over.
+            let conflicted = run_git(
+                checkout,
+                &["rev-parse", "-q", "--verify", "MERGE_HEAD"],
+                ssh_cmd,
+            )
+            .is_ok()
+                || reason.contains("CONFLICT");
+            let _ = run_git(checkout, &["merge", "--abort"], ssh_cmd);
+            if conflicted {
+                Ok(SyncOutcome::Conflict)
+            } else {
+                Ok(SyncOutcome::Blocked { reason })
+            }
+        }
+    }
+}
+
+/// Deploy-key sync, the mirror of [`fetch_ssh`]'s identity: the repo's own
+/// key when the registry names one, the daemon default otherwise.
+pub fn sync_base_branch_ssh(
+    checkout: &Path,
+    ssh_url: &str,
+    base_branch: &str,
+    key_path: &Path,
+    known_hosts: &Path,
+) -> Result<SyncOutcome, GitError> {
+    sync_base_branch(
+        checkout,
+        ssh_url,
+        base_branch,
         Some(&ssh_identity(key_path, known_hosts)),
     )
 }
@@ -397,5 +627,231 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&fake_wt);
+    }
+
+    #[test]
+    fn sync_fast_forwards_a_strictly_behind_base_branch() {
+        let root = fixture("sync-ff");
+        let repo = root.join("repo");
+        let remote = root.join("remote");
+        let seed = root.join("seed");
+        // two new commits land on the remote behind the clone's back
+        std::fs::write(seed.join("one.txt"), "one\n").unwrap();
+        git(&seed, &["add", "-A"]);
+        git(&seed, &["commit", "-m", "one"]);
+        std::fs::write(seed.join("two.txt"), "two\n").unwrap();
+        git(&seed, &["add", "-A"]);
+        git(&seed, &["commit", "-m", "two"]);
+        git(&seed, &["push", remote.to_str().unwrap(), "master"]);
+
+        let out = sync_base_branch(&repo, remote.to_str().unwrap(), "master", None).unwrap();
+        match out {
+            SyncOutcome::FastForwarded { from, to } => {
+                assert_ne!(from, to);
+                assert_eq!(to, git(&remote, &["rev-parse", "master"]).trim());
+            }
+            other => panic!("expected FastForwarded, got {other:?}"),
+        }
+        // the working tree followed the branch
+        assert!(repo.join("two.txt").is_file());
+        assert_eq!(
+            git(&repo, &["rev-parse", "master"]).trim(),
+            git(&remote, &["rev-parse", "master"]).trim()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_up_to_date_moves_nothing() {
+        let root = fixture("sync-uptodate");
+        let repo = root.join("repo");
+        let remote = root.join("remote");
+        let out = sync_base_branch(&repo, remote.to_str().unwrap(), "master", None).unwrap();
+        assert_eq!(out, SyncOutcome::UpToDate);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_merges_a_diverged_base_branch_and_keeps_both_sides() {
+        let root = fixture("sync-merge");
+        let repo = root.join("repo");
+        let remote = root.join("remote");
+        let seed = root.join("seed");
+        // the unpushed-local-commit shape: a local-only ops note ...
+        std::fs::write(repo.join("local.txt"), "local\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-m", "local ops note"]);
+        // ... and a remote-only commit
+        std::fs::write(seed.join("remote.txt"), "remote\n").unwrap();
+        git(&seed, &["add", "-A"]);
+        git(&seed, &["commit", "-m", "remote work"]);
+        git(&seed, &["push", remote.to_str().unwrap(), "master"]);
+
+        let local_before = git(&repo, &["rev-parse", "master"]).trim().to_string();
+        let out = sync_base_branch(&repo, remote.to_str().unwrap(), "master", None).unwrap();
+        assert!(matches!(out, SyncOutcome::Merged { .. }), "got {out:?}");
+        // both sides' work is in the tree
+        assert!(repo.join("local.txt").is_file());
+        assert!(repo.join("remote.txt").is_file());
+        // the merge commit has two parents and the local commit is still an
+        // ancestor — nothing was rewritten
+        let sha = git(&repo, &["rev-parse", "master"]).trim().to_string();
+        let parents = git(&repo, &["rev-list", "--parents", "-n", "1", "master"]);
+        assert!(parents.starts_with(&sha), "{parents}");
+        assert_eq!(
+            parents.split_whitespace().count(),
+            3,
+            "merge commit: {parents}"
+        );
+        let ancestry = git(&repo, &["rev-list", "master"]);
+        assert!(
+            ancestry.lines().any(|l| l == local_before),
+            "local commit {local_before} was rewritten"
+        );
+        // the merge commit carries the daemon identity, never the checkout's
+        assert_eq!(
+            git(&repo, &["log", "-1", "--format=%an"]).trim(),
+            "factory daemon"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_blocks_when_uncommitted_changes_sit_under_the_update() {
+        let root = fixture("sync-blocked");
+        let repo = root.join("repo");
+        let remote = root.join("remote");
+        let seed = root.join("seed");
+        // the human's uncommitted edit, and a remote commit touching the
+        // SAME file: git must refuse, the sync must not force anything
+        std::fs::write(repo.join("README.md"), "human WIP\n").unwrap();
+        std::fs::write(seed.join("README.md"), "remote work\n").unwrap();
+        git(&seed, &["add", "-A"]);
+        git(&seed, &["commit", "-m", "remote readme"]);
+        git(&seed, &["push", remote.to_str().unwrap(), "master"]);
+
+        let head_before = git(&repo, &["rev-parse", "master"]).trim().to_string();
+        let out = sync_base_branch(&repo, remote.to_str().unwrap(), "master", None).unwrap();
+        match out {
+            SyncOutcome::Blocked { reason } => {
+                assert!(
+                    reason.contains("local changes") || reason.contains("merge"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+        // nothing moved: branch and the human's file are exactly as before
+        assert_eq!(git(&repo, &["rev-parse", "master"]).trim(), head_before);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("README.md")).unwrap(),
+            "human WIP\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_conflict_aborts_whole_and_leaves_the_tree_alone() {
+        let root = fixture("sync-conflict");
+        let repo = root.join("repo");
+        let remote = root.join("remote");
+        let seed = root.join("seed");
+        // both sides edit the same line: local commit vs remote commit
+        std::fs::write(repo.join("README.md"), "local resolution\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-m", "local edit"]);
+        std::fs::write(seed.join("README.md"), "remote resolution\n").unwrap();
+        git(&seed, &["add", "-A"]);
+        git(&seed, &["commit", "-m", "remote edit"]);
+        git(&seed, &["push", remote.to_str().unwrap(), "master"]);
+
+        let head_before = git(&repo, &["rev-parse", "master"]).trim().to_string();
+        let out = sync_base_branch(&repo, remote.to_str().unwrap(), "master", None).unwrap();
+        assert_eq!(out, SyncOutcome::Conflict);
+        // the merge is gone: branch unmoved, no MERGE_HEAD, file untouched
+        assert_eq!(git(&repo, &["rev-parse", "master"]).trim(), head_before);
+        assert!(git_workdir(&repo, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_err());
+        assert_eq!(
+            std::fs::read_to_string(repo.join("README.md")).unwrap(),
+            "local resolution\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_reports_missing_branches_instead_of_guessing() {
+        let root = fixture("sync-missing");
+        let repo = root.join("repo");
+        let remote = root.join("remote");
+        // no local branch named `nope`
+        let out = sync_base_branch(&repo, remote.to_str().unwrap(), "nope", None).unwrap();
+        assert_eq!(out, SyncOutcome::NoLocalBranch);
+        // a local-only branch with no origin counterpart
+        git(&repo, &["branch", "feature"]);
+        let out = sync_base_branch(&repo, remote.to_str().unwrap(), "feature", None).unwrap();
+        assert_eq!(out, SyncOutcome::NoRemoteBranch);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_is_quiet_when_the_local_branch_is_ahead() {
+        // the human-first steady state: an unpushed local commit on top of
+        // origin. Origin is fully contained, so the sync does nothing — and
+        // crucially makes NO merge commit (the daemon never pushes, and a
+        // no-op "merge" every throttle window would be daemon spam).
+        let root = fixture("sync-ahead");
+        let repo = root.join("repo");
+        let remote = root.join("remote");
+        std::fs::write(repo.join("ops.txt"), "unpushed note\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-m", "local ops note"]);
+        let head = git(&repo, &["rev-parse", "master"]).trim().to_string();
+        let out = sync_base_branch(&repo, remote.to_str().unwrap(), "master", None).unwrap();
+        assert_eq!(out, SyncOutcome::LocalAhead);
+        assert_eq!(git(&repo, &["rev-parse", "master"]).trim(), head);
+        // seed commit + local commit, nothing more: no merge commit
+        assert_eq!(git(&repo, &["rev-list", "--count", "master"]).trim(), "2");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_never_touches_an_in_progress_merge() {
+        // The 2026-12-10 field edge: a human's (or a crashed pass's) merge
+        // mid-resolution must survive the sync untouched — no abort, no
+        // branch move, no conflict-marker cleanup.
+        let root = fixture("sync-inprogress");
+        let repo = root.join("repo");
+        let remote = root.join("remote");
+        let seed = root.join("seed");
+        // diverge both sides on the same line, then start the merge by hand
+        std::fs::write(repo.join("README.md"), "local resolution\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-m", "local edit"]);
+        std::fs::write(seed.join("README.md"), "remote resolution\n").unwrap();
+        git(&seed, &["add", "-A"]);
+        git(&seed, &["commit", "-m", "remote edit"]);
+        git(&seed, &["push", remote.to_str().unwrap(), "master"]);
+        fetch_url(&repo, remote.to_str().unwrap(), None).unwrap();
+        let _ = git_workdir(&repo, &["merge", "--no-edit", "refs/remotes/origin/master"]);
+        // the merge is conflicted and UNCONCLUDED: MERGE_HEAD exists
+        assert!(git_workdir(&repo, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok());
+        let head = git(&repo, &["rev-parse", "master"]).trim().to_string();
+
+        let out = sync_base_branch(&repo, remote.to_str().unwrap(), "master", None).unwrap();
+        match out {
+            SyncOutcome::Blocked { reason } => {
+                assert!(reason.contains("already in progress"), "{reason}");
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+        // the human's merge state is EXACTLY as they left it
+        assert!(git_workdir(&repo, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok());
+        assert_eq!(git(&repo, &["rev-parse", "master"]).trim(), head);
+        let readme = std::fs::read_to_string(repo.join("README.md")).unwrap();
+        assert!(
+            readme.contains("<<<<<<<"),
+            "conflict markers must survive: {readme:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

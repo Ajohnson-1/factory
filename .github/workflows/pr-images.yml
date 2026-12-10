@@ -1,6 +1,10 @@
 # PR body image gate — the factory twin of DiscordMod ci.yml's pr-images
 # job (docs/onboarding/discordmod.md §3, DiscordMod AGENT.MD §9): every PR
-# body must END with a ## Screenshots section embedding at least one image.
+# body must embed at least one renderable inline image. Design A
+# (2026-12-10): the factory body carries the §9 gist screenshot in its
+# Visual evidence section — there is no trailing ## Screenshots section
+# (DiscordMod's own bodies still end with one; the factory twin borrows
+# §9's renderability rules, not its placement).
 #
 # ADVISORY: this job is deliberately NOT in config/repos.toml's
 # required_checks — the daemon's ci_rollup only gates required checks, and
@@ -44,8 +48,8 @@ jobs:
           if not images:
               sys.exit(
                   "FAIL §9 (DiscordMod AGENT.MD): PR body has no inline ![...](...) image — "
-                  "every factory PR body must end with a ## Screenshots section embedding at "
-                  "least one image"
+                  "every factory PR body must embed at least one renderable image (the §9 "
+                  "gist screenshot rides in the Visual evidence section)"
               )
           for url in images:
               if "raw.githubusercontent.com" in url:

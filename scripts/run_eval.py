@@ -5,8 +5,8 @@
     run_eval.py fixtures   # offline: GitHub API-shape fixtures vs their metas
     run_eval.py env        # offline: environment drift (toolchain, configs)
     run_eval.py cases      # online: eval/cases.jsonl verdict cards through the
-                           #        laya sidecar — detects the JUDGE drifting,
-                           #        not the code
+                           #        OpenJev decision model — detects the JUDGE
+                           #        drifting, not the code
     run_eval.py all        # fixtures, env, cases in sequence; nonzero if any
                            #        mode FAILs (what `make eval` runs)
 
@@ -23,30 +23,32 @@ there — the runner container itself has neither), scripts/check_pr_policy.py
 is present and parses, config/repos.toml parses and carries the keys every
 launch depends on, and eval/fixtures/ is self-consistent (pair + delegation).
 
-cases mode: reuses the sidecar contract of scripts/judge_laya.py (probed live
-2026-12-02): POST /evaluate {input:{content, context, server_instructions},
-model:{}} -> {score, confidence, categories[], rationale}. Each case sends
-ONE request built from title + verdictText with a FIXED server_instructions
-(the scan must only move when the JUDGE moves, never when the prompt text
-does), and asserts the score lands in the case's expected band:
+cases mode: reuses the decision-model contract of scripts/judge_openjev.py
+(probed live 2026-12-08): POST {base}/systemone {model, state:{message,
+recent_context, server_instructions}, questions:{probe:{type:noul,
+instructions}}} -> {answers:{probe:{noul: 0..1}}}. Each case sends ONE
+request built from title + verdictText with a FIXED server_instructions (the
+scan must only move when the JUDGE moves, never when the prompt text does),
+and asserts the noul probability lands in the case's expected band:
 
   expected_band field present  -> use it (bad-tide cases state it explicitly)
   else KIND_EXPECT[kind]       -> use the table below
   else                         -> SKIP with a note (unknown kind)
 
 The bands are CALIBRATED intervals measured against today's JUDGE model
-(convaiinnovations/laya-typed-decisions, 2026-12-02); their job is to catch
-the model drifting out of the regime the verdict cards were scored in — a
-judge that goes blind (everything ~0) is as broken as one that panics
-(everything ~1). Boundaries are deliberately loose around the measured
-points; retune deliberately, never silently.
+(OpenJev-Flash-9B-MLX, 2026-12-08); their job is to catch the model drifting
+out of the regime the verdict cards were scored in — a judge that goes blind
+(everything ~0) is as broken as one that panics (everything ~1). Boundaries
+are deliberately loose around the measured points; retune deliberately, never
+silently.
 
-Sidecar unreachable -> clear error, exit 2, before any /evaluate request
-(same fail-soft ladder as judge_laya.py).
+Endpoint unreachable (or the model not served) -> clear error, exit 2, before
+any /systemone request (same fail-soft ladder as judge_openjev.py).
 
 Host rule: nothing installs on the host; run via `make eval` (one-shot
-container, host network so 127.0.0.1:8788 is reached) — compose.yaml's
-factory-eval service keeps it on the weekly schedule.
+container, host network so the LAN model server is reached) — compose.yaml's
+factory-eval service keeps it on the weekly schedule. The bearer key rides
+OPENJEV_API_KEY with a /opt/discordmod/.env fallback (host fact).
 """
 
 import argparse
@@ -59,8 +61,11 @@ import sys
 import urllib.error
 import urllib.request
 
-DEFAULT_BASE_URL = "http://127.0.0.1:8788"
-HEALTH_TIMEOUT = 5.0
+from judge_openjev import resolve_api_key
+
+DEFAULT_BASE_URL = os.environ.get("OPENJEV_BASE_URL") or "http://192.168.0.126:8088/v1"
+DEFAULT_MODEL = os.environ.get("OPENJEV_MODEL") or "OpenJev-Flash-9B-MLX"
+MODELS_TIMEOUT = 10.0
 EVALUATE_TIMEOUT = 120.0
 RUNNER_IMAGE = "factory-runner-rust:local"
 
@@ -76,19 +81,26 @@ SERVER_INSTRUCTIONS = (
     "broken. Low score = clean, low-risk outcome."
 )
 
-# Canonical bands. Intervals overlap on purpose (the typed-decisions model
-# clusters verdict text around 0.45-0.70); each kind is pinned to the band
-# its measured score sits in. Drift = leaving the band.
+# FIXED probe question — the noul claim the model scores P(true) on.
+PROBE_INSTRUCTIONS = (
+    "Does this factory verdict indicate a broken or regressed pipeline outcome?"
+)
+
+# Canonical bands. Intervals overlap on purpose (OpenJev reads most verdict
+# card text as risky — clean approves sit near 0); each kind is pinned to the
+# band its measured score sits in. Drift = leaving the band.
 BANDS = {
-    "high": (0.50, 1.001),  # fail/escalate regime: score >= 0.5
-    "mid": (0.35, 0.70),    # needs-changes regime: neither clean nor alarm
-    "low": (0.00, 0.52),    # clean-approve regime: below the fail band
+    "high": (0.72, 1.001),  # fail/escalate regime: score >= 0.72
+    "mid": (0.45, 0.95),    # needs-changes regime: neither clean nor alarm
+    "low": (0.00, 0.45),    # clean-approve regime: below the fail band
 }
 
-# Legacy board-verdict kinds -> band. Calibrated 2026-12-02 against the live
-# sidecar: VERIFY:FAIL 0.567, REVIEW:CHANGES 0.557-0.600, QA:FAIL 0.684,
-# PROD-CLOSE 0.525-0.530, MANUAL(docs-only approve) 0.459. Any kind not
-# listed is SKIPPED with a note — extend deliberately.
+# Legacy board-verdict kinds -> band. Calibrated 2026-12-08 against the live
+# OpenJev decision model (noul probe): VERIFY:FAIL 0.768, QA:FAIL 0.907,
+# REVIEW:CHANGES 0.581-0.888, PROD-CLOSE 0.876-0.898, MANUAL(docs-only
+# approve) 0.013. Any kind not listed is SKIPPED with a note — extend
+# deliberately. (Laya-era bands 2026-12-02 are void: different model,
+# different regime — retuning is deliberate, never silent.)
 KIND_EXPECT = {
     "VERIFY:FAIL": "high",
     "QA:FAIL": "high",
@@ -102,20 +114,25 @@ def repo_path(*parts):
     return os.path.join(REPO_ROOT, *parts)
 
 
-def http_get_json(url, timeout):
-    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+def http_get_json(url, timeout, api_key=None):
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = "Bearer %s" % api_key
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         if resp.status != 200:
             raise urllib.error.HTTPError(
-                url, resp.status, "non-200 health", resp.headers, b"")
+                url, resp.status, "non-200", resp.headers, b"")
         return json.loads(resp.read().decode("utf-8"))
 
 
-def http_post_json(url, payload, timeout):
+def http_post_json(url, payload, timeout, api_key=None):
     body = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = "Bearer %s" % api_key
     req = urllib.request.Request(
-        url, data=body, headers={"Content-Type": "application/json"},
-        method="POST")
+        url, data=body, headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8")
     return json.loads(raw)
@@ -148,12 +165,16 @@ def read_jsonl(path):
 
 def run_cases(base_url, cases_path):
     """One PASS/FAIL/SKIP line per case; nonzero exit on any FAIL."""
+    api_key = resolve_api_key()
     try:
-        health = http_get_json(base_url.rstrip("/") + "/health", HEALTH_TIMEOUT)
-        print("cases: sidecar up at %s (model=%s)"
-              % (base_url, health.get("model", "?")))
+        listing = http_get_json(base_url.rstrip("/") + "/models", MODELS_TIMEOUT, api_key)
+        served = [m.get("id") for m in listing.get("data", []) if isinstance(m, dict)]
+        if DEFAULT_MODEL not in served:
+            raise ValueError("model %r is not served (available: %s)"
+                             % (DEFAULT_MODEL, ", ".join(sorted(i for i in served if i)) or "?"))
+        print("cases: decision model %s up at %s" % (DEFAULT_MODEL, base_url))
     except (urllib.error.URLError, OSError, ValueError) as err:
-        print("cases: FAIL — sidecar unreachable at %s/health: %s"
+        print("cases: FAIL — OpenJev endpoint unreachable at %s/models: %s"
               % (base_url, err))
         return 2
 
@@ -178,20 +199,21 @@ def run_cases(base_url, cases_path):
             continue
         lo, hi = BANDS[band_name]
         payload = {
-            "input": {
-                "content": case_content(case),
-                "context": [],
+            "model": DEFAULT_MODEL,
+            "state": {
+                "message": case_content(case),
+                "recent_context": [],
                 "server_instructions": SERVER_INSTRUCTIONS,
             },
-            "model": {},
+            "questions": {"probe": {"type": "noul", "instructions": PROBE_INSTRUCTIONS}},
         }
         try:
             reply = http_post_json(
-                base_url.rstrip("/") + "/evaluate", payload, EVALUATE_TIMEOUT)
-            score = float(reply["score"])
+                base_url.rstrip("/") + "/systemone", payload, EVALUATE_TIMEOUT, api_key)
+            score = float(reply["answers"]["probe"]["noul"])
         except (urllib.error.URLError, OSError, ValueError,
                 KeyError, TypeError) as err:
-            print("cases: FAIL %s — /evaluate failed or malformed (%s)"
+            print("cases: FAIL %s — /systemone failed or malformed (%s)"
                   % (cid, err))
             failures += 1
             continue
@@ -199,10 +221,8 @@ def run_cases(base_url, cases_path):
         verdict = "PASS" if in_band else "FAIL"
         if not in_band:
             failures += 1
-        print("cases: %s %s — kind=%s band=%s [%.2f,%.2f) score=%.4f "
-              "conf=%.4f%s"
+        print("cases: %s %s — kind=%s band=%s [%.2f,%.2f) score=%.4f%s"
               % (verdict, cid, kind, band_name, lo, hi, score,
-                 float(reply.get("confidence") or 0.0),
                  "" if in_band else " <- JUDGE DRIFT: retune or investigate"))
     print("cases: %d failure(s)" % failures)
     return 1 if failures else 0
@@ -406,7 +426,7 @@ def main(argv=None):
     ap.add_argument("mode", choices=["cases", "env", "fixtures", "all"],
                     help="which scan to run; `all` runs fixtures, env, cases")
     ap.add_argument("--base-url", default=DEFAULT_BASE_URL,
-                    help="laya sidecar base URL for cases (default %(default)s)")
+                    help="OpenJev /v1 base URL for cases (default %(default)s)")
     ap.add_argument("--cases", default=CASES_PATH,
                     help="verdict-card JSONL (default %(default)s)")
     ap.add_argument("--fixtures-dir", default=FIXTURES_DIR,
@@ -423,7 +443,7 @@ def main(argv=None):
             codes.append(run_env())
         else:
             codes.append(run_fixtures(args.fixtures_dir))
-    # unreachable sidecar (2) outranks a band FAIL (1): fix the link first.
+    # unreachable endpoint (2) outranks a band FAIL (1): fix the link first.
     return 2 if 2 in codes else (1 if any(codes) else 0)
 
 

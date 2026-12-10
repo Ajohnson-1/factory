@@ -1,11 +1,12 @@
 //! UI state: the latest snapshot rows + the selected task's detail bundle,
 //! filters, focus, scroll, and input mode. Pure data + key/mouse handling;
 //! no IO, no store. `q` quits in every mode except search input (there it
-//! types); every other key is focus- and mode-aware.
+//! types); Ctrl-C quits from EVERY mode (raw mode delivers it as a key,
+//! never SIGINT). Every other key is focus- and mode-aware.
 
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use factory_core::state::TaskState;
 use factory_store::TaskRow;
 use ratatui::layout::Rect;
@@ -69,7 +70,7 @@ pub struct App {
     pub(crate) detail: Option<DetailData>,
     pub(crate) focus: Focus,
     pub(crate) input: Input,
-    /// 0..=4 — the detail tab index.
+    /// 0..=5 — the detail tab index.
     pub(crate) tab: usize,
     pub(crate) help: bool,
     pub(crate) state_filter: Option<TaskState>,
@@ -210,7 +211,7 @@ impl App {
                 KeyCode::Char('/') => self.input = Input::Search,
                 KeyCode::Char('f') => self.cycle_state(),
                 KeyCode::Char('r') => self.cycle_repo(),
-                KeyCode::Char(c) if ('1'..='5').contains(&c) => {
+                KeyCode::Char(c) if ('1'..='6').contains(&c) => {
                     self.tab = c as usize - '1' as usize;
                     self.focus = Focus::Detail;
                     self.detail_scroll = 0;
@@ -230,6 +231,20 @@ impl App {
                 _ => {}
             },
         }
+    }
+
+    /// Key handling WITH modifiers: Ctrl-C quits from every mode, search
+    /// input included. crossterm's raw mode clears ISIG, so the kernel
+    /// never converts Ctrl-C to SIGINT in this stack — the byte arrives
+    /// here as a key, and an ignored Ctrl-C is the operator's reflexive
+    /// exit doing nothing (the 2026-12-10 field report). Everything else
+    /// delegates to [`handle_key`].
+    pub(crate) fn handle_key_event(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.quit = true;
+            return;
+        }
+        self.handle_key(key.code);
     }
 
     /// Mouse handling for the full screen `area`: Left-down selects a board
@@ -570,6 +585,35 @@ mod tests {
         // q quits outside search.
         app.handle_key(KeyCode::Char('q'));
         assert!(app.quit);
+    }
+
+    #[test]
+    fn ctrl_c_quits_from_every_mode_including_search() {
+        // crossterm's raw mode clears ISIG: Ctrl-C arrives as a KEY event,
+        // never SIGINT (field-verified 2026-12-10: the byte ran all the way
+        // to timeout without killing the process). An ignored Ctrl-C is the
+        // operator's reflexive exit doing nothing — it quits from EVERY
+        // mode, search input included, where plain q types.
+        let mut app = App::default();
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.quit, "Ctrl-C must quit from the board");
+
+        let mut app = app_with(vec![row(1, "a", TaskState::Received)]);
+        app.focus = Focus::Detail;
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.quit, "Ctrl-C must quit from detail focus");
+
+        let mut app = app_with(vec![row(1, "a", TaskState::Received)]);
+        app.input = Input::Search;
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.quit, "Ctrl-C must quit even inside search input");
+
+        // a plain (unmodified) c is unbound and inert — only Ctrl-C quits
+        let mut app = App::default();
+        app.handle_key(KeyCode::Char('c'));
+        assert!(!app.quit, "plain c must never quit");
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert!(!app.quit, "unmodified c must never quit");
     }
 
     #[test]

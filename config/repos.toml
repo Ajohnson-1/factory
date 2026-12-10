@@ -158,3 +158,88 @@ driver = "self"
 dir = "/home/factory/factory"
 repo_url = "git@github.com:Ajohnson-1/factory.git"
 base_branch = "master"
+
+# myQmanager: self-hosted Home Assistant bridge connecting a myQ garage door
+# account to Google Home (README.md runbook; PLANS.md research). Compose +
+# docs only — no compiled artifact and no custom image, so there is no
+# [repos.deploy] sub-table: the service runs from this checkout's compose.yaml
+# on the host docker daemon (`docker compose up -d` here is the deploy).
+# myQ/Google credentials live in HA's config (.storage, gitignored), never in
+# factory env — `secrets` stays empty. checks is empty on purpose: there is no
+# code to gate in-container; the real gates are host-side (compose config,
+# HA start, runbook execution) and live in required_checks.
+[[repos]]
+name = "myQmanager"
+github = { owner = "Ajohnson-1", repo = "myQmanager" }
+checkout = "/home/factory/myQmanager"
+base_branch = "main"
+runner_image = "factory-runner-rust:local"
+worktrees_root = "/home/factory/factory-worktrees"
+checks = []
+protected_paths = [
+  "compose.yaml",
+  "config/**",
+]
+env_allowlist = ["PATH", "HOME", "CARGO_TARGET_DIR", "GIT_TERMINAL_PROMPT", "PI_CODING_AGENT_DIR"]
+required_checks = [
+  "compose validates (docker compose config on host)",
+  "HA container starts; onboarding reachable at :8123",
+  "runbook (README.md) steps executed against the live myQ account",
+]
+reviewers = ["correctness", "security", "maintainability"]
+registries = []
+egress_allow = []
+secrets = []
+# Reuse the factory deploy key; its public half must be added as a deploy
+# key on github.com/Ajohnson-1/myQmanager before task PRs can push.
+deploy_key = "/run/secrets/github_deploy_key_factory"
+
+# discord-bot: the Discord bot app (Node 22, jest + node --test gates; no
+# GitHub CI workflows — the `checks` below ARE the gate). Added 2026-12-09
+# for the OpenJev memory-gate task. The deploy table mirrors the docker-ssh
+# target the deploy crate's defaults already name (DEFAULT_DIR /opt/discord-bot,
+# DEFAULT_REPO_URL discord-bot.git); the daemon-side deploy ssh key is mounted
+# at /root/.ssh/factory_deploy_ed25519 (compose.yaml), the github push identity
+# at /run/secrets/github_deploy_key_host.
+[[repos]]
+name = "discord-bot"
+github = { owner = "Ajohnson-1", repo = "discord-bot" }
+checkout = "/home/factory/discord-bot"
+base_branch = "master"
+runner_image = "factory-runner-node:local"
+worktrees_root = "/home/factory/factory-worktrees"
+checks = [
+  "npm ci",
+  "npm test",
+]
+protected_paths = [
+  "compose.yaml",
+  "Dockerfile",
+  ".github/workflows/**",
+]
+env_allowlist = ["PATH", "HOME", "GIT_TERMINAL_PROMPT", "PI_CODING_AGENT_DIR"]
+required_checks = [
+  "npm ci + npm test green in factory-runner-node",
+  "flag default-off keeps the ingest path byte-identical (tests prove the gate is never called)",
+  "tests hermetic — no live network or model-server calls",
+]
+reviewers = ["correctness", "security", "maintainability"]
+outcome_watch_days = 7
+drift_warn_threshold = 0.4
+registries = ["registry.npmjs.org"]
+egress_allow = []
+secrets = [
+  "BOT_TOKEN",
+  "SUSHI_API_KEY",
+  "OPENAI_API_KEY",
+]
+# Host-default github identity (compose.yaml mounts it here) — the only
+# mounted deploy key with push access to Ajohnson-1/discord-bot.
+deploy_key = "/run/secrets/github_deploy_key_host"
+
+[repos.deploy]
+driver = "docker-ssh"
+dir = "/opt/discord-bot"
+repo_url = "git@github.com:Ajohnson-1/discord-bot.git"
+image_repo = "ghcr.io/ajohnson-1/discord-bot"
+base_branch = "master"

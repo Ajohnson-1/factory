@@ -434,6 +434,13 @@ fn apply_merge_observation(
     out: &mut dyn Write,
 ) -> Result<StepOutcome, FlowError> {
     if !pr.merged {
+        // A PR closed without merge is dead: the factory never merges and
+        // cannot apply a closeout to it. Park honestly instead of waiting
+        // on a closed PR forever — task 4 watched PR #19 closed on GitHub
+        // for 7 days while the board said merge_ready (12A §9).
+        if pr.closed {
+            return observe_pr_closed(store, task_id, pr.number, out);
+        }
         // Open PR: reconcile the head — the human may have pushed (12A §9).
         if let Some((_, recorded)) = &store.latest_head(task_id)? {
             if &pr.head_sha != recorded {
@@ -577,6 +584,112 @@ fn apply_merge_observation(
         return Ok(StepOutcome::Merged);
     }
     Ok(StepOutcome::Waiting)
+}
+
+/// The closed-PR park phase, read PURELY from the replay (the merge
+/// guard's shape, 12A §9): `Fresh` parks on this tick (append + packet,
+/// exactly once); `Parked` waits quietly (no packet rewrite per tick);
+/// `Resumed` is a human continue WHILE the PR is still closed — the park
+/// repeats under the next cycle key, because a closed PR has no closeout
+/// to apply and the watch must not pretend otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClosedPhase {
+    Fresh,
+    Parked,
+    Resumed,
+}
+
+fn pr_closed_phase(replay: &[Recorded], task_id: u64, pr_number: u64) -> ClosedPhase {
+    let prefix = format!("m3:pr_closed:{task_id}:{pr_number}:");
+    let last = replay
+        .iter()
+        .filter(|r| r.dedup_key.starts_with(&prefix))
+        .max_by_key(|r| r.seq);
+    match last {
+        None => ClosedPhase::Fresh,
+        Some(last) => {
+            if replay
+                .iter()
+                .any(|r| r.seq > last.seq && matches!(r.event, TaskEvent::EscalationResume))
+            {
+                ClosedPhase::Resumed
+            } else {
+                ClosedPhase::Parked
+            }
+        }
+    }
+}
+
+/// The closed-PR park key for one cycle: `m3:pr_closed:{task}:{pr}:{cycle}`
+/// with `cycle` = 1 + the parks already in the replay. The trailing
+/// separator keeps task/PR numbers unambiguous (`:19:` never matches
+/// `:190:`).
+fn pr_closed_key(task_id: u64, pr_number: u64, replay: &[Recorded]) -> String {
+    let prefix = format!("m3:pr_closed:{task_id}:{pr_number}:");
+    let cycle = 1 + replay
+        .iter()
+        .filter(|r| r.dedup_key.starts_with(&prefix))
+        .count();
+    format!("{prefix}{cycle}")
+}
+
+/// Park a row whose watched PR was closed on GitHub without merging. The
+/// park rides the existing `Escalated` edge (legal from every watch state,
+/// origin preserved in `pre_escalation`): `escalate resume` continues only
+/// once the PR is open again — the next observe re-parks while it is still
+/// closed (cycle 2, 3, …); `escalate abandon` rejects terminally. The
+/// packet gate is the append's bool, exactly the merge guard's rule.
+fn observe_pr_closed(
+    store: &Store,
+    task_id: u64,
+    pr_number: u64,
+    out: &mut dyn Write,
+) -> Result<StepOutcome, FlowError> {
+    let replay = store.replay(task_id)?;
+    let phase = pr_closed_phase(&replay, task_id, pr_number);
+    if phase == ClosedPhase::Parked {
+        // Already parked for this closure and no owner decision since:
+        // quiet wait, no packet rewrite per tick.
+        return Ok(StepOutcome::Escalated);
+    }
+    let key = pr_closed_key(task_id, pr_number, &replay);
+    let mut failing = vec![format!(
+        "PR #{n} was closed on GitHub without merging — the factory never \
+         merges and a closed PR carries no closeout; the watch cannot \
+         continue until the PR is open again.",
+        n = pr_number
+    )];
+    if phase == ClosedPhase::Resumed {
+        failing.push(format!(
+            "resumed while the PR was still closed — reopening it (or \
+             replacing it with a new PR on the task branch) is the \
+             precondition; re-parked under {key}"
+        ));
+    }
+    let appended = watch_append(
+        store,
+        task_id,
+        &TaskEvent::Escalated {
+            reason: factory_core::event::EscalationReason::PrClosedUnmerged,
+        },
+        &key,
+        out,
+    )?;
+    if appended {
+        let summary = crate::worker::escalation_summary(
+            factory_core::event::EscalationReason::PrClosedUnmerged,
+            &failing,
+            &replay,
+        );
+        store.write_escalation(task_id, "pr_closed", &summary)?;
+        writeln!(
+            out,
+            "task {task_id}: PR #{n} closed unmerged — parked Escalated; packet written; resume continues only once the PR is open again, abandon rejects",
+            n = pr_number,
+            task_id = task_id
+        )?;
+    }
+    Ok(StepOutcome::Escalated)
 }
 
 /// The merge-guard phase, read PURELY from the replay (round-2 item 1).
@@ -859,7 +972,9 @@ fn dispatch_round(
     }
 
     // Budget gate BEFORE dispatch (12A §10), mirroring the implementer:
-    // a spent budget launches nothing.
+    // a spent budget launches nothing. DORMANT since 2026-12-09 (owner
+    // directive): `budget_exhausted` returns None — caps removed, usage is
+    // a tracked metric — so this gate never fires; the machinery stays.
     let first_run_id = format!(
         "factory-task{task_id}-{}-{}",
         pending[0].0,
@@ -2174,6 +2289,232 @@ mod tests {
         clean(&path);
     }
 
+    // ---- closed-PR park (12A §9: task 4 watched a dead PR for 7 days) ----
+
+    #[test]
+    fn pr_closed_phase_reads_replay_exactly() {
+        let k = |n: u64| format!("m3:pr_closed:1:19:{n}");
+        let esc = || TaskEvent::Escalated {
+            reason: EscalationReason::PrClosedUnmerged,
+        };
+        assert_eq!(pr_closed_phase(&[], 1, 19), ClosedPhase::Fresh);
+        // a park for a DIFFERENT pr does not phase this closure
+        assert_eq!(
+            pr_closed_phase(&[rec(1, &k(1), esc())], 1, 9),
+            ClosedPhase::Fresh
+        );
+        let parked = vec![rec(1, &k(1), esc())];
+        assert_eq!(pr_closed_phase(&parked, 1, 19), ClosedPhase::Parked);
+        // resume BEFORE the park (an older, unrelated escalation resumed)
+        // is not this closure's owner decision
+        let before = vec![
+            rec(1, "resume:1", TaskEvent::EscalationResume),
+            rec(2, &k(1), esc()),
+        ];
+        assert_eq!(pr_closed_phase(&before, 1, 19), ClosedPhase::Parked);
+        // resume AFTER the park is the continue signal — but the PR is
+        // still closed, so the next observe re-parks (cycle 2)
+        let after = vec![
+            rec(1, &k(1), esc()),
+            rec(2, "resume:1", TaskEvent::EscalationResume),
+        ];
+        assert_eq!(pr_closed_phase(&after, 1, 19), ClosedPhase::Resumed);
+        // abandon is NOT a resume: still parked
+        let abandoned = vec![
+            rec(1, &k(1), esc()),
+            rec(2, "ab:1", TaskEvent::EscalationAbandon),
+        ];
+        assert_eq!(pr_closed_phase(&abandoned, 1, 19), ClosedPhase::Parked);
+    }
+
+    #[test]
+    fn pr_closed_cycle_key_counts_parks_unambiguously() {
+        let esc = || TaskEvent::Escalated {
+            reason: EscalationReason::PrClosedUnmerged,
+        };
+        assert_eq!(pr_closed_key(1, 19, &[]), "m3:pr_closed:1:19:1");
+        // a park for PR 190 does not count toward PR 19's cycles
+        let replay = vec![
+            rec(1, "m3:pr_closed:1:19:1", esc()),
+            rec(2, "m3:pr_closed:1:190:1", esc()),
+        ];
+        assert_eq!(pr_closed_key(1, 19, &replay), "m3:pr_closed:1:19:2");
+    }
+
+    #[test]
+    fn pr_closed_park_resume_repark_abandon_through_the_store() {
+        // The full closure cycle through `Store::record` (the merge
+        // guard's shape, closed-PR flavor): park legal from
+        // `AwaitingMerge` with the origin preserved, the packet gate is
+        // the append's bool, a resume WITHOUT a reopened PR re-parks
+        // under the cycle-2 key (a closed PR has no closeout to apply —
+        // the watch must not pretend otherwise), abandon rejects.
+        let mk = |tag: &str| {
+            let path = std::env::temp_dir().join(format!(
+                "factory-review-closedpr-{}-{}.sqlite3",
+                std::process::id(),
+                tag
+            ));
+            let _ = std::fs::remove_file(&path);
+            (Store::open(&path).expect("open"), path)
+        };
+        let clean = |path: &std::path::Path| {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+            }
+        };
+        let walk_to_awaiting = |store: &Store, id: u64| {
+            let sha = "4158df6".to_string() + &"0".repeat(33);
+            let evs: Vec<(TaskEvent, String)> = vec![
+                (
+                    TaskEvent::PlanningStarted {
+                        run_id: "r1".into(),
+                    },
+                    format!("planning:{id}"),
+                ),
+                (
+                    TaskEvent::PlanGenerated {
+                        plan_version_id: 1,
+                        hash: "h".into(),
+                        tier: RiskTier::Tier2,
+                    },
+                    format!("plan_generated:{id}:1"),
+                ),
+                (
+                    TaskEvent::PlanApproved {
+                        plan_version_id: 1,
+                        actor: "human".into(),
+                    },
+                    format!("plan_approved:{id}:1"),
+                ),
+                (
+                    TaskEvent::ImplementationStarted {
+                        run_id: format!("factory-task{id}-implementer-1"),
+                    },
+                    format!("impl:{id}"),
+                ),
+                (
+                    TaskEvent::PrCreated {
+                        pr_number: 19,
+                        head_sha: sha.clone(),
+                    },
+                    format!("pr:{id}:19"),
+                ),
+                (
+                    TaskEvent::CiStarted {
+                        head_sha: sha.clone(),
+                    },
+                    format!("ci:{id}:{sha}"),
+                ),
+                (
+                    TaskEvent::ReviewStarted {
+                        head_sha: sha.clone(),
+                    },
+                    format!("rev:{id}:{sha}"),
+                ),
+                (
+                    TaskEvent::FindingsConsolidated {
+                        head_sha: sha.clone(),
+                        blocking: 0,
+                    },
+                    format!("cons:{id}:{sha}"),
+                ),
+            ];
+            for (e, k) in &evs {
+                store.record(id, e, k).expect("drive event");
+            }
+            assert_eq!(
+                store.project(id).expect("project").state,
+                TaskState::AwaitingMerge
+            );
+        };
+        let esc = || TaskEvent::Escalated {
+            reason: EscalationReason::PrClosedUnmerged,
+        };
+        let mut sink = std::io::sink();
+
+        // FRESH: the first observe of the closure parks with the origin.
+        let (store, path) = mk("fresh");
+        let id = store
+            .create_task("floorplan sync", "discordmod")
+            .expect("create");
+        walk_to_awaiting(&store, id);
+        let replay = store.replay(id).expect("replay");
+        assert_eq!(pr_closed_phase(&replay, id, 19), ClosedPhase::Fresh);
+        let key = pr_closed_key(id, 19, &replay);
+        assert!(
+            watch_append(&store, id, &esc(), &key, &mut sink).expect("park"),
+            "first tick appends"
+        );
+        let t = store.project(id).expect("project");
+        assert_eq!(t.state, TaskState::Escalated);
+        assert_eq!(t.pre_escalation, Some(TaskState::AwaitingMerge));
+        // PACKET GATE: a second observe of the same closure phases Parked
+        // and the append dedups — no re-append, no packet rewrite per tick.
+        let replay = store.replay(id).expect("replay");
+        assert_eq!(pr_closed_phase(&replay, id, 19), ClosedPhase::Parked);
+        assert!(!watch_append(&store, id, &esc(), &key, &mut sink).expect("re-park dedup"));
+        clean(&path);
+
+        // RESUME without reopening: the row returns to the watch, the
+        // phase flips to Resumed, and the next observe re-parks under the
+        // cycle-2 key — the closure is still a closure.
+        let (store, path) = mk("resume");
+        let id = store
+            .create_task("floorplan sync", "discordmod")
+            .expect("create");
+        walk_to_awaiting(&store, id);
+        let replay = store.replay(id).expect("replay");
+        watch_append(
+            &store,
+            id,
+            &esc(),
+            &pr_closed_key(id, 19, &replay),
+            &mut sink,
+        )
+        .expect("park");
+        store
+            .record(id, &TaskEvent::EscalationResume, "resume:closedpr:1")
+            .expect("resume");
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::AwaitingMerge
+        );
+        let replay = store.replay(id).expect("replay");
+        assert_eq!(pr_closed_phase(&replay, id, 19), ClosedPhase::Resumed);
+        let key2 = pr_closed_key(id, 19, &replay);
+        assert_eq!(key2, format!("m3:pr_closed:{id}:19:2"));
+        assert!(watch_append(&store, id, &esc(), &key2, &mut sink).expect("re-park cycle 2"));
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::Escalated
+        );
+        clean(&path);
+
+        // ABANDON leaves the row terminally Rejected.
+        let (store, path) = mk("abandon");
+        let id = store
+            .create_task("floorplan sync", "discordmod")
+            .expect("create");
+        walk_to_awaiting(&store, id);
+        let replay = store.replay(id).expect("replay");
+        watch_append(
+            &store,
+            id,
+            &esc(),
+            &pr_closed_key(id, 19, &replay),
+            &mut sink,
+        )
+        .expect("park");
+        store
+            .record(id, &TaskEvent::EscalationAbandon, "abandon:closedpr:1")
+            .expect("abandon");
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::Rejected
+        );
+        clean(&path);
+    }
     // ---- stale-head gate (task-17 incident, 2026-12-08 PR #37) ----
 
     fn gate_store(tag: &str) -> (Store, std::path::PathBuf) {
@@ -2312,6 +2653,9 @@ mod tests {
             number: 37,
             head_sha: stale.clone(),
             merged: true,
+            // merged PRs are closed on GitHub too; the field is only read
+            // on the !merged branch, but the fixture must be honest.
+            closed: true,
             merge_sha: Some(squash.clone()),
         };
         let mut out = Vec::new();
@@ -2367,6 +2711,7 @@ mod tests {
             number: 37,
             head_sha: head.clone(),
             merged: true,
+            closed: true,
             merge_sha: Some(merge.clone()),
         };
         let mut out = Vec::new();
@@ -2441,6 +2786,7 @@ mod tests {
             number: 37,
             head_sha: sha40("b6bca65"),
             merged: true,
+            closed: true,
             merge_sha: Some(sha40("7e16f0d")),
         };
         let mut out = Vec::new();
@@ -2481,6 +2827,7 @@ mod tests {
             number: 37,
             head_sha: stale.clone(),
             merged: true,
+            closed: true,
             merge_sha: Some(sha40("7e16f0d")),
         };
         let mut out = Vec::new();

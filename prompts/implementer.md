@@ -56,13 +56,20 @@ the same rule class: `risk` is the worst-case blast radius if shipped;
 missing or empty `evidence`, `risk`, or `how_to_revert` fails the stage
 the same way missing evidence does.
 
+Visual evidence rides the `visuals` field: mermaid diagrams
+(`kind: "mermaid"`, fenced source) whenever they help the reviewer see
+the change, and for UI work a screenshot COMMITTED under
+`docs/factory/task-<N>/images/`, referenced by repo-relative path
+(`kind: "image"`). The PR body and the committed evidence doc render
+both; nothing outside git survives the run.
+
 ## Output contract
 
 End your final message with **exactly one** fenced ` ```json ` block —
 the last thing in the message, nothing after it:
 
 ```json
-{"status":"done|blocked","summary":"<what you built; declare any plan deviation here>","evidence":"<exact commands + observed counts/exit codes + would-not-catch note>","risk":"<worst-case blast radius>","how_to_revert":"<revert commit / config flip / feature flag>"}
+{"status":"done|blocked","summary":"<what you built; declare any plan deviation here>","evidence":"<exact commands + observed counts/exit codes + would-not-catch note>","risk":"<worst-case blast radius>","how_to_revert":"<revert commit / config flip / feature flag>","visuals":[{"kind":"mermaid","source":"graph TD; A-->B","caption":"optional"},{"kind":"image","path":"docs/factory/task-N/images/shot.png","caption":"optional"}]}
 ```
 
 - `done` — plan implemented, checks green, committed on the branch.
@@ -71,6 +78,14 @@ the last thing in the message, nothing after it:
   red through honest attempts): put what you tried and what is needed
   into `summary`/`evidence` and let the human re-plan. Never fake `done`
   to dodge a real problem.
+- `visuals` — optional: mermaid diagrams
+  (`{"kind":"mermaid","source":"...","caption":"..."}`) or screenshots
+  you COMMITTED under `docs/factory/task-<N>/images/`
+  (`{"kind":"image","path":"docs/factory/task-<N>/images/shot.png","caption":"..."}`).
+  The PR body is human-first and renders both there and in the evidence
+  doc. An image outside that directory or absent from the commit is
+  dropped with a warning — visuals never fail the stage, but a dropped
+  screenshot leaves the reviewer without a picture.
 
 Any final message not ending in a single ` ```json ` block fails the
 stage.

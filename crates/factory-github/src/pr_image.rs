@@ -231,13 +231,6 @@ pub fn host_pr_image(client: &dyn GistClient, asset: &PrImageAsset) -> Result<St
     client.create_secret_gist(&format!("{stem}.svg"), &content)
 }
 
-/// The `## Screenshots` section body (§9): the gist raw-URL embed plus the
-/// repo blob view at the head SHA as a fallback link. The blob URL is a
-/// LINK, not an image, so the CI shape rules never touch it.
-pub fn screenshots_section(gist_raw_url: &str, blob_url: &str) -> String {
-    format!("![factory-task]({gist_raw_url})\n\n[pr-assets blob view]({blob_url})")
-}
-
 /// The gist token ladder (plan decision 3): env `GITHUB_PERSONAL_ACCESS_TOKEN`
 /// override wins; else the file at env `FACTORY_MCP_JSON` (default
 /// `/home/factory/.omp/agent/mcp.json` — the compose.yaml path-identical
@@ -461,18 +454,6 @@ mod tests {
         };
         assert!(host_pr_image(&mock, &jpg_asset).is_err());
         assert!(mock.calls.borrow().is_empty());
-    }
-
-    #[test]
-    fn screenshots_section_format() {
-        let section = screenshots_section(
-            "https://gist.githubusercontent.com/t/a/raw/v/shot.svg",
-            "https://github.com/Ajohnson-1/factory/blob/abc/pr-assets/diagram/a.svg",
-        );
-        assert!(section.starts_with("![factory-task](https://gist.githubusercontent.com/"));
-        assert!(section.contains(
-            "[pr-assets blob view](https://github.com/Ajohnson-1/factory/blob/abc/pr-assets/diagram/a.svg)"
-        ));
     }
 
     #[test]

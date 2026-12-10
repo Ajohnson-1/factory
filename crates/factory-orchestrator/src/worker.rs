@@ -34,6 +34,7 @@ use factory_core::event::{
 use factory_core::repo::{find, load_settings, schedulable, RepoConfig, Settings};
 use factory_core::state::{TaskState, TransitionError};
 use factory_exec::DockerSandbox;
+use factory_git::SyncOutcome;
 use factory_github::{detect_outcome_regression, GitHub};
 use factory_store::{RunRow, RunStatusName, Store, StoreError, TaskRow};
 
@@ -63,6 +64,12 @@ const DEFAULT_DRAIN_SECS: u64 = 300;
 /// finding 1). The env knob is the test/operator override ladder, same shape
 /// as every other daemon path.
 const DEFAULT_RESTART_SENTINEL: &str = "/var/lib/factory/restart-requested";
+/// Checkout-sync cadence (13A §1, owner directive 2026-12-10): the
+/// daemon loop's throttled per-repo interval for keeping every registered
+/// checkout's local base branch at `origin/<base>`. Five minutes: a merged
+/// PR lands in the human's checkout within one poll-plus-throttle, and a
+/// fetch/merge storm against a broken remote cannot repeat every tick.
+const CHECKOUT_SYNC_SECS: u64 = 300;
 /// The daemon's exit code when it leaves the loop for a restart (M6 P1):
 /// `EX_TEMPFAIL` — "failed for a reason a later attempt may fix", which is
 /// exactly what a pending deploy is. The restart MECHANISM is the compose
@@ -789,6 +796,9 @@ pub fn escalation_summary(
         EscalationReason::InfraFault => {
             format!("heal the environment (dns/docker/github/git), then `factory resume` with EscalationResume — reason: {reason_name}")
         }
+        EscalationReason::PrClosedUnmerged => format!(
+            "reopen the PR on GitHub (or push a replacement on the task branch), then `factory escalate resume` to continue the watch; `factory escalate abandon` rejects — reason: {reason_name}"
+        ),
     };
     s.push_str(&format!("- {recommendation}\n"));
     s
@@ -1272,12 +1282,19 @@ impl Worker {
         // already been told about, so the deferral line prints once per
         // blocking task instead of every poll (15 s).
         let mut reported_unreadable: HashSet<u64> = HashSet::new();
+        // Checkout-sync throttle (13A §1): per-repo last-sync instants,
+        // process-local like every other daemon latch. The first pass runs
+        // before the first tick, so a boot picks up everything that landed
+        // while the daemon was down; `tick` itself never syncs, so tests
+        // and `factory tick` stay network-free by construction.
+        let mut checkout_sync_at: HashMap<String, Instant> = HashMap::new();
         loop {
             if let Some(force) = self.store.take_stop()? {
                 self.handle_stop(force, out)?;
                 writeln!(out, "daemon {} stopped", self.owner)?;
                 return Ok(DaemonExit::Stopped);
             }
+            self.sync_checkouts(&mut checkout_sync_at, out)?;
             let report = self.tick(out)?;
             if report.stop_requested.is_some() {
                 return Ok(DaemonExit::Stopped);
@@ -1311,6 +1328,106 @@ impl Worker {
             }
             thread::sleep(Duration::from_secs(self.poll_secs));
         }
+    }
+
+    /// One throttled pass of [`factory_git::sync_base_branch`] over every
+    /// registered checkout (13A §1, owner directive 2026-12-10): the local
+    /// base branch is kept at `origin/<base>` — fast-forward when strictly
+    /// behind, a merge commit when diverged (the unpushed-local-commit
+    /// shape). Process-local throttle (like the outcome and overhead
+    /// gates): a restart re-syncs once — harmless, because the sync is
+    /// idempotent (`UpToDate` after the first pass). Every non-quiet
+    /// outcome prints in the daemon voice; a `Conflict`/`Blocked` line is
+    /// the operator's cue that a checkout needs a human, and the daemon
+    /// moves on without it — the sync never fails a tick.
+    fn sync_checkouts(
+        &self,
+        last: &mut HashMap<String, Instant>,
+        out: &mut impl Write,
+    ) -> Result<(), WorkerError> {
+        let now = Instant::now();
+        for cfg in &self.repos {
+            if let Some(at) = last.get(&cfg.name) {
+                if now.duration_since(*at).as_secs() < CHECKOUT_SYNC_SECS {
+                    continue;
+                }
+            }
+            last.insert(cfg.name.clone(), now);
+            if !cfg.checkout.is_dir() {
+                writeln!(
+                    out,
+                    "checkout sync {}: {} is not a directory — skipped",
+                    cfg.name,
+                    cfg.checkout.display()
+                )?;
+                continue;
+            }
+            let outcome = factory_git::sync_base_branch_ssh(
+                &cfg.checkout,
+                &cfg.github.ssh_url(),
+                &cfg.base_branch,
+                cfg.deploy_key_or(&self.ssh_key),
+                &self.known_hosts,
+            );
+            match outcome {
+                Ok(SyncOutcome::UpToDate) => {}
+                Ok(SyncOutcome::LocalAhead) => {}
+                Ok(SyncOutcome::FastForwarded { from, to }) => writeln!(
+                    out,
+                    "checkout sync {}: {} fast-forwarded {}..{}",
+                    cfg.name,
+                    cfg.base_branch,
+                    Self::short_sha(&from),
+                    Self::short_sha(&to)
+                )?,
+                Ok(SyncOutcome::Merged { local, remote }) => writeln!(
+                    out,
+                    "checkout sync {}: {} diverged — merged origin/{} into it ({} + {}); the merge commit keeps both sides",
+                    cfg.name,
+                    cfg.base_branch,
+                    cfg.base_branch,
+                    Self::short_sha(&local),
+                    Self::short_sha(&remote)
+                )?,
+                Ok(SyncOutcome::Conflict) => writeln!(
+                    out,
+                    "checkout sync {}: {} CONFLICTS with origin/{} — merge aborted, branch untouched; resolve by hand",
+                    cfg.name,
+                    cfg.base_branch,
+                    cfg.base_branch
+                )?,
+                Ok(SyncOutcome::Blocked { reason }) => writeln!(
+                    out,
+                    "checkout sync {}: {} blocked — {reason}",
+                    cfg.name,
+                    cfg.base_branch
+                )?,
+                Ok(SyncOutcome::NoLocalBranch) => writeln!(
+                    out,
+                    "checkout sync {}: no local {} branch — nothing to sync",
+                    cfg.name,
+                    cfg.base_branch
+                )?,
+                Ok(SyncOutcome::NoRemoteBranch) => writeln!(
+                    out,
+                    "checkout sync {}: origin/{} not found after fetch",
+                    cfg.name,
+                    cfg.base_branch
+                )?,
+                Err(e) => writeln!(
+                    out,
+                    "checkout sync {}: {} — {e}",
+                    cfg.name,
+                    cfg.base_branch
+                )?,
+            }
+        }
+        Ok(())
+    }
+
+    /// First 7 chars of a sha — the daemon voice's short-ref shape.
+    fn short_sha(sha: &str) -> String {
+        sha[..sha.len().min(7)].to_string()
     }
 
     /// Whether a restart request is armed for THIS run: a regular file at

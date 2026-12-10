@@ -97,8 +97,9 @@ overlay snapshot). Check quarterly, and after any image rebuild streak:
 - [ ] `df -h /` — below 90% with headroom for one full
       `cargo test --workspace` in a task container (a few GB).
 - [ ] `docker system df` — prune builder cache (`docker builder prune`);
-      images: the laya sidecar alone is ~9 GB; old `ghcr.io/.../discord-bot:sha-*`
-      layers from superseded deploys are the next to go (the append-only
+      images: the retired laya sidecar image was ~9 GB (removed 2026-12-08);
+      old `ghcr.io/.../discord-bot:sha-*` layers from superseded deploys are the
+      next to go (the append-only
       `.deploy-history` keeps the audit even when the local image is pruned —
       rollback to a pruned sha re-pulls or fails loudly, never silently).
 - [ ] Per-repo `*-target` cargo volumes are the growable ones:

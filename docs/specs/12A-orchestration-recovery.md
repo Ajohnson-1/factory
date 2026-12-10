@@ -62,8 +62,8 @@ One line of operational semantics each; the state effect is exactly what `apply`
 | `AgentRunInterrupted { run_id, reason }` | A run died **without the task failing** (`InterruptReason`: `ProcessExit { code }`, `Signaled { signal }`, `Timeout`). State **unchanged**; recovery re-leases and retries (§4–5). |
 | `LeaseExpired { previous_owner }` | Lease lapsed without heartbeat. State **unchanged**; resumable, never failure (§3). |
 | `AgentRunFailed { run_id, kind }` | A run genuinely failed with `FailureKind` (§5): `Agent`/`Infrastructure` → state unchanged (retried in place); `Ci`/`Test` → `Implementing` (fix loop, budget-counted); `ReviewerDisagreement`/`SecurityEscalation`/`HumanRejection`/`BudgetExhaustion` → `Escalated` with `pre_escalation` saved. |
-| `BudgetExhausted { budget }` | `Usage::first_exhausted` named a budget (`tokens`/`wall_clock_secs`/`agent_invocations`/`tool_calls`/`ci_reruns`/`pr_updates`/`review_rounds`/`dollars_cents`); from `Implementing`/`ChecksAndReview` → `Escalated`; the reserve then funds reporting (§10). |
-| `Escalated { reason }` | Parked for the human (`EscalationReason`: `LoopCap`, `BudgetCap`, `SecurityFinding`, `ScopeDriftUnresolved`, `ReviewerDisagreement`); origin saved in `pre_escalation`; escalation summary written (§10). On `Escalated`: state unchanged, reason recorded (8A §1.7 labels an apply-parked escalation after the fact). |
+| `BudgetExhausted { budget }` | `Usage::first_exhausted` named a budget (`tokens`/`wall_clock_secs`/`agent_invocations`/`tool_calls`/`ci_reruns`/`pr_updates`/`review_rounds`/`dollars_cents`); from `Implementing`/`ChecksAndReview` → `Escalated`; the reserve then funds reporting (§10). **2026-12-09 (owner directive): hard caps disabled — the dispatch gates no longer fire this event; usage is tracked as a metric only; `budget_exhausted` returns None.** |
+| `Escalated { reason }` | Parked for the human (`EscalationReason`: `LoopCap`, `BudgetCap`, `SecurityFinding`, `ScopeDriftUnresolved`, `ReviewerDisagreement`, `InfraFault`, `PrClosedUnmerged`); origin saved in `pre_escalation`; escalation summary written (§10). On `Escalated`: state unchanged, reason recorded (8A §1.7 labels an apply-parked escalation after the fact). |
 | `EscalationResume` | Human resolves the escalation by continuing: `Escalated → pre_escalation`. |
 | `EscalationAbandon` | Human resolves the escalation by abandoning: `Escalated → Rejected`. |
 | `HumanTakeover` | First-class takeover (8A §7, §9 below); legal from `Planning`/`AwaitingAnswer`/`Implementing`/`ChecksAndReview`/`AwaitingMerge`; origin saved in `pre_takeover`. |
@@ -74,6 +74,16 @@ One line of operational semantics each; the state effect is exactly what `apply`
 
 Invalid combinations (e.g. `PlanApproved` while `Implementing`) return `TransitionError::Invalid` and are recorded
 as anomalies for `factory status`, never applied.
+
+A watched PR closed on GitHub without merging (`state: closed`, `merged_at: null`) is
+neither a merge nor an open PR: the watch parks the row `Escalated { reason: PrClosedUnmerged }`
+with a packet — reopen the PR (or replace it on the task branch) and `EscalationResume`
+continues the watch; `EscalationAbandon` rejects. The park dedups per cycle
+(`m3:pr_closed:{task}:{pr}:{cycle}`): a resume while the PR is still closed re-parks
+under the next cycle key, so the board can never report `merge_ready` against a dead PR
+(the task-4 failure this edge closes: 7 days of `merge_ready` against a PR closed on
+GitHub, because `PrState` dropped the `state` field and the watch could not tell
+closed from open). The daemon never merges; a human merges, on every repo.
 
 ### What `factory export laya` ships (M5; round-1 finding 18)
 
@@ -208,7 +218,7 @@ nothing. In-flight agent runs are not recorded as `AgentRunFailed`; the cancel i
 
 ## 10. Escalation summaries and the cleanup reserve
 
-On `Escalated { reason }` (loop cap, budget cap, security finding, unresolved scope drift, reviewer disagreement)
+On `Escalated { reason }` (loop cap, budget cap, security finding, unresolved scope drift, reviewer disagreement, infrastructure fault, closed-unmerged PR)
 and on `BudgetExhausted { budget }`, the orchestrator MUST write an escalation summary as a store row (beside the
 events) with exactly three sections — this is the human's decision packet:
 
@@ -229,3 +239,9 @@ orchestrator is spending from the reserve, and the reserve may be spent **only**
 exhaustion must never prevent reporting: exhaustion emits `BudgetExhausted { budget }` first, then spends the
 reserve to park the task with a full decision packet. If even the reserve is gone, the events and projection are
 already committed — the packet's section 1–2 content remains reconstructible from `task_events` alone.
+
+**Caps disabled (2026-12-09, owner directive):** the dispatch gates no longer consult the caps — `budget_exhausted`
+returns `None`, usage is recorded and reported as a metric only (agent_runs rows, `factory status` overhead lines,
+laya export). The `Budget` numbers, `escalate_budget`, and this section's reserve rule stay wired and dormant as the
+restore point; enforcement returns by re-enabling the gate. Why: task 23 — a cold-cache implementer run (14.97M
+tokens) tripped the 10M Tier2 cap and parked a done task behind the review gate.

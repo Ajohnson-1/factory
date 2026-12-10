@@ -19,9 +19,7 @@ use thiserror::Error;
 
 mod pr_image;
 
-pub use pr_image::{
-    host_pr_image, resolve_gist_token, screenshots_section, OctoGist, PrImageAsset,
-};
+pub use pr_image::{host_pr_image, resolve_gist_token, OctoGist, PrImageAsset};
 
 /// Everything review/CI judgment is bound to: the PR and its exact head.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +48,10 @@ pub struct PrState {
     pub number: u64,
     pub head_sha: String,
     pub merged: bool,
+    /// GitHub's `state` field: a closed, UNMERGED PR is dead — the watch
+    /// parks instead of waiting on it forever (12A §9). A merged PR is
+    /// also `closed` on GitHub; `merged` remains the merge signal.
+    pub closed: bool,
     pub merge_sha: Option<String>,
 }
 
@@ -727,6 +729,10 @@ fn map_pr_state(resp: &serde_json::Value) -> Result<Option<PrState>, GhError> {
 /// `merge_commit_sha` (a branch test-merge sha) for open PRs too, so it is
 /// nulled when unmerged — an open row watches `head_sha`, never a phantom
 /// merge commit.
+/// `closed` follows the same never-guess rule from the entry's `state`
+/// field: a closed-unmerged PR is dead and the watch parks on it (12A §9)
+/// instead of waiting forever — guessing `open` here is exactly the task-4
+/// failure (7 days of `merge_ready` against a PR closed on GitHub).
 fn map_pr_entry(entry: &serde_json::Value) -> Result<PrState, GhError> {
     let PrHead { number, head_sha } = map_pr_head(entry)?;
     let merged = match entry.get("merged_at") {
@@ -737,10 +743,20 @@ fn map_pr_entry(entry: &serde_json::Value) -> Result<PrState, GhError> {
             )));
         }
     };
+    let closed = match entry.get("state").and_then(|v| v.as_str()) {
+        Some("open") => false,
+        Some("closed") => true,
+        _ => {
+            return Err(GhError::Api(format!(
+                "pull {number} response missing or unknown state"
+            )));
+        }
+    };
     Ok(PrState {
         number,
         head_sha,
         merged,
+        closed,
         merge_sha: if merged {
             entry
                 .get("merge_commit_sha")
@@ -945,11 +961,118 @@ pub fn detect_outcome_regression(
     ))
 }
 
-/// The PR body: plan, evidence, the plan hash the implementer was bound to,
-/// the CI-facing declaration line, a checklist naming exactly the onboarding
-/// §3 gate checks so the human reviewer confirms the same three things CI
-/// does, and — last, per DiscordMod AGENT.MD §9 — the `## Screenshots`
-/// section body the caller supplies.
+/// The record-doc directory for a task on its task branch: the approved
+/// plan (`plan.md`) and the implementation evidence (`evidence.md`) live
+/// here, committed with the task's work. The PR body LINKS to these docs
+/// instead of carrying their text — the body is the human surface, the
+/// docs are the durable record agents and humans both read.
+pub fn task_docs_dir(task_id: u64) -> String {
+    format!("docs/factory/task-{task_id}")
+}
+
+/// The scope-exempt prefix the record docs live under: factory metadata
+/// committed with every task, never scope drift. A CONSTANT in the
+/// orchestrator's drift check, never planner-declared — an agent cannot
+/// widen its own scope by naming a path inside it.
+pub const RECORD_DOCS_SCOPE: &str = "docs/factory/**";
+
+/// Proxy-safe raw URL for a file committed on the task branch.
+/// `raw.githubusercontent.com` is a HARD FAIL on a private repo (the image
+/// proxy fetches without auth); `github.com/.../raw/<ref>/...` rides the
+/// proxy and renders.
+pub fn task_raw_url(owner: &str, repo: &str, git_ref: &str, path: &str) -> String {
+    format!("https://github.com/{owner}/{repo}/raw/{git_ref}/{path}")
+}
+
+/// One record doc: the repo-relative display path a human reads, and the
+/// blob URL it links to. A RELATIVE link in a PR body resolves against
+/// the BASE branch, where the task's docs do not exist yet — the link
+/// must be absolute against the task branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocLink {
+    pub path: String,
+    pub url: String,
+}
+
+/// The task's two record docs, linked from the PR body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskDocs {
+    pub plan: DocLink,
+    pub evidence: DocLink,
+}
+
+pub fn task_doc_links(owner: &str, repo: &str, git_ref: &str, task_id: u64) -> TaskDocs {
+    let dir = task_docs_dir(task_id);
+    let blob =
+        |file: &str| format!("https://github.com/{owner}/{repo}/blob/{git_ref}/{dir}/{file}");
+    TaskDocs {
+        plan: DocLink {
+            path: format!("{dir}/plan.md"),
+            url: blob("plan.md"),
+        },
+        evidence: DocLink {
+            path: format!("{dir}/evidence.md"),
+            url: blob("evidence.md"),
+        },
+    }
+}
+
+/// One rendered visual-evidence item for a PR body / evidence doc.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum PrVisual {
+    /// A mermaid diagram (fenced source — GitHub renders mermaid
+    /// natively on PR pages).
+    Mermaid { source: String },
+    /// An image committed on the task branch, referenced by its
+    /// proxy-safe raw URL ([`task_raw_url`]).
+    Image {
+        url: String,
+        caption: Option<String>,
+    },
+}
+
+/// The shared visual-evidence renderer: mermaid blocks and inline images
+/// as markdown. [`pr_body`] and the orchestrator's evidence doc render
+/// through it, so both carry identical visuals.
+pub fn render_visuals(visuals: &[PrVisual]) -> String {
+    let mut out = String::new();
+    for v in visuals {
+        match v {
+            PrVisual::Mermaid { source } => {
+                out.push_str(&format!("```mermaid\n{}\n```\n\n", source.trim_end()));
+            }
+            PrVisual::Image { url, caption } => {
+                // Alt text: single line, `]` escaped (it would close the
+                // alt attribute early).
+                let alt = caption
+                    .as_deref()
+                    .unwrap_or("visual evidence")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .replace(']', "\\]");
+                out.push_str(&format!("![{alt}]({url})\n\n"));
+            }
+        }
+    }
+    out
+}
+
+/// The PR body: HUMAN-FIRST. One image at the top (the `pr-images` shape
+/// rule: inline `![...]()` required, `raw.githubusercontent.com` a hard
+/// fail — private repo, the proxy fetches without auth): the §9 gist
+/// screenshot, which the flow prepends as the first visual (the gist raw
+/// URL, revision hash pinned, is the only image form that renders in a
+/// private-repo PR body, and §9 fails the drive without a committed
+/// asset — a production body always carries a real image; the placeholder
+/// svg only anchors a visuals-less body, i.e. tests), the title and a
+/// one-line summary, links
+/// to the task's record docs ([`TaskDocs`] — the full plan and evidence
+/// live THERE, committed on the branch, never in this body), the plan
+/// hash, the CI-facing declaration line, the visual evidence, and the
+/// checklist naming exactly the repo's own gate checks so the human
+/// reviewer confirms the same things CI does.
 ///
 /// The `Protected paths:` line is the layer-3 contract (13A §2): the CI
 /// judge (`scripts/check_pr_policy.py`) demands the marker PLUS every
@@ -959,26 +1082,17 @@ pub fn detect_outcome_regression(
 /// protected touch then fails CI, which is the honest verdict: nothing
 /// was declared.
 ///
-/// The trailing `## Screenshots` section is the DiscordMod AGENT.MD §9
-/// contract: the body ENDS with an embedded image, always, and the
-/// gist-hosted raw URL (revision hash pinned) is the only form that renders
-/// in a private-repo PR body — `raw.githubusercontent.com` is a hard CI
-/// fail (the auth-less image proxy cannot fetch it), and the repo blob view
-/// at the head sha rides as a fallback link. The caller supplies the section
-/// body: the flow enforces the asset upstream (no committed `pr-assets/`
-/// asset fails the drive; §9 is absolute — no asset, no PR). The old
-/// hardcoded placeholder (a `github.com/<owner>/<repo>/raw/` URL to a file
-/// that never existed) is gone from the source for good.
 /// `checklist` is the repo's own gate list — `RepoConfig::pr_checklist()`
 /// (round-2 item 10): DiscordMod's floorplan rules used to be hardcoded
 /// here and rode every factory PR as fiction.
 pub fn pr_body(
-    plan_summary_md: &str,
-    evidence_md: &str,
+    title: &str,
+    summary_line: &str,
+    docs: &TaskDocs,
     plan_hash: &str,
     protected_path_decls: &[String],
     checklist: &[String],
-    screenshots_md: &str,
+    visuals: &[PrVisual],
 ) -> String {
     let decls = if protected_path_decls.is_empty() {
         "none".to_string()
@@ -990,27 +1104,41 @@ pub fn pr_body(
         .map(|gate| format!("- [ ] {gate}"))
         .collect::<Vec<_>>()
         .join("\n");
-    format!(
-        "## Plan\n\n{plan_summary_md}\n\n## Evidence\n\n{evidence_md}\n\n\
-         plan-hash: {plan_hash}\n\n\
-         Protected paths: {decls}\n\n\
-         ### Pre-merge checklist\n\n{items}\n\n\
-         ## Screenshots\n\n{screenshots_md}\n"
-    )
+    let mut md = String::new();
+    // Image FIRST: the visual anchor of a human scanning the PR list. The
+    // §9 gist screenshot rides as the first visual (the flow prepends it);
+    // the placeholder svg only anchors a body with no visuals at all —
+    // production never: §9 fails the drive without an asset.
+    if visuals.is_empty() {
+        md.push_str("![factory-task](https://github.com/Ajohnson-1/factory/raw/master/images/pr-placeholder.svg)\n\n");
+    }
+    md.push_str(title.trim());
+    md.push('\n');
+    let summary = summary_line.trim();
+    if !summary.is_empty() {
+        md.push('\n');
+        md.push_str(summary);
+        md.push('\n');
+    }
+    md.push_str(&format!(
+        "\nPlan: [{}]({}) · Evidence: [{}]({}) · plan-hash `{plan_hash}`\n",
+        docs.plan.path, docs.plan.url, docs.evidence.path, docs.evidence.url
+    ));
+    md.push_str(&format!("\nProtected paths: {decls}\n"));
+    if !visuals.is_empty() {
+        md.push_str("\n### Visual evidence\n\n");
+        md.push_str(&render_visuals(visuals));
+    }
+    md.push_str(&format!("\n### Pre-merge checklist\n\n{items}\n"));
+    md
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The canned §9 embed the flow produces: a gist raw URL with the
-    /// revision hash pinned, plus the repo blob view at the head sha as the
-    /// fallback link.
-    fn canned_screenshots() -> String {
-        screenshots_section(
-            "https://gist.githubusercontent.com/factory/abc123/raw/def456/shot.svg",
-            "https://github.com/Ajohnson-1/factory/blob/def456/pr-assets/shot/shot.png",
-        )
+    fn test_docs() -> TaskDocs {
+        task_doc_links("o", "R", "factory/task-1", 1)
     }
 
     #[test]
@@ -1025,33 +1153,25 @@ mod tests {
         .iter()
         .map(|s| s.to_string())
         .collect();
-        let screenshots = canned_screenshots();
         let body = pr_body(
-            "PLAN SUMMARY",
-            "EVIDENCE MD",
+            "Add the toggle",
+            "Ships it.",
+            &test_docs(),
             "abc123",
             &[],
             &gates,
-            &screenshots,
+            &[],
         );
         // §3 check names, verbatim.
         assert!(body.contains("floorplan matches the code (AGENT.MD §10)"));
         assert!(body.contains("PR details embed images (AGENT.MD §9)"));
         assert!(body.contains("fmt + clippy + test"));
         // The head-binding hash.
-        assert!(body.contains("plan-hash: abc123"));
+        assert!(body.contains("plan-hash `abc123`"));
         // pr-images gate: inline image syntax present...
         assert!(body.contains("!["));
         // ...and no raw.githubusercontent link (hard fail on the private repo).
         assert!(!body.contains("raw.githubusercontent.com"));
-        // §9: the Screenshots section is present and carries the gist embed.
-        assert!(body.contains("## Screenshots"), "{body}");
-        assert!(
-            body.contains("https://gist.githubusercontent.com/factory/abc123/raw/def456/shot.svg"),
-            "{body}"
-        );
-        // The placeholder is gone: no input produces it again.
-        assert!(!body.contains("pr-placeholder.svg"), "{body}");
     }
 
     #[test]
@@ -1060,10 +1180,11 @@ mod tests {
         let body = pr_body(
             "P",
             "E",
+            &test_docs(),
             "h",
             &[],
             &["policy-recheck".to_string()],
-            &canned_screenshots(),
+            &[],
         );
         assert!(body.contains("- [ ] policy-recheck"), "{body}");
         assert!(!body.contains("floorplan"), "{body}");
@@ -1077,18 +1198,18 @@ mod tests {
         // substring after the marker. Declared globs ride verbatim; an
         // empty decl list says `none` — an undeclared protected touch
         // then FAILS CI (the honest verdict), a declared one passes.
-        let screenshots = canned_screenshots();
         let declared = pr_body(
             "P",
             "E",
+            &test_docs(),
             "h",
             &["crates/factory-orchestrator/**".to_string()],
             &["g".to_string()],
-            &screenshots,
+            &[],
         );
         let seg = declared.split("Protected paths:").nth(1).expect("marker");
         assert!(seg.contains("crates/factory-orchestrator/**"), "{declared}");
-        let none = pr_body("P", "E", "h", &[], &["g".to_string()], &screenshots);
+        let none = pr_body("P", "E", &test_docs(), "h", &[], &["g".to_string()], &[]);
         let seg = none.split("Protected paths:").nth(1).expect("marker");
         assert!(seg.trim_start().starts_with("none"), "{none}");
         // The marker sits before the checklist so both humans and the
@@ -1100,44 +1221,154 @@ mod tests {
 
     #[test]
     fn pr_body_sections_in_order() {
+        // Human-first: image FIRST, then title, summary, doc links +
+        // hash, the CI declaration, the checklist. (The old body ended
+        // with the image after two document dumps — this is the fix.)
         let body = pr_body(
-            "S",
-            "E",
+            "ZZTITLE",
+            "ZZSUMMARY",
+            &test_docs(),
             "h",
             &[],
             &["g".to_string()],
-            &canned_screenshots(),
+            &[],
         );
         let at = |s: &str| body.find(s).expect("section missing");
-        assert!(at("## Plan") < at("## Evidence"));
-        assert!(at("## Evidence") < at("plan-hash:"));
-        assert!(at("plan-hash:") < at("### Pre-merge checklist"));
-        // §9: the Screenshots section is LAST, and the image line sits
-        // inside it.
-        assert!(at("### Pre-merge checklist") < at("## Screenshots"));
-        assert!(at("## Screenshots") < at("!["));
+        assert!(body.starts_with("![factory-task]("), "{body}");
+        assert!(at("![factory-task](") < at("ZZTITLE"));
+        assert!(at("ZZTITLE") < at("ZZSUMMARY"));
+        assert!(at("ZZSUMMARY") < at("Plan: ["));
+        assert!(at("Plan: [") < at("Protected paths:"));
+        assert!(at("Protected paths:") < at("### Pre-merge checklist"));
+        // An empty summary omits the paragraph, never an empty line.
+        let no_summary = pr_body(
+            "ZZTITLE",
+            "",
+            &test_docs(),
+            "h",
+            &[],
+            &["g".to_string()],
+            &[],
+        );
+        assert!(!no_summary.contains("ZZSUMMARY"));
+        assert!(no_summary.contains("ZZTITLE\n\nPlan: ["));
     }
 
     #[test]
-    fn pr_body_never_carries_the_placeholder() {
-        // The defect pin: the old body appended
-        // `![factory-task](https://github.com/Ajohnson-1/factory/raw/master/images/pr-placeholder.svg)`
-        // — a file that never existed (404), and a github.com raw URL a
-        // private repo redirects to raw.githubusercontent.com, which the
-        // auth-less image proxy cannot fetch. No input may reintroduce
-        // that shape.
+    fn pr_body_carries_no_plan_or_evidence_dump() {
+        // The plan and evidence live in the committed record docs; the
+        // human body LINKS to them and stays compact.
+        let body = pr_body("T", "S", &test_docs(), "h", &[], &["g".to_string()], &[]);
+        assert!(!body.contains("## Plan\n"));
+        assert!(!body.contains("## Evidence"));
+        assert!(body.contains("[docs/factory/task-1/plan.md]("));
+        assert!(body.contains("[docs/factory/task-1/evidence.md]("));
+        assert!(
+            body.len() < 2000,
+            "human body must stay compact: {} bytes",
+            body.len()
+        );
+    }
+
+    #[test]
+    fn pr_body_renders_visuals_above_the_checklist() {
+        let visuals = vec![
+            PrVisual::Mermaid {
+                source: "graph TD; A-->B".to_string(),
+            },
+            PrVisual::Image {
+                url: "https://github.com/o/R/raw/b/docs/factory/task-1/images/x.png".to_string(),
+                caption: Some("the UI".to_string()),
+            },
+        ];
         let body = pr_body(
-            "P",
-            "E",
+            "T",
+            "S",
+            &test_docs(),
             "h",
             &[],
             &["g".to_string()],
-            &canned_screenshots(),
+            &visuals,
         );
-        assert!(!body.contains("pr-placeholder"), "{body}");
+        assert!(body.contains("### Visual evidence"));
+        assert!(body.contains("```mermaid\ngraph TD; A-->B\n```"));
+        assert!(body
+            .contains("![the UI](https://github.com/o/R/raw/b/docs/factory/task-1/images/x.png)"));
         assert!(
-            !body.contains("github.com/Ajohnson-1/factory/raw/"),
+            body.find("### Visual evidence").unwrap()
+                < body.find("### Pre-merge checklist").unwrap()
+        );
+        // No raw.githubusercontent link (hard fail on the private repo).
+        assert!(!body.contains("raw.githubusercontent.com"));
+    }
+
+    #[test]
+    fn pr_body_gist_visual_anchors_the_top_without_placeholder() {
+        // §9 in the human-first shape (merge resolution A, 2026-12-10):
+        // the gist screenshot — revision-pinned raw URL, the only image
+        // form that renders in a private-repo PR body — rides as the first
+        // visual, rendered in the Visual evidence section above the
+        // checklist. The placeholder anchors only a visuals-less body.
+        let visuals = vec![PrVisual::Image {
+            url: "https://gist.githubusercontent.com/factory/abc123/raw/def456/shot.svg"
+                .to_string(),
+            caption: Some("the observable result".to_string()),
+        }];
+        let body = pr_body(
+            "T",
+            "S",
+            &test_docs(),
+            "h",
+            &[],
+            &["g".to_string()],
+            &visuals,
+        );
+        assert!(
+            body.contains(
+                "![the observable result](https://gist.githubusercontent.com/factory/abc123/raw/def456/shot.svg)"
+            ),
             "{body}"
+        );
+        // pr-images gate: no raw.githubusercontent link (hard fail).
+        assert!(!body.contains("raw.githubusercontent.com"));
+        // The image rides above the checklist (the body's anchor).
+        assert!(
+            body.find("### Visual evidence").unwrap()
+                < body.find("### Pre-merge checklist").unwrap()
+        );
+        // The placeholder is gone from any body that carries a visual.
+        assert!(!body.contains("pr-placeholder"), "{body}");
+        // A visuals-less body still anchors with the placeholder (the
+        // test-only path: §9 fails the drive without an asset).
+        let bare = pr_body("T", "S", &test_docs(), "h", &[], &["g".to_string()], &[]);
+        assert!(bare.starts_with("![factory-task]("), "{bare}");
+    }
+
+    #[test]
+    fn render_visuals_empty_and_alt_escaping() {
+        assert_eq!(render_visuals(&[]), "");
+        let v = vec![PrVisual::Image {
+            url: "u".to_string(),
+            caption: Some("a ] b\nc".to_string()),
+        }];
+        let out = render_visuals(&v);
+        // Caption collapses to one line; `]` escaped (it would close the
+        // alt attribute early).
+        assert!(out.contains("![a \\] b c](u)"), "{out}");
+    }
+
+    #[test]
+    fn task_doc_links_and_raw_url_shape() {
+        let d = task_doc_links("o", "R", "factory/task-9", 9);
+        assert_eq!(d.plan.path, "docs/factory/task-9/plan.md");
+        assert_eq!(
+            d.plan.url,
+            "https://github.com/o/R/blob/factory/task-9/docs/factory/task-9/plan.md"
+        );
+        assert_eq!(d.evidence.path, "docs/factory/task-9/evidence.md");
+        assert_eq!(
+            task_raw_url("o", "R", "b", "docs/factory/task-9/images/x.png"),
+            "https://github.com/o/R/raw/b/docs/factory/task-9/images/x.png"
         );
     }
 
@@ -1473,7 +1704,7 @@ mod tests {
     fn map_pr_state_merged_with_merge_sha() {
         // Real list-endpoint shape: `merged_at` timestamp, NO `merged` bool.
         let resp = serde_json::json!([
-            {"number": 7, "merged_at": "2026-12-01T02:22:28Z", "merge_commit_sha": "m456",
+            {"number": 7, "state": "closed", "merged_at": "2026-12-01T02:22:28Z", "merge_commit_sha": "m456",
              "head": {"sha": "abc123"}},
         ]);
         assert_eq!(
@@ -1482,6 +1713,7 @@ mod tests {
                 number: 7,
                 head_sha: "abc123".into(),
                 merged: true,
+                closed: true,
                 merge_sha: Some("m456".into()),
             })
         );
@@ -1490,7 +1722,7 @@ mod tests {
     #[test]
     fn map_pr_state_merged_without_merge_sha_is_none_sha() {
         let resp = serde_json::json!([
-            {"number": 7, "merged_at": "2026-12-01T02:22:28Z", "merge_commit_sha": null,
+            {"number": 7, "state": "closed", "merged_at": "2026-12-01T02:22:28Z", "merge_commit_sha": null,
              "head": {"sha": "abc123"}},
         ]);
         let s = map_pr_state(&resp).unwrap().unwrap();
@@ -1504,9 +1736,9 @@ mod tests {
         // `merge_commit_sha` (branch test-merge) which must NOT leak as a
         // merge sha — an open row watches head_sha.
         let resp = serde_json::json!([
-            {"number": 9, "merged_at": null, "merge_commit_sha": "testmerge",
+            {"number": 9, "state": "open", "merged_at": null, "merge_commit_sha": "testmerge",
              "head": {"sha": "head9"}},
-            {"number": 8, "merged_at": "2026-12-01T02:22:28Z", "merge_commit_sha": "old",
+            {"number": 8, "state": "closed", "merged_at": "2026-12-01T02:22:28Z", "merge_commit_sha": "old",
              "head": {"sha": "stale"}},
         ]);
         assert_eq!(
@@ -1515,9 +1747,37 @@ mod tests {
                 number: 9,
                 head_sha: "head9".into(),
                 merged: false,
+                closed: false,
                 merge_sha: None,
             })
         );
+    }
+
+    #[test]
+    fn map_pr_state_closed_unmerged_is_closed_not_open() {
+        // The task-4 shape: closed on GitHub, never merged (`state:
+        // closed` + `merged_at: null`). The watch must see `closed` —
+        // treating a dead PR as open is what parked task 4 in
+        // AwaitingMerge for 7 days while the board said merge_ready.
+        let resp = serde_json::json!([
+            {"number": 19, "state": "closed", "merged_at": null, "merge_commit_sha": null,
+             "head": {"sha": "4158df6"}},
+        ]);
+        let s = map_pr_state(&resp).unwrap().unwrap();
+        assert!(s.closed, "closed-unmerged must report closed");
+        assert!(!s.merged);
+        assert_eq!(s.merge_sha, None);
+    }
+
+    #[test]
+    fn map_pr_state_missing_state_is_a_shape_failure() {
+        // Never guess open-vs-closed: a response without `state` is a
+        // shape failure, the same rule `merged_at` follows.
+        let resp = serde_json::json!([
+            {"number": 7, "merged_at": null, "merge_commit_sha": null,
+             "head": {"sha": "abc123"}},
+        ]);
+        assert!(map_pr_state(&resp).is_err());
     }
 
     #[test]

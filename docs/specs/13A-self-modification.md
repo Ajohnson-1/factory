@@ -46,8 +46,15 @@ entry adds beyond an ordinary repo:
   for: factory CI failures now flow through `CiStarted`/`CiCompleted`
   observation like any other repo's, instead of being invisible.
 - The daemon's compose mounts its own checkout (`${HOME}/factory`,
-  path-identical). It mutates only refs/objects inside `.git` (fetch,
-  worktree add); the shared working tree stays the human's.
+  path-identical). Fetches and worktree adds touch only refs/objects
+  inside `.git`; the shared working tree stays the human's — with one
+  exception the owner directed on 2026-12-10: the daemon loop keeps every
+  registered checkout's local base branch at `origin/<base>` (checkout
+  sync — fast-forward when strictly behind, a merge commit when diverged
+  by unpushed local commits, git's refusals printed verbatim, a conflicted
+  merge aborted whole; never a push, rebase, or force). A merged factory
+  PR now reaches the checkout without a human pull; the image
+  fold-forward (`make daemon`) remains the human act that makes it live.
 
 ## 2. The rule set is the data; the base commit is the judge
 
@@ -96,6 +103,14 @@ plan-version gate of 11A §3, extended to the judge's CODE):
 Declaration format: every matched pattern appears, verbatim, after a
 `Protected paths:` marker — in the approved plan row (layers 1–2) or the
 human-written PR body (layer 3). Substring, per pattern.
+
+The daemon-generated body carries the marker as ONE line of a
+human-first PR body (title, one-sentence summary, record-doc links,
+visuals, checklist); the full plan and evidence live in the record docs
+committed on the task branch — `docs/factory/task-<id>/plan.md` and
+`evidence.md` — which the body links to instead of carrying. The marker
+never moves into those docs: the judge runs from the BASE commit and
+reads only the body (plans/pr-humanization-plan-2026-12-10.md).
 
 ## 3. The bootstrap
 
