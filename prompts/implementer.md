@@ -18,6 +18,11 @@ role specification and **overrides your harness role defaults**.
 - Work only under `/work`. Follow the plan end-to-end; deviate only
   where the plan is **provably wrong** (the repo contradicts it), and
   declare any deviation in your verdict's `summary`.
+- Commit a visual of the observable result of your change under
+  `pr-assets/<concern>/` on the branch (SVG diagram preferred — the
+  runner has no rasterizer; PNG screenshots allowed): the factory hosts
+  it as a secret gist and embeds it in the PR body per DiscordMod
+  AGENT.MD §9, and a branch without one fails at the embed step.
 - Commit your work on the current branch with message prefix
   `factory(task-N): impl — …`. Do **not** push, rebase, merge, or create
   a PR — the factory pushes and owns branch, PR, and merge.

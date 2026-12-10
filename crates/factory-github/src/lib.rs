@@ -17,6 +17,10 @@ use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod pr_image;
+
+pub use pr_image::{host_pr_image, resolve_gist_token, OctoGist, PrImageAsset};
+
 /// Everything review/CI judgment is bound to: the PR and its exact head.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrHead {
@@ -1057,8 +1061,13 @@ pub fn render_visuals(visuals: &[PrVisual]) -> String {
 
 /// The PR body: HUMAN-FIRST. One image at the top (the `pr-images` shape
 /// rule: inline `![...]()` required, `raw.githubusercontent.com` a hard
-/// fail — private repo, the proxy fetches without auth; placeholder until
-/// the M3 committed-PNG pipeline), the title and a one-line summary, links
+/// fail — private repo, the proxy fetches without auth): the §9 gist
+/// screenshot, which the flow prepends as the first visual (the gist raw
+/// URL, revision hash pinned, is the only image form that renders in a
+/// private-repo PR body, and §9 fails the drive without a committed
+/// asset — a production body always carries a real image; the placeholder
+/// svg only anchors a visuals-less body, i.e. tests), the title and a
+/// one-line summary, links
 /// to the task's record docs ([`TaskDocs`] — the full plan and evidence
 /// live THERE, committed on the branch, never in this body), the plan
 /// hash, the CI-facing declaration line, the visual evidence, and the
@@ -1096,8 +1105,13 @@ pub fn pr_body(
         .collect::<Vec<_>>()
         .join("\n");
     let mut md = String::new();
-    // Image FIRST: the visual anchor of a human scanning the PR list.
-    md.push_str("![factory-task](https://github.com/Ajohnson-1/factory/raw/master/images/pr-placeholder.svg)\n\n");
+    // Image FIRST: the visual anchor of a human scanning the PR list. The
+    // §9 gist screenshot rides as the first visual (the flow prepends it);
+    // the placeholder svg only anchors a body with no visuals at all —
+    // production never: §9 fails the drive without an asset.
+    if visuals.is_empty() {
+        md.push_str("![factory-task](https://github.com/Ajohnson-1/factory/raw/master/images/pr-placeholder.svg)\n\n");
+    }
     md.push_str(title.trim());
     md.push('\n');
     let summary = summary_line.trim();
@@ -1286,6 +1300,48 @@ mod tests {
         );
         // No raw.githubusercontent link (hard fail on the private repo).
         assert!(!body.contains("raw.githubusercontent.com"));
+    }
+
+    #[test]
+    fn pr_body_gist_visual_anchors_the_top_without_placeholder() {
+        // §9 in the human-first shape (merge resolution A, 2026-12-10):
+        // the gist screenshot — revision-pinned raw URL, the only image
+        // form that renders in a private-repo PR body — rides as the first
+        // visual, rendered in the Visual evidence section above the
+        // checklist. The placeholder anchors only a visuals-less body.
+        let visuals = vec![PrVisual::Image {
+            url: "https://gist.githubusercontent.com/factory/abc123/raw/def456/shot.svg"
+                .to_string(),
+            caption: Some("the observable result".to_string()),
+        }];
+        let body = pr_body(
+            "T",
+            "S",
+            &test_docs(),
+            "h",
+            &[],
+            &["g".to_string()],
+            &visuals,
+        );
+        assert!(
+            body.contains(
+                "![the observable result](https://gist.githubusercontent.com/factory/abc123/raw/def456/shot.svg)"
+            ),
+            "{body}"
+        );
+        // pr-images gate: no raw.githubusercontent link (hard fail).
+        assert!(!body.contains("raw.githubusercontent.com"));
+        // The image rides above the checklist (the body's anchor).
+        assert!(
+            body.find("### Visual evidence").unwrap()
+                < body.find("### Pre-merge checklist").unwrap()
+        );
+        // The placeholder is gone from any body that carries a visual.
+        assert!(!body.contains("pr-placeholder"), "{body}");
+        // A visuals-less body still anchors with the placeholder (the
+        // test-only path: §9 fails the drive without an asset).
+        let bare = pr_body("T", "S", &test_docs(), "h", &[], &["g".to_string()], &[]);
+        assert!(bare.starts_with("![factory-task]("), "{bare}");
     }
 
     #[test]

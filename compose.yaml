@@ -74,6 +74,12 @@ services:
       - ${HOME}/factory-tokens:${HOME}/factory-tokens
       - ${HOME}/.omp/agent/config.yml:${HOME}/.omp/agent/config.yml:ro
       - ${HOME}/.omp/agent/models.yml:${HOME}/.omp/agent/models.yml:ro
+      # DiscordMod AGENT.MD §9: the daemon's gist-token resolver
+      # (factory-github pr_image::resolve_gist_token) reads this file for
+      # GITHUB_PERSONAL_ACCESS_TOKEN — path-identical read-only bind, like
+      # the omp config above. An absent source fails the resolver loudly
+      # (bounded retry -> escalate), never a silent skip.
+      - ${HOME}/.omp/agent/mcp.json:${HOME}/.omp/agent/mcp.json:ro
       - ${HOME}/.ssh/factory_github_deploy_discordmod_ed25519:/run/secrets/discordmod_deploy_key:ro
       # Per-identity deploy keys for github.com (registry `deploy_key` per
       # repo; `ssh_url()` names the plain host, `IdentitiesOnly` pins the
