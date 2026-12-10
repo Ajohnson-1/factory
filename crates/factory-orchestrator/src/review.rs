@@ -1453,7 +1453,7 @@ fn reviewer_launch(
         worktree: worktree.to_path_buf(),
         worktree_readonly: true,
         mounts,
-        env_assignments: agent_env(),
+        env_assignments: agent_env(cfg.cargo),
         cache_volumes: Vec::new(),
         network: NetworkPolicy::GithubOnly,
         // The firewall baseline already carries GitHub; the one declared
