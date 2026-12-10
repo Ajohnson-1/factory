@@ -212,6 +212,23 @@ pub fn sync_base_branch(
     base_branch: &str,
     ssh_cmd: Option<&str>,
 ) -> Result<SyncOutcome, GitError> {
+    // A merge already in progress belongs to a human (or to a pass that
+    // crashed mid-resolution — sync cannot tell, and `merge --abort` would
+    // destroy that resolution work): sync never touches an in-progress
+    // merge. The 2026-12-10 field edge: the daemon's own sync aborted an
+    // unresolved merge that was not its own.
+    if run_git(
+        checkout,
+        &["rev-parse", "-q", "--verify", "MERGE_HEAD"],
+        ssh_cmd,
+    )
+    .is_ok()
+    {
+        return Ok(SyncOutcome::Blocked {
+            reason: "a merge is already in progress (MERGE_HEAD) — sync leaves it alone"
+                .to_string(),
+        });
+    }
     fetch_url(checkout, url, ssh_cmd)?;
     let local_ref = format!("refs/heads/{base_branch}");
     let remote_ref = format!("refs/remotes/origin/{base_branch}");
@@ -279,6 +296,14 @@ pub fn sync_base_branch(
     match merge {
         Ok(_) => Ok(SyncOutcome::Merged { local, remote }),
         Err(e) => {
+            let reason = e.to_string();
+            // RACE guard: a merge git refused because one is already
+            // UNCONCLUDED belongs to a human (started between the pre-check
+            // and this call) — `merge --abort` would destroy their
+            // resolution work. Leave it entirely alone.
+            if reason.contains("not concluded your merge") {
+                return Ok(SyncOutcome::Blocked { reason });
+            }
             // Classification is STATE-based, not text-based: a conflicted
             // merge leaves MERGE_HEAD behind (git's narrative lives on
             // stdout, which only `run_git_both` folds into the reason),
@@ -292,14 +317,12 @@ pub fn sync_base_branch(
                 ssh_cmd,
             )
             .is_ok()
-                || e.to_string().contains("CONFLICT");
+                || reason.contains("CONFLICT");
             let _ = run_git(checkout, &["merge", "--abort"], ssh_cmd);
             if conflicted {
                 Ok(SyncOutcome::Conflict)
             } else {
-                Ok(SyncOutcome::Blocked {
-                    reason: e.to_string(),
-                })
+                Ok(SyncOutcome::Blocked { reason })
             }
         }
     }
@@ -788,6 +811,47 @@ mod tests {
         assert_eq!(git(&repo, &["rev-parse", "master"]).trim(), head);
         // seed commit + local commit, nothing more: no merge commit
         assert_eq!(git(&repo, &["rev-list", "--count", "master"]).trim(), "2");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_never_touches_an_in_progress_merge() {
+        // The 2026-12-10 field edge: a human's (or a crashed pass's) merge
+        // mid-resolution must survive the sync untouched — no abort, no
+        // branch move, no conflict-marker cleanup.
+        let root = fixture("sync-inprogress");
+        let repo = root.join("repo");
+        let remote = root.join("remote");
+        let seed = root.join("seed");
+        // diverge both sides on the same line, then start the merge by hand
+        std::fs::write(repo.join("README.md"), "local resolution\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-m", "local edit"]);
+        std::fs::write(seed.join("README.md"), "remote resolution\n").unwrap();
+        git(&seed, &["add", "-A"]);
+        git(&seed, &["commit", "-m", "remote edit"]);
+        git(&seed, &["push", remote.to_str().unwrap(), "master"]);
+        fetch_url(&repo, remote.to_str().unwrap(), None).unwrap();
+        let _ = git_workdir(&repo, &["merge", "--no-edit", "refs/remotes/origin/master"]);
+        // the merge is conflicted and UNCONCLUDED: MERGE_HEAD exists
+        assert!(git_workdir(&repo, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok());
+        let head = git(&repo, &["rev-parse", "master"]).trim().to_string();
+
+        let out = sync_base_branch(&repo, remote.to_str().unwrap(), "master", None).unwrap();
+        match out {
+            SyncOutcome::Blocked { reason } => {
+                assert!(reason.contains("already in progress"), "{reason}");
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+        // the human's merge state is EXACTLY as they left it
+        assert!(git_workdir(&repo, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok());
+        assert_eq!(git(&repo, &["rev-parse", "master"]).trim(), head);
+        let readme = std::fs::read_to_string(repo.join("README.md")).unwrap();
+        assert!(
+            readme.contains("<<<<<<<"),
+            "conflict markers must survive: {readme:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
