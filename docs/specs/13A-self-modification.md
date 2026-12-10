@@ -46,8 +46,15 @@ entry adds beyond an ordinary repo:
   for: factory CI failures now flow through `CiStarted`/`CiCompleted`
   observation like any other repo's, instead of being invisible.
 - The daemon's compose mounts its own checkout (`${HOME}/factory`,
-  path-identical). It mutates only refs/objects inside `.git` (fetch,
-  worktree add); the shared working tree stays the human's.
+  path-identical). Fetches and worktree adds touch only refs/objects
+  inside `.git`; the shared working tree stays the human's — with one
+  exception the owner directed on 2026-12-10: the daemon loop keeps every
+  registered checkout's local base branch at `origin/<base>` (checkout
+  sync — fast-forward when strictly behind, a merge commit when diverged
+  by unpushed local commits, git's refusals printed verbatim, a conflicted
+  merge aborted whole; never a push, rebase, or force). A merged factory
+  PR now reaches the checkout without a human pull; the image
+  fold-forward (`make daemon`) remains the human act that makes it live.
 
 ## 2. The rule set is the data; the base commit is the judge
 

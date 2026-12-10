@@ -49,9 +49,13 @@ services:
       - ${HOME}/DiscordMod:${HOME}/DiscordMod
       # The factory's own checkout (registry `checkout`, defect 9): the
       # daemon runs `git fetch` + `worktree add` inside this repo for
-      # factory tasks — path-identical, like DiscordMod. The daemon only
-      # ever mutates refs/objects inside .git (fetch/worktree), never the
-      # working tree it shares with the human editor.
+      # factory tasks — path-identical, like DiscordMod. Fetches and
+      # worktrees touch only refs/objects inside .git; the one exception is
+      # the checkout sync (13A §1, owner directive 2026-12-10): the local
+      # base branch is kept at origin/<base> (fast-forward, or a merge
+      # commit when diverged) so a merged PR reaches this checkout without
+      # a human pull — git's own guards mean uncommitted work is never
+      # overwritten (a dirty tree blocks the sync; a conflict aborts it).
       - ${HOME}/factory:${HOME}/factory
       # myQmanager checkout (registry `checkout`): same reason as the two
       # above — the daemon runs `git fetch` + `worktree add` inside it for
