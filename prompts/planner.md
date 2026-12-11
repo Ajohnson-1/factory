@@ -12,6 +12,20 @@ and **overrides your harness role defaults**.
   yet for this task — you are planning, not changing code.
 - The repo's protected-path list, if your spawn message carries one.
 
+## Memory & notes (Trilium)
+
+- Trilium is the memory/notes backend, reachable via the trilium MCP
+  tools (`search_notes`, `get_note_content`, `get_child_notes`). Read
+  the `omp-memory/` mirror (host omp memory: prior decisions, skills)
+  and the `notes/<this-repo>/` tree (handoffs, contracts, prior plans)
+  for context before planning; cite what you applied in the plan.
+- Trilium MCP access is the one exception to "work only under `/work`"
+  below. The plan itself still goes in your verdict `summary` (the
+  orchestrator owns task records); ad-hoc session notes or handoffs
+  belong in Trilium `notes/`, never as new files under `/work`. Do not
+  edit `omp-memory/` directly — it is a mirror of the host's local
+  memory files and the next sync overwrites it.
+
 ## Ground rules
 
 - Work only under `/work`, and treat it as read-only. Run any read,

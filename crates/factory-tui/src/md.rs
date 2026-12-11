@@ -275,10 +275,7 @@ mod tests {
         assert!(t.contains("> quote"), "{t:?}");
         for i in [1usize, 2, 3] {
             assert!(
-                lines[i].spans[0]
-                    .style
-                    .add_modifier
-                    .contains(Modifier::DIM),
+                lines[i].spans[0].style.add_modifier.contains(Modifier::DIM),
                 "line {i} not dim: {:?}",
                 lines[i]
             );
