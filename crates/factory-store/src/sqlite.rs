@@ -856,6 +856,34 @@ impl Store {
         })
     }
 
+    /// Per-stage token/tool-call breakdown for one task — the "usage by
+    /// stage" view: planner vs implementer vs each reviewer vs pr-agent, the
+    /// separation `usage()`'s single aggregate hides. Unfinished runs (NULL
+    /// tokens) contribute zero, never vanish. Ordered by tokens descending.
+    /// Returns `(role, tokens, tool_calls, run_count)`.
+    pub fn token_breakdown(
+        &self,
+        task_id: u64,
+    ) -> Result<Vec<(String, i64, i64, i64)>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT role, COALESCE(SUM(tokens), 0), COALESCE(SUM(tool_calls), 0), COUNT(*) \
+             FROM agent_runs WHERE task_id = ?1 \
+             GROUP BY role ORDER BY COALESCE(SUM(tokens), 0) DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![task_id as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Count one PR update (push to an open PR) against the budget.
     pub fn add_pr_update(&self, task_id: u64) -> Result<(), StoreError> {
         let conn = self.conn()?;
@@ -2703,6 +2731,76 @@ mod tests {
             store.latest_escalation(id).unwrap().unwrap(),
             "## tokens\nspent"
         );
+    }
+
+    #[test]
+    fn token_breakdown_separates_per_stage_usage() {
+        let db = TempDb::new("token-breakdown");
+        let store = db.open();
+        let id = store.create_task("p", "r").unwrap();
+        // planner / implementer (one completed, one interrupted with NULL
+        // usage) / security — the per-stage split `usage()`'s total hides.
+        store
+            .start_run(id, "factory-task1-planner-1", 1, "planner")
+            .unwrap();
+        store
+            .finish_run(
+                "factory-task1-planner-1",
+                RunStatusName::Completed,
+                None,
+                None,
+                Some(1000),
+                Some(5),
+            )
+            .unwrap();
+        store
+            .start_run(id, "factory-task1-implementer-1", 1, "implementer")
+            .unwrap();
+        store
+            .finish_run(
+                "factory-task1-implementer-1",
+                RunStatusName::Completed,
+                None,
+                None,
+                Some(5000),
+                Some(20),
+            )
+            .unwrap();
+        store
+            .start_run(id, "factory-task1-implementer-2", 2, "implementer")
+            .unwrap();
+        store
+            .finish_run(
+                "factory-task1-implementer-2",
+                RunStatusName::Interrupted,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .start_run(id, "factory-task1-security-1", 1, "security")
+            .unwrap();
+        store
+            .finish_run(
+                "factory-task1-security-1",
+                RunStatusName::Completed,
+                None,
+                None,
+                Some(800),
+                Some(3),
+            )
+            .unwrap();
+        // The aggregate sees one lump; the breakdown separates the stages.
+        assert_eq!(store.usage(id).unwrap().tokens, 6800);
+        let bd = store.token_breakdown(id).unwrap();
+        assert_eq!(bd.len(), 3, "one row per role");
+        // Tokens descending; the NULL-usage interrupted run adds zero tokens
+        // but still counts as an implementer run (2).
+        assert_eq!(bd[0], ("implementer".to_string(), 5000, 20, 2));
+        assert_eq!(bd[1], ("planner".to_string(), 1000, 5, 1));
+        assert_eq!(bd[2], ("security".to_string(), 800, 3, 1));
     }
 
     // ---- M3: CI states, findings, verdicts, escalations, head ----
