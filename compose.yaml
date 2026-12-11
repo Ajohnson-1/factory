@@ -58,6 +58,14 @@ services:
       - ${HOME}/discord-bot:${HOME}/discord-bot
       - ${HOME}/factory-worktrees:${HOME}/factory-worktrees
       - ${HOME}/factory-traces:${HOME}/factory-traces
+      # Per-task omp scratch (`traces_dir/../omp-state/task-N`): the daemon
+      # stages the omp config + Trilium mcp.json into it (issue #38's
+      # staging) and task containers mount it rw at /agent — sibling
+      # launches resolve the mount source on the HOST, so the scratch must
+      # be host-visible or the staged files never reach the container (the
+      # pre-#39 config binds masked this: they overwrote the scratch's
+      # empty placeholders from the host side).
+      - ${HOME}/omp-state:${HOME}/omp-state
       - ${HOME}/.omp/agent/config.yml:${HOME}/.omp/agent/config.yml:ro
       - ${HOME}/.omp/agent/models.yml:${HOME}/.omp/agent/models.yml:ro
       # DiscordMod AGENT.MD §9: the daemon's gist-token resolver
