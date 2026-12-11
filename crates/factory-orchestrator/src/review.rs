@@ -2151,11 +2151,7 @@ mod tests {
             let _ = std::fs::remove_file(&path);
             (Store::open(&path).expect("open"), path)
         };
-        let clean = |path: &std::path::Path| {
-            for suffix in ["", "-wal", "-shm"] {
-                let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-            }
-        };
+        let clean = clean_sqlite;
         let walk_to_awaiting = |store: &Store, id: u64| {
             let sha = "d".repeat(40);
             let evs: Vec<(TaskEvent, String)> = vec![
@@ -2358,11 +2354,7 @@ mod tests {
             let _ = std::fs::remove_file(&path);
             (Store::open(&path).expect("open"), path)
         };
-        let clean = |path: &std::path::Path| {
-            for suffix in ["", "-wal", "-shm"] {
-                let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-            }
-        };
+        let clean = clean_sqlite;
         let walk_to_awaiting = |store: &Store, id: u64| {
             let sha = "4158df6".to_string() + &"0".repeat(33);
             let evs: Vec<(TaskEvent, String)> = vec![
@@ -2515,6 +2507,7 @@ mod tests {
         );
         clean(&path);
     }
+
     // ---- stale-head gate (task-17 incident, 2026-12-08 PR #37) ----
 
     fn gate_store(tag: &str) -> (Store, std::path::PathBuf) {
@@ -2527,12 +2520,6 @@ mod tests {
         (Store::open(&path).expect("open"), path)
     }
 
-    fn gate_clean(path: &std::path::Path) {
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
-    }
-
     /// A 40-char sha from a 7-char prefix (incident-realistic).
     fn sha40(prefix: &str) -> String {
         format!("{prefix}{}", "0".repeat(40 - prefix.len()))
@@ -2542,7 +2529,9 @@ mod tests {
     /// path, one head per round: head 0 gets `PrCreated`, each later head
     /// a `PrUpdated` (fix/CI batch push), every head CI → round →
     /// consolidation with that round's `blocking` count. The last round's
-    /// `blocking` must be 0 for the walk to land in `AwaitingMerge`.
+    /// `blocking` must be 0 for the walk to land in `AwaitingMerge`. The
+    /// dedup keys mirror the production watch keys, so dedup-sensitive
+    /// tests stay faithful to the live loop.
     fn walk_heads_to_awaiting_merge(
         store: &Store,
         id: u64,
@@ -2576,7 +2565,7 @@ mod tests {
                 TaskEvent::ImplementationStarted {
                     run_id: format!("factory-task{id}-implementer-1"),
                 },
-                format!("impl:{id}"),
+                format!("impl:factory-task{id}-implementer-1"),
             ),
         ];
         for (i, head) in heads.iter().enumerate() {
@@ -2601,20 +2590,20 @@ mod tests {
                 TaskEvent::CiStarted {
                     head_sha: head.clone(),
                 },
-                format!("m3:ci:{id}:{head}"),
+                format!("m3:ci_started:{id}:{head}"),
             ));
             evs.push((
                 TaskEvent::ReviewStarted {
                     head_sha: head.clone(),
                 },
-                format!("m3:rev:{id}:{head}:{}", i + 1),
+                format!("m3:review:{id}:{head}"),
             ));
             evs.push((
                 TaskEvent::FindingsConsolidated {
                     head_sha: head.clone(),
                     blocking: blocking[i],
                 },
-                format!("m3:cons:{id}:{head}:{}", i + 1),
+                format!("m3:consolidated:{id}:{head}"),
             ));
         }
         for (e, k) in &evs {
@@ -2686,7 +2675,7 @@ mod tests {
             log.contains("DEFERRED"),
             "the warning names the deferral: {log}"
         );
-        gate_clean(&path);
+        clean_sqlite(&path);
     }
 
     #[test]
@@ -2736,7 +2725,7 @@ mod tests {
             "the replay ends in Merged {{ sha }}: {:?}",
             replay.last().map(|r| &r.event)
         );
-        gate_clean(&path);
+        clean_sqlite(&path);
     }
 
     #[test]
@@ -2802,7 +2791,7 @@ mod tests {
             .any(|r| matches!(r.event, TaskEvent::Merged { .. })));
         let log = String::from_utf8(out).expect("utf8");
         assert!(log.contains("<none recorded>"), "{log}");
-        gate_clean(&path);
+        clean_sqlite(&path);
     }
 
     #[test]
@@ -2850,7 +2839,7 @@ mod tests {
             .any(|r| matches!(r.event, TaskEvent::Merged { .. })));
         let log = String::from_utf8(out).expect("utf8");
         assert!(log.contains("STALE HEAD"), "{log}");
-        gate_clean(&path);
+        clean_sqlite(&path);
     }
 
     // ---- M5 P1: the maintainability reviewer drives the same round ----
@@ -2884,7 +2873,9 @@ secrets = []
         (Store::open(&path).expect("open"), path)
     }
 
-    fn tri_clean(path: &std::path::Path) {
+    /// Remove a sqlite test database and its `-wal`/`-shm` siblings — the
+    /// one cleanup convention every store-backed test section shares.
+    fn clean_sqlite(path: &std::path::Path) {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
@@ -2953,7 +2944,7 @@ secrets = []
             vec!["correctness".to_string()],
             "tier 1 truncates to the first reviewer, not an arbitrary one"
         );
-        tri_clean(&path);
+        clean_sqlite(&path);
     }
 
     #[test]
@@ -3082,6 +3073,6 @@ secrets = []
             ready(trio()),
             "the maintainability approval for THIS sha flips merge_ready"
         );
-        tri_clean(&path);
+        clean_sqlite(&path);
     }
 }
