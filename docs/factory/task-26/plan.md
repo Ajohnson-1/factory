@@ -1,4 +1,4 @@
-<!-- factory task 26 · plan-hash 2f99084f31d80763b5ec9fb229429a4b4118b9ec607e10b8451326b939deb422 · tier Tier3 -->
+<!-- factory task 26 · plan-hash 842cfb83f43406c59d8e0a06653d2516a14a748c0aabbb1c7a30ef51e33b9550 · tier Tier3 -->
 
 # Plan
 
@@ -108,4 +108,9 @@ Follow the existing store-driven convention (`guard_park_resume_closeout_through
 - `scripts/judge_openjev.py`
 - `scripts/run_eval.py`
 - `scripts/sync_vault.py`
+
+## Scope extension (approved drift)
+
+- `crates/factory-tui/src/md.rs`
+- `pr-assets/stale-head-gate/stale-head-gate.svg`
 
