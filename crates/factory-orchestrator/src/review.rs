@@ -32,9 +32,9 @@ use factory_store::{CheckObservation, PlanRow, RunStatusName, Store, StoreError}
 use factory_verify::{consolidate, readiness, security_triggers, SecurityTrigger};
 
 use crate::flow::{
-    agent_env, agent_mounts, budget_exhausted, checkout_store_mount, escalate_budget, finding_line,
-    llm_egress, parse_acceptance_criteria, read_prompt_file, review_guide_mount,
-    AGENT_TIMEOUT_SECS,
+    agent_env, agent_mounts, allowlisted_egress, budget_exhausted, checkout_store_mount,
+    escalate_budget, finding_line, llm_egress, parse_acceptance_criteria, read_prompt_file,
+    review_guide_mount, AGENT_TIMEOUT_SECS,
 };
 use crate::flow::{Deps, FlowError, StepOutcome};
 use crate::worker::escalation_summary;
@@ -1462,7 +1462,10 @@ fn reviewer_launch(
         // only, which fails the launch loudly at the model call, never
         // silently opens a hole. Same builder the flow uses everywhere
         // (M4-review nit 23), never a re-inlined EgressDest.
-        egress: llm_egress(llm_endpoint).into_iter().collect(),
+        egress: llm_egress(llm_endpoint)
+            .into_iter()
+            .chain(allowlisted_egress(cfg))
+            .collect(),
         // No credential crosses into a reviewer container: read-only
         // identity, the mint is implementer-only (11A §5).
         token_file: None,

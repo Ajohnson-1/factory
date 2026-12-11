@@ -622,10 +622,12 @@ secrets = ["DISCORD_BOT_TOKEN", "DISCORD_LOGIN_CLIENT_SECRET", "PROVIDER_OPENAI_
             PathBuf::from("/home/factory/factory-worktrees")
         );
         // M4 fields are pinned to the contract values: the cargo fetches
-        // the firewall may open, no extra Allowlisted destinations, and the
-        // trace-redaction secret inventory (11A §2/§6).
+        // the firewall may open, the one extra Allowlisted destination
+        // (Trilium, the memory/notes backend — human-approved
+        // 2026-12-11, 11A §2), and the trace-redaction secret inventory
+        // (11A §2/§6).
         assert_eq!(cfg.registries, vec!["crates.io", "static.crates.io"]);
-        assert!(cfg.egress_allow.is_empty());
+        assert_eq!(cfg.egress_allow, vec!["192.168.0.172:8080"]);
         assert_eq!(
             cfg.secrets,
             vec![

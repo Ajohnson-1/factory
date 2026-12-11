@@ -28,15 +28,22 @@ CI-green PRs. Read `RewritePlan.md` before changing anything architectural.
 - Per-repo facts (build/test commands, protected paths): `docs/onboarding/`
 - Reviewer ground truth: `review-guide/`
 
-## Docs & the Obsidian vault
+## Docs, memory & Trilium
 
-- Repo docs are canonical (`docs/`, `review-guide/`, `plans/`, `research/`,
-  `RewritePlan.md`); the Obsidian vault at `~/vault-stack/vault` mirrors
-  them and syncs to devices over self-hosted LiveSync (M6).
-- When a change alters behavior or documented facts, update the repo doc in
-  the same change, then run `make sync-vault push-vault` to refresh the
-  vault. The mirror is edit-safe: notes edited on a device are skipped and
-  reported, never clobbered; `push-vault` replicates the vault to CouchDB.
+- Repo docs are canonical in git (`docs/`, `review-guide/`, `plans/`,
+  `research/`, `RewritePlan.md`); Trilium (http://192.168.0.172:8080)
+  is the memory/notes backend: `factory-docs/` mirrors the repo docs,
+  `omp-memory/` mirrors the host omp memory artifacts, and `notes/`
+  holds session notes/handoffs/plans (canonical there — written via
+  the Trilium MCP tools, not synced from disk). The M6 Obsidian-vault
+  mirror (`make sync-vault push-vault`) is retired.
+- When a change alters behavior or documented facts, update the repo doc
+  in the same change, then run `make sync-trilium` to refresh Trilium.
+  The mirror is edit-safe: notes edited in Trilium are skipped and
+  reported, never clobbered. Host sessions also run `make sync-trilium`
+  after omp memory consolidation changes `~/.omp/agent/memories/`
+  (the `omp-memory/` mirror); task containers read memory from the
+  shared `/agent/memories` mount and Trilium via MCP tools.
 - Interactive architecture map: `http://192.168.0.157:4378/` (built with
   the floorplan skill; regenerate after significant code changes).
 

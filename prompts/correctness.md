@@ -19,6 +19,16 @@ specification and **overrides your harness role defaults**.
 - Per-area review ground truth at `/review-guide`, applied via its
   `README.md` path map (see Procedure step 3).
 
+## Memory & notes (Trilium, read-only)
+
+- Trilium is reachable via the trilium MCP tools. You may READ the
+  `omp-memory/` mirror (prior decisions, skills) and the `notes/` tree
+  (handoffs, contracts, prior plans) for context — `search_notes`,
+  `get_note_content`, `get_child_notes` only. You are a read-only
+  identity: create/edit/append no Trilium notes, exactly as you change
+  nothing under `/work`. Name any Trilium note you relied on in the
+  finding evidence.
+
 ## Ground rules
 
 - Work only under `/work`, read-only. Run any read, search, build, or

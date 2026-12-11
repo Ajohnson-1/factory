@@ -1,6 +1,6 @@
 ---
 name: factory
-description: Use when operating the factory repo — building/testing via make gates, driving the daemon and cli, eval/judge, egress smoke, runner image, and the docs→Obsidian-vault upkeep loop. Everything runs in containers; nothing installs on the host.
+description: Use when operating the factory repo — building/testing via make gates, driving the daemon and cli, eval/judge, egress smoke, runner image, and the docs→Trilium upkeep loop. Everything runs in containers; nothing installs on the host.
 ---
 
 # Factory repo operations
@@ -41,8 +41,7 @@ All gates run in `factory-runner-rust:local` with named volumes
 | `make eval` | standing eval scan: fixtures (offline canaries), env (toolchain drift), cases (live OpenJev judge) |
 | `make judge ARGS='<file>.jsonl [--post-hoc --weights q,p,r]'` | score an exported laya dataset through the live OpenJev decision model (omlx `/v1/systemone`, 192.168.0.126:8088); bare `make judge` judges the newest `eval/laya-*.jsonl` |
 | `make egress-smoke PROBE=<script.py>` | launch a container on `factory-task-net` behind the FACTORY-Egress chain and print what a task agent can see |
-| `make sync-vault` | mirror repo docs → Obsidian vault (edit-safe, see below) |
-| `make push-vault` | vault folder → headless livesync db → CouchDB (mirror + sync) |
+| `make sync-trilium` | mirror repo docs + host omp memories → Trilium (edit-safe, see below) |
 
 ### cli examples
 
@@ -63,23 +62,38 @@ make cli ARGS='stop [--force]'                  # stop the daemon
 a task PR touching them must declare the delta and pass `factory approve`
 before push — enforced mechanically by the daemon and CI, not by review.
 
-## Docs & vault upkeep
+## Docs, memory & Trilium upkeep
 
-Canonical docs: `docs/` (specs 8A/11A/12A/13A, onboarding, ops),
+Canonical repo docs: `docs/` (specs 8A/11A/12A/13A, onboarding, ops),
 `review-guide/` (reviewer ground truth), `plans/`, `research/`,
-`RewritePlan.md`. The Obsidian vault (`~/vault-stack/vault`, E2EE over
-self-hosted LiveSync/CouchDB) mirrors them for reading on devices.
+`RewritePlan.md` — canonical in git. Trilium (http://192.168.0.172:8080)
+is the memory/notes backend with four root books:
+
+- `factory-docs/` — mirror of the repo docs above (read surface).
+- `omp-memory/` — mirror of the host omp `local`-backend artifacts
+  (`~/.omp/agent/memories/`); local files stay the pipeline output,
+  `make sync-trilium` refreshes the mirror (host sessions run it after
+  consolidation; never edit the mirror directly).
+- `notes/` — canonical session notes/handoffs/plans, one book per repo
+  (`notes/factory/`, `notes/DiscordMod/`, …) plus `notes/shared/`.
+  Written directly via Trilium MCP tools; no filesystem tree (`~/notes/`
+  retired 2026-12-11, backup tarball on `/mnt/coldStorage`).
+- `vault-import/` — one-time import of the retired Obsidian vault's
+  vault-only notes (`knowledge/`, `repos/`); vault-stack is no longer
+  synced to.
 
 When a change alters behavior or documented facts:
 
-1. Update the repo doc in the same change (repo is canonical).
-2. Run `make sync-vault push-vault`.
+1. Update the repo doc in the same change (repo is canonical for docs).
+2. Run `make sync-trilium`.
 
-`sync-vault` copies managed `.md` trees repo → vault and is edit-safe: a
-note edited on a device since the last sync is **skipped and reported**,
-never clobbered (state: `.vault-sync-state.json`, gitignored). Vault-only
-notes (`knowledge/`, `repos/`, overviews) are never touched. Annotations
-belong in new vault notes, not edits to mirrored ones.
+`sync-trilium` copies managed trees repo → Trilium `factory-docs/` plus
+host omp memories → `omp-memory/`, edit-safe: a note edited in Trilium
+since the last sync is **skipped and reported**, never clobbered (state:
+`.trilium-sync-state.json`, gitignored). Annotations belong in new
+Trilium notes, not edits to mirrored ones. Task containers reach
+Trilium via a staged Trilium-only `/agent/mcp.json` + per-repo
+`egress_allow` (`192.168.0.172:8080`); see 11A §2.
 
 Interactive architecture map: `http://192.168.0.157:4378/` — regenerate
 with the floorplan skill after significant code changes.
