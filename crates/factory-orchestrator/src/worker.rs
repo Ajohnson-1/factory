@@ -39,7 +39,7 @@ use factory_github::{detect_outcome_regression, GitHub};
 use factory_store::{RunRow, RunStatusName, Store, StoreError, TaskRow};
 
 use crate::flow::{drive_implementation, Deps, FlowError, StepOutcome};
-use crate::review::{drive_review_cycle, observe_merge, spot_audit_pass};
+use crate::review::{drive_review_cycle, observe_merge, spot_audit_pass, PrPoll};
 
 /// Lease heartbeat cadence while a drive is in flight (12A §4).
 const HEARTBEAT_SECS: u64 = 15;
@@ -1779,15 +1779,23 @@ impl Worker {
                         // head is reconciled so a human push lands as
                         // `PrUpdated` (12A §9). Then run the review cycle
                         // against the (possibly updated) head.
-                        if matches!(observe_merge(cfg, d, o)?, StepOutcome::Merged) {
+                        let (observed, poll) = observe_merge(cfg, d, o)?;
+                        if matches!(observed, StepOutcome::Merged) {
                             return Ok(StepOutcome::Merged);
+                        }
+                        // Issue #36: a closed PR (parked) or a merged PR whose
+                        // closeout did not land (stranded) is never license to
+                        // dispatch reviewers — stop on the observation's own
+                        // outcome instead of falling through.
+                        if !matches!(poll, PrPoll::Open | PrPoll::NoPr) {
+                            return Ok(observed);
                         }
                         drive_review_cycle(cfg, d, pa, o)
                     })
                 }
                 TaskState::AwaitingMerge => {
                     self.drive_with_heartbeat(id, drive_start, &mut deps, out, &mut |d, o| {
-                        observe_merge(cfg, d, o)
+                        observe_merge(cfg, d, o).map(|(outcome, _)| outcome)
                     })
                 }
                 _ => self.drive_with_heartbeat(id, drive_start, &mut deps, out, &mut |d, o| {
@@ -1796,10 +1804,18 @@ impl Worker {
                     // escalation mid-Implementing resumed after the owner
                     // merged #25 — the row sat `Implementing` forever, its
                     // merge invisible to a watch that only runs in PR states).
-                    if d.store.latest_head(id)?.is_some()
-                        && matches!(observe_merge(cfg, d, o)?, StepOutcome::Merged)
-                    {
-                        return Ok(StepOutcome::Merged);
+                    if d.store.latest_head(id)?.is_some() {
+                        let (observed, poll) = observe_merge(cfg, d, o)?;
+                        // Issue #36: only a not-yet-created or still-open PR
+                        // licenses the implementation drive. A merged PR —
+                        // closeout applied (`Merged`), stranded, stale-head
+                        // deferred, or factory-merge-guard parked — and a PR
+                        // closed unmerged all mean STOP: driving re-ran the
+                        // implementer onto an already-merged head and pushed
+                        // onto the merged PR's branch (tasks 26/28).
+                        if !matches!(poll, PrPoll::NoPr | PrPoll::Open) {
+                            return Ok(observed);
+                        }
                     }
                     drive_implementation(cfg, d, o)
                 }),

@@ -70,6 +70,44 @@ impl Default for Task {
     }
 }
 
+/// The reconciliation verbs a human can ACTUALLY act on from `task` —
+/// derived from the same transition matrix `apply` enforces, so a message
+/// can never suggest a dead end (issue #35: the stale-head defer used to
+/// print a fixed "(takeover/resume/cancel)" list, but `PrOpen` refuses
+/// both `HumanTakeover` and any resume — the only legal verb there is the
+/// terminal `cancel`). Verb names match the CLI: `takeover`, `resume`,
+/// `abandon`, `cancel`.
+pub fn reconciliation_verbs(task: &Task) -> Vec<&'static str> {
+    let mut verbs = Vec::new();
+    // `HumanTakeover`'s legal sources (the matrix arm below).
+    if matches!(
+        task.state,
+        TaskState::Planning
+            | TaskState::AwaitingAnswer
+            | TaskState::Implementing
+            | TaskState::ChecksAndReview
+            | TaskState::AwaitingMerge
+    ) {
+        verbs.push("takeover");
+    }
+    match task.state {
+        // `Escalated` parks always carry their origin (`pre_escalation` is
+        // set by every transition into it); resume returns there.
+        TaskState::Escalated => {
+            if task.pre_escalation.is_some() {
+                verbs.push("resume");
+            }
+            verbs.push("abandon");
+        }
+        // `AgentResume` returns to `pre_takeover` (always set entering it).
+        TaskState::HumanTakeover => verbs.push("resume"),
+        _ => {}
+    }
+    // `CancelRequested` is legal from every non-terminal state.
+    verbs.push("cancel");
+    verbs
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum TransitionError {
     #[error("terminal state {0:?} accepts no events; record a new task")]
@@ -218,11 +256,16 @@ pub fn apply(task: &Task, event: &TaskEvent) -> Result<Task, TransitionError> {
         // it from `Implementing`/`ChecksAndReview`, and the factory merge
         // guard (13A §5, round-2 item 1) fires it from the WATCH states —
         // a factory PR merged by a human while the row still watches must
-        // park WITHOUT closing (owner-gated master). `BudgetExhausted`
-        // keeps its narrower origins: nothing budget-related fires from
-        // `PrOpen`/`AwaitingMerge`.
+        // park WITHOUT closing (owner-gated master). `Approved` joins the
+        // sources for the guard/closed-PR parks (issue #36, task-26
+        // shape): the catch-all drive arm observes from `Approved` too,
+        // and a park refused there was swallowed as an anomaly EVERY tick
+        // while the row drove on. `BudgetExhausted` keeps its narrower
+        // origins: nothing budget-related fires from `Approved`/`PrOpen`/
+        // `AwaitingMerge`.
         (
-            s @ (TaskState::Implementing
+            s @ (TaskState::Approved
+            | TaskState::Implementing
             | TaskState::ChecksAndReview
             | TaskState::PrOpen
             | TaskState::AwaitingMerge),
@@ -954,5 +997,142 @@ mod tests {
             err,
             TransitionError::Invalid(TaskState::Received, "PlanApproved")
         ));
+    }
+
+    #[test]
+    fn escalated_is_legal_from_approved_and_resumes_back() {
+        // Issue #36 (task-26 shape): the catch-all drive arm observes from
+        // `Approved`; a factory merge guard (or closed-PR) park refused
+        // there was swallowed as an anomaly every tick while the row kept
+        // driving. The park must land.
+        let t = Task {
+            state: TaskState::Approved,
+            ..Task::new()
+        };
+        let parked = ev(
+            &t,
+            &Escalated {
+                reason: EscalationReason::ReviewerDisagreement,
+            },
+        );
+        assert_eq!(parked.state, TaskState::Escalated);
+        assert_eq!(parked.pre_escalation, Some(TaskState::Approved));
+        // The resume path returns the row to the state the guard parked
+        // from, so the next observe can apply the merged closeout.
+        assert_eq!(ev(&parked, &EscalationResume).state, TaskState::Approved);
+        // `BudgetExhausted` keeps its narrow origins — not from `Approved`.
+        let err = apply(
+            &t,
+            &BudgetExhausted {
+                budget: "tokens".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            TransitionError::Invalid(TaskState::Approved, "BudgetExhausted")
+        ));
+    }
+
+    #[test]
+    fn reconciliation_verbs_match_the_matrix() {
+        // Issue #35: the suggested verbs must be exactly the ones `apply`
+        // accepts from the state. `PrOpen` is the incident pin — the
+        // machine refuses `HumanTakeover` and every resume there; the old
+        // fixed "(takeover/resume/cancel)" message sent operators down two
+        // dead ends.
+        let task = |state: TaskState| Task {
+            state,
+            ..Task::new()
+        };
+        assert_eq!(
+            reconciliation_verbs(&task(TaskState::PrOpen)),
+            vec!["cancel"],
+            "PrOpen refuses takeover and resume — cancel is the only verb"
+        );
+        assert_eq!(
+            reconciliation_verbs(&task(TaskState::Approved)),
+            vec!["cancel"],
+            "Approved is not a HumanTakeover source"
+        );
+        assert_eq!(
+            reconciliation_verbs(&task(TaskState::ChecksAndReview)),
+            vec!["takeover", "cancel"]
+        );
+        assert_eq!(
+            reconciliation_verbs(&task(TaskState::AwaitingMerge)),
+            vec!["takeover", "cancel"]
+        );
+        assert_eq!(
+            reconciliation_verbs(&task(TaskState::Implementing)),
+            vec!["takeover", "cancel"]
+        );
+        assert_eq!(
+            reconciliation_verbs(&task(TaskState::Escalated)),
+            vec!["abandon", "cancel"],
+            "no origin recorded — resume has nowhere to return"
+        );
+        let mut escalated = task(TaskState::Escalated);
+        escalated.pre_escalation = Some(TaskState::Implementing);
+        assert_eq!(
+            reconciliation_verbs(&escalated),
+            vec!["resume", "abandon", "cancel"]
+        );
+        let mut takeover = task(TaskState::HumanTakeover);
+        takeover.pre_takeover = Some(TaskState::Implementing);
+        assert_eq!(reconciliation_verbs(&takeover), vec!["resume", "cancel"]);
+        for state in [
+            TaskState::Received,
+            TaskState::Planning,
+            TaskState::AwaitingAnswer,
+            TaskState::AwaitingPlanApproval,
+        ] {
+            let verbs = reconciliation_verbs(&task(state));
+            assert!(verbs.contains(&"cancel"), "{state:?} can cancel");
+        }
+
+        // The consistency property: every suggested verb has a legal
+        // transition from the state (with the origin the state carries).
+        let check = |t: &Task| {
+            for verb in reconciliation_verbs(t) {
+                let result = match verb {
+                    "takeover" => apply(t, &HumanTakeover),
+                    "resume" => match t.state {
+                        TaskState::Escalated => apply(t, &EscalationResume),
+                        TaskState::HumanTakeover => apply(t, &AgentResume),
+                        _ => panic!("resume suggested from {:?}", t.state),
+                    },
+                    "abandon" => apply(t, &EscalationAbandon),
+                    "cancel" => apply(t, &CancelRequested),
+                    other => panic!("unknown verb {other}"),
+                };
+                assert!(
+                    result.is_ok(),
+                    "{:?} suggests {verb} but the machine refuses it: {:?}",
+                    t.state,
+                    result.err()
+                );
+            }
+        };
+        for state in [
+            TaskState::Received,
+            TaskState::Planning,
+            TaskState::AwaitingAnswer,
+            TaskState::AwaitingPlanApproval,
+            TaskState::Approved,
+            TaskState::Implementing,
+            TaskState::PrOpen,
+            TaskState::ChecksAndReview,
+            TaskState::AwaitingMerge,
+            TaskState::HumanTakeover,
+        ] {
+            let mut t = task(state);
+            t.pre_escalation = Some(TaskState::Implementing);
+            t.pre_takeover = Some(TaskState::Implementing);
+            check(&t);
+        }
+        let mut escalated = task(TaskState::Escalated);
+        escalated.pre_escalation = Some(TaskState::Approved);
+        check(&escalated);
     }
 }

@@ -255,9 +255,10 @@ Two self-modification-specific surfaces:
 - **Merge guard (defect 9, owner policy; round-2 fix)**: the factory
   entry is observe-only for merges. A human who merged the PR on GitHub
   parks the still-watching row: `Escalated { ReviewerDisagreement }`
-  under `m3:factory_merge_guard:<task>:<pr>` — legal from the watch
-  states `PrOpen`/`AwaitingMerge` (12A: `Escalated` is the human-park
-  event; the guard fires exactly there), with the packet written ONCE,
+  under `m3:factory_merge_guard:<task>:<pr>` — `Escalated` is legal from
+  every non-terminal state the observer can reach a merged PR from
+  (`Approved`/`Implementing`/`ChecksAndReview`/`PrOpen`/`AwaitingMerge`;
+  12A: `Escalated` is the human-park event), with the packet written ONCE,
   on the append that created the park. Every later observe reads the
   replay, never the state column: no resume event after the guard event
   → wait quietly (the packet is not rewritten per tick); an
@@ -267,6 +268,19 @@ Two self-modification-specific surfaces:
   `EscalationAbandon` leaves the row (`Rejected`). Factory master moves
   only by human hands; the daemon transcribes a merge into the ledger
   only when the human resumes.
+  **Post-merge drive contract (issues #31/#35/#36, 2026-12-11)**: the
+  merge observer returns the poll fact (`PrPoll`) alongside its outcome —
+  a merged or closed-unmerged PR stops EVERY drive arm (the pre-fix
+  catch-all read any non-`Merged` outcome as license to drive: task 26
+  pushed onto a merged PR's branch, task 28 burned ~5.1M tokens
+  re-implementing a merged head). `merged_closeout` is replay-aware: when
+  the real `PrCreated` is already in the log, the walk bridges out of
+  `Implementing` with a `PrUpdated` under a closeout-only key (the
+  synthetic one dedups to a no-op and strands the row — task 28), and a
+  row parked from `Approved` walks down with a synthetic
+  `ImplementationStarted`. The stale-head defer suggests only the verbs
+  the state machine accepts from the row's state (task 26's `PrOpen` row
+  was told `takeover`/`resume` — both refused there).
 
 **M5 §5 note (round-1 finding 8 — the note `docs/m5-exit-runs.md`'s
 "Deviations recorded" section pointed at but which was never written):**
