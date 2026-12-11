@@ -438,7 +438,9 @@ pub(crate) fn agent_env(cargo: bool) -> Vec<(String, String)> {
 }
 
 /// Per-task scratch dir mounted rw at `/agent` (omp needs to write
-/// `agent.db` there); the auth files land inside it as read-only files.
+/// `agent.db` there); the auth files land inside it as read-only files and
+/// the shared omp memory root as a read-write subtree (see
+/// [`omp_memories_dir`]).
 fn agent_scratch_dir(traces_dir: &Path, task_id: u64) -> Result<PathBuf, FlowError> {
     let dir = traces_dir
         .parent()
@@ -449,8 +451,61 @@ fn agent_scratch_dir(traces_dir: &Path, task_id: u64) -> Result<PathBuf, FlowErr
     Ok(dir)
 }
 
+/// The host agent dir's `memories/` root — the local memory backend's
+/// artifacts (`MEMORY.md`, `memory_summary.md`, `learned.md`,
+/// `skills/`, per-project buckets). Mounted rw at `/agent/memories` so
+/// in-container omp (`PI_CODING_AGENT_DIR=/agent`) reads and writes the
+/// same tree host sessions consolidate into; the container's own
+/// consolidation stays inert (`--no-session` = no session file, so the
+/// pipeline skips).
+///
+/// Sandbox note (11A "privilege escalation" row): a human-approved mount
+/// widening — task agents can write host memory. Treated as heuristic
+/// context only: injected memory never overrides repo state or user
+/// instruction, and the tree is auditable on the host.
+/// Created on demand so the bind source exists owner-correct before
+/// docker touches it (a missing bind source would be fabricated by the
+/// daemon instead). Env: `FACTORY_OMP_MEMORIES`.
+fn omp_memories_dir() -> Result<PathBuf, FlowError> {
+    let dir = env_or("FACTORY_OMP_MEMORIES", "/home/factory/.omp/agent/memories");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// The Trilium-only slice of a host `mcp.json`: just the
+/// `mcpServers.trilium` entry, re-serialized under `mcpServers`. The
+/// host file also carries the GitHub PAT (11A §5: a repo-scoped minted
+/// token is the only credential a task container may receive) — only
+/// the trilium entry crosses into task containers. `None` on any
+/// parse/miss shape: Trilium tools are additive context, never a launch
+/// requirement (the same philosophy as a missing user AGENTS.md).
+fn trilium_only_mcp_json(host_text: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(host_text).ok()?;
+    let server = value.get("mcpServers")?.get("trilium")?.clone();
+    serde_json::to_string_pretty(&serde_json::json!({ "mcpServers": { "trilium": server } })).ok()
+}
+
+/// Stage the Trilium-only MCP config into the per-task scratch as
+/// `mcp.json`: the scratch is mounted rw at `/agent` and omp discovers
+/// user MCP servers at `<agentDir>/mcp.json` (`PI_CODING_AGENT_DIR`),
+/// so no extra mount — and no new `Mount` for `spec_violations` to
+/// judge — is needed. Host file per `FACTORY_MCP_JSON` (default
+/// `/home/factory/.omp/agent/mcp.json`, the same convention the
+/// gist-token resolver reads). Missing/unreadable host config = no
+/// Trilium tools in-container; the launch proceeds.
+fn write_trilium_mcp_config(scratch: &Path) {
+    let host = env_or("FACTORY_MCP_JSON", "/home/factory/.omp/agent/mcp.json");
+    let Ok(text) = std::fs::read_to_string(&host) else {
+        return;
+    };
+    if let Some(json) = trilium_only_mcp_json(&text) {
+        let _ = std::fs::write(scratch.join("mcp.json"), json);
+    }
+}
+
 pub(crate) fn agent_mounts(traces_dir: &Path, task_id: u64) -> Result<Vec<Mount>, FlowError> {
     let scratch = agent_scratch_dir(traces_dir, task_id)?;
+    write_trilium_mcp_config(&scratch);
     Ok(vec![
         Mount {
             host: scratch,
@@ -468,6 +523,12 @@ pub(crate) fn agent_mounts(traces_dir: &Path, task_id: u64) -> Result<Vec<Mount>
             host: env_or("FACTORY_OMP_MODELS", "/home/factory/.omp/agent/models.yml"),
             container: "/agent/models.yml".into(),
             read_only: true,
+            repo_store: false,
+        },
+        Mount {
+            host: omp_memories_dir()?,
+            container: "/agent/memories".into(),
+            read_only: false,
             repo_store: false,
         },
     ])
@@ -613,6 +674,23 @@ fn registry_egress(cfg: &RepoConfig) -> Vec<EgressDest> {
     entries
 }
 
+/// The `egress_allow`-only subset of [`registry_egress`]: extra
+/// Registry-tagged destinations for launches that must NOT reach the
+/// build registries (planner, reviewers — read-only identities whose
+/// only non-baseline, non-model destination is Trilium, the memory/
+/// notes backend, declared per repo in `config/repos.toml`,
+/// human-approved 2026-12-11). The implementer and the bash checks keep
+/// the full [`registry_egress`] list.
+pub(crate) fn allowlisted_egress(cfg: &RepoConfig) -> Vec<EgressDest> {
+    cfg.egress_allow
+        .iter()
+        .map(|destination| EgressDest {
+            destination: destination.clone(),
+            source: EgressSource::Registry,
+        })
+        .collect()
+}
+
 /// The primary-checkout mounts a linked worktree's git identity needs
 /// (live run 11: without them, git in the container cannot resolve the
 /// common dir at `<checkout>/.git/worktrees/task-N` and the agent
@@ -698,7 +776,10 @@ fn planner_launch(
         env_assignments: agent_env(cfg.cargo),
         cache_volumes: cargo_caches(cfg, false),
         network: NetworkPolicy::GithubOnly,
-        egress: llm_egress(llm_endpoint).into_iter().collect(),
+        egress: llm_egress(llm_endpoint)
+            .into_iter()
+            .chain(allowlisted_egress(cfg))
+            .collect(),
         container_name: format!("factory-task{task_id}-planner-{seq}"),
     })
 }
@@ -851,7 +932,10 @@ pub fn effective_spec(
             true,
             Vec::new(),
             cargo_caches(cfg, false),
-            llm_egress(llm_endpoint).into_iter().collect::<Vec<_>>(),
+            llm_egress(llm_endpoint)
+                .into_iter()
+                .chain(allowlisted_egress(cfg))
+                .collect::<Vec<_>>(),
         ),
         TaskState::Approved | TaskState::Implementing => {
             let mut egress = llm_egress(llm_endpoint).into_iter().collect::<Vec<_>>();
@@ -879,7 +963,10 @@ pub fn effective_spec(
                 true,
                 mounts,
                 Vec::new(),
-                llm_egress(llm_endpoint).into_iter().collect::<Vec<_>>(),
+                llm_egress(llm_endpoint)
+                    .into_iter()
+                    .chain(allowlisted_egress(cfg))
+                    .collect::<Vec<_>>(),
             )
         }
         // `HumanTakeover` (the daemon parks it) and every terminal state
@@ -3791,5 +3878,55 @@ secrets = []
         let mut scoped = scope.clone();
         scoped.push(factory_github::RECORD_DOCS_SCOPE.to_string());
         assert_eq!(scope_drift(&scoped, &touched), Vec::<String>::new());
+    }
+
+    #[test]
+    fn agent_mounts_carry_scratch_auth_and_shared_memory() {
+        // The four binds every omp launch needs: per-task scratch rw at
+        // /agent, the host auth files ro inside it, and the host memory
+        // root rw at /agent/memories so in-container omp reads and writes
+        // the same tree host sessions consolidate into.
+        let traces =
+            std::env::temp_dir().join(format!("factory-flow-{}-agentmounts", std::process::id()));
+        let mounts = agent_mounts(&traces, 99).expect("mounts");
+        let shape: Vec<(String, bool)> = mounts
+            .iter()
+            .map(|m| (m.container.to_string_lossy().into_owned(), m.read_only))
+            .collect();
+        let expected: Vec<(String, bool)> = vec![
+            ("/agent".into(), false),
+            ("/agent/config.yml".into(), true),
+            ("/agent/models.yml".into(), true),
+            ("/agent/memories".into(), false),
+        ];
+        assert_eq!(shape, expected);
+        // Both rw bind sources pre-exist on the host side: the scratch dir
+        // and the on-demand-created memory root.
+        assert!(traces
+            .parent()
+            .expect("parent")
+            .join("omp-state/task-99")
+            .is_dir());
+        assert!(omp_memories_dir().expect("memories dir").is_dir());
+        let _ = std::fs::remove_dir_all(traces.parent().expect("parent").join("omp-state"));
+    }
+
+    #[test]
+    fn trilium_only_mcp_json_keeps_only_the_trilium_entry() {
+        // The host mcp.json carries the GitHub PAT next to trilium; the
+        // staged slice must contain ONLY the trilium server (11A §5) —
+        // and degrade to None (no Trilium tools) on any other shape.
+        let host = r#"{"mcpServers":{"github":{"command":"x","env":{"GITHUB_PERSONAL_ACCESS_TOKEN":"ghp_secret"}},"trilium":{"type":"http","url":"http://192.168.0.172:8080/mcp","headers":{"Authorization":"tok123"}}}}"#;
+        let staged = trilium_only_mcp_json(host).expect("staged");
+        assert!(staged.contains("trilium"), "{staged}");
+        assert!(staged.contains("tok123"), "{staged}");
+        assert!(!staged.contains("github"), "{staged}");
+        assert!(!staged.contains("ghp_secret"), "{staged}");
+        assert_eq!(trilium_only_mcp_json("{}"), None);
+        assert_eq!(trilium_only_mcp_json("not json"), None);
+        assert_eq!(
+            trilium_only_mcp_json(r#"{"mcpServers":{"github":{}}}"#),
+            None
+        );
     }
 }

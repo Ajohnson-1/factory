@@ -508,6 +508,7 @@ dependencies = [
  "factory-core",
  "factory-deploy",
  "factory-exec",
+ "factory-git",
  "factory-github",
  "factory-orchestrator",
  "factory-store",

@@ -15,6 +15,7 @@ serde_json.workspace = true
 factory-core.workspace = true
 factory-store = { path = "../factory-store" }
 factory-exec = { path = "../factory-exec" }
+factory-git = { path = "../factory-git" }
 factory-github = { path = "../factory-github" }
 factory-agent = { path = "../factory-agent" }
 factory-orchestrator = { path = "../factory-orchestrator" }

@@ -14,7 +14,7 @@ CARGO := $(DOCKER) run --rm \
 	-v $(REGISTRY_VOL):/usr/local/cargo/registry \
 	--entrypoint cargo $(RUST_IMAGE)
 
-.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs egress-smoke judge eval sync-vault push-vault
+.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs egress-smoke judge eval sync-trilium
 
 # M5 operator-side LLM judge: score an exported laya dataset through the live
 # OpenJev decision model (omlx /v1/systemone on 192.168.0.126:8088 — a host
@@ -133,26 +133,21 @@ cli: image
 	mkdir -p $(HOME)/factory-worktrees $(HOME)/factory-traces
 	docker compose run --rm -e GITHUB_TOKEN factory $(ARGS)
 
-# Obsidian vault upkeep (M6): the vault at ~/vault-stack/vault is the read
-# surface synced to devices over self-hosted LiveSync (E2EE, CouchDB). Repo
-# docs are canonical. `sync-vault` mirrors managed .md trees repo -> vault
-# (scripts/sync_vault.py, edit-safe: notes edited on a device are skipped and
-# reported, never clobbered); `push-vault` reflects the vault folder into the
-# headless livesync local db and replicates it to CouchDB (mirror then sync —
-# the db state is root-owned, so these run as the container default user).
-# The full upkeep loop after a docs-affecting change: `make sync-vault push-vault`.
-VAULT_DIR ?= $(HOME)/vault-stack/vault
-
-sync-vault:
-	$(DOCKER) run --rm -u $(shell id -u):$(shell id -g) \
+# Trilium upkeep (replaces the retired Obsidian sync-vault/push-vault,
+# 2026-12-11): Trilium at http://192.168.0.172:8080 is the memory/notes
+# backend. `sync-trilium` mirrors (scripts/sync_trilium.py, edit-safe:
+# notes edited in Trilium are skipped and reported, never clobbered)
+# repo docs -> `factory-docs/` and the host omp `local`-backend memory
+# artifacts (~/.omp/agent/memories) -> `omp-memory/`. Repo docs stay
+# canonical in git; session notes/plans canonical in Trilium's `notes/`
+# tree are written there directly (MCP), not synced from disk. Host
+# network (the sync script talks ETAPI to the LAN Trilium); the token
+# rides the ro host mcp.json mount, never env.
+# The upkeep loop after a docs- or memory-affecting change: `make sync-trilium`.
+sync-trilium:
+	$(DOCKER) run --rm --network=host -u $(shell id -u):$(shell id -g) \
 		-v $(CURDIR):$(CURDIR) -w $(CURDIR) \
-		-v $(VAULT_DIR):/vault \
+		-v $(HOME)/.omp/agent/mcp.json:$(HOME)/.omp/agent/mcp.json:ro \
+		-v $(HOME)/.omp/agent/memories:$(HOME)/.omp/agent/memories:ro \
 		--entrypoint python3 $(RUST_IMAGE) \
-		scripts/sync_vault.py --vault /vault
-
-push-vault:
-	$(DOCKER) run --rm \
-		-v $(HOME)/vault-stack/cli-data:/data -v $(VAULT_DIR):/vault \
-		livesync-cli:local mirror /vault
-	$(DOCKER) run --rm -v $(HOME)/vault-stack/cli-data:/data \
-		livesync-cli:local sync
+		scripts/sync_trilium.py

@@ -13,6 +13,21 @@ role specification and **overrides your harness role defaults**.
   read-write at `/work`.
 - The acceptance criteria from the plan.
 
+## Memory & notes (Trilium)
+
+- Trilium is the memory/notes backend, reachable via the trilium MCP
+  tools (`search_notes`, `get_note_content`, `get_child_notes`,
+  `create_note`, `append_to_note`, `edit_note_content`). Read the
+  `omp-memory/` mirror (host omp memory: prior decisions, skills) and
+  the `notes/<this-repo>/` tree (handoffs, contracts, prior plans) for
+  context; cite what you applied.
+- Durable lessons go through omp's memory files under `/agent/memories`
+  (the `learn` tool), NEVER as direct edits to Trilium `omp-memory/` —
+  that tree is a mirror synced from the host files and the next sync
+  overwrites it. Session notes/handoffs belong in Trilium `notes/`;
+  never create memory/plan `.md` files inside `/work` (repo changes the
+  approved plan calls for are of course committed as usual).
+
 ## Ground rules
 
 - Work only under `/work`. Follow the plan end-to-end; deviate only

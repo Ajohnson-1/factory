@@ -229,8 +229,13 @@ pub fn omp_argv(prompt: &str, timeout_secs: u64) -> Vec<String> {
 /// runner-image PATH (cargo lives in `/usr/local/cargo/bin`), `HOME=/tmp`
 /// (writable, no host home mounted), and `PI_CODING_AGENT_DIR=/agent` —
 /// omp's state dir relocated wholesale. The auth files (host `config.yml`
-/// and `models.yml`) are mounted read-only inside `/agent`, which must stay
-/// a writable dir for omp's `agent.db`; that mount is the flow's business.
+/// and `models.yml`) are mounted read-only inside `/agent`, and the host
+/// memory root (`~/.omp/agent/memories`) read-write at `/agent/memories`,
+/// so in-container omp shares the host's memory backend artifacts;
+/// `/agent` itself must stay a writable dir for omp's `agent.db`. Those
+/// mounts are the flow's business. Standing user context reaches the
+/// container through [`with_user_agents_md`] (prompt injection), not
+/// context-file discovery — the argv pins `--no-context-files`.
 pub const DEFAULT_ENV: &[(&str, &str)] = &[
     (
         "PATH",
@@ -239,6 +244,71 @@ pub const DEFAULT_ENV: &[(&str, &str)] = &[
     ("HOME", "/tmp"),
     ("PI_CODING_AGENT_DIR", "/agent"),
 ];
+
+/// Host user-level omp context file (`AGENTS.md`), same
+/// `/home/factory` default convention as the flow's auth mounts. Env:
+/// `FACTORY_OMP_AGENTS`. Host sessions get this file injected natively by
+/// omp; container runs pin `--no-context-files` (repo context files stay
+/// excluded by design), so [`OmpAdapter::run_role`] prepends the same
+/// file to every role prompt instead — identical standing user context.
+pub fn user_agents_md_path() -> PathBuf {
+    std::env::var_os("FACTORY_OMP_AGENTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/home/factory/.omp/agent/AGENTS.md"))
+}
+
+/// Read the user context file; missing/unreadable is `None` — user
+/// context is additive and never fails a run.
+fn load_user_agents_md(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
+/// The trilium server's `Authorization` value from a host `mcp.json`
+/// text — the credential the flow stages (trilium-only slice) into
+/// every task container's `/agent/mcp.json`. Pure text-in/value-out so
+/// the parse is unit-testable without touching the host file.
+fn trilium_token_from_mcp_json(text: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    value
+        .get("mcpServers")?
+        .get("trilium")?
+        .get("headers")?
+        .get("Authorization")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Resolve the host trilium token daemon-side (env `FACTORY_MCP_JSON`,
+/// default `/home/factory/.omp/agent/mcp.json` — the same convention
+/// the flow's scratch staging and the gist-token resolver read).
+/// Missing/unreadable is `None`: redaction is additive and never fails
+/// a run.
+fn load_trilium_token() -> Option<String> {
+    let path = std::env::var_os("FACTORY_MCP_JSON")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/home/factory/.omp/agent/mcp.json"));
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| trilium_token_from_mcp_json(&text))
+}
+
+/// Prepend the user-context block to a role prompt. `None`/blank context
+/// returns the prompt unchanged. The header marks the block host-sourced:
+/// its paths (e.g. `/mnt/coldStorage`, Trilium note references) may not
+/// exist inside the container, whose task repo lives at `/work`.
+pub fn with_user_agents_md(prompt: &str, context: Option<&str>) -> String {
+    let Some(ctx) = context.map(str::trim).filter(|c| !c.is_empty()) else {
+        return prompt.to_string();
+    };
+    format!(
+        "## User context (host AGENTS.md)\n\n\
+         Standing user-level guidance from the host machine. Its paths \
+         (e.g. `/mnt/coldStorage`, host-side Trilium note references) refer \
+         to the host and may not exist inside this container; the task repo \
+         is `/work`.\n\n\
+         {ctx}\n\n---\n\n{prompt}"
+    )
+}
 
 /// The env a built agent spec carries: `DEFAULT_ENV` plus the launch's
 /// assignments, DEFAULT_ENV first with assignments OVERRIDING by name
@@ -342,7 +412,12 @@ impl OmpAdapter {
         prompt_text: &str,
         timeout_secs: u64,
     ) -> Result<AgentResult, RuntimeError> {
-        let spec = build_spec(launch, prompt_text, timeout_secs);
+        // Standing user context (see [`with_user_agents_md`]): the same
+        // host AGENTS.md host sessions get injected natively, prepended
+        // here because the argv pins `--no-context-files`.
+        let user_context = load_user_agents_md(&user_agents_md_path());
+        let prompt_text = with_user_agents_md(prompt_text, user_context.as_deref());
+        let spec = build_spec(launch, &prompt_text, timeout_secs);
         let exec = DockerSandbox::run(&spec, None).map_err(|e| match e {
             ExecError::SpecViolations(v) => RuntimeError::Launch(format!("launch rejected: {v:?}")),
             ExecError::Docker(d) => RuntimeError::Launch(d),
@@ -352,11 +427,18 @@ impl OmpAdapter {
         // the GitHub token), assembled at construction (11A §6). Task
         // containers carry no credential, so there is no per-launch
         // pair to merge.
-        let redactions: Vec<(&str, &str)> = self
+        let mut redactions: Vec<(&str, &str)> = self
             .traces_redactions
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .collect();
+        // The trilium MCP token rides the container's `/agent/mcp.json`
+        // (flow-staged file, never env/argv): a trace echoing it is
+        // scrubbed like the other inventory values (11A §6).
+        let trilium_token = load_trilium_token();
+        if let Some(token) = &trilium_token {
+            redactions.push(("trilium_token", token.as_str()));
+        }
         let trace_path = write_trace(
             &self.traces_dir,
             &launch.container_name,
@@ -1499,6 +1581,60 @@ mod tests {
                 tokens: 0,
                 tool_calls: 1
             }
+        );
+    }
+
+    #[test]
+    fn with_user_agents_md_prepends_context_and_keeps_prompt_verbatim() {
+        let out = with_user_agents_md(
+            "DO THE TASK",
+            Some("# User-level agent context\n\nstorage rules"),
+        );
+        assert!(out.starts_with("## User context (host AGENTS.md)"), "{out}");
+        assert!(out.contains("# User-level agent context"), "{out}");
+        assert!(out.contains("storage rules"), "{out}");
+        assert!(out.ends_with("---\n\nDO THE TASK"), "{out}");
+    }
+
+    #[test]
+    fn with_user_agents_md_without_context_is_identity() {
+        for ctx in [None, Some(""), Some("   \n ")] {
+            assert_eq!(with_user_agents_md("DO THE TASK", ctx), "DO THE TASK");
+        }
+    }
+
+    #[test]
+    fn user_context_read_is_optional_never_fatal() {
+        // Missing file -> None (the run proceeds unprefixed); a real file
+        // -> its content verbatim.
+        let dir =
+            std::env::temp_dir().join(format!("factory-agent-{}-agentsmd", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        assert_eq!(
+            load_user_agents_md(&dir.join("absent.md")),
+            None,
+            "a missing AGENTS.md must not fail the run"
+        );
+        let file = dir.join("AGENTS.md");
+        std::fs::write(&file, "ctx").expect("write");
+        assert_eq!(load_user_agents_md(&file).as_deref(), Some("ctx"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trilium_token_from_mcp_json_reads_only_the_trilium_header() {
+        let host = r#"{"mcpServers":{"github":{"env":{"GITHUB_PERSONAL_ACCESS_TOKEN":"ghp_secret"}},"trilium":{"type":"http","url":"http://192.168.0.172:8080/mcp","headers":{"Authorization":"tok123"}}}}"#;
+        assert_eq!(
+            trilium_token_from_mcp_json(host).as_deref(),
+            Some("tok123"),
+            "the redaction inventory gets the trilium Authorization value"
+        );
+        assert_eq!(trilium_token_from_mcp_json("{}"), None);
+        assert_eq!(trilium_token_from_mcp_json("not json"), None);
+        assert_eq!(
+            trilium_token_from_mcp_json(r#"{"mcpServers":{"trilium":{"type":"http"}}}"#),
+            None,
+            "a trilium entry without headers contributes no token"
         );
     }
 }

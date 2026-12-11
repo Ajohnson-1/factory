@@ -63,11 +63,15 @@ outcome_watch_days = 7
 # above the band that means the loop is healthy.
 drift_warn_threshold = 0.4
 # M4 egress + redaction inventory (11A §2/§6): the build registries the
-# firewall opens for cargo, extra Allowlisted destinations (none today), and
+# firewall opens for cargo, extra Allowlisted destinations (Trilium), and
 # the secret NAMES whose values are redacted from traces (values stay
 # outside this file — docs/onboarding/discordmod.md §5).
 registries = ["crates.io", "static.crates.io"]
-egress_allow = []
+# Trilium (memory/notes backend, human-approved 2026-12-11): agent
+# launches reach it for MCP memory/notes (11A §2 Network row). The
+# implementer + bash checks ride the full registry list; planner and
+# reviewers ride egress_allow only (`allowlisted_egress`).
+egress_allow = ["192.168.0.172:8080"]
 secrets = [
   "DISCORD_BOT_TOKEN",
   "DISCORD_LOGIN_CLIENT_SECRET",
@@ -157,7 +161,9 @@ outcome_watch_days = 7
 # the human reads it. Informational; the gate is `plan::scope_drift`.
 drift_warn_threshold = 0.4
 registries = ["crates.io", "static.crates.io"]
-egress_allow = []
+# Trilium (memory/notes backend, human-approved 2026-12-11): see the
+# discordmod entry — planner/reviewers ride egress_allow only.
+egress_allow = ["192.168.0.172:8080"]
 secrets = []
 # Per-repo deploy key (the defect-9 plumbing: `RepoConfig::deploy_key_or`;
 # absent entries fall back to the daemon default = the DiscordMod key).
@@ -212,7 +218,9 @@ reviewers = ["correctness", "security", "maintainability"]
 outcome_watch_days = 7
 drift_warn_threshold = 0.4
 registries = ["registry.npmjs.org"]
-egress_allow = []
+# Trilium (memory/notes backend, human-approved 2026-12-11): see the
+# discordmod entry — planner/reviewers ride egress_allow only.
+egress_allow = ["192.168.0.172:8080"]
 secrets = [
   "BOT_TOKEN",
   "SUSHI_API_KEY",

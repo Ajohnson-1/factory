@@ -4,8 +4,9 @@
 //!
 //! One worktree per task, one branch per task:
 //! `/worktrees/<repo>/task-<id>` on `factory/task-<id>`, based on the repo's
-//! registered base branch. Cancellation deletes the container but keeps the
-//! worktree (the human decides what happens to the branch).
+//! registered base branch. Cancellation deletes the container AND the
+//! worktree (owner decision 2026-12-11); the branch survives — the human
+//! decides what happens to it.
 //!
 //! Push is the one place git may touch the shared remote, so it carries a
 //! mechanical master-guard: `push_branch` refuses any branch outside the
@@ -634,6 +635,35 @@ pub fn create_worktree(
     Ok(path)
 }
 
+/// Reap one task's worktree — the cancel path's cleanup (owner decision
+/// 2026-12-11; this module's header used to keep the worktree on cancel).
+/// A registered worktree goes through `git worktree remove --force` (dirty
+/// state is discarded: cancellation is terminal). A directory whose
+/// registration is broken — its gitdir link points at a missing or
+/// incomplete `.git/worktrees` entry, so git can no longer manage it while
+/// the directory is still factory property at the deterministic task path
+/// (observed on task 28) — is removed explicitly instead. `prune` then
+/// keeps the checkout's worktree list clean. The branch `factory/task-<id>`
+/// survives every path: committed work stays reachable for the human.
+pub fn remove_worktree(checkout: &Path, worktree: &Path) -> Result<(), GitError> {
+    if worktree.exists() {
+        let linked = git_workdir(worktree, &["rev-parse", "--git-dir"]).is_ok();
+        if linked {
+            git_workdir(
+                checkout,
+                &["worktree", "remove", "--force", &worktree.to_string_lossy()],
+            )?;
+        } else {
+            std::fs::remove_dir_all(worktree).map_err(|e| GitError::Failed {
+                cmd: format!("rm -rf {}", worktree.display()),
+                stderr: e.to_string(),
+            })?;
+        }
+    }
+    git_workdir(checkout, &["worktree", "prune"])?;
+    Ok(())
+}
+
 /// Freeze a worktree at one exact commit: `git -C <wt> checkout --force
 /// --detach <sha>` (M3 review rounds: reviewers inspect exactly the frozen
 /// SHA and nothing else, 8A §1). `--force` discards whatever dirty state a
@@ -753,6 +783,56 @@ mod tests {
             PathBuf::from("/worktrees/discordmod/task-7")
         );
         assert_eq!(branch_name(7), "factory/task-7");
+    }
+
+    #[test]
+    fn remove_worktree_reaps_dirty_tree_and_keeps_branch() {
+        let root = fixture("remove");
+        let repo = root.join("repo");
+        let remote = root.join("remote");
+        let wt_root = root.join("worktrees");
+        fetch_url(&repo, remote.to_str().unwrap(), None).unwrap();
+        let wt = create_worktree(&repo, &wt_root, "testrepo", 7, "master").unwrap();
+        // Dirty state: --force must discard it, not refuse.
+        std::fs::write(wt.join("dirty.txt"), "uncommitted\n").unwrap();
+        remove_worktree(&repo, &wt).unwrap();
+        assert!(!wt.exists(), "worktree directory gone");
+        // The branch survives for the human; the list no longer names it.
+        assert_eq!(
+            git(&repo, &["branch", "--list", "factory/task-7"]).trim(),
+            "factory/task-7"
+        );
+        assert!(!git(&repo, &["worktree", "list"]).contains("task-7"));
+    }
+
+    #[test]
+    fn remove_worktree_missing_directory_is_success() {
+        let root = fixture("remove-missing");
+        let repo = root.join("repo");
+        let missing = root.join("worktrees/testrepo/task-9");
+        remove_worktree(&repo, &missing).unwrap();
+    }
+
+    #[test]
+    fn remove_worktree_survives_broken_registration() {
+        // Task-28 shape: the directory outlives its gitdir link (the
+        // `.git/worktrees` entry is gone), so git refuses to manage it —
+        // the explicit path takes the directory and prune keeps the list clean.
+        let root = fixture("remove-broken");
+        let repo = root.join("repo");
+        let remote = root.join("remote");
+        let wt_root = root.join("worktrees");
+        fetch_url(&repo, remote.to_str().unwrap(), None).unwrap();
+        let wt = create_worktree(&repo, &wt_root, "testrepo", 7, "master").unwrap();
+        let meta = repo.join(".git/worktrees/task-7");
+        std::fs::remove_dir_all(&meta).unwrap();
+        remove_worktree(&repo, &wt).unwrap();
+        assert!(!wt.exists(), "orphaned directory removed explicitly");
+        assert!(!meta.exists());
+        assert_eq!(
+            git(&repo, &["branch", "--list", "factory/task-7"]).trim(),
+            "factory/task-7"
+        );
     }
 
     static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
