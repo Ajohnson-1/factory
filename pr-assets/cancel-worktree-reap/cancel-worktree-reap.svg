@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 430" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+  <defs>
+    <marker id="arr" markerWidth="9" markerHeight="9" refX="7" refY="3.5" orient="auto">
+      <path d="M0 0 L7 3.5 L0 7 z" fill="#8b949e"/>
+    </marker>
+  </defs>
+  <rect width="760" height="430" fill="#0d1117"/>
+  <text x="380" y="36" text-anchor="middle" fill="#e6edf3" font-size="19" font-weight="700">PR #33 — factory cancel reaps the task worktree</text>
+  <rect x="24" y="60" width="330" height="346" rx="10" fill="#161b22" stroke="#f85149" stroke-width="1.5"/>
+  <text x="189" y="90" text-anchor="middle" fill="#f85149" font-size="15" font-weight="700">BEFORE — worktree left behind</text>
+  <text x="46" y="122" fill="#79c0ff" font-size="12.5" font-family="ui-monospace,SFMono-Regular,monospace">factory cancel N</text>
+  <text x="46" y="140" fill="#e6edf3" font-size="12.5">row → Cancelled (terminal)</text>
+  <text x="46" y="166" fill="#e6edf3" font-size="12.5">the daemon skips terminal rows</text>
+  <text x="46" y="184" fill="#e6edf3" font-size="12.5">every tick → nothing ever removes</text>
+  <text x="46" y="202" fill="#e6edf3" font-size="12.5">the worktree directory</text>
+  <line x1="46" y1="222" x2="332" y2="222" stroke="#30363d" stroke-width="1"/>
+  <text x="46" y="248" fill="#e6edf3" font-size="12.5">task 28 (real): PR #23 merged by a</text>
+  <text x="46" y="266" fill="#e6edf3" font-size="12.5">human, row stuck behind an owner-</text>
+  <text x="46" y="284" fill="#e6edf3" font-size="12.5">gated closeout; the worktree was</text>
+  <text x="46" y="302" fill="#e6edf3" font-size="12.5">orphaned with a broken gitdir link</text>
+  <text x="46" y="320" fill="#e6edf3" font-size="12.5">— git itself refused to manage it</text>
+  <rect x="406" y="60" width="330" height="346" rx="10" fill="#161b22" stroke="#3fb950" stroke-width="1.5"/>
+  <text x="571" y="90" text-anchor="middle" fill="#3fb950" font-size="15" font-weight="700">AFTER — the verb owns the cleanup</text>
+  <text x="428" y="122" fill="#79c0ff" font-size="12.5" font-family="ui-monospace,SFMono-Regular,monospace">cmd_cancel</text>
+  <text x="428" y="140" fill="#e6edf3" font-size="12.5">CancelRequested event → Cancelled</text>
+  <text x="571" y="166" text-anchor="middle" fill="#8b949e" font-size="13">↓</text>
+  <text x="428" y="188" fill="#79c0ff" font-size="12.5" font-family="ui-monospace,SFMono-Regular,monospace">reap_worktree(store, task, registry)</text>
+  <text x="428" y="206" fill="#e6edf3" font-size="12.5">runs on fresh AND already-recorded</text>
+  <text x="428" y="224" fill="#e6edf3" font-size="12.5">paths — re-running cancel repairs</text>
+  <text x="428" y="242" fill="#e6edf3" font-size="12.5">a half-cleaned leftover</text>
+  <text x="571" y="268" text-anchor="middle" fill="#8b949e" font-size="13">↓</text>
+  <text x="428" y="290" fill="#79c0ff" font-size="12.5" font-family="ui-monospace,SFMono-Regular,monospace">remove_worktree(checkout, path)</text>
+  <text x="446" y="312" fill="#e6edf3" font-size="12.5">registered → git worktree remove --force</text>
+  <text x="446" y="330" fill="#e6edf3" font-size="12.5">broken link → remove_dir_all, then prune</text>
+  <text x="446" y="348" fill="#e6edf3" font-size="12.5">missing dir → no-op (prune only)</text>
+  <line x1="428" y1="366" x2="714" y2="366" stroke="#30363d" stroke-width="1"/>
+  <text x="428" y="390" fill="#3fb950" font-size="12.5" font-weight="700">branch factory/task-&lt;id&gt; survives every path</text>
+</svg>
