@@ -125,10 +125,22 @@ and the scoped per-`[[repos]]`-entry selection are pinned by `scripts/test_check
   (`factory-git::push_branch`, branch-guarded to `factory/task-*`),
   and only the daemon talks to the GitHub API (octocrab client with
   the daemon-resident credential). The implementer commits locally on
-  the task branch — the only writes it needs are the nested RW git
-  subtrees (objects/refs/logs/own gitdir) under the read-only
-  checkout base (§2 Filesystem row), so `.git/config` and `.git/hooks`
-  are structurally out of its write reach.
+  the task branch — the only writes it needs are the narrowed RW git
+  subtrees (objects, `refs/heads/factory`, matching logs, own gitdir)
+  under the read-only checkout base (§2 Filesystem row), so
+  `.git/config` and `.git/hooks` are structurally out of its write
+  reach. **Precondition (enforced at launch):** the RO base shares a
+  superblock with the RW submounts, so a hardlink of `.git/config`
+  into an RW subtree would write through to the real file. Launches
+  refuse when the primary `.git/config` is already hardlinked
+  (nlink > 1) or is hardlinkable by container root under
+  `protected_hardlinks` (owner euid 0, or the applicable permission
+  class grants euid 0 read+write — `--cap-drop ALL` removes
+  CAP_FOWNER). Operator fix: chown the config to a non-root user
+  without other-write (e.g. mode 0640). Daemon git additionally
+  validates `GIT_DIR`/`GIT_COMMON_DIR` against the registry checkout
+  threaded through `factory-git` (a rewritten `commondir` fails
+  closed before git spawns).
 - **pr-agent exception (unchanged):** the advisory reviewer still
   takes its GitHub token + model key via env (`allow_credential_env`),
   its documented interface. It reviews and comments; it does not push.

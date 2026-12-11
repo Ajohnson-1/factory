@@ -190,6 +190,12 @@ pub fn drive_review_cycle(
         ..
     } = deps;
     let task_id = *task_id;
+    // Same registration as the implementation drive, from registry
+    // cfg — consolidation diffs run before any reviewer launch.
+    factory_git::register_worktree_common(
+        &factory_git::worktree_path(&cfg.worktrees_root.to_string_lossy(), &cfg.name, task_id),
+        &cfg.checkout,
+    );
     // The trace-redaction inventory for this task's reviewer adapters
     // (11A §6): the repo's declared secret NAMES against this process's
     // env (values live only in the daemon env; an unset knob pairs empty —

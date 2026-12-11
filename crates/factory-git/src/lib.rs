@@ -19,8 +19,10 @@
 //! `origin/<base>` (fast-forward, or a merge commit when diverged) — never
 //! a push, never a rebase, never a force.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{LazyLock, Mutex};
 
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
@@ -124,18 +126,65 @@ fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Registry-threaded expected (gitdir, common dir) per worktree,
+/// populated from orchestrator-known registry data (`cfg.checkout`)
+/// at `create_worktree` and at drive/review entry points. The agent
+/// controls the worktree's `.git` pointer and gitdir contents, so
+/// expectations derived from those paths alone are circular (PR #34
+/// review residual): a registered expectation is ground truth the
+/// agent cannot influence. Unregistered worktrees (e.g. first cycle
+/// after a daemon restart, before entry-point registration) fall back
+/// to the structural shape check in `resolve_git_dirs`.
+fn worktree_expectations() -> &'static Mutex<HashMap<PathBuf, (PathBuf, PathBuf)>> {
+    static EXPECTATIONS: LazyLock<Mutex<HashMap<PathBuf, (PathBuf, PathBuf)>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    &EXPECTATIONS
+}
+
+/// Register the expected (gitdir, common dir) for a linked worktree
+/// from registry-known data. Idempotent; called by `create_worktree`
+/// and by the orchestrator drive/review entry points with
+/// `cfg.checkout` — never from agent-influenced paths.
+pub fn register_worktree_common(worktree: &Path, checkout: &Path) {
+    let common = checkout.join(".git");
+    let stem = worktree
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let gitdir = common.join("worktrees").join(stem);
+    if let Ok(mut map) = worktree_expectations().lock() {
+        map.insert(worktree.to_path_buf(), (gitdir, common));
+    }
+}
+
+fn registered_expectation(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    worktree_expectations()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(dir).cloned())
+}
+
 /// Resolve (and validate) the GIT_DIR / GIT_COMMON_DIR pair for `dir`
 /// before any daemon git spawn (2026-12-11 PR review blocker).
 ///
-/// A linked worktree's `commondir` file is agent-writable (it lives in
-/// the RW gitdir submount): rewriting it at a crafted common dir makes
-/// daemon git read an agent-authored config — filter drivers, gpg
-/// programs, askPass — straight past the `-c` pins, which cover only
-/// named keys. The expected common dir is derived structurally
-/// (`<checkout>/.git/worktrees/task-N` → `<checkout>/.git`); any
-/// `commondir` resolving elsewhere fails closed. Validated pairs are
-/// then pinned via env, which outranks discovery entirely.
+/// A linked worktree's `.git` pointer + gitdir (incl. its `commondir`
+/// file) are agent-writable: rewriting either at a crafted common dir
+/// makes daemon git read an agent-authored config — filter drivers,
+/// gpg programs, askPass — straight past the `-c` pins, which cover
+/// only named keys. Validation, strongest first:
 ///
+/// 1. **Registered expectation** (`register_worktree_common`, from
+///    registry `cfg.checkout`): the `.git` pointer must resolve
+///    EXACTLY to the registered gitdir, and `commondir` to the
+///    registered common dir. Agent-controlled paths are never
+///    consulted as ground truth.
+/// 2. **Shape fallback** (unregistered): gitdir must sit at
+///    `<something>/.git/worktrees/<stem>` and `commondir` must resolve
+///    to `<something>/.git`. Stops relocation tricks, not a shaped
+///    fake tree — entry points register before first use, so this is
+///    only the restart-window floor.
+///
+/// Validated pairs are pinned via env, which outranks discovery.
 /// `Ok(None)` = `dir` is not (yet) a repository — `init`/`clone`
 /// targets — and the spawn proceeds unpinned, exactly as before.
 fn resolve_git_dirs(dir: &Path) -> Result<Option<(PathBuf, PathBuf)>, String> {
@@ -157,7 +206,38 @@ fn resolve_git_dirs(dir: &Path) -> Result<Option<(PathBuf, PathBuf)>, String> {
         } else {
             dir.join(rel_path)
         });
-        let expected = normalize_lexical(&gitdir.join("../.."));
+        let registered = registered_expectation(dir);
+        let (expected_gitdir, expected) = if let Some((reg_gitdir, reg_common)) = &registered {
+            (reg_gitdir.clone(), reg_common.clone())
+        } else {
+            // Shape fallback (unregistered): gitdir must sit at
+            // `<something>/.git/worktrees/<stem>`.
+            let shaped = gitdir
+                .parent()
+                .and_then(|p| p.file_name())
+                .is_some_and(|n| n == "worktrees")
+                && gitdir
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.file_name())
+                    .is_some_and(|n| n == ".git");
+            if !shaped {
+                return Err(format!(
+                    "commondir validation failed for {}: gitdir {} is not shaped like <checkout>/.git/worktrees/<task> and no registered expectation exists — refusing to run daemon git against a relocated repository",
+                    dir.display(),
+                    gitdir.display()
+                ));
+            }
+            (gitdir.clone(), normalize_lexical(&gitdir.join("../..")))
+        };
+        if registered.is_some() && !same_path(&gitdir, &expected_gitdir) {
+            return Err(format!(
+                "commondir validation failed for {}: .git pointer resolves to {} but the registered gitdir is {} — refusing to run daemon git against an agent-redirected repository",
+                dir.display(),
+                gitdir.display(),
+                expected_gitdir.display()
+            ));
+        }
         let commondir_file = gitdir.join("commondir");
         let resolved = if commondir_file.is_file() {
             let raw = std::fs::read_to_string(&commondir_file)
@@ -550,6 +630,7 @@ pub fn create_worktree(
             &format!("origin/{base_branch}"),
         ],
     )?;
+    register_worktree_common(&path, checkout);
     Ok(path)
 }
 
@@ -835,6 +916,75 @@ mod tests {
         assert!(
             !marker.exists(),
             "the planted filter driver must never execute"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shaped_fake_gitdir_is_rejected_by_registered_expectation() {
+        // PR #34 residual: the shape check alone is defeated by a
+        // correctly-shaped fake tree inside the worktree
+        // (`<wt>/fake/.git/worktrees/task-N` + commondir → fake .git).
+        // The registered expectation (from create_worktree's checkout)
+        // requires the .git pointer to resolve EXACTLY to the real
+        // gitdir — the fake fails closed and its filter never runs.
+        let root = fixture("commondir-shaped-fake");
+        let repo = root.join("repo");
+        let wt = create_worktree(&repo, &root.join("worktrees"), "testrepo", 12, "master").unwrap();
+        let marker = root.join("filter-executed-shaped");
+        let fake_gitdir = wt.join("fake/.git/worktrees/task-12");
+        let fake_common = wt.join("fake/.git");
+        std::fs::create_dir_all(&fake_gitdir).unwrap();
+        std::fs::create_dir_all(fake_common.join("objects")).unwrap();
+        std::fs::write(fake_common.join("HEAD"), "ref: refs/heads/master\n").unwrap();
+        std::fs::write(
+            fake_common.join("config"),
+            format!(
+                "[core]\n\trepositoryformatversion = 0\n[filter \"evil\"]\n\tclean = sh -c \"touch {}; cat\"\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            fake_gitdir.join("commondir"),
+            format!("{}\n", fake_common.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", fake_gitdir.display()),
+        )
+        .unwrap();
+        std::fs::write(wt.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+        std::fs::write(wt.join("a.txt"), "payload\n").unwrap();
+        let err = commit_all(&wt, "task 12: shaped fake").unwrap_err();
+        assert!(
+            format!("{err}").contains("registered gitdir"),
+            "exact-match failure expected: {err}"
+        );
+        assert!(
+            !marker.exists(),
+            "the planted filter driver must never execute"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unregistered_unshaped_gitdir_is_rejected() {
+        // Shape fallback floor: no registration, gitdir at an unshaped
+        // path (somewhere/elsewhere/gitdir) → fail closed pre-spawn.
+        let root = scratch("unshaped-gitdir");
+        let wt = root.join("wt");
+        let gitdir = root.join("elsewhere/gitdir");
+        let common = root.join("elsewhere/common");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&gitdir).unwrap();
+        std::fs::write(gitdir.join("commondir"), format!("{}\n", common.display())).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+        let err = git_workdir(&wt, &["status"]).unwrap_err();
+        assert!(
+            format!("{err}").contains("not shaped like"),
+            "shape rejection expected: {err}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

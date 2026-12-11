@@ -1232,6 +1232,12 @@ pub fn drive_implementation(
             &cfg.base_branch,
         )?
     };
+    // Registry-threaded commondir expectation (PR #34 review): daemon
+    // git validates this worktree's .git pointer + commondir against
+    // cfg.checkout — agent-controlled paths are never ground truth.
+    // Covers the pre-existing-worktree restart window that
+    // `create_worktree` registration cannot.
+    factory_git::register_worktree_common(&worktree, &cfg.checkout);
     rec.record_keyed(
         &format!("worktree:{task_id}"),
         TaskEvent::WorktreeCreated {

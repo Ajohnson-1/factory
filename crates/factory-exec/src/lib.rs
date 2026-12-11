@@ -680,9 +680,12 @@ impl DockerSandbox {
         // an RW subtree and write through the link — defeating the RO
         // mount. (With `--cap-drop ALL` the usual case is already
         // blocked by protected_hardlinks; this refuses the launch
-        // outright when the config already has >1 link, observable
-        // host-side.) The `.git` ancestor of each RW repo-store mount
-        // names the config to stat; any linked config fails closed.
+        // outright when the config is already linked, or when its
+        // owner/mode would let container root (euid 0, egid 0, no
+        // CAP_FOWNER under --cap-drop ALL) hardlink it at all —
+        // owner==0, or the applicable permission class grants euid 0
+        // read+write (PR #34 residual #2). The `.git` ancestor of
+        // each RW repo-store mount names the config to stat.
         {
             use std::os::unix::fs::MetadataExt;
             let mut checked: Vec<PathBuf> = Vec::new();
@@ -702,6 +705,25 @@ impl DockerSandbox {
                                         "{} has {} hard links (one inside an RW repo-store submount could rewrite the shared git config) — refusing launch",
                                         config.display(),
                                         md.nlink()
+                                    )]));
+                                }
+                                // Owner/mode arm: would container root
+                                // (euid 0 / egid 0, no CAP_FOWNER) pass
+                                // protected_hardlinks' access check?
+                                let mode = md.mode();
+                                let (rbit, wbit) = if md.uid() == 0 {
+                                    (0o400, 0o200)
+                                } else if md.gid() == 0 {
+                                    (0o040, 0o020)
+                                } else {
+                                    (0o004, 0o002)
+                                };
+                                if mode & rbit != 0 && mode & wbit != 0 {
+                                    return Err(ExecError::SpecViolations(vec![format!(
+                                        "{} (mode {:04o}, owner uid {}) is hardlinkable by container root — an RW-submount hardlink could rewrite the shared git config; chown it to a non-root user without other-write (e.g. 0640) — refusing launch",
+                                        config.display(),
+                                        mode & 0o7777,
+                                        md.uid()
                                     )]));
                                 }
                             }
@@ -1375,6 +1397,54 @@ mod tests {
         match DockerSandbox::run(&s, None) {
             Err(ExecError::SpecViolations(v)) => {
                 assert!(v.iter().any(|x| x.contains("hard link")), "{v:?}")
+            }
+            other => panic!("expected SpecViolations, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_gates_hardlinkable_git_config_mode_before_docker() {
+        // PR #34 residual #2: single-link config whose owner/mode
+        // grants container root (euid 0, no CAP_FOWNER) read+write —
+        // protected_hardlinks would ALLOW the agent to link it into
+        // the RW submount. 0666 refuses under every test uid (owner
+        // bits when root-owned, other bits otherwise).
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "factory-exec-hardlink-mode-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git/objects")).unwrap();
+        std::fs::write(root.join(".git/config"), "[core]\n").unwrap();
+        std::fs::set_permissions(
+            root.join(".git/config"),
+            std::fs::Permissions::from_mode(0o666),
+        )
+        .unwrap();
+        let base = root.to_string_lossy().into_owned();
+        let objects = format!("{base}/.git/objects");
+        let s = spec(
+            vec![
+                Mount {
+                    host: base.clone().into(),
+                    container: base.into(),
+                    read_only: true,
+                    repo_store: true,
+                },
+                Mount {
+                    host: objects.clone().into(),
+                    container: objects.into(),
+                    read_only: false,
+                    repo_store: true,
+                },
+            ],
+            vec!["PATH".into()],
+        );
+        match DockerSandbox::run(&s, None) {
+            Err(ExecError::SpecViolations(v)) => {
+                assert!(v.iter().any(|x| x.contains("hardlinkable")), "{v:?}")
             }
             other => panic!("expected SpecViolations, got {other:?}"),
         }
