@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="420" viewBox="0 0 920 420" font-family="monospace" font-size="14">
+<rect x="10" y="10" width="900" height="400" fill="none" stroke="#888"/>
+<text x="30" y="40" font-size="18" font-weight="bold">2026-12-11 security hardening — credential &amp; trust flow after the fix</text>
+<rect x="30" y="70" width="240" height="120" fill="none" stroke="#4a90d9"/>
+<text x="45" y="95" font-weight="bold">task container (agent)</text>
+<text x="45" y="120">- NO GitHub credential</text>
+<text x="45" y="140">- .git/config + hooks RO</text>
+<text x="45" y="160">- DNS: 127.0.0.11 only</text>
+<text x="45" y="180">- cap-drop ALL, limits</text>
+<rect x="340" y="70" width="240" height="120" fill="none" stroke="#4a90d9"/>
+<text x="355" y="95" font-weight="bold">daemon (trusted)</text>
+<text x="355" y="120">- git: hooksPath=/dev/null</text>
+<text x="355" y="140">- pre-push secret gate</text>
+<text x="355" y="160">- rename-aware diff</text>
+<text x="355" y="180">- push via deploy key</text>
+<rect x="650" y="70" width="240" height="120" fill="none" stroke="#4a90d9"/>
+<text x="665" y="95" font-weight="bold">GitHub</text>
+<text x="665" y="120">- branch factory/task-*</text>
+<text x="665" y="140">- PR + CI policy-recheck</text>
+<text x="665" y="160">- human merge only</text>
+<text x="665" y="180">- judge runs from BASE</text>
+<line x1="270" y1="130" x2="340" y2="130" stroke="#888"/><text x="278" y="122" font-size="11">local commits</text>
+<line x1="580" y1="130" x2="650" y2="130" stroke="#888"/><text x="588" y="122" font-size="11">push + API</text>
+<rect x="30" y="230" width="860" height="150" fill="none" stroke="#888"/>
+<text x="45" y="260" font-weight="bold">gates that fire before anything is published</text>
+<text x="45" y="285">1. spec_violations: host-sensitive mounts + credential env names rejected at launch</text>
+<text x="45" y="310">2. commit gate: scope drift + protected paths (rename-aware, daemon + CI judge)</text>
+<text x="45" y="335">3. pre-push secret scan: github_pat_ / sk- / gh[pousr]_ / AKIA / PEM patterns</text>
+<text x="45" y="360">4. CI recheck: BASE-commit judge, read-only token, digest-pinned images</text>
+</svg>

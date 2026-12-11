@@ -102,9 +102,10 @@ pub enum SecurityTrigger {
 /// Deterministic security-escalation triggers (8A §5 subset enforced NOW;
 /// new-dep and egress triggers land with M4's CI re-check):
 /// - SecretInDiff: secret-shaped strings added in the diff (patterns:
-///   `gh[pousr]_[A-Za-z0-9]{20,}`, `AKIA[0-9A-Z]{16}`,
+///   `gh[pousr]_[A-Za-z0-9]{20,}`, `github_pat_[A-Za-z0-9_]{20,}`,
+///   word-boundary `sk-[A-Za-z0-9_-]{16,}`, `AKIA[0-9A-Z]{16}`,
 ///   `-----BEGIN [A-Z ]*PRIVATE KEY-----`,
-///   `(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*['"][^'"]{8,}`;
+///   `(?i)(api[_-]?key|secret|token|password|passwd)\s*[:=]\s*['"][^'"]{8,}`;
 ///   added lines ONLY (diff `+` lines)).
 /// - ProtectedPath: scope_drift-style prefix/glob match of touched paths
 ///   vs protected_paths.
@@ -215,14 +216,81 @@ pub fn undeclared_protected(
 
 /// Hand-rolled matchers for the 8A §5 secret patterns (the `regex` crate is
 /// not a dependency here, and none is added):
-/// `gh[pousr]_[A-Za-z0-9]{20,}`, `AKIA[0-9A-Z]{16}`,
+/// `gh[pousr]_[A-Za-z0-9]{20,}`, `github_pat_[A-Za-z0-9_]{20,}`,
+/// `sk-[A-Za-z0-9_-]{16,}`, `AKIA[0-9A-Z]{16}`,
 /// `-----BEGIN [A-Z ]*PRIVATE KEY-----`,
-/// `(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*['"][^'"]{8,}`.
+/// `(?i)(api[_-]?key|secret|token|password|passwd)\s*[:=]\s*['"][^'"]{8,}`.
+/// The fine-grained prefix matters forensically: the factory's OWN
+/// daemon credential is `github_pat_`-shaped, so a diff carrying one
+/// must trip this gate exactly like a classic `ghp_` token (2026-12-11
+/// audit: both shapes now in the pre-push scan and the review triggers).
 fn secret_on_added_line(line: &str) -> Option<String> {
     match_gh_token(line)
+        .or_else(|| match_github_pat(line))
+        .or_else(|| match_sk_token(line))
         .or_else(|| match_aws_key(line))
         .or_else(|| match_private_key(line))
         .or_else(|| match_secret_kv(line))
+}
+
+/// Whole-text twin of the added-line scan, for pre-push file-content
+/// checks: every pattern hit on every line, deduped in first-hit order.
+/// Callers must not log the returned matches (they ARE the secrets);
+/// report counts/labels instead.
+pub fn secret_patterns_in_text(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if let Some(m) = secret_on_added_line(line) {
+            if !out.contains(&m) {
+                out.push(m);
+            }
+        }
+    }
+    out
+}
+
+fn match_github_pat(line: &str) -> Option<String> {
+    const PREFIX: &[u8] = b"github_pat_";
+    let b = line.as_bytes();
+    let mut i = 0;
+    while i + PREFIX.len() <= b.len() {
+        if &b[i..i + PREFIX.len()] == PREFIX {
+            let mut j = i + PREFIX.len();
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                j += 1;
+            }
+            if j - (i + PREFIX.len()) >= 20 {
+                return Some(line[i..j].to_string());
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn match_sk_token(line: &str) -> Option<String> {
+    let b = line.as_bytes();
+    let mut i = 0;
+    while i + 3 <= b.len() {
+        // Boundary (PR #34 review): real keys are never preceded by an
+        // alphanumeric — `risk-assessment-tooling` contains `sk-` but
+        // is no key. Require start-of-line or a non-alphanumeric byte.
+        if b[i] == b's'
+            && b[i + 1] == b'k'
+            && b[i + 2] == b'-'
+            && (i == 0 || !b[i - 1].is_ascii_alphanumeric())
+        {
+            let mut j = i + 3;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'-') {
+                j += 1;
+            }
+            if j - (i + 3) >= 16 {
+                return Some(line[i..j].to_string());
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn match_gh_token(line: &str) -> Option<String> {
@@ -283,10 +351,10 @@ fn match_private_key(line: &str) -> Option<String> {
     None
 }
 
-/// `(?i)(api[_-]?key|secret|token|password)` alternatives, longest-optional
+/// `(?i)(api[_-]?key|secret|token|password|passwd)` alternatives, longest-optional
 /// form first.
-const SECRET_KV_KEYS: [&str; 6] = [
-    "api_key", "api-key", "apikey", "secret", "token", "password",
+const SECRET_KV_KEYS: [&str; 7] = [
+    "api_key", "api-key", "apikey", "secret", "token", "password", "passwd",
 ];
 
 fn match_secret_kv(line: &str) -> Option<String> {
@@ -732,14 +800,16 @@ mod tests {
 
     #[test]
     fn secret_patterns_cover_gh_aws_and_pem_shapes() {
-        let added = concat!(
-            "+++ b/secrets.go\n",
-            "@@\n",
-            "+const t = \"ghp_012345678901234567890123456789\"\n",
-            "+aws = AKIA0123456789ABCDEF\n",
-            "+-----BEGIN RSA PRIVATE KEY-----\n",
+        // Fixture secrets are assembled dynamically (PR #34 review):
+        // full-length literals in this file would self-trip the very
+        // pre-push gate they exercise.
+        let added = format!(
+            "+++ b/secrets.go\n@@\n+const t = \"ghp_{}\"\n+aws = AKIA{}\n+{} RSA PRIVATE KEY-----\n",
+            "012345678901234567890123456789",
+            "0123456789ABCDEF",
+            "-----BEGIN"
         );
-        let hits = security_triggers(added, &[], &[]);
+        let hits = security_triggers(&added, &[], &[]);
         assert_eq!(
             hits.len(),
             3,
@@ -756,6 +826,81 @@ mod tests {
         assert!(
             security_triggers(short, &[], &[]).is_empty(),
             "sub-threshold shapes must not fire"
+        );
+    }
+
+    #[test]
+    fn secret_patterns_cover_fine_grained_pat_and_sk_shapes() {
+        // 2026-12-11 audit: `github_pat_…` (the daemon credential's own
+        // shape) and provider `sk-…` keys previously matched NOTHING —
+        // a committed fine-grained PAT passed the secret gate silently.
+        let added = format!(
+            "+++\n+pat = \"github_pat_{}\"\n+key = \"sk-{}\"\n+passwd = \"{}\"\n",
+            "11ABCDEFGHIJKLMN0aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789abcd",
+            "abcdef0123456789ABCDEF0123",
+            "hunter2hunter2"
+        );
+        let hits = security_triggers(&added, &[], &[]);
+        assert_eq!(hits.len(), 3, "all three new shapes fire: {hits:?}");
+        // Whole-text twin (pre-push file scan): context lines count too.
+        let pat = format!(
+            "github_pat_{}",
+            "11ABCDEFGHIJKLMN0aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789abcd"
+        );
+        let text = format!("token: {pat}\nclean line\n");
+        assert_eq!(secret_patterns_in_text(&text).len(), 1);
+        assert!(secret_patterns_in_text("nothing secret here\n").is_empty());
+        // Word-boundary regression (PR #34 review): `sk-` inside an
+        // ordinary hyphenated word is not a key.
+        assert!(
+            secret_patterns_in_text("risk-assessment-tooling and ask-for-help-with-this\n")
+                .is_empty(),
+            "hyphenated prose must not match sk-"
+        );
+    }
+
+    #[test]
+    fn crate_sources_carry_no_pattern_shaped_literals() {
+        // PR #34 review guard: the pre-push gate whole-file-scans every
+        // touched file, so a full-length secret literal in test code
+        // self-trips the gate on the very files security tasks must
+        // edit. Fixtures build secrets dynamically (format!/repeat/
+        // concat splits); this test keeps every crate source clean.
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates dir")
+            .parent()
+            .expect("workspace root")
+            .join("crates");
+        let mut files = Vec::new();
+        walk(&root, &mut files);
+        assert!(
+            !files.is_empty(),
+            "walk found no crate sources under {root:?}"
+        );
+        let mut offenders = Vec::new();
+        for f in &files {
+            let text = std::fs::read_to_string(f).unwrap_or_default();
+            if !secret_patterns_in_text(&text).is_empty() {
+                offenders.push(f.display().to_string());
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "pattern-shaped literals in sources (build fixtures dynamically): {offenders:?}"
         );
     }
 

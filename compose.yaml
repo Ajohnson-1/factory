@@ -20,11 +20,6 @@ services:
     environment:
       FACTORY_DB: /var/lib/factory/factory.sqlite3
       FACTORY_TRACES_DIR: /home/factory/factory-traces
-      # Task-token files live on the path-identical bind below: the daemon's
-      # own $HOME is /root INSIDE the container, and task containers are
-      # siblings — a launch path must be the HOST path verbatim, or dockerd
-      # fabricates a directory at it and mounts it over the real mint.
-      FACTORY_TOKENS_DIR: /home/factory/factory-tokens
       # PR-Agent advisory reviewer (M3 §10): posts review + inline
       # suggestions on every factory PR via the local LLM endpoint;
       # never feeds merge_ready.
@@ -63,11 +58,6 @@ services:
       - ${HOME}/discord-bot:${HOME}/discord-bot
       - ${HOME}/factory-worktrees:${HOME}/factory-worktrees
       - ${HOME}/factory-traces:${HOME}/factory-traces
-      # Minted per-launch task tokens (factory-github mint_token, 11A §5):
-      # path-identical because task containers are SIBLINGS on the host
-      # daemon — the daemon writes the 0400 file here, the sibling binds
-      # the same host path at /run/secrets/task_token.
-      - ${HOME}/factory-tokens:${HOME}/factory-tokens
       - ${HOME}/.omp/agent/config.yml:${HOME}/.omp/agent/config.yml:ro
       - ${HOME}/.omp/agent/models.yml:${HOME}/.omp/agent/models.yml:ro
       # DiscordMod AGENT.MD §9: the daemon's gist-token resolver

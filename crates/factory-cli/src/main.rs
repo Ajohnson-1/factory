@@ -26,7 +26,7 @@ use factory_github::GitHub;
 use factory_orchestrator::effective_spec;
 use factory_orchestrator::flow::{run_task, Deps};
 use factory_orchestrator::worker::{DaemonExit, Worker, DAEMON_RESTART_EXIT};
-use factory_store::{Store, StoreError, TaskRow};
+use factory_store::{actor_id, Store, StoreError, TaskRow};
 use factory_verify::readiness;
 
 #[derive(Parser)]
@@ -443,11 +443,10 @@ fn cmd_run(
         Ok(id) => id,
         Err(e) => die(format!("cannot create task: {e}")),
     };
-    // 11A §5/§6 launch plumbing for the interactive planning half: the
-    // tokens dir knob (daemon-side mint land; default under $HOME), the
-    // model endpoint as a firewall destination, and the trace-redaction
-    // inventory (repo secret names against this env + the resolved token).
-    let tokens_dir = pick(None, "FACTORY_TOKENS_DIR", &[&home_join("factory-tokens")]);
+    // 11A §6 launch plumbing for the interactive planning half: the
+    // model endpoint as a firewall destination and the trace-redaction
+    // inventory (repo secret names against this env + the resolved
+    // token). No tokens dir: task containers carry no credential.
     let traces_redactions = secret_inventory(&cfg.secrets, &gh_credential);
     let mut deps = Deps {
         store,
@@ -458,7 +457,6 @@ fn cmd_run(
         known_hosts,
         prompts_dir,
         traces_dir,
-        tokens_dir,
         llm_endpoint: llm_endpoint(),
         gh_credential,
     };
@@ -564,7 +562,10 @@ fn load_registry_advisory(config: Option<PathBuf>) -> RegistryAdvice {
 
 fn cmd_approve(db: Option<PathBuf>, task: u64, out: &mut impl Write) {
     let store = open_store(db);
-    let approved = match store.approve_plan(task, "human") {
+    // Audit actor: kernel loginuid where available, sanitized $USER
+    // otherwise (factory_store::actor_id — every human-action site).
+    let actor = actor_id();
+    let approved = match store.approve_plan(task, &actor) {
         Ok(a) => a,
         Err(e) => die(format!("task {task}: {e}")),
     };
@@ -603,13 +604,7 @@ fn cmd_approve(db: Option<PathBuf>, task: u64, out: &mut impl Write) {
 fn cmd_answer(db: Option<PathBuf>, task: u64, _text: Option<String>) {
     let store = open_store(db);
     let dedup = format!("answer:{task}:{}", Utc::now().to_rfc3339());
-    match store.record(
-        task,
-        &TaskEvent::Answered {
-            actor: "human".into(),
-        },
-        &dedup,
-    ) {
+    match store.record(task, &TaskEvent::Answered { actor: actor_id() }, &dedup) {
         Ok(true) => println!("answer recorded for task {task}"),
         Ok(false) => println!("answer already recorded for task {task}"),
         Err(e) => die(format!("task {task}: {e}")),
@@ -645,7 +640,7 @@ fn cmd_escalate(db: Option<PathBuf>, task: u64, abandon: bool) {
 
 fn cmd_ack(db: Option<PathBuf>, task: u64) {
     let store = open_store(db);
-    let acked = match store.ack_security_escalations(task, "human") {
+    let acked = match store.ack_security_escalations(task, &actor_id()) {
         Ok(n) => n,
         Err(e) => die(format!("task {task}: {e}")),
     };
@@ -686,7 +681,7 @@ fn cmd_ack(db: Option<PathBuf>, task: u64) {
 
 fn cmd_finding(db: Option<PathBuf>, id: i64) {
     let store = open_store(db);
-    let done = match store.reclassify_finding(id, FindingClass::FalsePositive, "human") {
+    let done = match store.reclassify_finding(id, FindingClass::FalsePositive, &actor_id()) {
         Ok(d) => d,
         Err(e) => die(format!("finding {id}: {e}")),
     };
@@ -697,28 +692,16 @@ fn cmd_finding(db: Option<PathBuf>, id: i64) {
     }
 }
 
-/// Credential PRESENCE for the status preview: `resolve_gh`'s ladder
-/// without the death (status never needs a client, only the truth that a
-/// mint is possible) — file source first, env second; blank content counts
-/// as no credential, mirroring the real mint's skip of empty bytes so the
-/// preview prints the honest `token_file: null` row. The CONTENT is never
-/// printed: the spec JSON carries the token_file PATH only (`Mount` has no
-/// value field, so a secret leak through this line is structurally
-/// impossible).
-fn gh_credential_present() -> Option<String> {
-    if let Some(tf) = pick_option_exists(None, "FACTORY_TOKEN_FILE", &["/run/secrets/github_token"])
-    {
-        if let Ok(content) = std::fs::read_to_string(&tf) {
-            let content = content.trim().to_string();
-            if !content.is_empty() {
-                return Some(content);
-            }
-        }
-    }
-    std::env::var("GITHUB_TOKEN")
-        .ok()
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
+/// Strip terminal control characters (C0/C1) from agent-supplied text
+/// before it reaches the operator's terminal (2026-12-11 audit):
+/// escalation summaries and finding text are model output, and raw
+/// ESC/OSC sequences in them would otherwise act on the terminal
+/// (title sets, OSC 52 clipboard writes, hyperlink spoofing) when
+/// `factory status` prints them. Newlines and tabs survive.
+fn stripped(s: &str) -> String {
+    s.chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+        .collect()
 }
 
 /// `factory tui`: the live read-only board over the shared store
@@ -752,12 +735,9 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
     // loaded once, and an unregistered repo just skips those lines.
     let repos = load_registry(None);
     // The effective-spec preview (11A §8) reads the same launch knobs the
-    // flow gets: the tokens dir and model endpoint from the standard ladder,
-    // and credential PRESENCE only — the token VALUE never reaches the
-    // printed JSON (see `gh_credential_present`).
-    let tokens_dir = pick(None, "FACTORY_TOKENS_DIR", &[&home_join("factory-tokens")]);
+    // flow gets: only the model endpoint. Task containers carry no
+    // credential, so the preview needs no credential presence at all.
     let llm = llm_endpoint();
-    let credential = gh_credential_present();
     let _ = writeln!(
         out,
         "{:<4} {:<20} {:<20} {:<5} {:<24} {:<25} pr",
@@ -789,7 +769,7 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
         };
         if let Some(summary) = escalation {
             for line in summary.lines() {
-                let _ = writeln!(out, "    | {line}");
+                let _ = writeln!(out, "    | {}", stripped(line));
             }
         }
         let head = match store.latest_head(row.id) {
@@ -805,14 +785,7 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
         // line skips — same rule as the gate block. Terminal and
         // takeover states dispatch no agents and print none (12A §9).
         if let Some(cfg) = find(&repos, &row.repo) {
-            if let Some(spec) = effective_spec(
-                cfg,
-                &tokens_dir,
-                llm.as_deref(),
-                credential.as_deref(),
-                row.id,
-                row.state,
-            ) {
+            if let Some(spec) = effective_spec(cfg, llm.as_deref(), row.id, row.state) {
                 let json = match serde_json::to_string(&spec) {
                     Ok(j) => j,
                     Err(e) => die(format!("task {}: cannot serialize spec: {e}", row.id)),
@@ -954,7 +927,7 @@ fn print_gate(store: &Store, repos: &[RepoConfig], row: &TaskRow, sha: &str, out
             let names = r
                 .failed
                 .iter()
-                .map(|f| f.name.as_str())
+                .map(|f| stripped(&f.name))
                 .collect::<Vec<_>>()
                 .join(", ");
             let _ = writeln!(out, "    ci: red({} failed): {names}", r.failed.len());
@@ -1094,11 +1067,16 @@ fn cmd_export(db: Option<PathBuf>, out_path: PathBuf) {
 /// The export scrub inventory: every repo-declared secret NAME from the
 /// registry resolved against this process's env (values the env doesn't
 /// carry pair empty — the name-keyed scrub still arms), plus the GitHub
-/// token content if a ladder file or `GITHUB_TOKEN` exists. Unlike every
-/// other registry reader this one is permissive: an unreadable registry
-/// degrades the scrub (warned on stderr), it never kills an export of
-/// data that is already on disk.
+/// token content if a ladder file or `GITHUB_TOKEN` exists.
+///
+/// Fail-closed when the operator NAMED a registry (`FACTORY_CONFIG`
+/// set): an unreadable/unparseable named registry dies instead of
+/// exporting with a degraded scrub (PR #34 review — a shareable
+/// dataset must never ship because a path typo disarmed the scrub).
+/// With no named registry and no default file present, the degraded
+/// env-token-only inventory is the honest floor and warns on stderr.
 fn laya_inventory() -> Vec<(String, String)> {
+    let named = std::env::var_os("FACTORY_CONFIG").is_some();
     let reg_path = pick(
         None,
         "FACTORY_CONFIG",
@@ -1116,15 +1094,31 @@ fn laya_inventory() -> Vec<(String, String)> {
                     }
                 }
             }
-            Err(e) => eprintln!(
-                "export: registry {} unparseable ({e}) — scrubbing with env token only",
-                reg_path.display()
-            ),
+            Err(e) => {
+                if named {
+                    die(format!(
+                        "export: named registry {} unparseable ({e}) — refusing a degraded scrub",
+                        reg_path.display()
+                    ));
+                }
+                eprintln!(
+                    "export: registry {} unparseable ({e}) — scrubbing with env token only",
+                    reg_path.display()
+                );
+            }
         },
-        Err(_) => eprintln!(
-            "export: no registry at {} — scrub inventory degraded to env token",
-            reg_path.display()
-        ),
+        Err(e) => {
+            if named {
+                die(format!(
+                    "export: named registry {} unreadable ({e}) — refusing a degraded scrub",
+                    reg_path.display()
+                ));
+            }
+            eprintln!(
+                "export: no registry at {} — scrub inventory degraded to env token",
+                reg_path.display()
+            );
+        }
     }
     let gh_token =
         match pick_option_exists(None, "FACTORY_TOKEN_FILE", &["/run/secrets/github_token"]) {
@@ -1408,7 +1402,15 @@ fn resolve_deploy_spec(deploy: &DeployCfg, require_host: bool) -> Result<DeployS
 fn deploy_runner(spec: &DeploySpec) -> Result<Box<dyn Runner>, ConfigError> {
     match spec.driver {
         Driver::DockerSsh => Ok(Box::new(SshRunner::new(spec)?)),
-        Driver::SelfDriver => Ok(Box::new(LocalRunner::new())),
+        // The self driver validates too (2026-12-11 audit): its LocalRunner
+        // runs `sh -c` templates interpolating the same unquoted registry
+        // strings, so the charset gate must not stop at the ssh seam.
+        // Host PRESENCE stays docker-ssh-only (validate enforces that
+        // itself); this is the character class, for every driver.
+        Driver::SelfDriver => {
+            spec.validate()?;
+            Ok(Box::new(LocalRunner::new()))
+        }
     }
 }
 
@@ -2152,16 +2154,16 @@ secrets = ["SPEC_REPO_TOKEN"]
     }
 
     /// The launch shape a projected state dispatches (11A §8): every
-    /// plan-pending state previews the planner identity (ro worktree, no
-    /// credential), Approved/Implementing the implementer identity (task
-    /// network, ro token bind on the deterministic future mint path, the
-    /// declared registries egress), the PR-side states the reviewer
-    /// identity, and takeover/terminal states nothing (12A §9).
+    /// plan-pending state previews the planner identity (ro worktree),
+    /// Approved/Implementing the implementer identity (task network,
+    /// writable worktree + nested checkout mounts, the declared
+    /// registries egress), the PR-side states the reviewer identity,
+    /// and takeover/terminal states nothing (12A §9). No identity
+    /// carries a credential of any kind (2026-12-11 audit).
     #[test]
     fn effective_spec_shapes_follow_the_projected_state() {
-        use factory_exec::{EgressDest, EgressSource, NetworkPolicy, TOKEN_CONTAINER_PATH};
+        use factory_exec::{EgressDest, EgressSource, NetworkPolicy};
         let cfg = spec_repo_cfg();
-        let tokens = PathBuf::from("/tokens");
         let llm = "192.168.0.126:8088";
         for state in [
             TaskState::Received,
@@ -2169,15 +2171,11 @@ secrets = ["SPEC_REPO_TOKEN"]
             TaskState::AwaitingAnswer,
             TaskState::AwaitingPlanApproval,
         ] {
-            let spec = effective_spec(&cfg, &tokens, Some(llm), Some("ghp_present"), 7, state)
+            let spec = effective_spec(&cfg, Some(llm), 7, state)
                 .expect("dispatching state has a launch shape");
             assert!(spec.worktree_readonly, "{state:?} mounts /work read-only");
             assert_eq!(spec.worktree, PathBuf::from("/src/SpecRepo"));
             assert_eq!(spec.container_name, "factory-task7-planner-0");
-            assert!(
-                spec.token_file.is_none(),
-                "the mint is implementer-only (11A §5), {state:?}"
-            );
             assert_eq!(
                 spec.egress,
                 vec![EgressDest {
@@ -2186,26 +2184,33 @@ secrets = ["SPEC_REPO_TOKEN"]
                 }]
             );
         }
-        let fake = "ghp_FAKEFAKEFAKEFAKEFAKEFAKEFAKE";
         for state in [TaskState::Approved, TaskState::Implementing] {
-            let spec = effective_spec(&cfg, &tokens, Some(llm), Some(fake), 7, state)
+            let spec = effective_spec(&cfg, Some(llm), 7, state)
                 .expect("dispatching state has a launch shape");
             assert_eq!(spec.container_name, "factory-task7-implementer-0");
             assert_eq!(spec.network, NetworkPolicy::GithubOnly, "{state:?}");
             assert!(!spec.worktree_readonly);
             assert_eq!(spec.worktree, PathBuf::from("/worktrees/specrepo/task-7"));
-            let token = spec.token_file.expect("credential present => token bind");
-            assert!(token.read_only);
-            assert_eq!(token.container, PathBuf::from(TOKEN_CONTAINER_PATH));
-            // The deterministic FUTURE mint path (seq 0); nothing minted.
-            assert_eq!(
-                token.host,
-                PathBuf::from("/tokens/factory-task7-implementer-0.token")
-            );
-            assert!(
-                spec.mounts.contains(&token),
-                "token_file and mounts agree, as at launch"
-            );
+            // Nested checkout mounts, mirroring the real launch: RO base
+            // plus the four RW git subtrees, config/hooks stay RO.
+            assert!(spec
+                .mounts
+                .iter()
+                .any(|m| m.repo_store && m.read_only && m.host == cfg.checkout));
+            for sub in [
+                ".git/objects",
+                ".git/refs/heads/factory",
+                ".git/logs/refs/heads/factory",
+                ".git/worktrees/task-7",
+            ] {
+                assert!(
+                    spec.mounts
+                        .iter()
+                        .any(|m| !m.read_only && m.host.ends_with(sub)),
+                    "{sub} RW mount present: {:?}",
+                    spec.mounts
+                );
+            }
             assert!(spec
                 .egress
                 .iter()
@@ -2217,19 +2222,8 @@ secrets = ["SPEC_REPO_TOKEN"]
                 "registry egress mirrors cfg.registries: {:?}",
                 spec.egress
             );
-            // No credential = the honest null row, mirroring the real
-            // mint's skip of an absent or blank credential.
-            for cred in [None, Some("   ")] {
-                assert!(
-                    effective_spec(&cfg, &tokens, Some(llm), cred, 7, state)
-                        .expect("shape exists without a credential")
-                        .token_file
-                        .is_none(),
-                    "no credential => token_file None"
-                );
-            }
             // Unset endpoint = baseline-only, exactly like the real launch.
-            let bare = effective_spec(&cfg, &tokens, None, Some(fake), 7, state).expect("shape");
+            let bare = effective_spec(&cfg, None, 7, state).expect("shape");
             assert!(bare
                 .egress
                 .iter()
@@ -2237,18 +2231,10 @@ secrets = ["SPEC_REPO_TOKEN"]
         }
         // The reviewer identity for the PR-side states: ro worktree + the
         // ro review-guide mirror, model egress only, no credential.
-        let spec = effective_spec(
-            &cfg,
-            &tokens,
-            Some(llm),
-            Some(fake),
-            7,
-            TaskState::ChecksAndReview,
-        )
-        .expect("reviewer shape");
+        let spec =
+            effective_spec(&cfg, Some(llm), 7, TaskState::ChecksAndReview).expect("reviewer shape");
         assert!(spec.worktree_readonly);
         assert_eq!(spec.container_name, "factory-task7-correctness-0");
-        assert!(spec.token_file.is_none());
         assert!(spec
             .mounts
             .iter()
@@ -2269,58 +2255,30 @@ secrets = ["SPEC_REPO_TOKEN"]
             TaskState::Escalated,
         ] {
             assert!(
-                effective_spec(&cfg, &tokens, Some(llm), Some(fake), 7, state).is_none(),
+                effective_spec(&cfg, Some(llm), 7, state).is_none(),
                 "{state:?} dispatches no agents (12A §9)"
             );
         }
     }
 
-    /// The audit line must never carry the secret: the implementer spec's
-    /// JSON names the token's PATH, and walking every string in the
-    /// serialization proves no TaskSpec field can hold the VALUE — the
-    /// token bind is a `Mount`, whose four fields are paths and a flag.
+    /// The audit line carries no credential field at all (2026-12-11
+    /// audit): `TaskSpec` has no token field, so the printed JSON
+    /// structurally cannot leak a secret value — the strongest form of
+    /// the old "path audited, value never serializes" guarantee.
     #[test]
-    fn spec_json_carries_the_token_path_never_its_value() {
-        let fake = "ghp_FAKEFAKEFAKEFAKEFAKEFAKEFAKE";
-        let spec = effective_spec(
-            &spec_repo_cfg(),
-            &PathBuf::from("/tokens"),
-            None,
-            Some(fake),
-            7,
-            TaskState::Implementing,
-        )
-        .expect("implementer shape");
+    fn spec_json_carries_no_credential_field() {
+        let spec = effective_spec(&spec_repo_cfg(), None, 7, TaskState::Implementing)
+            .expect("implementer shape");
         let json = serde_json::to_string(&spec).expect("TaskSpec serializes");
-        assert!(json.contains("factory-task7-implementer-0.token"));
         assert!(
-            !json.contains(fake),
-            "the PATH is audited, the VALUE never serializes: {json}"
+            !json.contains("token"),
+            "no credential field or mount serializes: {json}"
         );
-        fn strings<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
-            match v {
-                serde_json::Value::String(s) => out.push(s),
-                serde_json::Value::Array(items) => items.iter().for_each(|x| strings(x, out)),
-                serde_json::Value::Object(map) => map.values().for_each(|x| strings(x, out)),
-                _ => {}
-            }
-        }
         let value = serde_json::to_value(&spec).expect("to_value");
-        let mut all = Vec::new();
-        strings(&value, &mut all);
         assert!(
-            all.iter().all(|s| !s.contains(fake)),
-            "no string anywhere in the spec holds the token"
+            value.get("token_file").is_none(),
+            "the token_file field is gone from the spec shape"
         );
-        let token = value.get("token_file").expect("token_file present");
-        let mut keys: Vec<&str> = token
-            .as_object()
-            .expect("token bind is an object")
-            .keys()
-            .map(String::as_str)
-            .collect();
-        keys.sort();
-        assert_eq!(keys, ["container", "host", "read_only", "repo_store"]);
     }
 
     /// `factory status` prints the effective launch shape as one compact
@@ -2370,8 +2328,8 @@ secrets = ["SPEC_REPO_TOKEN"]
             "the model endpoint is audited: {line}"
         );
         assert!(
-            line.contains("\"token_file\":null"),
-            "planner carries no credential: {line}"
+            !line.contains("token"),
+            "no credential field on any launch shape: {line}"
         );
         // The M5 outcome aggregate under the table: nothing merged or
         // regressed in this store, and the fixture registry omits the
@@ -3078,16 +3036,16 @@ secrets = ["SPEC_REPO_TOKEN"]
             std::env::temp_dir().join(format!("factory-cli-export-scrub-{pid}-{n}.sqlite3"));
         let _ = std::fs::remove_file(&db_path);
         let store = Store::open(&db_path).expect("open temp store");
-        let secret = "zzzSecretValue123456789";
+        let secret = format!("zzzSecretValue{}", "123456789");
         let id = store
             .create_task(&format!("rotate {secret} and ship it"), "specrepo")
             .expect("create");
         let rows = store.all_tasks().expect("rows");
         let row = rows.iter().find(|r| r.id == id).expect("row");
-        let inv = [("DISCORD_BOT_TOKEN", secret)];
+        let inv = [("DISCORD_BOT_TOKEN", secret.as_str())];
         let line = laya_line(&store, row, &inv).expect("line");
         assert!(
-            !line.contains(secret),
+            !line.contains(&secret),
             "inventory value rode raw into the export: {line}"
         );
         assert!(
@@ -3097,14 +3055,15 @@ secrets = ["SPEC_REPO_TOKEN"]
         serde_json::from_str::<serde_json::Value>(&line).expect("scrubbed line still parses");
         // Pattern pass needs no inventory: a GitHub-shaped token scrubs
         // even when the value is nowhere in the env.
+        let pat = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0Kl");
         let id2 = store
-            .create_task("leak ghp_A1b2C3d4E5f6G7h8I9j0Kl here", "specrepo")
+            .create_task(&format!("leak {pat} here"), "specrepo")
             .expect("create2");
         let rows2 = store.all_tasks().expect("rows2");
         let row2 = rows2.iter().find(|r| r.id == id2).expect("row2");
         let line2 = laya_line(&store, row2, &[]).expect("line2");
         assert!(
-            !line2.contains("ghp_A1b2C3d4E5f6G7h8I9j0Kl"),
+            !line2.contains(&pat),
             "pattern secret survived an empty inventory: {line2}"
         );
         assert!(

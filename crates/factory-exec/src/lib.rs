@@ -22,10 +22,8 @@
 //! handle for containers a caller is still waiting on.
 
 use serde::Serialize;
-use std::ffi::OsStr;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// The M4 egress firewall: task-network provisioning, destination
@@ -58,17 +56,10 @@ pub const TASK_NETWORK: &str = "factory-task-net";
 /// compose.yaml `network_mode: host`, and is not in this range).
 pub const TASK_NETWORK_SUBNET: &str = "172.30.0.0/16";
 
-/// Where the minted per-launch token is bind-mounted inside a task
-/// container (11A §2 Filesystem row: "worktree + token file"). `spec_violations`
-/// reserves this container path for [`TaskSpec::token_file`] alone; the
-/// orchestrator mounts a 0400 file copy of the repo-scoped credential here,
-/// never an agent-constructed path.
-pub const TOKEN_CONTAINER_PATH: &str = "/run/secrets/task_token";
-
 /// The always-open https destinations of every networked policy (tcp 443),
 /// the mechanical twin of 11A §2's "github.com + the repo's declared
-/// registries" row: the GitHub transport (push/PR via the token mount) plus
-/// release tarball fetches. Declared destinations in [`TaskSpec::egress`]
+/// registries" row: the GitHub transport (daemon-side push/PR over the
+/// deploy key — task containers carry no GitHub credential at all) plus
 /// open ports **beyond** this baseline; the baseline is never agent-hidden,
 /// even by `NetworkPolicy::None`-plus-empty-egress, because `None` removes
 /// the network outright.
@@ -169,18 +160,6 @@ pub struct TaskSpec {
     /// launch-time decision. `NetworkPolicy::None` must leave it empty: no
     /// network, no egress to declare.
     pub egress: Vec<EgressDest>,
-    /// The minted per-launch token bind at [`TOKEN_CONTAINER_PATH`]
-    /// (11A §5, M4): a 0400 file copy of the repo-scoped registry credential
-    /// the container may push its task branch with. Orchestrator-set at mint
-    /// time, never agent-set; `None` means the launch carries no credential
-    /// at all (planner/reviewer/check identities — the token is minted only
-    /// for the implementer). When `Some`, the very same mount must appear in
-    /// `mounts` (the field and the mount list agree) and it is read-only by
-    /// rule; `docker_args` binds it through the ordinary mount mapping,
-    /// exactly once (7fc70b3: the agreement rule is what makes the single
-    /// emission complete — a second dedicated emission would duplicate the
-    /// bind in argv).
-    pub token_file: Option<Mount>,
 }
 
 /// A finished foreground container run: docker's own exit code (`--rm` makes
@@ -211,34 +190,143 @@ pub const FORBIDDEN_CONTAINER_PATHS: &[&str] = &[
     "/var/lib/factory",
 ];
 
+/// Credential-shaped env NAME, tokenized on non-alphanumerics: any name
+/// segment in the credential vocabulary flags the assignment.
+/// Tokenizing (vs the old substring denylist) both widens coverage
+/// (`AUTH`, `BEARER`, `PASSWD`, `SESSION` were missed) and drops false
+/// positives (`PATH` contains "PAT", `MONKEY` contains "KEY" — neither
+/// is flagged). Denylist, not allowlist: `spec_violations` is the last
+/// mechanical line, and the orchestrator's assignments are the primary
+/// gate.
 fn credential_shaped(name: &str) -> bool {
-    let name = name.to_ascii_uppercase();
-    name.contains("SECRET")
-        || name.contains("TOKEN")
-        || name.contains("KEY")
-        || name.contains("PASSWORD")
+    // Split on non-alphanumerics, then split camelCase humps inside each
+    // piece (`accessToken` → ACCESS, TOKEN; `secretKey` → SECRET, KEY)
+    // so single-token spellings cannot dodge the vocabulary.
+    fn humps(piece: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let chars: Vec<char> = piece.chars().collect();
+        for (i, c) in chars.iter().enumerate() {
+            let boundary = i > 0
+                && c.is_ascii_uppercase()
+                && (chars[i - 1].is_ascii_lowercase()
+                    || chars[i - 1].is_ascii_digit()
+                    || (chars[i - 1].is_ascii_uppercase()
+                        && chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase())));
+            if boundary && !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            cur.push(*c);
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+        out
+    }
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .flat_map(humps)
+        .any(|tok| {
+            matches!(
+                tok.to_ascii_uppercase().as_str(),
+                "SECRET"
+                    | "TOKEN"
+                    | "KEY"
+                    | "APIKEY"
+                    | "PASSWORD"
+                    | "PASSWD"
+                    | "PASSPHRASE"
+                    | "PASS"
+                    | "PWD"
+                    | "AUTH"
+                    | "AUTHORIZATION"
+                    | "BEARER"
+                    | "SESSION"
+                    | "CREDENTIAL"
+                    | "CREDENTIALS"
+                    | "PRIVATE"
+                    | "DSN"
+                    | "DATABASE"
+            )
+        })
 }
 
-/// Is the launch-time egress firewall ON? `FACTORY_EXEC_NO_FIREWALL`
-/// disables it for the unit tests only (11A §2; the daemon never sets it,
-/// compose.yaml), and only when the value is TRUTHY: `1`, `true`, `yes`
-/// (case-insensitive, trimmed). An unset name, an empty value, or `0`
-/// leaves the firewall enforced — the old `.is_none()` test let a shell
-/// that merely exported the knob (`NAME=`/`NAME=0`) silently drop the
-/// firewall on real launches (M4-review finding 13). Pure over the raw
-/// value: the test pins the parse without mutating process env.
-pub fn no_firewall_flag(value: Option<&OsStr>) -> bool {
-    let Some(value) = value else { return false };
-    let value = value.to_string_lossy();
-    let value = value.trim();
-    !value.is_empty()
-        && (value.eq_ignore_ascii_case("1")
-            || value.eq_ignore_ascii_case("true")
-            || value.eq_ignore_ascii_case("yes"))
+/// Host-side sensitive source paths that must never enter a task
+/// container, wherever they are mounted: credential stores by segment
+/// name (`.ssh`, `.aws`, `.gnupg`, `.docker`, `.kube`), the docker
+/// control socket by file name, and the account databases under `/etc`.
+/// The container-side [`FORBIDDEN_CONTAINER_PATHS`] check only judged
+/// the destination — a spec mounting `~/.ssh` at `/x` passed it. This is
+/// the host twin; legit orchestrator mounts (checkouts, worktrees,
+/// omp config files, traces) carry none of these segments.
+fn host_path_sensitive(path: &Path) -> bool {
+    fn lexical(path: &Path) -> bool {
+        let sensitive_segment = path.components().any(|c| {
+            matches!(
+                c.as_os_str().to_str(),
+                Some(".ssh" | ".aws" | ".gnupg" | ".docker" | ".kube")
+            )
+        });
+        let docker_socket = path.file_name().is_some_and(|n| n == "docker.sock");
+        let etc_account_db = path.starts_with("/etc")
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| matches!(n, "shadow" | "passwd" | "gshadow" | "group"));
+        sensitive_segment || docker_socket || etc_account_db
+    }
+    // Lexical first; canonical form second (a symlinked component can
+    // hide a credential store behind an innocuous prefix). Missing
+    // paths simply have no canonical form to add.
+    lexical(path) || path.canonicalize().is_ok_and(|c| lexical(&c))
 }
 
-fn firewall_enabled() -> bool {
-    !no_firewall_flag(std::env::var_os("FACTORY_EXEC_NO_FIREWALL").as_deref())
+/// `-v` spec hygiene (docker parses `host:container[:ro]`): a `:` or
+/// control character in any component truncates/reshapes the spec,
+/// and `.`/`..` components let docker's destination cleaning diverge
+/// from this gate's lexical checks. Both are violations.
+fn mount_path_shape_bad(path: &Path) -> bool {
+    use std::path::Component;
+    path.components()
+        .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+        || path
+            .to_string_lossy()
+            .chars()
+            .any(|c| c == ':' || c.is_control())
+}
+
+/// Docker volume-name shape for cache volumes: a name is a mount
+/// SOURCE in `-v name:container`, so anything else (leading `/`,
+/// `:`, whitespace) is a bind-mount smuggled through the volume door.
+fn valid_cache_volume_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+/// Does `path` end with the given component suffix? (The allowed RW
+/// repo-store subtrees, relative to a checkout's `.git`.)
+fn path_ends_with(path: &Path, suffix: &[&str]) -> bool {
+    let comps: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    comps.len() >= suffix.len()
+        && comps[comps.len() - suffix.len()..]
+            .iter()
+            .map(String::as_str)
+            .eq(suffix.iter().copied())
+}
+
+/// The RW repo-store subtrees in-container git legitimately writes:
+/// objects, this repo's task-branch refs + their reflogs, and the
+/// task's own worktree gitdir. Everything else under `.git` (config,
+/// hooks, other refs) stays inside the read-only base mount.
+fn repo_store_rw_allowed(host: &Path, task_id: u64) -> bool {
+    let task_gitdir = format!("task-{task_id}");
+    path_ends_with(host, &[".git", "objects"])
+        || path_ends_with(host, &["refs", "heads", "factory"])
+        || path_ends_with(host, &["logs", "refs", "heads", "factory"])
+        || path_ends_with(host, &[".git", "worktrees", &task_gitdir])
 }
 
 /// Why `destination` is not a bare `host` / `host:port` literal, or `None`
@@ -277,6 +365,29 @@ fn destination_shape(destination: &str) -> Option<&'static str> {
 pub fn spec_violations(spec: &TaskSpec) -> Vec<String> {
     let mut violations = Vec::new();
     for m in &spec.mounts {
+        // Host-side twin of the container check below: a credential
+        // store mounted at an innocuous container path is still a leak.
+        // Runs for repo-store mounts too (their `continue` below skips
+        // only the container-side rules).
+        if host_path_sensitive(&m.host) {
+            violations.push(format!(
+                "mount host path {} is a sensitive credential path",
+                m.host.display()
+            ));
+        }
+        if mount_path_shape_bad(&m.host) || mount_path_shape_bad(&m.container) {
+            violations.push(format!(
+                "mount {}:{} carries `.`/`..` components or `:`/control characters (docker -v parse divergence)",
+                m.host.display(),
+                m.container.display()
+            ));
+        }
+        if !m.container.is_absolute() {
+            violations.push(format!(
+                "mount container path {} is relative; destinations must be absolute",
+                m.container.display()
+            ));
+        }
         let c = m.container.to_string_lossy().into_owned();
         if m.repo_store {
             // The gitdir pointer in the worktree resolves by absolute
@@ -289,20 +400,52 @@ pub fn spec_violations(spec: &TaskSpec) -> Vec<String> {
                     m.host.to_string_lossy()
                 ));
             }
+            // Writable repo-store mounts are confined to the subtrees
+            // in-container git writes (PR #34 review): a writable base
+            // (checkout root) would put .git/config + .git/hooks in
+            // agent write reach — the exact hole the nested mount
+            // shape exists to close.
+            if !m.read_only && !repo_store_rw_allowed(&m.host, spec.task_id) {
+                violations.push(format!(
+                    "writable repo-store mount {} is outside the allowed RW git subtrees (.git/objects, .git/refs/heads/factory, .git/logs/refs/heads/factory, own .git/worktrees/task-{})",
+                    m.host.display(),
+                    spec.task_id
+                ));
+            }
             continue;
         }
         if let Some(bad) = FORBIDDEN_CONTAINER_PATHS
             .iter()
-            .find(|bad| c == **bad || c.starts_with(&format!("{bad}/")))
+            .find(|bad| m.container.starts_with(bad))
         {
             violations.push(format!("mount {c} is under forbidden path {bad}"));
         }
     }
     for v in &spec.cache_volumes {
+        if !valid_cache_volume_name(&v.name) {
+            violations.push(format!(
+                "cache volume name {:?} is not a docker volume name (a `-v` source must never be a path or carry `:`)",
+                v.name
+            ));
+        }
+        if !v.container.is_absolute() {
+            violations.push(format!(
+                "cache volume {} container path {} is relative; destinations must be absolute",
+                v.name,
+                v.container.display()
+            ));
+        }
+        if mount_path_shape_bad(&v.container) {
+            violations.push(format!(
+                "cache volume {} container path {} carries `.`/`..` components or `:`/control characters",
+                v.name,
+                v.container.display()
+            ));
+        }
         let c = v.container.to_string_lossy().into_owned();
         if let Some(bad) = FORBIDDEN_CONTAINER_PATHS
             .iter()
-            .find(|bad| c == **bad || c.starts_with(&format!("{bad}/")))
+            .find(|bad| v.container.starts_with(bad))
         {
             violations.push(format!("cache volume {c} is under forbidden path {bad}"));
         }
@@ -339,6 +482,18 @@ pub fn spec_violations(spec: &TaskSpec) -> Vec<String> {
     if !spec.worktree.is_absolute() {
         violations.push(format!(
             "worktree {} is relative; docker would read it as a volume name",
+            spec.worktree.display()
+        ));
+    }
+    if host_path_sensitive(&spec.worktree) {
+        violations.push(format!(
+            "worktree {} is a sensitive credential path",
+            spec.worktree.display()
+        ));
+    }
+    if mount_path_shape_bad(&spec.worktree) {
+        violations.push(format!(
+            "worktree {} carries `.`/`..` components or `:`/control characters (docker -v parse divergence)",
             spec.worktree.display()
         ));
     }
@@ -391,66 +546,6 @@ pub fn spec_violations(spec: &TaskSpec) -> Vec<String> {
             "network policy None forbids egress declarations; None removes the network".into(),
         );
     }
-    // The token container path is reserved (11A §2 Filesystem row: the
-    // container sees "worktree + token file" and nothing else): whatever
-    // mounts at or under TOKEN_CONTAINER_PATH must be the declared
-    // token_file mount itself — a different bind there sneaks host state
-    // in under the credential's name.
-    let on_token_path =
-        |c: &str| c == TOKEN_CONTAINER_PATH || c.starts_with(&format!("{TOKEN_CONTAINER_PATH}/"));
-    for m in &spec.mounts {
-        let c = m.container.to_string_lossy().into_owned();
-        if on_token_path(&c) && spec.token_file.as_ref() != Some(m) {
-            violations.push(format!(
-                "mount {c} sits on the token path; only token_file may mount at or under {TOKEN_CONTAINER_PATH}"
-            ));
-        }
-    }
-    // A named cache volume is daemon-owned directory state, never a
-    // credential bind, so it may never squat the token path at all.
-    for v in &spec.cache_volumes {
-        let c = v.container.to_string_lossy().into_owned();
-        if on_token_path(&c) {
-            violations.push(format!(
-                "cache volume {c} sits on the token path; {TOKEN_CONTAINER_PATH} is reserved for token_file"
-            ));
-        }
-    }
-    if let Some(t) = &spec.token_file {
-        // The minted credential is read once at launch; a writable token
-        // bind lets the agent rewrite its own capability — rotation
-        // replaces the host file, never from inside the container (11A §5).
-        if !t.read_only {
-            violations.push(
-                "token_file mount is writable; the token bind must be read-only (11A §5)".into(),
-            );
-        }
-        // The container path is the constant the prompts name and the
-        // reservation rules key on; any other path breaks both.
-        if t.container.to_string_lossy() != TOKEN_CONTAINER_PATH {
-            violations.push(format!(
-                "token_file mount container path {} is not {TOKEN_CONTAINER_PATH}",
-                t.container.to_string_lossy()
-            ));
-        }
-        // A relative host path is read by docker as a named volume: the
-        // "token" would be empty daemon state, not the minted file.
-        if !t.host.is_absolute() {
-            violations.push(format!(
-                "token_file host path {} is relative; docker would read it as a volume name",
-                t.host.display()
-            ));
-        }
-        // The mount list is what `docker_args` binds; the field is what the
-        // rules above reserve. If the two disagree the credential silently
-        // does not arrive — the field must name a mount that is actually
-        // there, with identical properties.
-        if !spec.mounts.iter().any(|m| m == t) {
-            violations.push(
-                "token_file mount is not present in the mount list with the same properties; the field and the mount list must agree".into(),
-            );
-        }
-    }
     violations
 }
 
@@ -461,9 +556,26 @@ pub fn spec_violations(spec: &TaskSpec) -> Vec<String> {
 /// that subnet — the flag and the chain must agree). The worktree
 /// is always mounted at /work, rw unless `worktree_readonly`.
 pub fn docker_args(spec: &TaskSpec) -> Vec<String> {
+    // Hardening every launch shares (2026-12-11 audit): drop the whole
+    // default capability set, refuse setuid escalation, and bound the
+    // blast radius of runaway agent code — memory, CPU, and process
+    // count were previously unbounded, so one hung/fork-bombing task
+    // could exhaust the host. Limits are generous (full workspace
+    // builds fit); they exist to stop accidents and abuse, not to
+    // schedule fairly.
     let mut args = vec![
         "run".into(),
         "--rm".into(),
+        "--cap-drop".into(),
+        "ALL".into(),
+        "--security-opt".into(),
+        "no-new-privileges:true".into(),
+        "--memory".into(),
+        "8g".into(),
+        "--cpus".into(),
+        "4".into(),
+        "--pids-limit".into(),
+        "1024".into(),
         "--name".into(),
         spec.container_name.clone(),
     ];
@@ -473,7 +585,13 @@ pub fn docker_args(spec: &TaskSpec) -> Vec<String> {
         spec.worktree.to_string_lossy(),
         if spec.worktree_readonly { ":ro" } else { "" }
     ));
-    for m in &spec.mounts {
+    // Depth-sort mounts by container path (stable): nested repo-store
+    // submounts must bind AFTER their read-only base regardless of the
+    // caller's vector order, or a submount emitted first is shadowed by
+    // the base bind that follows it (PR #34 review).
+    let mut ordered_mounts: Vec<&Mount> = spec.mounts.iter().collect();
+    ordered_mounts.sort_by_key(|m| m.container.components().count());
+    for m in ordered_mounts {
         args.push("-v".into());
         args.push(format!(
             "{}:{}{}",
@@ -482,12 +600,6 @@ pub fn docker_args(spec: &TaskSpec) -> Vec<String> {
             if m.read_only { ":ro" } else { "" }
         ));
     }
-    // The minted token bind (11A §5) rides the ordinary mount mapping
-    // above: `spec_violations` requires `token_file` to appear in `mounts`
-    // with identical properties, so emitting it again here would duplicate
-    // the bind in argv (observed live in the task-7 launch logs). The
-    // read-only suffix travels with the mount because the gate rejected any
-    // writable token bind before docker was reached.
     for v in &spec.cache_volumes {
         args.push("-v".into());
         args.push(format!("{}:{}", v.name, v.container.to_string_lossy()));
@@ -562,36 +674,64 @@ impl DockerSandbox {
         if !violations.is_empty() {
             return Err(ExecError::SpecViolations(violations));
         }
-        // The token bind must exist as a real file on the HOST filesystem at
-        // launch: docker fabricates a missing bind source as an empty
-        // directory, so a mistargeted tokens dir would hand the container a
-        // silently credential-less `/run/secrets/task_token/` — the 11A §5
-        // file-mount policy degrading to fiction. The daemon mints this file
-        // moments before launch, so absence is a bug or a revoked mint,
-        // never a race to tolerate: fail closed, the container must not
-        // start (exit run (a) live-caught exactly this: a container-$HOME
-        // default resolved the dir to a path only the daemon could see).
-        // The MODE is pinned too (11A §5 "mounted 0400 read-only";
-        // M4-review finding 11): 0644 lets every host user read the PAT out
-        // of the bind source, so a loose mode is the same leak in a
-        // different place — refuse the launch, not just warn.
-        if let Some(t) = &spec.token_file {
-            if !t.host.is_file() {
-                return Err(ExecError::SpecViolations(vec![format!(
-                    "token_file host path {} is not a regular file; docker would fabricate a directory over the mint",
-                    t.host.display()
-                )]));
-            }
-            let mode = std::fs::metadata(&t.host)
-                .map(|m| m.permissions().mode() & 0o7777)
-                .map_err(|e| {
-                    ExecError::Docker(format!("stat token_file {}: {e}", t.host.display()))
-                })?;
-            if mode != 0o400 {
-                return Err(ExecError::SpecViolations(vec![format!(
-                    "token_file {} has mode {mode:04o}; 11A §5 pins 0400 (owner-read-only)",
-                    t.host.display()
-                )]));
+        // Hardlink guard (PR #34 review, conditional minor): the RW
+        // repo-store submounts share a superblock with the RO base, so
+        // on a Linux host the agent could hardlink `.git/config` into
+        // an RW subtree and write through the link — defeating the RO
+        // mount. (With `--cap-drop ALL` the usual case is already
+        // blocked by protected_hardlinks; this refuses the launch
+        // outright when the config is already linked, or when its
+        // owner/mode would let container root (euid 0, egid 0, no
+        // CAP_FOWNER under --cap-drop ALL) hardlink it at all —
+        // owner==0, or the applicable permission class grants euid 0
+        // read+write (PR #34 residual #2). The `.git` ancestor of
+        // each RW repo-store mount names the config to stat.
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mut checked: Vec<PathBuf> = Vec::new();
+            for m in &spec.mounts {
+                if !m.repo_store || m.read_only {
+                    continue;
+                }
+                let mut cur: Option<&Path> = Some(&m.host);
+                while let Some(p) = cur {
+                    if p.file_name().is_some_and(|n| n == ".git") {
+                        let config = p.join("config");
+                        if !checked.contains(&config) {
+                            checked.push(config.clone());
+                            if let Ok(md) = std::fs::metadata(&config) {
+                                if md.nlink() > 1 {
+                                    return Err(ExecError::SpecViolations(vec![format!(
+                                        "{} has {} hard links (one inside an RW repo-store submount could rewrite the shared git config) — refusing launch",
+                                        config.display(),
+                                        md.nlink()
+                                    )]));
+                                }
+                                // Owner/mode arm: would container root
+                                // (euid 0 / egid 0, no CAP_FOWNER) pass
+                                // protected_hardlinks' access check?
+                                let mode = md.mode();
+                                let (rbit, wbit) = if md.uid() == 0 {
+                                    (0o400, 0o200)
+                                } else if md.gid() == 0 {
+                                    (0o040, 0o020)
+                                } else {
+                                    (0o004, 0o002)
+                                };
+                                if mode & rbit != 0 && mode & wbit != 0 {
+                                    return Err(ExecError::SpecViolations(vec![format!(
+                                        "{} (mode {:04o}, owner uid {}) is hardlinkable by container root — an RW-submount hardlink could rewrite the shared git config; chown it to a non-root user without other-write (e.g. 0640) — refusing launch",
+                                        config.display(),
+                                        mode & 0o7777,
+                                        md.uid()
+                                    )]));
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    cur = p.parent();
+                }
             }
         }
         // M4 fail-closed ordering: the deny-by-default firewall must be in
@@ -600,14 +740,13 @@ impl DockerSandbox {
         // until the rules land, and the whole point of the chain is that
         // egress is the exception, never the default (11A §2 Network row).
         // `None` skips all three steps: `--network none` has no egress to
-        // police. `FACTORY_EXEC_NO_FIREWALL` skips them in unit tests
-        // (cargo test runs without NET_ADMIN or a docker daemon; the run-
-        // gating tests below prove the spec gate runs before ANY spawn, so
-        // they never reach here); the daemon never sets it (compose.yaml).
-        // Only a truthy value skips: an empty or `0` knob — a shell that
-        // exported the name without meaning "on" — must NOT silently drop
-        // the firewall (M4-review finding 13).
-        if spec.network != NetworkPolicy::None && firewall_enabled() {
+        // police. There is deliberately NO environment bypass: a knob
+        // that skips the firewall (the removed FACTORY_EXEC_NO_FIREWALL)
+        // turned a stray exported variable into silently unpoliced
+        // launches (M4-review finding 13, 2026-12-11 audit). Unit tests
+        // prove the spec gate runs before ANY spawn, so they never reach
+        // here; a valid spec in a test would fail loudly at the sync.
+        if spec.network != NetworkPolicy::None {
             egress::ensure_task_network()?;
             let targets = egress::resolve_egress(spec)?;
             egress::sync_egress_firewall(&targets, &spec.container_name)?;
@@ -689,7 +828,6 @@ mod tests {
             env_assignments: vec![],
             allow_credential_env: false,
             egress: vec![],
-            token_file: None,
         }
     }
     fn m(container: &str) -> Mount {
@@ -714,8 +852,26 @@ mod tests {
     }
 
     #[test]
-    fn repo_store_may_mount_under_forbidden_root_at_its_own_path() {
-        let s = spec(
+    fn repo_store_readonly_base_may_mount_under_forbidden_root() {
+        // RO base at its own host path: clean (the reviewer shape). A
+        // WRITABLE root mount is now a violation (PR #34 review): RW
+        // repo-store mounts are confined to the git subtrees
+        // in-container git writes.
+        let ro = spec(
+            vec![Mount {
+                host: "/home/factory/DiscordMod".into(),
+                container: "/home/factory/DiscordMod".into(),
+                read_only: true,
+                repo_store: true,
+            }],
+            vec![],
+        );
+        assert!(
+            spec_violations(&ro).is_empty(),
+            "{:?}",
+            spec_violations(&ro)
+        );
+        let rw_root = spec(
             vec![Mount {
                 host: "/home/factory/DiscordMod".into(),
                 container: "/home/factory/DiscordMod".into(),
@@ -724,7 +880,44 @@ mod tests {
             }],
             vec![],
         );
-        assert!(spec_violations(&s).is_empty());
+        let v = spec_violations(&rw_root);
+        assert!(
+            v.iter().any(|x| x.contains("writable repo-store mount")),
+            "writable checkout root must violate: {v:?}"
+        );
+    }
+
+    #[test]
+    fn writable_repo_store_allowed_only_in_git_subtrees() {
+        // spec() helper task_id is 1.
+        for (sub, ok) in [
+            (".git/objects", true),
+            (".git/refs/heads/factory", true),
+            (".git/logs/refs/heads/factory", true),
+            (".git/worktrees/task-1", true),
+            (".git/refs", false),
+            (".git/logs", false),
+            (".git/worktrees/task-2", false),
+            (".git/hooks", false),
+            (".git/config", false),
+        ] {
+            let host = format!("/home/factory/DiscordMod/{sub}");
+            let s = spec(
+                vec![Mount {
+                    host: host.clone().into(),
+                    container: host.into(),
+                    read_only: false,
+                    repo_store: true,
+                }],
+                vec![],
+            );
+            let v = spec_violations(&s);
+            assert_eq!(
+                v.iter().any(|x| x.contains("writable repo-store mount")),
+                !ok,
+                "{sub} allowed={ok}: {v:?}"
+            );
+        }
     }
 
     #[test]
@@ -733,7 +926,7 @@ mod tests {
             vec![Mount {
                 host: "/home/factory/DiscordMod".into(),
                 container: "/repo".into(),
-                read_only: false,
+                read_only: true,
                 repo_store: true,
             }],
             vec![],
@@ -774,6 +967,16 @@ mod tests {
             vec![
                 "run",
                 "--rm",
+                "--cap-drop",
+                "ALL",
+                "--security-opt",
+                "no-new-privileges:true",
+                "--memory",
+                "8g",
+                "--cpus",
+                "4",
+                "--pids-limit",
+                "1024",
                 "--name",
                 "factory-task1-implementer-1",
                 "-v",
@@ -905,18 +1108,18 @@ mod tests {
             repo_store: false,
         });
         let v = spec_violations(&s);
-        assert_eq!(v.len(), 2);
-        assert!(v.iter().all(|x| x.contains("volume name")), "{v:?}");
+        // Two volume-name violations (relative worktree + relative mount
+        // host) plus the shape violation for the `..` component (PR #34
+        // review path hygiene).
+        assert_eq!(v.len(), 3, "{v:?}");
+        assert_eq!(
+            v.iter().filter(|x| x.contains("volume name")).count(),
+            2,
+            "{v:?}"
+        );
+        assert!(v.iter().any(|x| x.contains("parse divergence")), "{v:?}");
     }
 
-    fn token_mount(host: &str) -> Mount {
-        Mount {
-            host: host.into(),
-            container: TOKEN_CONTAINER_PATH.into(),
-            read_only: true,
-            repo_store: false,
-        }
-    }
     fn dest(destination: &str, source: EgressSource) -> EgressDest {
         EgressDest {
             destination: destination.into(),
@@ -1009,36 +1212,27 @@ mod tests {
     }
 
     #[test]
-    fn token_mount_is_emitted_read_only_after_the_ordinary_mounts() {
-        // The minted token bind rides the mount mapping (11A §5) and the
-        // ro suffix is unconditional in the argv.
-        let mut s = spec(
-            vec![
-                m("/etc/hosts"),
-                token_mount("/home/factory/factory-tokens/f.token"),
-            ],
-            vec![],
-        );
-        s.token_file = Some(token_mount("/home/factory/factory-tokens/f.token"));
+    fn docker_args_carry_hardening_and_mount_order() {
+        // Every launch drops all capabilities, refuses setuid
+        // escalation, and is resource-bounded (2026-12-11 audit);
+        // ordinary mounts precede cache volumes in argv order.
+        let mut s = spec(vec![m("/etc/hosts")], vec![]);
         s.cache_volumes = vec![CacheVolume {
             name: "cache".into(),
             container: "/cache".into(),
         }];
         assert!(spec_violations(&s).is_empty(), "{:?}", spec_violations(&s));
         let args = docker_args(&s);
-        let bind = "/home/factory/factory-tokens/f.token:/run/secrets/task_token:ro";
-        let token_at = args
-            .windows(2)
-            .position(|w| w[0] == "-v" && w[1] == bind)
-            .expect("token bind");
-        // Exactly once: the token mount is in `mounts` (agreement rule), so
-        // a second emission here would duplicate the bind in argv.
-        assert_eq!(
-            args.windows(2)
-                .filter(|w| w[0] == "-v" && w[1] == bind)
-                .count(),
-            1
-        );
+        for (flag, value) in [
+            ("--cap-drop", "ALL"),
+            ("--security-opt", "no-new-privileges:true"),
+            ("--memory", "8g"),
+            ("--cpus", "4"),
+            ("--pids-limit", "1024"),
+        ] {
+            let at = args.iter().position(|a| a == flag).expect(flag);
+            assert_eq!(args[at + 1], value, "{flag}");
+        }
         let hosts_at = args
             .windows(2)
             .position(|w| w[0] == "-v" && w[1] == "/h:/etc/hosts")
@@ -1047,120 +1241,214 @@ mod tests {
             .windows(2)
             .position(|w| w[0] == "-v" && w[1] == "cache:/cache")
             .expect("cache bind");
-        assert!(
-            hosts_at < token_at && token_at < cache_at,
-            "token bind must follow the ordinary mounts and precede the caches: {args:?}"
-        );
+        assert!(hosts_at < cache_at, "mounts precede caches: {args:?}");
     }
 
     #[test]
-    fn token_field_and_mount_list_must_agree() {
-        // The field reserves the container path; the mount list is what
-        // actually reaches docker. Disagreement = the credential silently
-        // never arrives.
-        let mut s = spec(vec![m("/work")], vec![]);
-        s.token_file = Some(token_mount("/home/factory/factory-tokens/f.token"));
-        let v = spec_violations(&s);
-        assert_eq!(
-            v,
-            vec![
-                "token_file mount is not present in the mount list with the same properties; the field and the mount list must agree"
-                    .to_string()
-            ]
-        );
-        // Same path, different properties (writable host mount) is also
-        // disagreement: the token rule fires, and the squat rule names the
-        // intruding mount.
-        let mut s = spec(vec![token_mount("/elsewhere")], vec![]);
-        s.mounts[0].read_only = false;
-        s.token_file = Some(token_mount("/home/factory/factory-tokens/f.token"));
-        let v = spec_violations(&s);
-        assert_eq!(
-            v,
-            vec![
-                "mount /run/secrets/task_token sits on the token path; only token_file may mount at or under /run/secrets/task_token".to_string(),
-                "token_file mount is not present in the mount list with the same properties; the field and the mount list must agree".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn writable_token_mount_is_a_violation() {
-        // Rotation replaces the host file; the container never rewrites
-        // its own capability (11A §5).
-        let mut s = spec(
-            vec![token_mount("/home/factory/factory-tokens/f.token")],
-            vec![],
-        );
-        s.mounts[0].read_only = false;
-        s.token_file = Some(s.mounts[0].clone());
-        let v = spec_violations(&s);
-        assert_eq!(
-            v,
-            vec![
-                "token_file mount is writable; the token bind must be read-only (11A §5)"
-                    .to_string()
-            ]
-        );
-    }
-
-    #[test]
-    fn token_mount_must_use_the_pinned_container_path_and_absolute_host() {
-        // The prompts and the reservation rules key on TOKEN_CONTAINER_PATH;
-        // a relative host path is docker volume-name plumbing, not the mint.
-        let mut s = spec(
+    fn sensitive_host_paths_are_violations() {
+        // Host-side twin (2026-12-11 audit): the old gate judged only
+        // the container destination, so credentials mounted at `/x`
+        // passed. Repo-store mounts are judged host-side too.
+        for host in [
+            "/home/factory/.ssh",
+            "/home/factory/.ssh/id_ed25519",
+            "/run/docker.sock",
+            "/var/run/docker.sock",
+            "/etc/shadow",
+            "/home/factory/.aws/credentials",
+        ] {
+            let s = spec(
+                vec![Mount {
+                    host: host.into(),
+                    container: "/x".into(),
+                    read_only: true,
+                    repo_store: false,
+                }],
+                vec![],
+            );
+            let v = spec_violations(&s);
+            assert!(
+                v.iter().any(|x| x.contains("sensitive credential path")),
+                "{host}: {v:?}"
+            );
+        }
+        // Repo-store exemption does not skip the host check.
+        let s = spec(
             vec![Mount {
-                host: "factory-tokens/f.token".into(),
-                container: "/run/secrets/agent_token".into(),
-                read_only: true,
-                repo_store: false,
+                host: "/home/factory/.ssh/checkout".into(),
+                container: "/home/factory/.ssh/checkout".into(),
+                read_only: false,
+                repo_store: true,
             }],
             vec![],
         );
-        s.token_file = Some(s.mounts[0].clone());
-        let v = spec_violations(&s);
         assert!(
-            v.contains(&"token_file mount container path /run/secrets/agent_token is not /run/secrets/task_token".to_string()),
-            "{v:?}"
+            spec_violations(&s)
+                .iter()
+                .any(|x| x.contains("sensitive credential path")),
+            "{:?}",
+            spec_violations(&s)
         );
+        // Worktree host path is judged too.
+        let mut s = spec(vec![m("/work")], vec![]);
+        s.worktree = "/home/factory/.gnupg/work".into();
         assert!(
-            v.contains(&"token_file host path factory-tokens/f.token is relative; docker would read it as a volume name".to_string()),
-            "{v:?}"
+            spec_violations(&s)
+                .iter()
+                .any(|x| x.contains("worktree") && x.contains("sensitive")),
+            "{:?}",
+            spec_violations(&s)
         );
-        // The mount-list relative-host rule (pre-existing) also fires.
-        assert_eq!(v.len(), 3, "{v:?}");
     }
 
     #[test]
-    fn only_token_file_may_sit_on_the_token_path() {
-        // Without a token_file declaration, nothing binds at or under the
-        // reserved path — and a named cache volume never may.
-        let s = spec(vec![m(TOKEN_CONTAINER_PATH)], vec![]);
-        let v = spec_violations(&s);
-        assert_eq!(
-            v,
-            vec![
-                "mount /run/secrets/task_token sits on the token path; only token_file may mount at or under /run/secrets/task_token"
-                    .to_string()
-            ]
-        );
-        let s = spec(vec![m("/run/secrets/task_token/sub/credential")], vec![]);
-        let v = spec_violations(&s);
-        assert_eq!(v.len(), 1, "{v:?}");
-        assert!(v[0].contains("sits on the token path"), "{v:?}");
-        let mut s = spec(vec![], vec![]);
+    fn credential_shaped_tokenizes_names() {
+        for bad in [
+            "API_KEY",
+            "OPENAI__KEY",
+            "GITHUB_TOKEN",
+            "MY_SECRET",
+            "AUTH_TOKEN",
+            "BEARER",
+            "PASSWD",
+            "SESSION_ID",
+            "APIKEY",
+            "client_secret",
+            "AUTHORIZATION",
+            "accessToken",
+            "secretKey",
+            "DATABASE_URL",
+            "DSN",
+            "PWD",
+        ] {
+            assert!(credential_shaped(bad), "{bad} must flag");
+        }
+        for ok in [
+            "PATH",
+            "HOME",
+            "MONKEY",
+            "CARGO_TARGET_DIR",
+            "GIT_TERMINAL_PROMPT",
+        ] {
+            assert!(!credential_shaped(ok), "{ok} must not flag");
+        }
+    }
+
+    #[test]
+    fn cache_volume_names_must_be_volume_names() {
+        // A cache "name" is a `-v` SOURCE: `/var/run/docker.sock` there
+        // would bind-mount the socket RW, through the volume door.
+        for bad in ["/var/run/docker.sock", "a:b", "a/b", "", "-lead", "a b"] {
+            let mut s = spec(vec![m("/work")], vec![]);
+            s.cache_volumes = vec![CacheVolume {
+                name: bad.into(),
+                container: "/cache".into(),
+            }];
+            assert!(
+                spec_violations(&s)
+                    .iter()
+                    .any(|x| x.contains("not a docker volume name")),
+                "{bad:?}: {:?}",
+                spec_violations(&s)
+            );
+        }
+        let mut s = spec(vec![m("/work")], vec![]);
         s.cache_volumes = vec![CacheVolume {
-            name: "creds".into(),
-            container: TOKEN_CONTAINER_PATH.into(),
+            name: "factory-task1-cargo-registry".into(),
+            container: "/usr/local/cargo/registry".into(),
         }];
-        let v = spec_violations(&s);
-        assert_eq!(
-            v,
+        assert!(spec_violations(&s).is_empty(), "{:?}", spec_violations(&s));
+    }
+
+    #[test]
+    fn run_gates_hardlinked_git_config_before_docker() {
+        // PR #34 conditional minor: a hardlinked .git/config inside an
+        // RW submount defeats the RO base on a shared superblock — the
+        // launch refuses before docker spawns.
+        let root =
+            std::env::temp_dir().join(format!("factory-exec-hardlink-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git/objects")).unwrap();
+        std::fs::write(root.join(".git/config"), "[core]\n").unwrap();
+        std::fs::hard_link(
+            root.join(".git/config"),
+            root.join(".git/objects/config-link"),
+        )
+        .unwrap();
+        let base = root.to_string_lossy().into_owned();
+        let objects = format!("{base}/.git/objects");
+        let s = spec(
             vec![
-                "cache volume /run/secrets/task_token sits on the token path; /run/secrets/task_token is reserved for token_file"
-                    .to_string()
-            ]
+                Mount {
+                    host: base.clone().into(),
+                    container: base.into(),
+                    read_only: true,
+                    repo_store: true,
+                },
+                Mount {
+                    host: objects.clone().into(),
+                    container: objects.into(),
+                    read_only: false,
+                    repo_store: true,
+                },
+            ],
+            vec!["PATH".into()],
         );
+        match DockerSandbox::run(&s, None) {
+            Err(ExecError::SpecViolations(v)) => {
+                assert!(v.iter().any(|x| x.contains("hard link")), "{v:?}")
+            }
+            other => panic!("expected SpecViolations, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_gates_hardlinkable_git_config_mode_before_docker() {
+        // PR #34 residual #2: single-link config whose owner/mode
+        // grants container root (euid 0, no CAP_FOWNER) read+write —
+        // protected_hardlinks would ALLOW the agent to link it into
+        // the RW submount. 0666 refuses under every test uid (owner
+        // bits when root-owned, other bits otherwise).
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "factory-exec-hardlink-mode-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git/objects")).unwrap();
+        std::fs::write(root.join(".git/config"), "[core]\n").unwrap();
+        std::fs::set_permissions(
+            root.join(".git/config"),
+            std::fs::Permissions::from_mode(0o666),
+        )
+        .unwrap();
+        let base = root.to_string_lossy().into_owned();
+        let objects = format!("{base}/.git/objects");
+        let s = spec(
+            vec![
+                Mount {
+                    host: base.clone().into(),
+                    container: base.into(),
+                    read_only: true,
+                    repo_store: true,
+                },
+                Mount {
+                    host: objects.clone().into(),
+                    container: objects.into(),
+                    read_only: false,
+                    repo_store: true,
+                },
+            ],
+            vec!["PATH".into()],
+        );
+        match DockerSandbox::run(&s, None) {
+            Err(ExecError::SpecViolations(v)) => {
+                assert!(v.iter().any(|x| x.contains("hardlinkable")), "{v:?}")
+            }
+            other => panic!("expected SpecViolations, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1191,93 +1479,28 @@ mod tests {
         }
     }
 
-    /// Exit run (a) regression: a token_file whose host path is not a real
-    /// file (mistargeted tokens dir — the daemon's container-$HOME default
-    /// resolved to a path only the daemon could see) must refuse the launch,
-    /// because docker would fabricate an empty DIRECTORY at the bind source
-    /// and the container would run silently credential-less. Proof of
-    /// non-start: the docker binary is never reached.
     #[test]
-    fn run_gates_missing_token_file_before_docker() {
-        let mut s = spec(vec![m("/work")], vec!["PATH".into()]);
-        let mount = Mount {
-            host: PathBuf::from("/definitely/not/minted/factory-test.token"),
-            container: PathBuf::from(TOKEN_CONTAINER_PATH),
-            read_only: true,
-            repo_store: false,
-        };
-        s.token_file = Some(mount.clone());
-        s.mounts.push(mount);
-        match DockerSandbox::run(&s, None) {
-            Err(ExecError::SpecViolations(v)) => {
-                assert!(v.iter().any(|x| x.contains("not a regular file")), "{v:?}")
-            }
-            other => panic!("expected SpecViolations, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn no_firewall_flag_is_truthy_only() {
-        // Finding 13 regression: the old `.is_none()` test turned an
-        // exported-but-meaningless knob (`NAME=`, `NAME=0`) into a silently
-        // disabled firewall on REAL launches. Only a truthy value disables;
-        // unset/empty/zero keeps deny-by-default enforced.
-        use std::ffi::OsString;
-        assert!(!no_firewall_flag(None), "unset = enforced");
-        for off in ["", "0", "false", "no", "off"] {
-            assert!(
-                !no_firewall_flag(Some(OsStr::new(off))),
-                "{off:?} must NOT disable the firewall"
-            );
-        }
-        for on in ["1", "true", "TRUE", "Yes", " 1 "] {
-            assert!(
-                no_firewall_flag(Some(OsStr::new(on))),
-                "{on:?} disables (test knob)"
-            );
-        }
-        // OsStr passthrough shape (what var_os actually hands back).
-        assert!(!no_firewall_flag(Some(&OsString::from("0"))));
-    }
-
-    #[test]
-    fn run_gates_world_readable_token_file_before_docker() {
-        // Finding 11 regression: 11A §5 pins the credential bind 0400;
-        // a 0644 mint is world-readable on the host, so the launch is
-        // refused — proof of non-start: the error is `SpecViolations`,
-        // raised before any spawn (and docker is not even reached here).
-        let mut path = std::env::temp_dir();
-        path.push(format!("factory-exec-mode-test-{}", std::process::id()));
-        std::fs::write(&path, "ghp_secret\n").expect("write token file");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
-        let mut s = spec(vec![m("/work")], vec!["PATH".into()]);
-        let mount = Mount {
-            host: path.clone(),
-            container: PathBuf::from(TOKEN_CONTAINER_PATH),
-            read_only: true,
-            repo_store: false,
-        };
-        s.token_file = Some(mount.clone());
-        s.mounts.push(mount);
+    fn run_gates_sensitive_host_before_docker() {
+        // Host-side gate proof: a credential-store host path at an
+        // innocuous container path refuses the launch before any spawn.
+        let s = spec(
+            vec![Mount {
+                host: "/home/factory/.ssh".into(),
+                container: "/x".into(),
+                read_only: true,
+                repo_store: false,
+            }],
+            vec![],
+        );
         match DockerSandbox::run(&s, None) {
             Err(ExecError::SpecViolations(v)) => {
                 assert!(
-                    v.iter()
-                        .any(|x| x.contains("mode 0644") && x.contains("0400")),
+                    v.iter().any(|x| x.contains("sensitive credential path")),
                     "{v:?}"
                 )
             }
             other => panic!("expected SpecViolations, got {other:?}"),
         }
-        // The pinned mode passes the gate: the launch proceeds past it.
-        // Whatever fails next fails as `Docker` (the firewall's docker
-        // calls or the docker spawn — no daemon here), never as a
-        // `SpecViolations` gate refusal.
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).expect("chmod");
-        if let Err(ExecError::SpecViolations(v)) = DockerSandbox::run(&s, None) {
-            panic!("0400 must pass the mode gate, got {v:?}");
-        } // Docker(spawn/wait) or ExecResult: the gate let it through
-        let _ = std::fs::remove_file(&path);
     }
 
     /// Regression for live runs 4-6: with inherited stdout/stderr,

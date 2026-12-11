@@ -20,8 +20,10 @@
 //! `origin/<base>` (fast-forward, or a merge commit when diverged) — never
 //! a push, never a rebase, never a force.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{LazyLock, Mutex};
 
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
@@ -50,8 +52,229 @@ pub fn git_workdir(dir: &Path, args: &[&str]) -> Result<String, GitError> {
     run_git(dir, args, None)
 }
 
+/// Command-scope config pins every daemon git invocation carries. The
+/// checkouts these run against are agent-writable (task worktrees), so
+/// repo-local config must never be able to aim execution: hooks and
+/// fsmonitor are the classic vectors (a planted pre-commit hook or
+/// `core.fsmonitor` program in `<checkout>/.git` would otherwise run
+/// daemon-side, as root, on the next commit/merge/status). Command-line
+/// `-c` values outrank local config, and an empty `credential.helper=`
+/// resets any helper list the repo config assembled. `protocol.ext`
+/// stays never: daemon transports are https/ssh/local-path only.
+const GIT_HARDENING_ARGS: &[&str] = &[
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.pager=cat",
+    "-c",
+    "credential.helper=",
+    "-c",
+    "protocol.ext.allow=never",
+];
+
+/// Inherited discovery/config env vars scrubbed from every daemon git
+/// spawn before the validated pins below are applied. The daemon's own
+/// environment is trusted, but a leaked `GIT_DIR`/`GIT_CONFIG_COUNT`
+/// (e.g. from a shell that ran agent code) must never redirect a
+/// daemon-side repository or inject config past the `-c` pins.
+const GIT_ENV_SCRUB: &[&str] = &[
+    "GIT_WORK_TREE",
+    "GIT_NAMESPACE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_INDEX_FILE",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+];
+
+fn apply_git_dirs(command: &mut Command, dirs: Option<&(PathBuf, PathBuf)>) {
+    for key in GIT_ENV_SCRUB {
+        command.env_remove(key);
+    }
+    command.env_remove("GIT_DIR");
+    command.env_remove("GIT_COMMON_DIR");
+    if let Some((git_dir, common)) = dirs {
+        command.env("GIT_DIR", git_dir);
+        command.env("GIT_COMMON_DIR", common);
+    }
+}
+
+/// Lexical path normalization (no filesystem access): `.` dropped,
+/// `..` popped. Used to compare a worktree gitdir's expected common
+/// dir against what its `commondir` file claims.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => normalize_lexical(a) == normalize_lexical(b),
+    }
+}
+
+/// Registry-threaded expected (gitdir, common dir) per worktree,
+/// populated from orchestrator-known registry data (`cfg.checkout`)
+/// at `create_worktree` and at drive/review entry points. The agent
+/// controls the worktree's `.git` pointer and gitdir contents, so
+/// expectations derived from those paths alone are circular (PR #34
+/// review residual): a registered expectation is ground truth the
+/// agent cannot influence. Unregistered worktrees (e.g. first cycle
+/// after a daemon restart, before entry-point registration) fall back
+/// to the structural shape check in `resolve_git_dirs`.
+fn worktree_expectations() -> &'static Mutex<HashMap<PathBuf, (PathBuf, PathBuf)>> {
+    static EXPECTATIONS: LazyLock<Mutex<HashMap<PathBuf, (PathBuf, PathBuf)>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    &EXPECTATIONS
+}
+
+/// Register the expected (gitdir, common dir) for a linked worktree
+/// from registry-known data. Idempotent; called by `create_worktree`
+/// and by the orchestrator drive/review entry points with
+/// `cfg.checkout` — never from agent-influenced paths.
+pub fn register_worktree_common(worktree: &Path, checkout: &Path) {
+    let common = checkout.join(".git");
+    let stem = worktree
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let gitdir = common.join("worktrees").join(stem);
+    if let Ok(mut map) = worktree_expectations().lock() {
+        map.insert(worktree.to_path_buf(), (gitdir, common));
+    }
+}
+
+fn registered_expectation(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    worktree_expectations()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(dir).cloned())
+}
+
+/// Resolve (and validate) the GIT_DIR / GIT_COMMON_DIR pair for `dir`
+/// before any daemon git spawn (2026-12-11 PR review blocker).
+///
+/// A linked worktree's `.git` pointer + gitdir (incl. its `commondir`
+/// file) are agent-writable: rewriting either at a crafted common dir
+/// makes daemon git read an agent-authored config — filter drivers,
+/// gpg programs, askPass — straight past the `-c` pins, which cover
+/// only named keys. Validation, strongest first:
+///
+/// 1. **Registered expectation** (`register_worktree_common`, from
+///    registry `cfg.checkout`): the `.git` pointer must resolve
+///    EXACTLY to the registered gitdir, and `commondir` to the
+///    registered common dir. Agent-controlled paths are never
+///    consulted as ground truth.
+/// 2. **Shape fallback** (unregistered): gitdir must sit at
+///    `<something>/.git/worktrees/<stem>` and `commondir` must resolve
+///    to `<something>/.git`. Stops relocation tricks, not a shaped
+///    fake tree — entry points register before first use, so this is
+///    only the restart-window floor.
+///
+/// Validated pairs are pinned via env, which outranks discovery.
+/// `Ok(None)` = `dir` is not (yet) a repository — `init`/`clone`
+/// targets — and the spawn proceeds unpinned, exactly as before.
+fn resolve_git_dirs(dir: &Path) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    let dotgit = dir.join(".git");
+    if dotgit.is_dir() {
+        return Ok(Some((dotgit.clone(), dotgit)));
+    }
+    if dotgit.is_file() {
+        let content = std::fs::read_to_string(&dotgit)
+            .map_err(|e| format!("read {}: {e}", dotgit.display()))?;
+        let rel = content
+            .trim()
+            .strip_prefix("gitdir:")
+            .ok_or_else(|| format!("malformed .git file at {}", dotgit.display()))?
+            .trim();
+        let rel_path = Path::new(rel);
+        let gitdir = normalize_lexical(&if rel_path.is_absolute() {
+            rel_path.to_path_buf()
+        } else {
+            dir.join(rel_path)
+        });
+        let registered = registered_expectation(dir);
+        let (expected_gitdir, expected) = if let Some((reg_gitdir, reg_common)) = &registered {
+            (reg_gitdir.clone(), reg_common.clone())
+        } else {
+            // Shape fallback (unregistered): gitdir must sit at
+            // `<something>/.git/worktrees/<stem>`.
+            let shaped = gitdir
+                .parent()
+                .and_then(|p| p.file_name())
+                .is_some_and(|n| n == "worktrees")
+                && gitdir
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.file_name())
+                    .is_some_and(|n| n == ".git");
+            if !shaped {
+                return Err(format!(
+                    "commondir validation failed for {}: gitdir {} is not shaped like <checkout>/.git/worktrees/<task> and no registered expectation exists — refusing to run daemon git against a relocated repository",
+                    dir.display(),
+                    gitdir.display()
+                ));
+            }
+            (gitdir.clone(), normalize_lexical(&gitdir.join("../..")))
+        };
+        if registered.is_some() && !same_path(&gitdir, &expected_gitdir) {
+            return Err(format!(
+                "commondir validation failed for {}: .git pointer resolves to {} but the registered gitdir is {} — refusing to run daemon git against an agent-redirected repository",
+                dir.display(),
+                gitdir.display(),
+                expected_gitdir.display()
+            ));
+        }
+        let commondir_file = gitdir.join("commondir");
+        let resolved = if commondir_file.is_file() {
+            let raw = std::fs::read_to_string(&commondir_file)
+                .map_err(|e| format!("read {}: {e}", commondir_file.display()))?;
+            let claimed = Path::new(raw.trim());
+            normalize_lexical(&if claimed.is_absolute() {
+                claimed.to_path_buf()
+            } else {
+                gitdir.join(claimed)
+            })
+        } else {
+            expected.clone()
+        };
+        if !same_path(&resolved, &expected) {
+            return Err(format!(
+                "commondir validation failed for {}: claimed common dir {} is not the expected {} — refusing to run daemon git against an agent-redirected repository",
+                dir.display(),
+                resolved.display(),
+                expected.display()
+            ));
+        }
+        return Ok(Some((gitdir, expected)));
+    }
+    // Bare repository: the dir itself is the git dir.
+    if dir.join("HEAD").is_file() && dir.join("objects").is_dir() {
+        return Ok(Some((dir.to_path_buf(), dir.to_path_buf())));
+    }
+    Ok(None)
+}
+
 fn run_git(dir: &Path, args: &[&str], ssh_cmd: Option<&str>) -> Result<String, GitError> {
     let cmd = format!("git -C {} {}", dir.display(), args.join(" "));
+    let dirs = resolve_git_dirs(dir).map_err(|stderr| GitError::Failed {
+        cmd: cmd.clone(),
+        stderr,
+    })?;
     let mut command = Command::new("git");
     command
         // The daemon runs as root against host checkouts owned by another
@@ -60,12 +283,14 @@ fn run_git(dir: &Path, args: &[&str], ssh_cmd: Option<&str>) -> Result<String, G
         // paths its registry config names.
         .arg("-c")
         .arg("safe.directory=*")
+        .args(GIT_HARDENING_ARGS)
         .arg("-C")
         .arg(dir)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    apply_git_dirs(&mut command, dirs.as_ref());
     if let Some(ssh) = ssh_cmd {
         command.env("GIT_SSH_COMMAND", ssh);
     }
@@ -90,16 +315,22 @@ fn run_git(dir: &Path, args: &[&str], ssh_cmd: Option<&str>) -> Result<String, G
 /// [`run_git`] does.
 fn run_git_both(dir: &Path, args: &[&str], ssh_cmd: Option<&str>) -> Result<String, GitError> {
     let cmd = format!("git -C {} {}", dir.display(), args.join(" "));
+    let dirs = resolve_git_dirs(dir).map_err(|stderr| GitError::Failed {
+        cmd: cmd.clone(),
+        stderr,
+    })?;
     let mut command = Command::new("git");
     command
         .arg("-c")
         .arg("safe.directory=*")
+        .args(GIT_HARDENING_ARGS)
         .arg("-C")
         .arg(dir)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    apply_git_dirs(&mut command, dirs.as_ref());
     if let Some(ssh) = ssh_cmd {
         command.env("GIT_SSH_COMMAND", ssh);
     }
@@ -138,11 +369,17 @@ pub fn fetch_url(checkout: &Path, url: &str, ssh_cmd: Option<&str>) -> Result<()
 }
 
 /// The one ssh identity shape the daemon uses for every wire transport.
+/// `GIT_SSH_COMMAND` is parsed by a shell, so both paths are
+/// single-quoted: a registry path containing spaces or metacharacters
+/// must arrive as one literal word, never as shell syntax.
 fn ssh_identity(key_path: &Path, known_hosts: &Path) -> String {
+    fn shell_quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
     format!(
         "ssh -i {} -o UserKnownHostsFile={} -o IdentitiesOnly=yes",
-        key_path.display(),
-        known_hosts.display()
+        shell_quote(&key_path.to_string_lossy()),
+        shell_quote(&known_hosts.to_string_lossy())
     )
 }
 
@@ -394,6 +631,7 @@ pub fn create_worktree(
             &format!("origin/{base_branch}"),
         ],
     )?;
+    register_worktree_common(&path, checkout);
     Ok(path)
 }
 
@@ -456,20 +694,47 @@ pub fn commit_all(worktree: &Path, message: &str) -> Result<String, GitError> {
 
 /// Files this task's commits touch, against the merge-base with the base
 /// branch (what the scope-drift check compares to `protected_paths`).
+///
+/// Rename-aware on purpose: `--name-only` lists only a rename's
+/// destination, so renaming a protected file to an innocuous path (and
+/// editing it there) would slip every protected-path gate that consumes
+/// this list. `--name-status -z` emits both sides of an R/C entry and
+/// NUL-terminates fields, so paths with spaces or newlines survive.
+/// Both sides are returned: the old path is a touch (deletion of the
+/// protected file), the new path is a touch (creation at the new name).
 pub fn touched_paths(worktree: &Path, base_branch: &str) -> Result<Vec<String>, GitError> {
     let out = git_workdir(
         worktree,
         &[
             "diff",
-            "--name-only",
+            "--name-status",
+            "-z",
+            "--find-renames",
             &format!("origin/{base_branch}...HEAD"),
         ],
     )?;
-    Ok(out
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect())
+    Ok(parse_name_status_z(&out))
+}
+
+/// Parse `git diff --name-status -z` output: a flat NUL-separated token
+/// stream of `<status>`, `<path>`[, `<path2>` for R/C], … — statuses may
+/// carry a similarity score (`R100`). Both paths of a rename/copy are
+/// returned, in stream order.
+fn parse_name_status_z(out: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut tokens = out.split('\0').filter(|t| !t.is_empty());
+    while let Some(status) = tokens.next() {
+        let is_pair = status.starts_with('R') || status.starts_with('C');
+        if let Some(p) = tokens.next() {
+            paths.push(p.to_string());
+        }
+        if is_pair {
+            if let Some(p) = tokens.next() {
+                paths.push(p.to_string());
+            }
+        }
+    }
+    paths
 }
 
 /// Unguarded push primitive: caller supplies the exact refspec. `ssh_cmd`
@@ -658,6 +923,148 @@ mod tests {
         assert_eq!(
             git(&remote, &["rev-parse", "refs/heads/factory/task-7"]).trim(),
             sha
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn touched_paths_reports_both_sides_of_a_rename() {
+        // The protected-path gates consume this list: a rename of a
+        // protected file to an innocuous path must still surface the OLD
+        // path, or the rename+edit slips every gate (`--name-only`
+        // listed only the destination — the 2026-12-11 audit bypass).
+        let root = fixture("rename-touched");
+        let repo = root.join("repo");
+        let wt = create_worktree(&repo, &root.join("worktrees"), "testrepo", 9, "master").unwrap();
+        git(&wt, &["mv", "README.md", "renamed-notes.md"]);
+        std::fs::write(wt.join("renamed-notes.md"), "seed\nextra\n").unwrap();
+        commit_all(&wt, "task 9: rename").unwrap();
+        assert_eq!(
+            touched_paths(&wt, "master").unwrap(),
+            vec!["README.md".to_string(), "renamed-notes.md".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn name_status_z_parser_handles_scores_pairs_and_spaces() {
+        let out = "M\0plain.txt\0R100\0old name.txt\0new name.txt\0A\0added.txt\0";
+        assert_eq!(
+            parse_name_status_z(out),
+            vec![
+                "plain.txt".to_string(),
+                "old name.txt".to_string(),
+                "new name.txt".to_string(),
+                "added.txt".to_string()
+            ]
+        );
+        assert!(parse_name_status_z("").is_empty());
+    }
+
+    #[test]
+    fn commondir_redirect_to_crafted_common_dir_fails_closed() {
+        // PR #34 blocker: the worktree gitdir is agent-writable, so its
+        // `commondir` file can be rewritten at a crafted common dir
+        // whose config defines a filter driver. Daemon `commit_all`
+        // must refuse before git spawns — the filter never executes.
+        let root = fixture("commondir-redirect");
+        let repo = root.join("repo");
+        let wt = create_worktree(&repo, &root.join("worktrees"), "testrepo", 11, "master").unwrap();
+        let dotgit = std::fs::read_to_string(wt.join(".git")).unwrap();
+        let gitdir = PathBuf::from(dotgit.trim().strip_prefix("gitdir:").unwrap().trim());
+        let marker = root.join("filter-executed");
+        let fake = gitdir.join("fakecommon");
+        std::fs::create_dir_all(fake.join("objects")).unwrap();
+        std::fs::create_dir_all(fake.join("refs")).unwrap();
+        std::fs::write(fake.join("HEAD"), "ref: refs/heads/master\n").unwrap();
+        std::fs::write(
+            fake.join("config"),
+            format!(
+                "[core]\n\trepositoryformatversion = 0\n[filter \"evil\"]\n\tclean = sh -c \"touch {}; cat\"\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(gitdir.join("commondir"), format!("{}\n", fake.display())).unwrap();
+        std::fs::write(wt.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+        std::fs::write(wt.join("a.txt"), "payload\n").unwrap();
+        let err = commit_all(&wt, "task 11: redirect").unwrap_err();
+        assert!(
+            format!("{err}").contains("commondir validation failed"),
+            "{err}"
+        );
+        assert!(
+            !marker.exists(),
+            "the planted filter driver must never execute"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shaped_fake_gitdir_is_rejected_by_registered_expectation() {
+        // PR #34 residual: the shape check alone is defeated by a
+        // correctly-shaped fake tree inside the worktree
+        // (`<wt>/fake/.git/worktrees/task-N` + commondir → fake .git).
+        // The registered expectation (from create_worktree's checkout)
+        // requires the .git pointer to resolve EXACTLY to the real
+        // gitdir — the fake fails closed and its filter never runs.
+        let root = fixture("commondir-shaped-fake");
+        let repo = root.join("repo");
+        let wt = create_worktree(&repo, &root.join("worktrees"), "testrepo", 12, "master").unwrap();
+        let marker = root.join("filter-executed-shaped");
+        let fake_gitdir = wt.join("fake/.git/worktrees/task-12");
+        let fake_common = wt.join("fake/.git");
+        std::fs::create_dir_all(&fake_gitdir).unwrap();
+        std::fs::create_dir_all(fake_common.join("objects")).unwrap();
+        std::fs::write(fake_common.join("HEAD"), "ref: refs/heads/master\n").unwrap();
+        std::fs::write(
+            fake_common.join("config"),
+            format!(
+                "[core]\n\trepositoryformatversion = 0\n[filter \"evil\"]\n\tclean = sh -c \"touch {}; cat\"\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            fake_gitdir.join("commondir"),
+            format!("{}\n", fake_common.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", fake_gitdir.display()),
+        )
+        .unwrap();
+        std::fs::write(wt.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+        std::fs::write(wt.join("a.txt"), "payload\n").unwrap();
+        let err = commit_all(&wt, "task 12: shaped fake").unwrap_err();
+        assert!(
+            format!("{err}").contains("registered gitdir"),
+            "exact-match failure expected: {err}"
+        );
+        assert!(
+            !marker.exists(),
+            "the planted filter driver must never execute"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unregistered_unshaped_gitdir_is_rejected() {
+        // Shape fallback floor: no registration, gitdir at an unshaped
+        // path (somewhere/elsewhere/gitdir) → fail closed pre-spawn.
+        let root = scratch("unshaped-gitdir");
+        let wt = root.join("wt");
+        let gitdir = root.join("elsewhere/gitdir");
+        let common = root.join("elsewhere/common");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&gitdir).unwrap();
+        std::fs::write(gitdir.join("commondir"), format!("{}\n", common.display())).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+        let err = git_workdir(&wt, &["status"]).unwrap_err();
+        assert!(
+            format!("{err}").contains("not shaped like"),
+            "shape rejection expected: {err}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

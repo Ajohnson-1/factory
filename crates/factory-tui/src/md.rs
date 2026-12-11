@@ -16,7 +16,11 @@ use crate::theme;
 pub fn render(body: &str) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut in_fence = false;
-    for raw in body.lines() {
+    for raw_line in body.lines() {
+        // Agent-authored text never reaches the terminal raw: strip
+        // ESC/OSC control sequences at the source (2026-12-11 audit).
+        let cleaned = strip_controls(raw_line);
+        let raw: &str = &cleaned;
         let trimmed = raw.trim_start();
         // Code fences toggle; markers and content render dim, indentation
         // verbatim.
@@ -66,6 +70,16 @@ pub fn render(body: &str) -> Vec<Line<'static>> {
         out.push(Line::from(inline(raw)));
     }
     out
+}
+
+/// Drop C0/C1 control characters (tabs survive: they are indentation
+/// in fences and bullets). Applied to every source line before any
+/// span is built, so no rendering path in this module can smuggle a
+/// terminal escape into the operator's terminal.
+fn strip_controls(s: &str) -> String {
+    s.chars()
+        .filter(|c| *c == '\t' || !c.is_control())
+        .collect()
 }
 
 /// `#`..`######` at column 0 followed by a space or EOL -> (level, text).
@@ -280,5 +294,17 @@ mod tests {
                 lines[i]
             );
         }
+    }
+
+    #[test]
+    fn control_sequences_never_reach_spans() {
+        // 2026-12-11 audit: agent text carrying ESC/OSC must render as
+        // inert text — no escape byte survives into a span.
+        let t = text(&render(
+            "look \u{1b}[31mRED\u{1b}]8;;https://evil.example\u{07}link",
+        ));
+        assert!(!t.contains('\u{1b}'), "{t:?}");
+        assert!(!t.contains("evil.example\u{07}"), "{t:?}");
+        assert!(t.contains("RED"), "{t:?}");
     }
 }

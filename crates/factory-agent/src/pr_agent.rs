@@ -24,8 +24,11 @@ use factory_exec::{
     DockerSandbox, EgressDest, EgressSource, ExecError, ExecResult, NetworkPolicy, TaskSpec,
 };
 
-/// Default image when `FACTORY_PR_AGENT_IMAGE` is unset.
-pub const DEFAULT_IMAGE: &str = "pragent/pr-agent:latest";
+/// Default image when `FACTORY_PR_AGENT_IMAGE` is unset. Digest-pinned
+/// (2026-12-11 audit): a mutable `:latest` agent image that receives a
+/// GitHub token by env must not be silently re-pointable upstream.
+pub const DEFAULT_IMAGE: &str =
+    "pragent/pr-agent@sha256:efc0620032694a336ab3d66720fed59507f5098c0a403244e200b1d976538007";
 
 /// Launch knobs, all env-sourced (§10): the daemon enables the advisor with
 /// `FACTORY_PR_AGENT=true` and points it at the local OpenAI-completions
@@ -191,13 +194,12 @@ pub fn pr_agent_spec(
         allow_credential_env: true,
         // The advisor's only non-baseline destination is the runtime model
         // endpoint (11A §2: daemon-config, never agent-chosen); GitHub API
-        // reach is `BASELINE_EGRESS`. No minted token: it authenticates
-        // through the env deviation above, so no token bind (11A §5).
+        // reach is `BASELINE_EGRESS`. It authenticates through the env
+        // deviation above; no file mount exists any more (11A §5).
         egress: vec![EgressDest {
             destination: llm_host_port(&cfg.api_base),
             source: EgressSource::RuntimeLlm,
         }],
-        token_file: None,
     }
 }
 
@@ -459,7 +461,6 @@ mod tests {
                 source: EgressSource::RuntimeLlm,
             }]
         );
-        assert_eq!(spec.token_file, None);
     }
 
     #[test]

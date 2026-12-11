@@ -38,9 +38,7 @@ use factory_git::SyncOutcome;
 use factory_github::{detect_outcome_regression, GitHub};
 use factory_store::{RunRow, RunStatusName, Store, StoreError, TaskRow};
 
-use crate::flow::{
-    drive_implementation, revoke_all_open_tokens, revoke_task_tokens, Deps, FlowError, StepOutcome,
-};
+use crate::flow::{drive_implementation, Deps, FlowError, StepOutcome};
 use crate::review::{drive_review_cycle, observe_merge, spot_audit_pass};
 
 /// Lease heartbeat cadence while a drive is in flight (12A §4).
@@ -491,33 +489,6 @@ pub fn stop_bookkeeping(
         }
     }
     Ok(appended)
-}
-
-/// The drive-error hygiene sweep (M4-review defect 6): revoke every live
-/// mint of the task whose drive just died with `Err` — that drive never
-/// reached its `finish_drive` pair, so a mint made before the fault is
-/// still live. Returns the count (0 = quiet, the common case). Separate
-/// from [`revoke_task_tokens`] only in that a store fault propagates: this
-/// runs on an error path that is already reporting, and a store that fails
-/// here must not be swallowed twice.
-fn revoke_leaked_mints(store: &Store, task_id: u64) -> Result<usize, WorkerError> {
-    let now = Utc::now();
-    let mints = store.open_token_mints(task_id)?;
-    let mut revoked = 0;
-    for row in mints {
-        let mint = factory_github::TokenMint {
-            launch: row.launch.clone(),
-            file: std::path::PathBuf::from(&row.file),
-            minted_at: now,
-            expires_at: row.expires_at,
-        };
-        if factory_github::revoke(&mint).is_ok()
-            && store.revoke_token_mint(&row.launch, now).is_ok()
-        {
-            revoked += 1;
-        }
-    }
-    Ok(revoked)
 }
 
 /// The trailing streak of infrastructure faults in the replay log
@@ -1116,19 +1087,16 @@ pub struct Worker {
     /// `resolve_gh` reads).
     pr_agent: Option<PrAgentCfg>,
     gh_token: String,
-    /// Host dir for per-launch token mints (11A §5): `FACTORY_TOKENS_DIR`,
-    /// default `$HOME/factory-tokens`, created at boot. The daemon writes
-    /// the 0400 mint files here; task containers see them only as their
-    /// own `/run/secrets/task_token` bind.
-    tokens_dir: PathBuf,
     /// The runtime model endpoint as a firewall destination (`host:port`
     /// stripped from `FACTORY_LLM_API_BASE`, 11A §2): the one
     /// `RuntimeLlm` egress entry every networked launch may declare.
     llm_endpoint: Option<String>,
     /// The daemon's GitHub credential CONTENT (the `resolve_token_content`
-    /// ladder): the bytes every mint copies, and a trace-redaction value
-    /// (11A §6). Advisory like the mint itself: an unreadable ladder is
-    /// empty, which mints nothing and launches without a credential.
+    /// ladder): a trace-redaction value (11A §6) and the pr-agent env
+    /// credential. The daemon itself never hands it to task containers
+    /// (2026-12-11 audit: no copied PAT in agent containers; the daemon
+    /// pushes over the deploy key). An unreadable ladder is empty —
+    /// advisory, never a launch credential either way.
     gh_credential: String,
     /// Where the registry text lives (`FACTORY_CONFIG` knob, then the
     /// staged path, then the workdir copy — the CLI's ladder, 11A §2).
@@ -1191,10 +1159,10 @@ impl Worker {
         // ladder leaves the token empty and the pass skipped at dispatch —
         // advisory, like token minting, never a startup failure.
         let pr_agent = PrAgentCfg::from_env()?;
-        // M4: the credential ladder is no longer pr-agent-only — the flow
-        // mints per-launch token files from these bytes (11A §5) and the
-        // trace redactor pairs them under `GITHUB_TOKEN` (11A §6). An
-        // unreadable ladder stays advisory: empty content mints nothing.
+        // The credential ladder resolves once at boot: its bytes feed
+        // the trace redactor (11A §6), the pr-agent env credential, and
+        // the outcome probe's client — never a task container
+        // (2026-12-11 audit). An unreadable ladder stays advisory.
         let gh_credential = resolve_token_content();
         let gh_token = if pr_agent.is_some() {
             gh_credential.clone()
@@ -1223,7 +1191,6 @@ impl Worker {
             traces_dir,
             pr_agent,
             gh_token,
-            tokens_dir: daemon_tokens_dir()?,
             llm_endpoint: daemon_llm_endpoint(),
             gh_credential,
             config_path: daemon_config_path(),
@@ -1253,22 +1220,6 @@ impl Worker {
             self.poll_secs,
             self.lease_ttl_secs,
             self.drain_timeout_secs,
-        )?;
-        // Once per daemon boot (docs/specs/11A §5): "nothing survives a
-        // daemon bounce" — a `docker rm -f` crash bypasses `handle_stop`,
-        // so the boot half revokes every un-revoked mint, driven by the
-        // `token_mints` rows themselves, NOT by `open_tasks` (M4-review
-        // defect 7: a crash between the `Merged` append and the revoke in
-        // `observe_merge` leaves a mint whose task row is terminal — an
-        // open-task sweep walks past it every boot, forever). The old
-        // containers are gone (siblings died or get orphan-stopped at
-        // recovery); their credential files die here, and every future
-        // launch mints fresh. Files may already be deleted — that is the
-        // expected shape; the row stamp is the audit record.
-        let revoked = revoke_all_open_tokens(&self.store, out);
-        writeln!(
-            out,
-            "boot revoke: {revoked} stale task token(s) from a previous daemon"
         )?;
         // M6 P1: consume a pending restart request at boot, BEFORE the
         // first lease claim. Deleting here is what makes the request
@@ -1783,24 +1734,6 @@ impl Worker {
                 {
                     report.recovered += 1;
                 }
-                // 11A §5 + M4-review defect 6: EVERY claimed dispatch starts
-                // from zero live mints for the task. The pre-dispatch revoke
-                // used to be gated on the recovery shape, but a drive can
-                // die AFTER minting — the error propagates past `finish_drive`
-                // (`?` on a git/github/store fault, a panic), and its 0400
-                // token file + open row survive until the next dispatch. The
-                // re-dispatch kills any leftover first, so at most one live
-                // mint exists per launch identity and the audit trail shows
-                // each credential's real lifetime.
-                {
-                    let revoked = revoke_task_tokens(&self.store, id);
-                    if revoked > 0 {
-                        writeln!(
-                            out,
-                            "task {id}: dispatch revoked {revoked} un-revoked task token(s) before re-dispatch"
-                        )?;
-                    }
-                }
             }
 
             let gh = self.take_gh();
@@ -1808,9 +1741,8 @@ impl Worker {
             // adapter (11A §6): the repo's declared secret NAMES against
             // this process's env (values live only in the daemon env; an
             // unset knob pairs empty — never a wrong value), plus the
-            // daemon's GitHub credential content. The per-mint
-            // `task_token` pair rides the launch itself via
-            // `OmpLaunch::token_content` and is merged at `run_role`.
+            // daemon's GitHub credential content (redaction only —
+            // containers carry no credential any more).
             let traces_redactions: Vec<(String, String)> = cfg
                 .secrets
                 .iter()
@@ -1829,7 +1761,6 @@ impl Worker {
                 known_hosts: self.known_hosts.clone(),
                 prompts_dir: self.prompts_dir.clone(),
                 traces_dir: self.traces_dir.clone(),
-                tokens_dir: self.tokens_dir.clone(),
                 llm_endpoint: self.llm_endpoint.clone(),
                 gh_credential: self.gh_credential.clone(),
             };
@@ -1951,19 +1882,6 @@ impl Worker {
             }
             Err(err) => {
                 report.failed += 1;
-                // M4-review defect 6: a drive that died with `Err` never ran
-                // its `finish_drive` pair, so any mint it made (a git/github
-                // fault AFTER the launch mint) is still live here. Kill it
-                // before the error is recorded — the next dispatch also
-                // sweeps (pre-dispatch revoke), but the window between drive
-                // death and re-dispatch must not hold a credential.
-                let revoked = revoke_leaked_mints(&self.store, task_id)?;
-                if revoked > 0 {
-                    writeln!(
-                        out,
-                        "task {task_id}: drive error path revoked {revoked} leaked task token(s)"
-                    )?;
-                }
                 self.record_drive_error(task_id, err, out)?;
             }
         }
@@ -2024,6 +1942,14 @@ impl Worker {
                     let kill = plan_stop(true, &[(task_id, unfinished.clone())]);
                     for (_, run) in &kill {
                         let _ = DockerSandbox::remove(&run.run_id);
+                    }
+                    // Check containers have no run row, so the kill set
+                    // above never names them — a hung check would wedge
+                    // the drive thread past every stop. Remove by the
+                    // deterministic naming convention too (gone = success;
+                    // bounded sweep, same names the recovery path uses).
+                    for i in 0..64 {
+                        let _ = DockerSandbox::remove(&format!("factory-task{task_id}-check{i}"));
                     }
                     let _ =
                         stop_bookkeeping(&store, &[(task_id, unfinished)], &mut std::io::sink());
@@ -2535,18 +2461,9 @@ impl Worker {
                 released += 1;
             }
         }
-        // 11A §5, stop half: this daemon parks every open task and no
-        // container survives the stop, so no live mint may either — the
-        // sweep is ROW-driven like the boot half (M4-review finding 10):
-        // a crash between the terminal append and its revoke leaves a
-        // credential on a row that no open-task walk would ever visit,
-        // and "nothing survives a daemon bounce" must not depend on which
-        // side of a two-write window the crash landed. Every un-revoked
-        // mint dies here — file + row stamp — whichever task it belongs to.
-        let revoked = revoke_all_open_tokens(&self.store, out);
         writeln!(
             out,
-            "stop ({}): {} run(s) signaled, {} lease(s) released, {revoked} task token(s) revoked, tasks parked",
+            "stop ({}): {} run(s) signaled, {} lease(s) released, tasks parked",
             if force { "force" } else { "graceful" },
             kill.len(),
             released,
@@ -2630,23 +2547,6 @@ fn daemon_llm_endpoint() -> Option<String> {
     std::env::var("FACTORY_LLM_API_BASE")
         .ok()
         .and_then(|base| parse_llm_endpoint(&base))
-}
-
-/// The mint land for per-launch task tokens (11A §5): `FACTORY_TOKENS_DIR`,
-/// default `$HOME/factory-tokens` — the same default the CLI run path and
-/// the daemon compose volume mount use, so daemon and CLI mint into one
-/// auditable directory. Created at boot (minting also creates it; boot
-/// creation makes a missing mount loud at startup, not mid-drive) and
-/// absolutized: docker binds need absolute host paths.
-fn daemon_tokens_dir() -> Result<PathBuf, WorkerError> {
-    let path = std::env::var("FACTORY_TOKENS_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/home/factory".into());
-            PathBuf::from(home).join("factory-tokens")
-        });
-    std::fs::create_dir_all(&path)?;
-    Ok(std::path::absolute(&path)?)
 }
 
 /// The registry file ladder identical to the CLI (`FACTORY_CONFIG` knob,
@@ -3446,54 +3346,6 @@ is_factory = true
     }
 
     #[test]
-    fn revoke_task_tokens_counts_files_and_stamps_rows() {
-        // The worker-side revoke helper (11A §5): every live mint of the
-        // task dies — file AND row — and the count is honest. A row whose
-        // file already vanished (crash between delete and stamp) still
-        // counts and still gets stamped; re-running finds nothing.
-        let (store, db_path) = temp_store("revoke-count");
-        let id = implementing_task(&store);
-        let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "factory-worker-test-{}-{n}-tokens",
-            std::process::id(),
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let live = dir.join("factory-task1-implementer-1.token");
-        std::fs::write(&live, "ghp_live_live_live\n").unwrap();
-        let gone = dir.join("factory-task1-implementer-2.token");
-        store
-            .insert_token_mint(
-                "factory-task1-implementer-1",
-                id,
-                &live.to_string_lossy(),
-                Utc::now(),
-                Utc::now(),
-            )
-            .unwrap();
-        store
-            .insert_token_mint(
-                "factory-task1-implementer-2",
-                id,
-                &gone.to_string_lossy(),
-                Utc::now(),
-                Utc::now(),
-            )
-            .unwrap();
-        assert_eq!(revoke_task_tokens(&store, id), 2, "live + already-gone");
-        assert!(!live.exists(), "the live credential file is deleted");
-        assert!(
-            store.open_token_mints(id).unwrap().is_empty(),
-            "both rows stamped revoked_at"
-        );
-        assert_eq!(revoke_task_tokens(&store, id), 0, "idempotent");
-        // Another task's mints are untouched (the count is per task).
-        assert_eq!(revoke_task_tokens(&store, id + 999), 0);
-        let _ = std::fs::remove_dir_all(&dir);
-        clean(&db_path);
-    }
-
-    #[test]
     fn infra_bound_parks_with_packet() {
         // Below the bound: silent retry. At it: `Escalated { InfraFault }`,
         // state `Escalated`, packet written.
@@ -3698,170 +3550,6 @@ is_factory = true
     }
 
     #[test]
-    fn drive_error_path_revokes_leaked_mints() {
-        // M4-review defect 6: a drive that returns `Err` never runs its
-        // `finish_drive` pair; the mint made before the fault would stay
-        // live across ticks. `finish_drive_outcome`'s Err arm sweeps it.
-        let (store, db_path) = temp_store("leak-sweep");
-        let id = implementing_task(&store);
-        let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
-        let file = std::env::temp_dir().join(format!(
-            "factory-worker-test-{}-{n}-leak.token",
-            std::process::id(),
-        ));
-        std::fs::write(&file, "ghp_leak_leak_leak\n").unwrap();
-        store
-            .insert_token_mint(
-                &format!("factory-task{id}-implementer-1"),
-                id,
-                &file.to_string_lossy(),
-                Utc::now(),
-                Utc::now(),
-            )
-            .unwrap();
-        let mut out = Vec::new();
-        // The pre-sweep: what `finish_drive_outcome`'s Err arm runs before
-        // `record_drive_error`; then the error mapping itself.
-        let swept = revoke_leaked_mints(&store, id).expect("sweep");
-        assert_eq!(swept, 1);
-        if swept > 0 {
-            writeln!(
-                out,
-                "task {id}: drive error path revoked {swept} leaked task token(s)"
-            )
-            .unwrap();
-        }
-        assert!(!file.exists(), "the leaked credential file is gone");
-        assert!(
-            store.open_token_mints(id).unwrap().is_empty(),
-            "the leaked row is stamped revoked"
-        );
-        let log = String::from_utf8(out).expect("utf8");
-        assert!(
-            log.contains("drive error path revoked 1 leaked task token(s)"),
-            "{log}"
-        );
-        let _ = std::fs::remove_file(&file);
-        clean(&db_path);
-    }
-
-    #[test]
-    fn revoker_fault_is_loud_not_zero_stale() {
-        // Round-2 item 8: "0 stale task token(s)" printed over a store that
-        // could not even enumerate the mints claimed a clean sweep the
-        // store never granted. A faulting sweep must say so.
-        let (store, db_path) = temp_store("revoker-fault");
-        let id = implementing_task(&store);
-        store
-            .insert_token_mint(
-                &format!("factory-task{id}-implementer-1"),
-                id,
-                "/nonexistent/mint.token",
-                Utc::now(),
-                Utc::now(),
-            )
-            .unwrap();
-        // Second connection destroys the table the sweep enumerates: every
-        // later statement on the daemon's handle faults.
-        {
-            let conn = rusqlite::Connection::open(&db_path).expect("second conn");
-            conn.execute_batch("DROP TABLE token_mints")
-                .expect("drop mints");
-        }
-        let mut out = Vec::new();
-        let revoked = revoke_all_open_tokens(&store, &mut out);
-        let log = String::from_utf8(out).expect("utf8");
-        assert_eq!(revoked, 0);
-        assert!(
-            log.contains("REVOKER-FAULT"),
-            "the fault must print, not hide behind the count: {log}"
-        );
-        // A healthy store prints no fault line.
-        let (store2, db2) = temp_store("revoker-clean");
-        let mut out2 = Vec::new();
-        assert_eq!(revoke_all_open_tokens(&store2, &mut out2), 0);
-        assert!(
-            String::from_utf8(out2).expect("utf8").is_empty(),
-            "clean sweep stays quiet"
-        );
-        clean(&db2);
-        clean(&db_path);
-    }
-
-    #[test]
-    fn boot_revoke_revokes_terminal_task_mints() {
-        // M4-review defect 7: the boot sweep is driven by `token_mints`
-        // rows, not by `open_tasks`. A crash between the `Merged` append
-        // and the revoke in `observe_merge` leaves a mint whose task is
-        // terminal — the old open-task loop walked past it every boot.
-        let (store, db_path) = temp_store("boot-revoke");
-        let id = implementing_task(&store);
-        // Walk the task terminal (Implementing → PrOpen → … → Merged).
-        for (ev, key) in [
-            (
-                TaskEvent::PrCreated {
-                    pr_number: 7,
-                    head_sha: "sha1".into(),
-                },
-                "pr:7",
-            ),
-            (
-                TaskEvent::CiStarted {
-                    head_sha: "sha1".into(),
-                },
-                "ci",
-            ),
-            (
-                TaskEvent::ReviewStarted {
-                    head_sha: "sha1".into(),
-                },
-                "rev",
-            ),
-            (
-                TaskEvent::FindingsConsolidated {
-                    head_sha: "sha1".into(),
-                    blocking: 0,
-                },
-                "cons",
-            ),
-            (TaskEvent::Merged { sha: "sha1".into() }, "merged"),
-        ] {
-            store.record(id, &ev, key).expect("walk");
-        }
-        assert_eq!(store.project(id).unwrap().state, TaskState::Merged);
-        assert!(!store.open_tasks().unwrap().contains(&id));
-        let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
-        let file = std::env::temp_dir().join(format!(
-            "factory-worker-test-{}-{n}-orphan.token",
-            std::process::id(),
-        ));
-        std::fs::write(&file, "ghp_orphan_orphan\n").unwrap();
-        store
-            .insert_token_mint(
-                &format!("factory-task{id}-implementer-1"),
-                id,
-                &file.to_string_lossy(),
-                Utc::now(),
-                Utc::now(),
-            )
-            .unwrap();
-        assert_eq!(
-            revoke_all_open_tokens(&store, &mut std::io::sink()),
-            1,
-            "the orphaned terminal mint dies at boot"
-        );
-        assert!(!file.exists(), "the credential file is deleted");
-        assert!(store.all_open_token_mints().unwrap().is_empty());
-        assert_eq!(
-            revoke_all_open_tokens(&store, &mut std::io::sink()),
-            0,
-            "idempotent"
-        );
-        let _ = std::fs::remove_file(&file);
-        clean(&db_path);
-    }
-
-    #[test]
     fn infra_streak_counts_and_resets() {
         // M4-review defect 8: the bound is derived from the replay tail —
         // any other event resets it.
@@ -3974,7 +3662,6 @@ is_factory = true
         std::fs::create_dir_all(&dir).expect("dir");
         std::env::set_var("FACTORY_TRACES_DIR", dir.join("traces"));
         std::env::set_var("FACTORY_PROMPTS_DIR", dir.join("prompts"));
-        std::env::set_var("FACTORY_TOKENS_DIR", dir.join("tokens"));
         std::env::set_var("FACTORY_CONFIG", dir.join("repos.toml"));
         let worker = Worker::new(
             Vec::new(),

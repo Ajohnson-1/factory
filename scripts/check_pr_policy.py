@@ -24,7 +24,7 @@ means the PR judged itself with its own edited code. The extracted judge
 reads its sibling registry (`-- REGISTRY from the same base commit --`).
 
 Decision, mirroring the daemon gate's shape:
-  touched = `git diff --name-only $BASE_SHA...HEAD`
+  touched = `git diff --name-status -z --find-renames $BASE_SHA...HEAD` (both sides of renames/copies — rename-out of a protected path is a touch, PR #34 review)
   globs = the protected_paths of the ONE [[repos]] block of the base
     commit's config/repos.toml whose owner/repo match PR_OWNER/PR_REPO —
     never the union across entries (finding 16: DiscordMod's `deploy/**`
@@ -88,6 +88,25 @@ def git(*args: str) -> str:
             f"(exit {proc.returncode}): {proc.stderr.strip()}"
         )
     return proc.stdout
+
+def parse_name_status_z(out: str) -> list:
+    """Parse `git diff --name-status -z` output (see factory-git
+    touched_paths): flat NUL-separated <status>/<path>[/<path2>] tokens,
+    statuses may carry a similarity score (R100). Both sides of a
+    rename/copy are returned — `--name-only` lists only the destination,
+    so a rename-out of a protected file would otherwise slip this judge
+    (the 2026-12-11 audit bypass, proven against this script)."""
+    paths = []
+    tokens = iter(t for t in out.split("\0") if t)
+    for status in tokens:
+        first = next(tokens, None)
+        if first is not None:
+            paths.append(first)
+        if status[0] in ("R", "C"):
+            second = next(tokens, None)
+            if second is not None:
+                paths.append(second)
+    return paths
 
 
 def parse_repo_entries(text: str) -> list:
@@ -228,11 +247,9 @@ def main() -> int:
             f"{owner}/{repo} — that repo is not governed by this policy file"
         )
         return 0
-    touched = [
-        p
-        for p in git("diff", "--name-only", f"{base}...HEAD").splitlines()
-        if p.strip()
-    ]
+    touched = parse_name_status_z(
+        git("diff", "--name-status", "-z", "--find-renames", f"{base}...HEAD")
+    )
     touches = [(path, pat) for path in touched for pat in globs if matches_protected(pat, path)]
     if not touches:
         print(
