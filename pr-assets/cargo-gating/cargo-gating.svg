@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 380" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+  <defs>
+    <marker id="arr" markerWidth="9" markerHeight="9" refX="7" refY="3.5" orient="auto">
+      <path d="M0 0 L7 3.5 L0 7 z" fill="#8b949e"/>
+    </marker>
+  </defs>
+  <rect width="760" height="380" fill="#0d1117"/>
+  <text x="380" y="36" text-anchor="middle" fill="#e6edf3" font-size="19" font-weight="700">PR #29 — gate cargo build env on a per-repo flag</text>
+  <rect x="24" y="60" width="330" height="292" rx="10" fill="#161b22" stroke="#f85149" stroke-width="1.5"/>
+  <text x="189" y="90" text-anchor="middle" fill="#f85149" font-size="15" font-weight="700">BEFORE — unconditional</text>
+  <text x="46" y="122" fill="#e6edf3" font-size="12.5">agent_env() injected into EVERY</text>
+  <text x="46" y="140" fill="#e6edf3" font-size="12.5">task container, every role:</text>
+  <text x="46" y="166" fill="#79c0ff" font-size="12.5" font-family="ui-monospace,SFMono-Regular,monospace">CARGO_TARGET_DIR=/tmp/omp-target</text>
+  <text x="46" y="184" fill="#79c0ff" font-size="12.5" font-family="ui-monospace,SFMono-Regular,monospace">+ cargo registry/target volumes</text>
+  <text x="46" y="214" fill="#e6edf3" font-size="12.5">discord-bot = node runner; its</text>
+  <text x="46" y="232" fill="#e6edf3" font-size="12.5">allowlist correctly omits it, so:</text>
+  <text x="46" y="258" fill="#f85149" font-size="12.5" font-family="ui-monospace,SFMono-Regular,monospace">spec violation → drive error</text>
+  <text x="46" y="276" fill="#f85149" font-size="12.5" font-family="ui-monospace,SFMono-Regular,monospace">→ uncapped retry loop</text>
+  <text x="46" y="308" fill="#8b949e" font-size="12.5">task 33: 157 runs / ~580M tokens</text>
+  <text x="46" y="326" fill="#8b949e" font-size="12.5">over ~16h before manual cancel</text>
+  <line x1="360" y1="206" x2="398" y2="206" stroke="#8b949e" stroke-width="2.5" marker-end="url(#arr)"/>
+  <rect x="406" y="60" width="330" height="292" rx="10" fill="#161b22" stroke="#3fb950" stroke-width="1.5"/>
+  <text x="571" y="90" text-anchor="middle" fill="#3fb950" font-size="15" font-weight="700">AFTER — gated on cargo</text>
+  <text x="428" y="122" fill="#e6edf3" font-size="12.5">RepoConfig gains  cargo: bool</text>
+  <text x="428" y="140" fill="#8b949e" font-size="12.5">(serde default true — rust-first)</text>
+  <text x="428" y="170" fill="#3fb950" font-size="12.5" font-family="ui-monospace,SFMono-Regular,monospace">cargo = true → inject (unchanged)</text>
+  <text x="428" y="188" fill="#8b949e" font-size="12.5">discordmod, factory</text>
+  <text x="428" y="214" fill="#3fb950" font-size="12.5" font-family="ui-monospace,SFMono-Regular,monospace">cargo = false → skip</text>
+  <text x="428" y="232" fill="#8b949e" font-size="12.5">discord-bot → no violation</text>
+  <text x="428" y="262" fill="#e6edf3" font-size="12.5">GIT_TERMINAL_PROMPT stays</text>
+  <text x="428" y="280" fill="#e6edf3" font-size="12.5">universal; caches gated too</text>
+  <text x="428" y="312" fill="#8b949e" font-size="12.5">2 tests pin both directions</text>
+  <text x="428" y="330" fill="#8b949e" font-size="12.5">(agent_env + effective_spec)</text>
+</svg>

@@ -25,6 +25,7 @@ name = "discordmod"
 checkout = "/home/factory/DiscordMod"
 base_branch = "master"
 runner_image = "factory-runner-rust:local"
+cargo = true
 worktrees_root = "/home/factory/factory-worktrees"
 checks = [
   "cargo fmt --all -- --check",
@@ -112,6 +113,7 @@ github = { owner = "Ajohnson-1", repo = "factory" }
 checkout = "/home/factory/factory"
 base_branch = "master"
 runner_image = "factory-runner-rust:local"
+cargo = true
 worktrees_root = "/home/factory/factory-worktrees"
 checks = [
   "cargo fmt --all -- --check",
@@ -183,6 +185,7 @@ github = { owner = "Ajohnson-1", repo = "discord-bot" }
 checkout = "/home/factory/discord-bot"
 base_branch = "master"
 runner_image = "factory-runner-node:local"
+cargo = false
 worktrees_root = "/home/factory/factory-worktrees"
 checks = [
   "npm ci",

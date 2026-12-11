@@ -1783,6 +1783,7 @@ mod tests {
             checkout: "/repos/GateRepo".into(),
             base_branch: "master".into(),
             runner_image: "factory-runner-rust:local".into(),
+            cargo: true,
             checks: vec!["cargo test --workspace".into()],
             protected_paths: vec![],
             env_allowlist: vec!["PATH".into()],

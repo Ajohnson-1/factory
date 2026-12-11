@@ -58,6 +58,16 @@ pub struct RepoConfig {
     pub base_branch: String,
     /// Image task containers run in; carries the full toolchain.
     pub runner_image: String,
+    /// Inject the cargo build environment for this repo's task containers:
+    /// `CARGO_TARGET_DIR=/tmp/omp-target` (keeps `target/` out of the
+    /// worktree so `commit_all` never stages build artifacts) plus the
+    /// cargo registry/target cache volumes. Defaults to `true` — the
+    /// factory's repos are predominantly rust-toolchain — so a non-cargo
+    /// repo (e.g. node) MUST set `cargo = false`: injecting
+    /// `CARGO_TARGET_DIR` into a container whose env allowlist correctly
+    /// omits it fails spec validation (the discord-bot drive-error loop).
+    #[serde(default = "default_cargo")]
+    pub cargo: bool,
     /// Shell commands run in the worktree container; ALL must pass pre-PR.
     pub checks: Vec<String>,
     /// Globs a PR may not touch without explicit plan declaration (8A).
@@ -166,6 +176,10 @@ pub struct RepoConfig {
     /// byte-compatible.
     #[serde(default)]
     pub deploy: Option<DeployCfg>,
+}
+
+fn default_cargo() -> bool {
+    true
 }
 
 /// The `[repos.deploy]` sub-table: the registry-owned facts of a deploy
@@ -488,6 +502,7 @@ secrets = ["DISCORD_BOT_TOKEN", "DISCORD_LOGIN_CLIENT_SECRET", "PROVIDER_OPENAI_
             checkout: "/repos/DiscordMod".into(),
             base_branch: "master".into(),
             runner_image: "factory-runner-rust:local".into(),
+            cargo: true,
             checks: [
                 "cargo fmt --all -- --check",
                 "cargo clippy --workspace --all-targets -- -D warnings",

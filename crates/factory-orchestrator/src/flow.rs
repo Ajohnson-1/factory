@@ -411,15 +411,20 @@ pub(crate) fn env_or(name: &str, default: &str) -> PathBuf {
 }
 
 /// The recon-pinned container env for agent runs. PATH/HOME/
-/// PI_CODING_AGENT_DIR ride in via `factory_agent::DEFAULT_ENV`; these two
-/// are the flow's additions, both inside the registry allowlist.
-/// `CARGO_TARGET_DIR=/tmp/omp-target` keeps `target/` out of the worktree so
-/// `commit_all` can never stage build artifacts.
-pub(crate) fn agent_env() -> Vec<(String, String)> {
-    vec![
-        ("CARGO_TARGET_DIR".into(), "/tmp/omp-target".into()),
-        ("GIT_TERMINAL_PROMPT".into(), "0".into()),
-    ]
+/// PI_CODING_AGENT_DIR ride in via `factory_agent::DEFAULT_ENV`; the
+/// flow's additions are `GIT_TERMINAL_PROMPT=0` (universal) and — only
+/// for cargo repos — `CARGO_TARGET_DIR=/tmp/omp-target`, which keeps
+/// `target/` out of the worktree so `commit_all` can never stage build
+/// artifacts. A non-cargo repo's env allowlist correctly omits
+/// `CARGO_TARGET_DIR`; injecting it there fails spec validation, so the
+/// registry's `cargo` flag gates the assignment.
+pub(crate) fn agent_env(cargo: bool) -> Vec<(String, String)> {
+    let mut env = Vec::with_capacity(2);
+    if cargo {
+        env.push(("CARGO_TARGET_DIR".into(), "/tmp/omp-target".into()));
+    }
+    env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
+    env
 }
 
 /// Per-task scratch dir mounted rw at `/agent` (omp needs to write
@@ -470,6 +475,20 @@ fn target_cache(repo: &str) -> CacheVolume {
         name: format!("factory-{repo}-target"),
         container: "/tmp/omp-target".into(),
     }
+}
+
+/// The cargo cache volumes for a repo, gated on its `cargo` flag: a
+/// non-cargo repo (e.g. node) gets none — the caches belong to the rust
+/// toolchain the flag marks, and mounting them elsewhere is pointless.
+fn cargo_caches(cfg: &RepoConfig, with_target: bool) -> Vec<CacheVolume> {
+    if !cfg.cargo {
+        return Vec::new();
+    }
+    let mut caches = vec![registry_cache(&cfg.name)];
+    if with_target {
+        caches.push(target_cache(&cfg.name));
+    }
+    caches
 }
 
 /// The run's event recorder over the durable store: `m1:<task>:<step>:<event-name>`
@@ -800,8 +819,8 @@ fn planner_launch(
         worktree: cfg.checkout.clone(),
         worktree_readonly: true,
         mounts: agent_mounts(traces_dir, task_id)?,
-        env_assignments: agent_env(),
-        cache_volumes: vec![registry_cache(&cfg.name)],
+        env_assignments: agent_env(cfg.cargo),
+        cache_volumes: cargo_caches(cfg, false),
         network: NetworkPolicy::GithubOnly,
         egress: llm_egress(llm_endpoint).into_iter().collect(),
         token_file: None,
@@ -851,8 +870,8 @@ fn implementer_launch(
         worktree: worktree.to_path_buf(),
         worktree_readonly: false,
         mounts,
-        env_assignments: agent_env(),
-        cache_volumes: vec![registry_cache(&cfg.name), target_cache(&cfg.name)],
+        env_assignments: agent_env(cfg.cargo),
+        cache_volumes: cargo_caches(cfg, true),
         network: NetworkPolicy::GithubOnly,
         egress,
         token_file,
@@ -868,7 +887,7 @@ pub(crate) fn check_spec(
     index: usize,
     command: &str,
 ) -> TaskSpec {
-    let mut env = agent_env();
+    let mut env = agent_env(cfg.cargo);
     env.push((
         "PATH".into(),
         "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/cargo/bin".into(),
@@ -882,7 +901,7 @@ pub(crate) fn check_spec(
         network: NetworkPolicy::GithubOnly,
         env_allowlist: cfg.env_allowlist.clone(),
         mounts: Vec::new(),
-        cache_volumes: vec![registry_cache(&cfg.name), target_cache(&cfg.name)],
+        cache_volumes: cargo_caches(cfg, true),
         container_name: format!("factory-task{task_id}-check{index}"),
         worktree_readonly: false,
         // Non-login shell: `bash -lc` re-sources /etc/profile, which
@@ -906,8 +925,8 @@ pub(crate) fn check_spec(
 /// this used to re-implement the merge as an order-preserving append).
 /// Only the status preview needs the merged view; real launches hand
 /// [`agent_env`] to `build_spec` and let it merge.
-fn agent_spec_env() -> Vec<(String, String)> {
-    factory_agent::merge_env_assignments(&agent_env())
+fn agent_spec_env(cargo: bool) -> Vec<(String, String)> {
+    factory_agent::merge_env_assignments(&agent_env(cargo))
 }
 
 /// The EFFECTIVE launch shape of a projected task state — the 11A §8
@@ -972,7 +991,7 @@ pub fn effective_spec(
             cfg.checkout.clone(),
             true,
             Vec::new(),
-            vec![registry_cache(&cfg.name)],
+            cargo_caches(cfg, false),
             llm_egress(llm_endpoint).into_iter().collect::<Vec<_>>(),
             None,
         ),
@@ -991,7 +1010,7 @@ pub fn effective_spec(
                 worktree,
                 false,
                 vec![checkout_store_mount(cfg, false)],
-                vec![registry_cache(&cfg.name), target_cache(&cfg.name)],
+                cargo_caches(cfg, true),
                 egress,
                 token_file,
             )
@@ -1023,7 +1042,7 @@ pub fn effective_spec(
     if let Some(mount) = &token_file {
         mounts.push(mount.clone());
     }
-    let env_assignments = agent_spec_env();
+    let env_assignments = agent_spec_env(cfg.cargo);
     // The same name-only allowlist derivation `build_spec` performs.
     let env_allowlist = env_assignments
         .iter()
@@ -2971,6 +2990,57 @@ secrets = []
             .into_iter()
             .find(|c| c.name == name)
             .expect("fixture entry")
+    }
+
+    /// `agent_env` injects `CARGO_TARGET_DIR` only for cargo repos; the
+    /// universal `GIT_TERMINAL_PROMPT` rides in either way. This gate is
+    /// what stops a non-cargo repo's container from receiving an env
+    /// assignment its allowlist correctly omits (the discord-bot loop).
+    #[test]
+    fn agent_env_gates_cargo_target_dir_on_the_repo_flag() {
+        let on = agent_env(true);
+        assert!(on.iter().any(|(k, _)| k == "CARGO_TARGET_DIR"));
+        assert!(on.iter().any(|(k, _)| k == "GIT_TERMINAL_PROMPT"));
+        let off = agent_env(false);
+        assert!(
+            !off.iter().any(|(k, _)| k == "CARGO_TARGET_DIR"),
+            "a non-cargo repo must not receive CARGO_TARGET_DIR"
+        );
+        assert!(off.iter().any(|(k, _)| k == "GIT_TERMINAL_PROMPT"));
+    }
+
+    /// The status preview (`effective_spec`) mirrors the real launch: a
+    /// `cargo = false` repo projects no cargo cache volumes and no
+    /// `CARGO_TARGET_DIR`; a `cargo = true` repo keeps both.
+    #[test]
+    fn effective_spec_drops_cargo_env_and_caches_for_a_non_cargo_repo() {
+        let mut cfg = drift_repo("drifty"); // fixture parses with cargo defaulting to true
+        let tokens = PathBuf::from("/tokens");
+        let on =
+            effective_spec(&cfg, &tokens, None, None, 1, TaskState::Implementing).expect("spec");
+        assert!(on
+            .cache_volumes
+            .iter()
+            .any(|c| c.name.contains("cargo-registry")));
+        assert!(on
+            .env_assignments
+            .iter()
+            .any(|(k, _)| k == "CARGO_TARGET_DIR"));
+        cfg.cargo = false;
+        let off =
+            effective_spec(&cfg, &tokens, None, None, 1, TaskState::Implementing).expect("spec");
+        assert!(
+            off.cache_volumes.is_empty(),
+            "a non-cargo repo gets no cargo caches"
+        );
+        assert!(!off
+            .env_assignments
+            .iter()
+            .any(|(k, _)| k == "CARGO_TARGET_DIR"));
+        assert!(off
+            .env_assignments
+            .iter()
+            .any(|(k, _)| k == "GIT_TERMINAL_PROMPT"));
     }
 
     /// Seed `total` tasks in `repo`, the first `drifted` of them with a real
