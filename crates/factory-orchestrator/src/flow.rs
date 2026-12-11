@@ -499,30 +499,67 @@ fn write_trilium_mcp_config(scratch: &Path) {
         return;
     };
     if let Some(json) = trilium_only_mcp_json(&text) {
-        let _ = std::fs::write(scratch.join("mcp.json"), json);
+        let dst = scratch.join("mcp.json");
+        let _ = std::fs::write(&dst, json);
+        // The staged slice carries the Trilium token: owner-only, same as
+        // the source — the container reads it as the FILE OWNER, the mode
+        // rule of issue #38's staging.
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600));
     }
+}
+
+/// Stage one omp config file into the per-task scratch (issue #38): the
+/// task container runs as root under `--cap-drop ALL` — no
+/// `CAP_DAC_OVERRIDE` — so a read-only bind of the host's 600
+/// factory-owned original is an EACCES the moment omp reads its
+/// settings. The staged copy is written by the daemon (root) and read by
+/// the container's root as the FILE OWNER: mode 0600 root:root gives the
+/// container its config with the same host-side confidentiality the bind
+/// always had. A missing/unreadable source fails the launch HERE — the
+/// old shape (docker fabricating a directory at a missing bind source)
+/// only turned into a confusing in-container error.
+fn stage_omp_config(src: &Path, scratch: &Path, name: &str) -> Result<(), FlowError> {
+    use std::os::unix::fs::PermissionsExt;
+    let bytes = std::fs::read(src).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("staging omp config {name} from {}: {e}", src.display()),
+        )
+    })?;
+    let dst = scratch.join(name);
+    std::fs::write(&dst, bytes)?;
+    std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
 }
 
 pub(crate) fn agent_mounts(traces_dir: &Path, task_id: u64) -> Result<Vec<Mount>, FlowError> {
     let scratch = agent_scratch_dir(traces_dir, task_id)?;
     write_trilium_mcp_config(&scratch);
+    // Issue #38: the omp config files stage INTO the scratch as
+    // owner-mode 0600 copies instead of bind-mounting the 600 host
+    // originals a cap-dropped root cannot read.
+    stage_omp_config(
+        Path::new(&env_or(
+            "FACTORY_OMP_CONFIG",
+            "/home/factory/.omp/agent/config.yml",
+        )),
+        &scratch,
+        "config.yml",
+    )?;
+    stage_omp_config(
+        Path::new(&env_or(
+            "FACTORY_OMP_MODELS",
+            "/home/factory/.omp/agent/models.yml",
+        )),
+        &scratch,
+        "models.yml",
+    )?;
     Ok(vec![
         Mount {
             host: scratch,
             container: "/agent".into(),
             read_only: false,
-            repo_store: false,
-        },
-        Mount {
-            host: env_or("FACTORY_OMP_CONFIG", "/home/factory/.omp/agent/config.yml"),
-            container: "/agent/config.yml".into(),
-            read_only: true,
-            repo_store: false,
-        },
-        Mount {
-            host: env_or("FACTORY_OMP_MODELS", "/home/factory/.omp/agent/models.yml"),
-            container: "/agent/models.yml".into(),
-            read_only: true,
             repo_store: false,
         },
         Mount {
@@ -3880,35 +3917,90 @@ secrets = []
         assert_eq!(scope_drift(&scoped, &touched), Vec::<String>::new());
     }
 
+    /// Process-wide serialization for the env-override test below (the
+    /// worker.rs nit-22 guard): `set_var`/`remove_var` are process-global
+    /// and `agent_mounts` reads the overrides at call time.
+    static MOUNTS_ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
-    fn agent_mounts_carry_scratch_auth_and_shared_memory() {
-        // The four binds every omp launch needs: per-task scratch rw at
-        // /agent, the host auth files ro inside it, and the host memory
-        // root rw at /agent/memories so in-container omp reads and writes
-        // the same tree host sessions consolidate into.
-        let traces =
+    fn agent_mounts_stage_configs_and_carry_scratch_and_memory() {
+        // Issue #38: the omp config files no longer bind-mount — a
+        // cap-dropped root cannot read the 600 host originals — they
+        // stage into the per-task scratch as owner-mode 0600 copies the
+        // container reads as file owner. The mount shape shrinks to the
+        // scratch + the shared memory root. Fixtures ride env overrides
+        // (600-mode sources — the exact shape that broke the bind), so
+        // the test never touches the host config and works on CI, where
+        // /home/factory does not exist.
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = MOUNTS_ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let dir =
             std::env::temp_dir().join(format!("factory-flow-{}-agentmounts", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cfg_src = dir.join("cfg-src.yml");
+        let models_src = dir.join("models-src.yml");
+        std::fs::write(&cfg_src, "providers: fixture\n").expect("cfg");
+        std::fs::write(&models_src, "models: fixture\n").expect("models");
+        std::fs::set_permissions(&cfg_src, std::fs::Permissions::from_mode(0o600))
+            .expect("cfg mode");
+        std::fs::set_permissions(&models_src, std::fs::Permissions::from_mode(0o600))
+            .expect("models mode");
+        std::env::set_var("FACTORY_OMP_CONFIG", &cfg_src);
+        std::env::set_var("FACTORY_OMP_MODELS", &models_src);
+        let traces = dir.join("traces");
         let mounts = agent_mounts(&traces, 99).expect("mounts");
         let shape: Vec<(String, bool)> = mounts
             .iter()
             .map(|m| (m.container.to_string_lossy().into_owned(), m.read_only))
             .collect();
-        let expected: Vec<(String, bool)> = vec![
-            ("/agent".into(), false),
-            ("/agent/config.yml".into(), true),
-            ("/agent/models.yml".into(), true),
-            ("/agent/memories".into(), false),
-        ];
-        assert_eq!(shape, expected);
-        // Both rw bind sources pre-exist on the host side: the scratch dir
+        assert_eq!(
+            shape,
+            vec![("/agent".into(), false), ("/agent/memories".into(), false)],
+            "the config binds are gone — staging replaced them"
+        );
+        // The staged copies: present, owner-mode 0600, byte-identical to
+        // the (600-mode) sources.
+        let scratch = traces.parent().expect("parent").join("omp-state/task-99");
+        assert!(scratch.is_dir(), "scratch dir exists");
+        for (name, src) in [("config.yml", &cfg_src), ("models.yml", &models_src)] {
+            let staged = scratch.join(name);
+            let meta = std::fs::metadata(&staged).unwrap_or_else(|e| panic!("staged {name}: {e}"));
+            assert_eq!(
+                meta.permissions().mode() & 0o777,
+                0o600,
+                "staged {name} is owner-only"
+            );
+            assert_eq!(
+                std::fs::read(&staged).expect("read staged"),
+                std::fs::read(src).expect("read src"),
+                "staged {name} is byte-identical"
+            );
+        }
+        // The rw bind sources pre-exist on the host side: the scratch dir
         // and the on-demand-created memory root.
-        assert!(traces
-            .parent()
-            .expect("parent")
-            .join("omp-state/task-99")
-            .is_dir());
         assert!(omp_memories_dir().expect("memories dir").is_dir());
-        let _ = std::fs::remove_dir_all(traces.parent().expect("parent").join("omp-state"));
+        std::env::remove_var("FACTORY_OMP_CONFIG");
+        std::env::remove_var("FACTORY_OMP_MODELS");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_omp_config_fails_the_launch_on_a_missing_source() {
+        // The old bind shape turned a missing host config into docker
+        // fabricating a directory at the mount target — a confusing
+        // in-container error. Staging fails HERE, at the daemon, with the
+        // source path in the message.
+        let dir =
+            std::env::temp_dir().join(format!("factory-flow-{}-stagefail", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let err = stage_omp_config(&dir.join("nope.yml"), &dir, "config.yml")
+            .expect_err("missing source must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("nope.yml"), "message names the source: {msg}");
+        assert!(msg.contains("config.yml"), "message names the stage: {msg}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 420" font-family="sans-serif" font-size="15">
+  <rect x="0" y="0" width="980" height="420" fill="#0d1117"/>
+  <text x="30" y="40" fill="#e6edf3" font-size="22" font-weight="bold">omp config delivery into task containers (issue #38)</text>
+  <text x="30" y="62" fill="#8b949e" font-size="13">task containers run as root under --cap-drop ALL — no CAP_DAC_OVERRIDE, so the 600 host mode is enforced literally</text>
+
+  <!-- BEFORE panel -->
+  <rect x="30" y="90" width="440" height="290" rx="10" fill="#161b22" stroke="#f85149" stroke-width="1.5"/>
+  <text x="50" y="120" fill="#f85149" font-size="16" font-weight="bold">BEFORE — read-only binds (broke at #34)</text>
+  <rect x="55" y="145" width="180" height="56" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="145" y="168" fill="#e6edf3" font-size="13" text-anchor="middle">host config.yml</text>
+  <text x="145" y="186" fill="#f85149" font-size="12" text-anchor="middle">600 factory:docker</text>
+  <line x1="235" y1="173" x2="300" y2="173" stroke="#8b949e" stroke-width="1.5" marker-end="url(#a2)"/>
+  <rect x="300" y="145" width="145" height="56" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="372" y="168" fill="#e6edf3" font-size="13" text-anchor="middle">/agent/config.yml</text>
+  <text x="372" y="186" fill="#8b949e" font-size="12" text-anchor="middle">bind mount</text>
+  <text x="250" y="240" fill="#f85149" font-size="13" text-anchor="middle">container root: uid 0 ≠ owner uid 1000,</text>
+  <text x="250" y="258" fill="#f85149" font-size="13" text-anchor="middle">no DAC bypass → EACCES on omp's first</text>
+  <text x="250" y="276" fill="#f85149" font-size="13" text-anchor="middle">settings read — every launch dies in ~4s</text>
+  <text x="250" y="310" fill="#8b949e" font-size="12" text-anchor="middle">pre-#34: default caps included DAC_OVERRIDE,</text>
+  <text x="250" y="326" fill="#8b949e" font-size="12" text-anchor="middle">root read the 600 file regardless of mode</text>
+  <text x="250" y="356" fill="#8b949e" font-size="12" text-anchor="middle">missing source: docker fabricated a directory →</text>
+  <text x="250" y="372" fill="#8b949e" font-size="12" text-anchor="middle">confusing in-container error</text>
+
+  <!-- AFTER panel -->
+  <rect x="510" y="90" width="440" height="290" rx="10" fill="#161b22" stroke="#3fb950" stroke-width="1.5"/>
+  <text x="530" y="120" fill="#3fb950" font-size="16" font-weight="bold">AFTER — staged copies in the scratch</text>
+  <rect x="535" y="145" width="180" height="56" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="625" y="168" fill="#e6edf3" font-size="13" text-anchor="middle">host config.yml</text>
+  <text x="625" y="186" fill="#8b949e" font-size="12" text-anchor="middle">600 — untouched</text>
+  <line x1="715" y1="173" x2="780" y2="173" stroke="#8b949e" stroke-width="1.5" marker-end="url(#a2)"/>
+  <text x="747" y="163" fill="#58a6ff" font-size="11" text-anchor="middle">daemon</text>
+  <text x="747" y="193" fill="#58a6ff" font-size="11" text-anchor="middle">(root, caps)</text>
+  <rect x="780" y="145" width="145" height="56" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="852" y="162" fill="#e6edf3" font-size="13" text-anchor="middle">scratch copy</text>
+  <text x="852" y="180" fill="#3fb950" font-size="12" text-anchor="middle">600 root:root</text>
+  <text x="852" y="196" fill="#8b949e" font-size="11" text-anchor="middle">in /agent scratch</text>
+  <text x="730" y="240" fill="#3fb950" font-size="13" text-anchor="middle">container root = FILE OWNER of the copy →</text>
+  <text x="730" y="258" fill="#3fb950" font-size="13" text-anchor="middle">owner bits grant the read, no bypass needed;</text>
+  <text x="730" y="276" fill="#3fb950" font-size="13" text-anchor="middle">host-side confidentiality unchanged</text>
+  <text x="730" y="310" fill="#8b949e" font-size="12" text-anchor="middle">missing source: launch fails AT THE DAEMON,</text>
+  <text x="730" y="326" fill="#8b949e" font-size="12" text-anchor="middle">path named in the message</text>
+  <text x="730" y="356" fill="#8b949e" font-size="12" text-anchor="middle">mcp.json (Trilium token) staged 0600 too;</text>
+  <text x="730" y="372" fill="#8b949e" font-size="12" text-anchor="middle">two read-only Mount entries removed</text>
+
+  <defs>
+    <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#8b949e"/>
+    </marker>
+  </defs>
+</svg>
