@@ -393,6 +393,24 @@ pub fn drive_review_cycle(
     }
 }
 
+/// What GitHub's poll of the task branch said — the fact the drive arms
+/// need beyond the `StepOutcome` (issue #36): a parked, deferred, or
+/// stranded outcome on a MERGED (or closed) PR is never permission to
+/// keep driving. `NoPr`/`Open` are the only observations that license an
+/// implementation or review drive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrPoll {
+    /// The branch has no PR on GitHub (not yet created, or the crash
+    /// window between push and `PrCreated`).
+    NoPr,
+    /// An open PR (the head was reconciled when it moved).
+    Open,
+    /// A merged PR — whatever the closeout/guard/defer did with it.
+    Merged,
+    /// A PR closed on GitHub without merging (parked `Escalated`).
+    ClosedUnmerged,
+}
+
 /// The merge observer (contract §7 `observe_merge`): polls GitHub for the
 /// branch's PR, then `apply_merge_observation` decides. For `AwaitingMerge`
 /// — and for stale `PrOpen`/`ChecksAndReview` rows whose PR got merged —
@@ -400,6 +418,13 @@ pub fn drive_review_cycle(
 /// appends the observed facts in order under their CANONICAL keys so the
 /// replay stays exact (12A §9 human merge; the exit-run closeout of tasks
 /// 1 and 3).
+///
+/// Returns the step outcome PLUS the [`PrPoll`] fact: callers driving work
+/// after the observation (the review cycle, the implementation drive) MUST
+/// consult it — `StepOutcome::Waiting` alone covers both "no PR yet, keep
+/// driving" and "merged but deferred/stranded, STOP driving" (issue #36:
+/// the catch-all arm used to read any non-`Merged` outcome as license to
+/// drive, re-running the implementer onto an already-merged head).
 ///
 /// STALE-HEAD GATE (task-17 incident, 2026-12-08, discordmod PR #37):
 /// the merged closeout certifies `Merged` ONLY when the head GitHub
@@ -413,14 +438,15 @@ pub fn observe_merge(
     cfg: &RepoConfig,
     deps: &mut Deps,
     out: &mut dyn Write,
-) -> Result<StepOutcome, FlowError> {
+) -> Result<(StepOutcome, PrPoll), FlowError> {
     let Deps {
         store, task_id, gh, ..
     } = deps;
     let task_id = *task_id;
     let branch = factory_git::branch_name(task_id);
     let Some(pr) = gh.pr_for_branch(&cfg.github.owner, &cfg.github.repo, &branch)? else {
-        return Ok(StepOutcome::Waiting); // no PR on GitHub: nothing to observe
+        // No PR on GitHub: nothing to observe — the drive may proceed.
+        return Ok((StepOutcome::Waiting, PrPoll::NoPr));
     };
     apply_merge_observation(cfg, store, task_id, &pr, out)
 }
@@ -438,14 +464,17 @@ fn apply_merge_observation(
     task_id: u64,
     pr: &PrState,
     out: &mut dyn Write,
-) -> Result<StepOutcome, FlowError> {
+) -> Result<(StepOutcome, PrPoll), FlowError> {
     if !pr.merged {
         // A PR closed without merge is dead: the factory never merges and
         // cannot apply a closeout to it. Park honestly instead of waiting
         // on a closed PR forever — task 4 watched PR #19 closed on GitHub
         // for 7 days while the board said merge_ready (12A §9).
         if pr.closed {
-            return observe_pr_closed(store, task_id, pr.number, out);
+            return Ok((
+                observe_pr_closed(store, task_id, pr.number, out)?,
+                PrPoll::ClosedUnmerged,
+            ));
         }
         // Open PR: reconcile the head — the human may have pushed (12A §9).
         if let Some((_, recorded)) = &store.latest_head(task_id)? {
@@ -466,7 +495,7 @@ fn apply_merge_observation(
                 )?;
             }
         }
-        return Ok(StepOutcome::Waiting);
+        return Ok((StepOutcome::Waiting, PrPoll::Open));
     }
     let sha = pr.merge_sha.clone().unwrap_or_else(|| pr.head_sha.clone());
     // Stale-head gate (task-17 incident, 2026-12-08, discordmod PR #37):
@@ -482,8 +511,9 @@ fn apply_merge_observation(
     // on purpose (15s poll — a stuck integrity anomaly must not go
     // quiet; the latched restart gate's keeps-printing precedent,
     // worker.rs): transient GitHub head lag converges on a later poll,
-    // a permanent mismatch stays loud until a human acts
-    // (takeover/resume/cancel). The gate runs BEFORE the factory guard:
+    // a permanent mismatch stays loud until a human acts (the verbs the
+    // warning suggests are state-derived — issue #35). The gate runs
+    // BEFORE the factory guard:
     // the guard's packet promises "resume applies this closeout" — a lie
     // on a stale head — so a factory repo with a mismatched head defers
     // too, with no park.
@@ -496,18 +526,24 @@ fn apply_merge_observation(
             .as_ref()
             .map(|(_, head)| head.as_str())
             .unwrap_or("<none recorded>");
+        let projection = store.project(task_id)?;
+        // Issue #35: suggest only the verbs the state machine actually
+        // accepts from this state — the old fixed "(takeover/resume/
+        // cancel)" list sent `PrOpen` rows down two dead ends.
+        let verbs = factory_core::state::reconciliation_verbs(&projection);
         writeln!(
             out,
-            "task {task_id}: PR #{} merged at head {}{} — STALE HEAD: the daemon last recorded/pushed {recorded_head}; the merged head is NOT the verified head, so the closeout is DEFERRED — no events written, the row stays {:?} until a human reconciles (takeover/resume/cancel)",
+            "task {task_id}: PR #{} merged at head {}{} — STALE HEAD: the daemon last recorded/pushed {recorded_head}; the merged head is NOT the verified head, so the closeout is DEFERRED — no events written, the row stays {:?} until a human reconciles ({})",
             pr.number,
             pr.head_sha,
             pr.merge_sha
                 .as_deref()
                 .map(|m| format!(" (merge commit {m})"))
                 .unwrap_or_default(),
-            store.project(task_id)?.state,
+            projection.state,
+            verbs.join("/"),
         )?;
-        return Ok(StepOutcome::Waiting);
+        return Ok((StepOutcome::Waiting, PrPoll::Merged));
     }
     // Observe-only on the factory's own repo (M4-review defect 9, owner
     // policy 2026-12-02): a human merged a factory PR on GitHub — do NOT
@@ -520,8 +556,10 @@ fn apply_merge_observation(
     // `EscalationAbandon`/takeover leaves the row for the human. The
     // mechanical rule lives here, not in a reviewer verdict (AGENTS.md:
     // the code enforces).
+    // One replay read serves both the factory guard's phase and the
+    // closeout's bridge choice (issue #31).
+    let replay = store.replay(task_id)?;
     if cfg.is_factory {
-        let replay = store.replay(task_id)?;
         match merge_guard_phase(&replay, task_id, pr.number) {
             GuardPhase::Resumed => {
                 writeln!(
@@ -563,26 +601,34 @@ fn apply_merge_observation(
                         )?;
                     }
                 }
-                return Ok(StepOutcome::Escalated);
+                return Ok((StepOutcome::Escalated, PrPoll::Merged));
             }
         }
     }
     let state = store.project(task_id)?.state;
+    // Issue #31: the closeout's synthetic `PrCreated` dedups against the
+    // REAL creation event when it is already in the replay — and the walk
+    // then strands from `Implementing` (task 28: the row could never
+    // reach `Merged`). The replay decides which bridge the closeout uses.
+    let pr_key = format!("pr:{task_id}:{}", pr.number);
+    let pr_created_seen = replay.iter().any(|r| r.dedup_key == pr_key);
     // Stale-row closeout: append exactly the watch events this head would
     // have produced, under the watch's own dedup keys (12A §9). The pure
     // `merged_closeout` is the single source of that sequence — tested to
     // project to `Merged` from every non-terminal PR state, so a merged PR
     // closes cleanly instead of parking (never budget-escalated).
-    for (event, key) in merged_closeout(state, task_id, pr.number, &sha) {
+    for (event, key) in merged_closeout(state, task_id, pr.number, &sha, pr_created_seen) {
         watch_append(store, task_id, &event, &key, out)?;
     }
     if store.project(task_id)?.state == TaskState::Merged {
         // No credential dies here: task containers carry none
         // (2026-12-11 audit) — closeout is pure event bookkeeping.
         writeln!(out, "task {task_id}: PR merged at {sha} — task closed")?;
-        return Ok(StepOutcome::Merged);
+        return Ok((StepOutcome::Merged, PrPoll::Merged));
     }
-    Ok(StepOutcome::Waiting)
+    // The closeout did NOT land (a future stranding regression): the poll
+    // fact still says the PR is merged — the drive arms must STOP here.
+    Ok((StepOutcome::Waiting, PrPoll::Merged))
 }
 
 /// The closed-PR park phase, read PURELY from the replay (the merge
@@ -742,50 +788,126 @@ fn merge_guard_phase(replay: &[Recorded], task_id: u64, pr_number: u64) -> Guard
 /// `pr:{task_id}:{number}`, so if the real event is in the log this one is
 /// the deduped no-op the doc always claimed, and if it is NOT (the crash
 /// window this path exists for) the row keeps the true number anyway.
+///
+/// `pr_created_seen` says whether that canonical key is ALREADY in the
+/// replay (issue #31, task 28): when it is, the synthetic `PrCreated`
+/// dedups to a no-op and the walk strands from `Implementing` — every
+/// following event is rejected illegal there and the row never reaches
+/// `Merged`. The bridge then becomes a `PrUpdated` under a closeout-only
+/// key: the existing legal edge `Implementing -> PrOpen` ("the pushed head
+/// is watched again"). `Approved` — the guard-park shape (issue #36, task
+/// 26) — first walks down to `Implementing` with a synthetic
+/// `ImplementationStarted`: the only legal edge, and a consistent
+/// `Approved` projection has no real one in the replay to dedup against.
 fn merged_closeout(
     state: TaskState,
     task_id: u64,
     pr_number: u64,
     sha: &str,
+    pr_created_seen: bool,
 ) -> Vec<(TaskEvent, String)> {
     let mut seq = Vec::new();
-    // A row parked BEFORE the PR watch ran (`Implementing`: escalation
-    // origin after a fix-batch round, or a crash between push and watch):
-    // replay `PrCreated` first — the only legal edge out of `Implementing`.
-    if state == TaskState::Implementing {
+    // `Approved` — the guard-park shape (issue #36, task 26) — first walks
+    // down to `Implementing` with a synthetic `ImplementationStarted`: the
+    // only legal edge, and a consistent `Approved` projection has no real
+    // one in the replay to dedup against. (A prefix step, NOT a recursion
+    // into the `Implementing` arm: that arm's sequence ends in `Merged`,
+    // and a second one would hit the terminal state.)
+    let state = if state == TaskState::Approved {
         seq.push((
-            TaskEvent::PrCreated {
-                pr_number,
-                head_sha: sha.to_string(),
+            TaskEvent::ImplementationStarted {
+                run_id: format!("closeout-{task_id}-{pr_number}"),
             },
-            format!("pr:{task_id}:{pr_number}"),
+            format!("impl:closeout:{task_id}:{pr_number}"),
         ));
-    }
-    if matches!(state, TaskState::PrOpen | TaskState::Implementing) {
-        seq.push((
-            TaskEvent::CiStarted {
-                head_sha: sha.to_string(),
-            },
-            format!("m3:ci_started:{task_id}:{sha}"),
-        ));
-    }
-    if matches!(
-        state,
-        TaskState::PrOpen | TaskState::ChecksAndReview | TaskState::Implementing
-    ) {
-        seq.push((
-            TaskEvent::ReviewStarted {
-                head_sha: sha.to_string(),
-            },
-            format!("m3:review:{task_id}:{sha}"),
-        ));
-        seq.push((
-            TaskEvent::FindingsConsolidated {
-                head_sha: sha.to_string(),
-                blocking: 0,
-            },
-            format!("m3:consolidated:{task_id}:{sha}"),
-        ));
+        TaskState::Implementing
+    } else {
+        state
+    };
+    match state {
+        // A row parked BEFORE the PR watch ran (`Implementing`: escalation
+        // origin after a fix-batch round, or a crash between push and
+        // watch). The bridge is the one legal edge out of `Implementing`
+        // toward the PR: the real `PrCreated` when the replay never
+        // recorded one (the crash window this path exists for), else a
+        // `PrUpdated` under a closeout-only key — the synthetic one would
+        // dedup to a no-op and strand the walk (issue #31).
+        TaskState::Implementing => {
+            if pr_created_seen {
+                seq.push((
+                    TaskEvent::PrUpdated {
+                        head_sha: sha.to_string(),
+                    },
+                    format!("m3:closeout_bridge:{task_id}:{pr_number}:{sha}"),
+                ));
+            } else {
+                seq.push((
+                    TaskEvent::PrCreated {
+                        pr_number,
+                        head_sha: sha.to_string(),
+                    },
+                    format!("pr:{task_id}:{pr_number}"),
+                ));
+            }
+            seq.push((
+                TaskEvent::CiStarted {
+                    head_sha: sha.to_string(),
+                },
+                format!("m3:ci_started:{task_id}:{sha}"),
+            ));
+            seq.push((
+                TaskEvent::ReviewStarted {
+                    head_sha: sha.to_string(),
+                },
+                format!("m3:review:{task_id}:{sha}"),
+            ));
+            seq.push((
+                TaskEvent::FindingsConsolidated {
+                    head_sha: sha.to_string(),
+                    blocking: 0,
+                },
+                format!("m3:consolidated:{task_id}:{sha}"),
+            ));
+        }
+        TaskState::PrOpen => {
+            seq.push((
+                TaskEvent::CiStarted {
+                    head_sha: sha.to_string(),
+                },
+                format!("m3:ci_started:{task_id}:{sha}"),
+            ));
+            seq.push((
+                TaskEvent::ReviewStarted {
+                    head_sha: sha.to_string(),
+                },
+                format!("m3:review:{task_id}:{sha}"),
+            ));
+            seq.push((
+                TaskEvent::FindingsConsolidated {
+                    head_sha: sha.to_string(),
+                    blocking: 0,
+                },
+                format!("m3:consolidated:{task_id}:{sha}"),
+            ));
+        }
+        TaskState::ChecksAndReview => {
+            seq.push((
+                TaskEvent::ReviewStarted {
+                    head_sha: sha.to_string(),
+                },
+                format!("m3:review:{task_id}:{sha}"),
+            ));
+            seq.push((
+                TaskEvent::FindingsConsolidated {
+                    head_sha: sha.to_string(),
+                    blocking: 0,
+                },
+                format!("m3:consolidated:{task_id}:{sha}"),
+            ));
+        }
+        // `AwaitingMerge` — and anything already terminal — needs nothing
+        // but the `Merged` event itself.
+        _ => {}
     }
     seq.push((
         TaskEvent::Merged {
@@ -1933,6 +2055,7 @@ mod tests {
         // ran before `observe_merge`.
         let sha = "a".repeat(40);
         for target in [
+            TaskState::Approved,
             TaskState::Implementing,
             TaskState::PrOpen,
             TaskState::ChecksAndReview,
@@ -1969,6 +2092,7 @@ mod tests {
                 },
             ];
             let stop = match target {
+                TaskState::Approved => 3,
                 TaskState::Implementing => 5,
                 TaskState::PrOpen => 6,
                 TaskState::ChecksAndReview => 7,
@@ -1979,16 +2103,26 @@ mod tests {
                 t = apply(&t, ev).unwrap_or_else(|e| panic!("walk to {target:?}: {ev:?} -> {e}"));
             }
             assert_eq!(t.state, target, "walk landed in {:?}", t.state);
-            // Replay the closeout the merge observer would append (the
-            // same #1 the walk's PrCreated carried = the observed number).
-            for (ev, _key) in merged_closeout(target, 1, 1, &sha) {
-                t = apply(&t, &ev).unwrap_or_else(|e| panic!("{target:?} closeout: {ev:?} -> {e}"));
+            // Both bridge choices: the closeout must land whether the
+            // replay already carries the real `PrCreated` (issue #31's
+            // stranding shape — the bridge is then a `PrUpdated`) or not
+            // (the crash window — the synthetic `PrCreated`). A pure fold
+            // has no keys to dedup against, so both are legal walks.
+            for pr_created_seen in [false, true] {
+                let mut closed = t.clone();
+                for (ev, _key) in merged_closeout(target, 1, 1, &sha, pr_created_seen) {
+                    closed = apply(&closed, &ev).unwrap_or_else(|e| {
+                        panic!(
+                            "{target:?} closeout (pr_created_seen={pr_created_seen}): {ev:?} -> {e}"
+                        )
+                    });
+                }
+                assert_eq!(
+                    closed.state,
+                    TaskState::Merged,
+                    "{target:?} must close to Merged (pr_created_seen={pr_created_seen})"
+                );
             }
-            assert_eq!(
-                t.state,
-                TaskState::Merged,
-                "{target:?} must close to Merged"
-            );
         }
     }
 
@@ -2060,7 +2194,7 @@ mod tests {
         );
         // The observer's stale-row closeout with the REAL number (pr.number
         // is what observe_merge holds).
-        let seq = merged_closeout(TaskState::Implementing, id, 25, &sha);
+        let seq = merged_closeout(TaskState::Implementing, id, 25, &sha, false);
         assert!(matches!(
             seq[0].0,
             TaskEvent::PrCreated { pr_number: 25, .. }
@@ -2261,7 +2395,7 @@ mod tests {
         let replay = store.replay(id).expect("replay");
         assert_eq!(merge_guard_phase(&replay, id, 25), GuardPhase::Resumed);
         // APPLY: the resumed observe falls through to the closeout.
-        for (e, k) in merged_closeout(TaskState::AwaitingMerge, id, 25, &sha) {
+        for (e, k) in merged_closeout(TaskState::AwaitingMerge, id, 25, &sha, false) {
             store.record(id, &e, &k).expect("closeout");
         }
         assert_eq!(store.project(id).expect("project").state, TaskState::Merged);
@@ -2659,8 +2793,14 @@ mod tests {
             merge_sha: Some(squash.clone()),
         };
         let mut out = Vec::new();
-        let outcome = apply_merge_observation(cfg, &store, id, &pr, &mut out).expect("defer");
+        let (outcome, poll) =
+            apply_merge_observation(cfg, &store, id, &pr, &mut out).expect("defer");
         assert_eq!(outcome, StepOutcome::Waiting, "a stale head must defer");
+        assert_eq!(
+            poll,
+            PrPoll::Merged,
+            "the poll fact says the PR IS merged — drive arms must stop"
+        );
         assert_eq!(
             store.project(id).expect("project").state,
             TaskState::AwaitingMerge,
@@ -2715,8 +2855,10 @@ mod tests {
             merge_sha: Some(merge.clone()),
         };
         let mut out = Vec::new();
-        let outcome = apply_merge_observation(cfg, &store, id, &pr, &mut out).expect("close");
+        let (outcome, poll) =
+            apply_merge_observation(cfg, &store, id, &pr, &mut out).expect("close");
         assert_eq!(outcome, StepOutcome::Merged);
+        assert_eq!(poll, PrPoll::Merged);
         assert_eq!(store.project(id).expect("project").state, TaskState::Merged);
         let log = String::from_utf8(out).expect("utf8");
         assert!(
@@ -2786,8 +2928,10 @@ mod tests {
             merge_sha: Some(sha40("7e16f0d")),
         };
         let mut out = Vec::new();
-        let outcome = apply_merge_observation(cfg, &store, id, &pr, &mut out).expect("defer");
+        let (outcome, poll) =
+            apply_merge_observation(cfg, &store, id, &pr, &mut out).expect("defer");
         assert_eq!(outcome, StepOutcome::Waiting);
+        assert_eq!(poll, PrPoll::Merged);
         assert_eq!(
             store.project(id).expect("project").state,
             TaskState::Implementing
@@ -2827,8 +2971,10 @@ mod tests {
             merge_sha: Some(sha40("7e16f0d")),
         };
         let mut out = Vec::new();
-        let outcome = apply_merge_observation(cfg, &store, id, &pr, &mut out).expect("defer");
+        let (outcome, poll) =
+            apply_merge_observation(cfg, &store, id, &pr, &mut out).expect("defer");
         assert_eq!(outcome, StepOutcome::Waiting);
+        assert_eq!(poll, PrPoll::Merged);
         assert_eq!(
             store.project(id).expect("project").state,
             TaskState::AwaitingMerge,
@@ -2846,6 +2992,227 @@ mod tests {
             .any(|r| matches!(r.event, TaskEvent::Merged { .. })));
         let log = String::from_utf8(out).expect("utf8");
         assert!(log.contains("STALE HEAD"), "{log}");
+        gate_clean(&path);
+    }
+
+    #[test]
+    fn closeout_from_implementing_with_real_pr_created_closes_the_row() {
+        // Issue #31 (task 28): a fully watched head — the real `PrCreated`
+        // AND the head's watch keys already in the replay — guard-parks
+        // from `Implementing`, the owner resumes, and the closeout must
+        // STILL land the row on `Merged`. The pre-fix shape: the
+        // synthetic `PrCreated` dedups against the real one (no-op),
+        // every following event is illegal from `Implementing` (anomaly
+        // prints only), and the row strands with no `Merged` event — the
+        // drive then re-ran the implementer onto the merged head.
+        use factory_core::repo::parse_registry;
+        let repos = parse_registry(TRI_REVIEWER_REGISTRY).expect("registry parses");
+        let cfg = repos.iter().find(|r| r.name == "demo").expect("demo entry");
+        assert!(!cfg.is_factory, "the closeout lands for ANY repo");
+        let (store, path) = gate_store("strand31");
+        let id = store.create_task("strand", "demo").expect("create");
+        let head = sha40("c56c620");
+        let merge = sha40("bf02925");
+        // The full watch cycle for one head, landing in `Implementing`:
+        // `FindingsConsolidated { blocking: 2 }` with round 1 < MAX
+        // routes back to the fix implementer (task 28's exact shape) —
+        // the real `pr:{id}:37` key and the head's watch keys are ALL in
+        // the replay.
+        walk_heads_to_awaiting_merge(&store, id, 37, std::slice::from_ref(&head), &[2]);
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::Implementing
+        );
+        // The guard park from `Implementing` + the owner's resume.
+        store
+            .record(
+                id,
+                &TaskEvent::Escalated {
+                    reason: factory_core::event::EscalationReason::ReviewerDisagreement,
+                },
+                &format!("m3:factory_merge_guard:{id}:37"),
+            )
+            .expect("guard park");
+        store
+            .record(
+                id,
+                &TaskEvent::EscalationResume,
+                &format!("resume:{id}:guard"),
+            )
+            .expect("resume");
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::Implementing
+        );
+        let pr = PrState {
+            number: 37,
+            head_sha: head.clone(),
+            merged: true,
+            closed: true,
+            merge_sha: Some(merge.clone()),
+        };
+        let mut out = Vec::new();
+        let (outcome, poll) =
+            apply_merge_observation(cfg, &store, id, &pr, &mut out).expect("closeout");
+        assert_eq!(outcome, StepOutcome::Merged, "the closeout must land");
+        assert_eq!(poll, PrPoll::Merged);
+        assert_eq!(store.project(id).expect("project").state, TaskState::Merged);
+        let log = String::from_utf8(out).expect("utf8");
+        assert!(
+            !log.contains("anomaly"),
+            "no event may be rejected on the way: {log}"
+        );
+        let replay = store.replay(id).expect("replay");
+        assert!(
+            replay.iter().any(|r| matches!(
+                &r.event,
+                TaskEvent::PrUpdated { head_sha } if head_sha == &merge
+            )),
+            "the bridge is a PrUpdated under the closeout key: {:?}",
+            replay.iter().map(|r| &r.dedup_key).collect::<Vec<_>>()
+        );
+        gate_clean(&path);
+    }
+
+    #[test]
+    fn closed_pr_parks_and_reports_the_poll_fact() {
+        // Issue #36: a closed-unmerged PR parks AND tells the drive arms
+        // to stop (`PrPoll::ClosedUnmerged`) — the pre-fix arm ran the
+        // review cycle right after the park.
+        use factory_core::repo::parse_registry;
+        let repos = parse_registry(TRI_REVIEWER_REGISTRY).expect("registry parses");
+        let cfg = repos.iter().find(|r| r.name == "demo").expect("demo entry");
+        let (store, path) = gate_store("closed36");
+        let id = store.create_task("closed", "demo").expect("create");
+        let head = sha40("aaaaaaa");
+        walk_heads_to_awaiting_merge(&store, id, 19, std::slice::from_ref(&head), &[0]);
+        let pr = PrState {
+            number: 19,
+            head_sha: head,
+            merged: false,
+            closed: true,
+            merge_sha: None,
+        };
+        let mut out = Vec::new();
+        let (outcome, poll) =
+            apply_merge_observation(cfg, &store, id, &pr, &mut out).expect("park");
+        assert_eq!(outcome, StepOutcome::Escalated);
+        assert_eq!(poll, PrPoll::ClosedUnmerged);
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::Escalated
+        );
+        gate_clean(&path);
+    }
+
+    #[test]
+    fn defer_message_suggests_only_the_states_legal_verbs() {
+        // Issue #35: the stale-head defer must suggest only verbs the
+        // state machine accepts from the row's state. `PrOpen` refuses
+        // `takeover` AND every resume — the old fixed "(takeover/resume/
+        // cancel)" list sent operators down two dead ends; `cancel` is the
+        // only legal verb there (and it is terminal, so the message must
+        // not pretend otherwise).
+        use factory_core::repo::parse_registry;
+        let repos = parse_registry(TRI_REVIEWER_REGISTRY).expect("registry parses");
+        let cfg = repos.iter().find(|r| r.name == "demo").expect("demo entry");
+
+        // A `PrOpen` row: walked to exactly `PrCreated` (the state the
+        // live task-26 row sat in when the gate deferred).
+        let (store, path) = gate_store("verbs35");
+        let id = store.create_task("verbs", "demo").expect("create");
+        let head = sha40("aaaaaaa");
+        let evs: Vec<(TaskEvent, String)> = vec![
+            (
+                TaskEvent::PlanningStarted {
+                    run_id: "r1".into(),
+                },
+                format!("planning:{id}"),
+            ),
+            (
+                TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h".into(),
+                    tier: RiskTier::Tier2,
+                },
+                format!("plan_generated:{id}:1"),
+            ),
+            (
+                TaskEvent::PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+                format!("plan_approved:{id}:1"),
+            ),
+            (
+                TaskEvent::ImplementationStarted {
+                    run_id: format!("factory-task{id}-implementer-1"),
+                },
+                format!("impl:{id}"),
+            ),
+            (
+                TaskEvent::PrCreated {
+                    pr_number: 37,
+                    head_sha: head.clone(),
+                },
+                format!("pr:{id}:37"),
+            ),
+        ];
+        for (e, k) in &evs {
+            store.record(id, e, k).expect("walk");
+        }
+        assert_eq!(store.project(id).expect("project").state, TaskState::PrOpen);
+        // The merge consumed a DIFFERENT head than the daemon recorded.
+        let pr = PrState {
+            number: 37,
+            head_sha: sha40("9999999"),
+            merged: true,
+            closed: true,
+            merge_sha: Some(sha40("8888888")),
+        };
+        let mut out = Vec::new();
+        let (outcome, poll) =
+            apply_merge_observation(cfg, &store, id, &pr, &mut out).expect("defer");
+        assert_eq!(outcome, StepOutcome::Waiting);
+        assert_eq!(poll, PrPoll::Merged);
+        let log = String::from_utf8(out).expect("utf8");
+        assert!(
+            log.contains("reconciles (cancel)"),
+            "PrOpen's only legal verb is cancel: {log}"
+        );
+        assert!(
+            !log.contains("takeover") && !log.contains("resume"),
+            "the machine refuses both from PrOpen: {log}"
+        );
+        gate_clean(&path);
+
+        // An `Implementing` row: `takeover` IS legal there, `resume` is
+        // not (no prior takeover recorded).
+        let (store, path) = gate_store("verbs35-impl");
+        let id = store.create_task("verbs-impl", "demo").expect("create");
+        let head = sha40("bbbbbbb");
+        walk_heads_to_awaiting_merge(&store, id, 37, std::slice::from_ref(&head), &[2]);
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::Implementing
+        );
+        let pr = PrState {
+            number: 37,
+            head_sha: sha40("9999999"),
+            merged: true,
+            closed: true,
+            merge_sha: Some(sha40("8888888")),
+        };
+        let mut out = Vec::new();
+        let (outcome, _poll) =
+            apply_merge_observation(cfg, &store, id, &pr, &mut out).expect("defer");
+        assert_eq!(outcome, StepOutcome::Waiting);
+        let log = String::from_utf8(out).expect("utf8");
+        assert!(
+            log.contains("reconciles (takeover/cancel)"),
+            "Implementing: takeover + cancel only: {log}"
+        );
+        assert!(!log.contains("resume"), "no prior takeover: {log}");
         gate_clean(&path);
     }
 
