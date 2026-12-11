@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 400" font-family="sans-serif" font-size="15">
+  <rect x="0" y="0" width="980" height="400" fill="#0d1117"/>
+  <text x="30" y="40" fill="#e6edf3" font-size="22" font-weight="bold">omp-state scratch visibility (issue #40)</text>
+  <text x="30" y="62" fill="#8b949e" font-size="13">task containers are sibling launches — dockerd resolves the /agent mount source on the HOST</text>
+
+  <!-- BEFORE -->
+  <rect x="30" y="90" width="440" height="270" rx="10" fill="#161b22" stroke="#f85149" stroke-width="1.5"/>
+  <text x="50" y="120" fill="#f85149" font-size="16" font-weight="bold">BEFORE — no omp-state mount</text>
+  <rect x="55" y="145" width="185" height="88" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="147" y="167" fill="#e6edf3" font-size="13" text-anchor="middle" font-weight="bold">daemon container fs</text>
+  <text x="147" y="188" fill="#3fb950" font-size="12" text-anchor="middle">/home/factory/omp-state/</text>
+  <text x="147" y="205" fill="#8b949e" font-size="11" text-anchor="middle">task-37: config 439B ✓</text>
+  <text x="147" y="220" fill="#8b949e" font-size="11" text-anchor="middle">models 1594B ✓ mcp 228B ✓</text>
+  <rect x="270" y="145" width="185" height="88" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="362" y="167" fill="#e6edf3" font-size="13" text-anchor="middle" font-weight="bold">host fs</text>
+  <text x="362" y="188" fill="#f85149" font-size="12" text-anchor="middle">~/omp-state/task-37/</text>
+  <text x="362" y="205" fill="#8b949e" font-size="11" text-anchor="middle">config.yml  0 B (placeholder)</text>
+  <text x="362" y="220" fill="#8b949e" font-size="11" text-anchor="middle">models.yml  0 B + old *.db</text>
+  <line x1="240" y1="189" x2="268" y2="189" stroke="#f85149" stroke-width="2" marker-end="url(#ar)"/>
+  <text x="254" y="180" fill="#f85149" font-size="14" text-anchor="middle">✕</text>
+  <text x="250" y="262" fill="#f85149" font-size="13" text-anchor="middle">-v source resolves on the HOST →</text>
+  <text x="250" y="280" fill="#f85149" font-size="13" text-anchor="middle">/agent = placeholders → omp:</text>
+  <text x="250" y="298" fill="#f85149" font-size="12" text-anchor="middle">"root: must be an object (was null)"</text>
+  <text x="250" y="330" fill="#8b949e" font-size="12" text-anchor="middle">pre-#39 masked: nested host binds of</text>
+  <text x="250" y="346" fill="#8b949e" font-size="12" text-anchor="middle">config/models overwrote the placeholders —</text>
+  <text x="250" y="362" fill="#8b949e" font-size="12" text-anchor="middle">but #32's staged mcp.json never arrived either</text>
+
+  <!-- AFTER -->
+  <rect x="510" y="90" width="440" height="270" rx="10" fill="#161b22" stroke="#3fb950" stroke-width="1.5"/>
+  <text x="530" y="120" fill="#3fb950" font-size="16" font-weight="bold">AFTER — path-identical mount</text>
+  <rect x="535" y="145" width="185" height="88" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="627" y="167" fill="#e6edf3" font-size="13" text-anchor="middle" font-weight="bold">daemon container</text>
+  <text x="627" y="188" fill="#3fb950" font-size="12" text-anchor="middle">/home/factory/omp-state/</text>
+  <text x="627" y="205" fill="#8b949e" font-size="11" text-anchor="middle">stages config + models</text>
+  <text x="627" y="220" fill="#8b949e" font-size="11" text-anchor="middle">+ mcp.json (600 root)</text>
+  <rect x="750" y="145" width="185" height="88" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="842" y="167" fill="#e6edf3" font-size="13" text-anchor="middle" font-weight="bold">host fs = SAME dir</text>
+  <text x="842" y="188" fill="#3fb950" font-size="12" text-anchor="middle">~/omp-state/task-37/</text>
+  <text x="842" y="205" fill="#8b949e" font-size="11" text-anchor="middle">real configs (placeholders</text>
+  <text x="842" y="220" fill="#8b949e" font-size="11" text-anchor="middle">overwritten each launch)</text>
+  <line x1="720" y1="189" x2="748" y2="189" stroke="#3fb950" stroke-width="2" marker-end="url(#ag)"/>
+  <text x="734" y="180" fill="#3fb950" font-size="14" text-anchor="middle">✓</text>
+  <text x="730" y="262" fill="#3fb950" font-size="13" text-anchor="middle">task container /agent = same dir →</text>
+  <text x="730" y="280" fill="#3fb950" font-size="13" text-anchor="middle">omp reads real config as file owner;</text>
+  <text x="730" y="298" fill="#3fb950" font-size="13" text-anchor="middle">Trilium mcp.json finally arrives</text>
+  <text x="730" y="330" fill="#8b949e" font-size="12" text-anchor="middle">one compose line: - ${HOME}/omp-state:${HOME}/omp-state</text>
+  <text x="730" y="346" fill="#8b949e" font-size="12" text-anchor="middle">host files stay 600 root — #38's mode rule holds;</text>
+  <text x="730" y="362" fill="#8b949e" font-size="12" text-anchor="middle">verified live: task 37 implementer relaunched clean</text>
+
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#f85149"/>
+    </marker>
+    <marker id="ag" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#3fb950"/>
+    </marker>
+  </defs>
+</svg>
