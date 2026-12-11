@@ -167,7 +167,7 @@ def verdict(seed, body, owner="Ajohnson-1", name="factory"):
             return code, buf.getvalue()
         finally:
             judge.base_sibling = real_sibling
-            assert os.getcwd() == repo_dir
+            assert os.path.realpath(os.getcwd()) == os.path.realpath(repo_dir)
 
 
 def behind_base(seed, head_paths, master_paths):
@@ -296,6 +296,31 @@ class JudgeDecisions(unittest.TestCase):
             seed.touch("scripts/x.py")
             code, out = verdict(seed, body)
             self.assertEqual(code, 0, out)
+
+    def test_rename_out_of_protected_path_is_flagged(self):
+        # The 2026-12-11 audit bypass: `--name-only` lists only a rename's
+        # destination, so renaming the protected registry to an innocuous
+        # path (and editing it there) passed this judge. Both sides of an
+        # R entry are touches now.
+        with SeededRepo() as seed:
+            git(["mv", "config/repos.toml", "config/moved.toml"], seed.dir)
+            with open(os.path.join(seed.dir, "config/moved.toml"), "a") as fh:
+                fh.write("# gutted\n")
+            git(["add", "-A"], seed.dir)
+            git(["commit", "-q", "-m", "rename-out"], seed.dir)
+            code, out = verdict(seed, "body")
+            self.assertEqual(code, 1, f"rename-out must fail undeclared: {out}")
+            self.assertIn("config/repos.toml", out)
+            code, out = verdict(seed, "changes\nProtected paths: config/repos.toml")
+            self.assertEqual(code, 0, out)
+
+    def test_name_status_z_parser(self):
+        out = "M\0plain.txt\0R100\0old name.txt\0new name.txt\0A\0added.txt\0"
+        self.assertEqual(
+            judge.parse_name_status_z(out),
+            ["plain.txt", "old name.txt", "new name.txt", "added.txt"],
+        )
+        self.assertEqual(judge.parse_name_status_z(""), [])
 
     def test_required_env_missing_is_infra_error(self):
         with SeededRepo() as seed:

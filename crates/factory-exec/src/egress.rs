@@ -13,8 +13,8 @@
 //! DOCKER-USER:    -s 172.30.0.0/16 -j FACTORY-Egress-A        (position 1)
 //! FACTORY-Egress-A:
 //!   -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT (replies, not new paths)
-//!   -p udp --dport 53 -j ACCEPT                          (DNS: resolve, not exfiltrate)
-//!   -p tcp --dport 53 -j ACCEPT
+//!   -p udp -d 127.0.0.11 --dport 53 -j ACCEPT            (DNS to docker's embedded resolver only)
+//!   -p tcp -d 127.0.0.11 --dport 53 -j ACCEPT
 //!   -p tcp -d <ip> --dport <port> -m comment --comment factory-launch:<name> -j ACCEPT
 //!     (one per resolved target of EVERY live launch; §2 semantics below)
 //!   -j DROP                                              (deny-by-default)
@@ -28,9 +28,12 @@
 //!   records and clients pick any, so first-IP-only failed the live probe.
 //! - The chain is rebuilt before every launch: the daemon may restart
 //!   against a clean host, and a stale rule must never be load-bearing.
-//! - DNS stays open on purpose: resolution is a read of public records, not
-//!   an egress path (an agent resolving a name it cannot reach exfiltrates
-//!   a label at most; the DROP on tcp keeps the blast radius there).
+//! - DNS is pinned to docker's embedded resolver (`127.0.0.11`, the
+//!   address containers on a user network read from resolv.conf) —
+//!   2026-12-11 audit: unrestricted udp/tcp 53 to ANY destination is a
+//!   bidirectional tunnel (query labels to an attacker authoritative
+//!   server exfiltrate at full rate), not mere resolution. Queries to
+//!   every other destination fall to the DROP.
 //!
 //! Two rebuild properties the M4 review found missing (findings 1/2), now
 //! pinned by the protocol below and its fake-runner tests:
@@ -96,6 +99,12 @@ use crate::{ExecError, TaskSpec, BASELINE_EGRESS, TASK_NETWORK, TASK_NETWORK_SUB
 /// then the jump flips. Neither name is privileged: the live one is
 /// whatever DOCKER-USER points at (crash-tolerant discovery).
 pub const EGRESS_CHAINS: [&str; 2] = ["FACTORY-Egress-A", "FACTORY-Egress-B"];
+
+/// Docker's embedded DNS resolver address on user-defined networks:
+/// the only `--dport 53` destination the egress chain ACCEPTs. The
+/// resolver itself recurses upstream host-side; task containers never
+/// speak DNS to anyone else.
+pub const EMBEDDED_DNS_IP: &str = "127.0.0.11";
 
 /// The round-1 single-generation chain name. Hosts upgraded from it still
 /// carry the chain and/or its `DOCKER-USER` subnet jump; the parsers do not
@@ -508,7 +517,8 @@ pub fn egress_restore_body(
         "-A {chain} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n"
     ));
     body.push_str(&format!(
-        "-A {chain} -p udp --dport 53 -j ACCEPT\n-A {chain} -p tcp --dport 53 -j ACCEPT\n"
+        "-A {chain} -p udp -d {dns} --dport 53 -j ACCEPT\n-A {chain} -p tcp -d {dns} --dport 53 -j ACCEPT\n",
+        dns = EMBEDDED_DNS_IP
     ));
     for rule in foreign {
         body.push_str(&format!("-A {chain} {rule}\n"));
@@ -1255,8 +1265,8 @@ mod tests {
 :FACTORY-Egress-B - [0:0]
 -F FACTORY-Egress-B
 -A FACTORY-Egress-B -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
--A FACTORY-Egress-B -p udp --dport 53 -j ACCEPT
--A FACTORY-Egress-B -p tcp --dport 53 -j ACCEPT
+-A FACTORY-Egress-B -p udp -d 127.0.0.11 --dport 53 -j ACCEPT
+-A FACTORY-Egress-B -p tcp -d 127.0.0.11 --dport 53 -j ACCEPT
 -A FACTORY-Egress-B -p tcp -d 151.101.1.183 --dport 443 -m comment --comment factory-launch:factory-task2-check0 -j ACCEPT
 -A FACTORY-Egress-B -p tcp -d 140.82.112.9 --dport 443 -m comment --comment factory-launch:factory-task9-implementer-2 -j ACCEPT
 -A FACTORY-Egress-B -j DROP
@@ -1345,8 +1355,8 @@ COMMIT
 
     const LIVE_A: &str = "\
 -A FACTORY-Egress-A -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
--A FACTORY-Egress-A -p udp --dport 53 -j ACCEPT
--A FACTORY-Egress-A -p tcp --dport 53 -j ACCEPT
+-A FACTORY-Egress-A -p udp -d 127.0.0.11 --dport 53 -j ACCEPT
+-A FACTORY-Egress-A -p tcp -d 127.0.0.11 --dport 53 -j ACCEPT
 -A FACTORY-Egress-A -p tcp -d 151.101.1.183 --dport 443 -m comment --comment factory-launch:factory-task2-check0 -j ACCEPT
 -A FACTORY-Egress-A -j DROP
 ";

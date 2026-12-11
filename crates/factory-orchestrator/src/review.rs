@@ -32,8 +32,8 @@ use factory_store::{CheckObservation, PlanRow, RunStatusName, Store, StoreError}
 use factory_verify::{consolidate, readiness, security_triggers, SecurityTrigger};
 
 use crate::flow::{
-    agent_env, agent_mounts, budget_exhausted, checkout_store_mount, escalate_budget, finding_line,
-    llm_egress, parse_acceptance_criteria, read_prompt_file, review_guide_mount,
+    agent_env, agent_mounts, budget_exhausted, checkout_store_mounts, escalate_budget,
+    finding_line, llm_egress, parse_acceptance_criteria, read_prompt_file, review_guide_mount,
     AGENT_TIMEOUT_SECS,
 };
 use crate::flow::{Deps, FlowError, StepOutcome};
@@ -194,8 +194,8 @@ pub fn drive_review_cycle(
     // (11A §6): the repo's declared secret NAMES against this process's
     // env (values live only in the daemon env; an unset knob pairs empty —
     // never a wrong value), plus the daemon's GitHub credential content.
-    // Mirrors the worker/CLI construction; the per-mint `task_token` pair
-    // belongs to the implementer launch, never a reviewer's.
+    // Mirrors the worker/CLI construction. Reviewer containers carry
+    // no credential, so there is no per-launch pair to merge.
     let traces_redactions: Vec<(String, String)> = cfg
         .secrets
         .iter()
@@ -571,16 +571,9 @@ fn apply_merge_observation(
         watch_append(store, task_id, &event, &key, out)?;
     }
     if store.project(task_id)?.state == TaskState::Merged {
-        // Revoke-on-terminal (11A §5): a merged task never launches again,
-        // so every un-revoked mint dies here — token file removed and the
-        // `token_mints` row stamped (the pair-delete lives in
-        // `flow::revoke_task_tokens`; an absent file is still a revoke).
-        let revoked = crate::flow::revoke_task_tokens(store, task_id);
+        // No credential dies here: task containers carry none
+        // (2026-12-11 audit) — closeout is pure event bookkeeping.
         writeln!(out, "task {task_id}: PR merged at {sha} — task closed")?;
-        writeln!(
-            out,
-            "task {task_id}: revoked {revoked} minted task token(s)"
-        )?;
         return Ok(StepOutcome::Merged);
     }
     Ok(StepOutcome::Waiting)
@@ -1431,7 +1424,7 @@ pub fn spot_audit_pass(
 /// the review guide read-only at `/review-guide`, GitHub egress + the one
 /// `RuntimeLlm` destination (the daemon-config model endpoint, 11A §2/§3:
 /// every networked omp launch needs it, and it is config, never
-/// agent-chosen), NO token bind (the mint is implementer-only, 11A §5),
+/// agent-chosen), NO credential of any kind (2026-12-11 audit),
 /// and NO cache volumes (nothing compiles).
 fn reviewer_launch(
     cfg: &RepoConfig,
@@ -1446,7 +1439,7 @@ fn reviewer_launch(
     // Shared helpers, not re-inlined literals (M4-review nit 23): the
     // status preview of this identity builds the exact same mounts from
     // the exact same functions.
-    mounts.push(checkout_store_mount(cfg, true));
+    mounts.extend(checkout_store_mounts(cfg, task_id, false));
     mounts.push(review_guide_mount());
     Ok(OmpLaunch {
         runner_image: cfg.runner_image.clone(),
@@ -1464,9 +1457,7 @@ fn reviewer_launch(
         // (M4-review nit 23), never a re-inlined EgressDest.
         egress: llm_egress(llm_endpoint).into_iter().collect(),
         // No credential crosses into a reviewer container: read-only
-        // identity, the mint is implementer-only (11A §5).
-        token_file: None,
-        token_content: None,
+        // identity, and no role carries one any more (11A §5).
         container_name: format!("factory-task{task_id}-{role_name}-{attempt}"),
     })
 }
@@ -2693,7 +2684,7 @@ mod tests {
     fn matching_head_at_merge_closes_the_row_exactly_as_today() {
         // The happy path pins today's behavior behind the gate: heads
         // match → the closeout runs exactly as before — `StepOutcome::
-        // Merged`, the row terminal, the closeout + revoke lines printed,
+        // Merged`, the row terminal, the closeout line printed,
         // the replay ending in `Merged { sha }`.
         use factory_core::repo::parse_registry;
         let repos = parse_registry(TRI_REVIEWER_REGISTRY).expect("registry parses");
@@ -2722,10 +2713,6 @@ mod tests {
         assert!(
             log.contains(&format!("PR merged at {merge} — task closed")),
             "the closeout line still prints: {log}"
-        );
-        assert!(
-            log.contains("revoked"),
-            "the token revoke still prints: {log}"
         );
         let replay = store.replay(id).expect("replay");
         assert!(

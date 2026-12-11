@@ -3,7 +3,7 @@
 # ONLY the artifact — no toolchain, no build stage. The multi-stage build
 # committed a multi-GB build layer per rebuild; the host disk is finite and
 # the target volume already is the build cache.
-ARG BASE_IMAGE=debian:bookworm-slim
+ARG BASE_IMAGE=debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 FROM ${BASE_IMAGE}
 # docker-cli: task containers are launched as siblings on the mounted socket;
 # openssh-client: git push over the deploy key (11A §3); iptables+nftables+

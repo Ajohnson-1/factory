@@ -279,7 +279,7 @@ fn collapse_pem_blocks(text: &str) -> String {
 }
 
 /// Every pattern hit on one line replaced with `[redacted:pattern]`.
-/// Matcher spans are collected from all four matchers, sorted, and applied
+/// Matcher spans are collected from all six matchers, sorted, and applied
 /// right-anchored; a span overlapping an earlier accepted one is dropped
 /// (e.g. a gh token inside a quoted `token = "..."` is covered by the
 /// wider kv span). Line content matches verify's per-line input exactly
@@ -290,6 +290,8 @@ fn pattern_line(line: &str) -> String {
         None => (line, ""),
     };
     let mut spans = gh_token_spans(body);
+    spans.extend(github_pat_spans(body));
+    spans.extend(sk_token_spans(body));
     spans.extend(aws_key_spans(body));
     spans.extend(private_key_spans(body));
     spans.extend(secret_kv_spans(body));
@@ -326,6 +328,54 @@ fn gh_token_spans(line: &str) -> Vec<(usize, usize)> {
                 j += 1;
             }
             if j - (i + 4) >= 20 {
+                spans.push((i, j));
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    spans
+}
+
+/// `github_pat_[A-Za-z0-9_]{20,}`, all hits: adapted from
+/// factory-verify's `match_github_pat` (2026-12-11 audit — the
+/// fine-grained shape previously matched nothing in either crate).
+fn github_pat_spans(line: &str) -> Vec<(usize, usize)> {
+    const PREFIX: &[u8] = b"github_pat_";
+    let b = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i + PREFIX.len() <= b.len() {
+        if &b[i..i + PREFIX.len()] == PREFIX {
+            let mut j = i + PREFIX.len();
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                j += 1;
+            }
+            if j - (i + PREFIX.len()) >= 20 {
+                spans.push((i, j));
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    spans
+}
+
+/// `sk-[A-Za-z0-9_-]{16,}`, all hits: adapted from factory-verify's
+/// `match_sk_token`.
+fn sk_token_spans(line: &str) -> Vec<(usize, usize)> {
+    let b = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i + 3 <= b.len() {
+        if b[i] == b's' && b[i + 1] == b'k' && b[i + 2] == b'-' {
+            let mut j = i + 3;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'-') {
+                j += 1;
+            }
+            if j - (i + 3) >= 16 {
                 spans.push((i, j));
                 i = j;
                 continue;
@@ -390,8 +440,8 @@ fn private_key_spans(line: &str) -> Vec<(usize, usize)> {
 
 /// `(?i)(api[_-]?key|secret|token|password)` alternatives, longest-optional
 /// form first — verbatim from factory-verify (8A §5).
-const SECRET_KV_KEYS: [&str; 6] = [
-    "api_key", "api-key", "apikey", "secret", "token", "password",
+const SECRET_KV_KEYS: [&str; 7] = [
+    "api_key", "api-key", "apikey", "secret", "token", "password", "passwd",
 ];
 
 /// `(api[_-]?key|secret|token|password)\s*[:=]\s*['"][^'"]{8,}`, all hits:
@@ -684,6 +734,17 @@ mod tests {
         // valid token class.
         let short = format!("ghp_{} ght_{}", "a".repeat(19), "b".repeat(20));
         assert_eq!(super::redact(&short, &[]), short);
+    }
+
+    #[test]
+    fn pattern_github_pat_and_sk_shapes_redact() {
+        // 2026-12-11 audit: fine-grained PAT + provider key shapes.
+        let pat = format!("pat github_pat_{} end", "a".repeat(30));
+        assert_eq!(super::redact(&pat, &[]), "pat [redacted:pattern] end");
+        let sk = format!("key sk-{} end", "b".repeat(20));
+        assert_eq!(super::redact(&sk, &[]), "key [redacted:pattern] end");
+        let short = "github_pat_short sk-short";
+        assert_eq!(super::redact(short, &[]), short);
     }
 
     #[test]

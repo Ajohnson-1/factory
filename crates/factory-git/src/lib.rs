@@ -49,6 +49,28 @@ pub fn git_workdir(dir: &Path, args: &[&str]) -> Result<String, GitError> {
     run_git(dir, args, None)
 }
 
+/// Command-scope config pins every daemon git invocation carries. The
+/// checkouts these run against are agent-writable (task worktrees), so
+/// repo-local config must never be able to aim execution: hooks and
+/// fsmonitor are the classic vectors (a planted pre-commit hook or
+/// `core.fsmonitor` program in `<checkout>/.git` would otherwise run
+/// daemon-side, as root, on the next commit/merge/status). Command-line
+/// `-c` values outrank local config, and an empty `credential.helper=`
+/// resets any helper list the repo config assembled. `protocol.ext`
+/// stays never: daemon transports are https/ssh/local-path only.
+const GIT_HARDENING_ARGS: &[&str] = &[
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.pager=cat",
+    "-c",
+    "credential.helper=",
+    "-c",
+    "protocol.ext.allow=never",
+];
+
 fn run_git(dir: &Path, args: &[&str], ssh_cmd: Option<&str>) -> Result<String, GitError> {
     let cmd = format!("git -C {} {}", dir.display(), args.join(" "));
     let mut command = Command::new("git");
@@ -59,6 +81,7 @@ fn run_git(dir: &Path, args: &[&str], ssh_cmd: Option<&str>) -> Result<String, G
         // paths its registry config names.
         .arg("-c")
         .arg("safe.directory=*")
+        .args(GIT_HARDENING_ARGS)
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -93,6 +116,7 @@ fn run_git_both(dir: &Path, args: &[&str], ssh_cmd: Option<&str>) -> Result<Stri
     command
         .arg("-c")
         .arg("safe.directory=*")
+        .args(GIT_HARDENING_ARGS)
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -137,11 +161,17 @@ pub fn fetch_url(checkout: &Path, url: &str, ssh_cmd: Option<&str>) -> Result<()
 }
 
 /// The one ssh identity shape the daemon uses for every wire transport.
+/// `GIT_SSH_COMMAND` is parsed by a shell, so both paths are
+/// single-quoted: a registry path containing spaces or metacharacters
+/// must arrive as one literal word, never as shell syntax.
 fn ssh_identity(key_path: &Path, known_hosts: &Path) -> String {
+    fn shell_quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
     format!(
         "ssh -i {} -o UserKnownHostsFile={} -o IdentitiesOnly=yes",
-        key_path.display(),
-        known_hosts.display()
+        shell_quote(&key_path.to_string_lossy()),
+        shell_quote(&known_hosts.to_string_lossy())
     )
 }
 
@@ -426,20 +456,47 @@ pub fn commit_all(worktree: &Path, message: &str) -> Result<String, GitError> {
 
 /// Files this task's commits touch, against the merge-base with the base
 /// branch (what the scope-drift check compares to `protected_paths`).
+///
+/// Rename-aware on purpose: `--name-only` lists only a rename's
+/// destination, so renaming a protected file to an innocuous path (and
+/// editing it there) would slip every protected-path gate that consumes
+/// this list. `--name-status -z` emits both sides of an R/C entry and
+/// NUL-terminates fields, so paths with spaces or newlines survive.
+/// Both sides are returned: the old path is a touch (deletion of the
+/// protected file), the new path is a touch (creation at the new name).
 pub fn touched_paths(worktree: &Path, base_branch: &str) -> Result<Vec<String>, GitError> {
     let out = git_workdir(
         worktree,
         &[
             "diff",
-            "--name-only",
+            "--name-status",
+            "-z",
+            "--find-renames",
             &format!("origin/{base_branch}...HEAD"),
         ],
     )?;
-    Ok(out
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect())
+    Ok(parse_name_status_z(&out))
+}
+
+/// Parse `git diff --name-status -z` output: a flat NUL-separated token
+/// stream of `<status>`, `<path>`[, `<path2>` for R/C], … — statuses may
+/// carry a similarity score (`R100`). Both paths of a rename/copy are
+/// returned, in stream order.
+fn parse_name_status_z(out: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut tokens = out.split('\0').filter(|t| !t.is_empty());
+    while let Some(status) = tokens.next() {
+        let is_pair = status.starts_with('R') || status.starts_with('C');
+        if let Some(p) = tokens.next() {
+            paths.push(p.to_string());
+        }
+        if is_pair {
+            if let Some(p) = tokens.next() {
+                paths.push(p.to_string());
+            }
+        }
+    }
+    paths
 }
 
 /// Unguarded push primitive: caller supplies the exact refspec. `ssh_cmd`
@@ -580,6 +637,40 @@ mod tests {
             sha
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn touched_paths_reports_both_sides_of_a_rename() {
+        // The protected-path gates consume this list: a rename of a
+        // protected file to an innocuous path must still surface the OLD
+        // path, or the rename+edit slips every gate (`--name-only`
+        // listed only the destination — the 2026-12-11 audit bypass).
+        let root = fixture("rename-touched");
+        let repo = root.join("repo");
+        let wt = create_worktree(&repo, &root.join("worktrees"), "testrepo", 9, "master").unwrap();
+        git(&wt, &["mv", "README.md", "renamed-notes.md"]);
+        std::fs::write(wt.join("renamed-notes.md"), "seed\nextra\n").unwrap();
+        commit_all(&wt, "task 9: rename").unwrap();
+        assert_eq!(
+            touched_paths(&wt, "master").unwrap(),
+            vec!["README.md".to_string(), "renamed-notes.md".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn name_status_z_parser_handles_scores_pairs_and_spaces() {
+        let out = "M\0plain.txt\0R100\0old name.txt\0new name.txt\0A\0added.txt\0";
+        assert_eq!(
+            parse_name_status_z(out),
+            vec![
+                "plain.txt".to_string(),
+                "old name.txt".to_string(),
+                "new name.txt".to_string(),
+                "added.txt".to_string()
+            ]
+        );
+        assert!(parse_name_status_z("").is_empty());
     }
 
     #[test]

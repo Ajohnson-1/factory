@@ -44,7 +44,6 @@ mod sqlite;
 pub use redaction::redact;
 pub use sqlite::{
     CheckObservation, CiRollup, FailedCheck, PlanRow, RunRow, RunStatusName, Store, TaskRow,
-    TokenMintRow,
 };
 
 /// M1's event log: in-memory, same transactional surface the SQLite store

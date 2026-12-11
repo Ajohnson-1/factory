@@ -300,4 +300,4 @@ policy; agents never decide it (AGENTS.md #2).
 | infra dies (docker/DNS/git) | retries in place to the bound, then `InfraFault` packet parks the task |
 | corrupt projection after a bad self-mod merge | tick parks the ANOMALY row out of scheduling |
 | human merges factory PR | merge guard parks the row for an explicit resume/abandon |
-| daemon crash mid-mint / mid-`Merged` | boot sweep revokes by `token_mints` rows incl. terminal tasks (defect 7) |
+| daemon crash mid-drive / mid-`Merged` | recovery stops orphan containers; containers carry no credential, so no boot sweep is needed (2026-12-11 audit) |

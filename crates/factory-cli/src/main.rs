@@ -439,11 +439,10 @@ fn cmd_run(
         Ok(id) => id,
         Err(e) => die(format!("cannot create task: {e}")),
     };
-    // 11A §5/§6 launch plumbing for the interactive planning half: the
-    // tokens dir knob (daemon-side mint land; default under $HOME), the
-    // model endpoint as a firewall destination, and the trace-redaction
-    // inventory (repo secret names against this env + the resolved token).
-    let tokens_dir = pick(None, "FACTORY_TOKENS_DIR", &[&home_join("factory-tokens")]);
+    // 11A §6 launch plumbing for the interactive planning half: the
+    // model endpoint as a firewall destination and the trace-redaction
+    // inventory (repo secret names against this env + the resolved
+    // token). No tokens dir: task containers carry no credential.
     let traces_redactions = secret_inventory(&cfg.secrets, &gh_credential);
     let mut deps = Deps {
         store,
@@ -454,7 +453,6 @@ fn cmd_run(
         known_hosts,
         prompts_dir,
         traces_dir,
-        tokens_dir,
         llm_endpoint: llm_endpoint(),
         gh_credential,
     };
@@ -560,7 +558,13 @@ fn load_registry_advisory(config: Option<PathBuf>) -> RegistryAdvice {
 
 fn cmd_approve(db: Option<PathBuf>, task: u64, out: &mut impl Write) {
     let store = open_store(db);
-    let approved = match store.approve_plan(task, "human") {
+    // Audit actor = the OS user (2026-12-11 audit: the hardcoded
+    // "human" made every approval indistinguishable in the trail).
+    let actor = std::env::var("USER")
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| "operator".to_string());
+    let approved = match store.approve_plan(task, &actor) {
         Ok(a) => a,
         Err(e) => die(format!("task {task}: {e}")),
     };
@@ -693,28 +697,16 @@ fn cmd_finding(db: Option<PathBuf>, id: i64) {
     }
 }
 
-/// Credential PRESENCE for the status preview: `resolve_gh`'s ladder
-/// without the death (status never needs a client, only the truth that a
-/// mint is possible) — file source first, env second; blank content counts
-/// as no credential, mirroring the real mint's skip of empty bytes so the
-/// preview prints the honest `token_file: null` row. The CONTENT is never
-/// printed: the spec JSON carries the token_file PATH only (`Mount` has no
-/// value field, so a secret leak through this line is structurally
-/// impossible).
-fn gh_credential_present() -> Option<String> {
-    if let Some(tf) = pick_option_exists(None, "FACTORY_TOKEN_FILE", &["/run/secrets/github_token"])
-    {
-        if let Ok(content) = std::fs::read_to_string(&tf) {
-            let content = content.trim().to_string();
-            if !content.is_empty() {
-                return Some(content);
-            }
-        }
-    }
-    std::env::var("GITHUB_TOKEN")
-        .ok()
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
+/// Strip terminal control characters (C0/C1) from agent-supplied text
+/// before it reaches the operator's terminal (2026-12-11 audit):
+/// escalation summaries and finding text are model output, and raw
+/// ESC/OSC sequences in them would otherwise act on the terminal
+/// (title sets, OSC 52 clipboard writes, hyperlink spoofing) when
+/// `factory status` prints them. Newlines and tabs survive.
+fn stripped(s: &str) -> String {
+    s.chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+        .collect()
 }
 
 /// `factory tui`: the live read-only board over the shared store
@@ -748,12 +740,9 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
     // loaded once, and an unregistered repo just skips those lines.
     let repos = load_registry(None);
     // The effective-spec preview (11A §8) reads the same launch knobs the
-    // flow gets: the tokens dir and model endpoint from the standard ladder,
-    // and credential PRESENCE only — the token VALUE never reaches the
-    // printed JSON (see `gh_credential_present`).
-    let tokens_dir = pick(None, "FACTORY_TOKENS_DIR", &[&home_join("factory-tokens")]);
+    // flow gets: only the model endpoint. Task containers carry no
+    // credential, so the preview needs no credential presence at all.
     let llm = llm_endpoint();
-    let credential = gh_credential_present();
     let _ = writeln!(
         out,
         "{:<4} {:<20} {:<20} {:<5} {:<24} {:<25} pr",
@@ -785,7 +774,7 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
         };
         if let Some(summary) = escalation {
             for line in summary.lines() {
-                let _ = writeln!(out, "    | {line}");
+                let _ = writeln!(out, "    | {}", stripped(line));
             }
         }
         let head = match store.latest_head(row.id) {
@@ -801,14 +790,7 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
         // line skips — same rule as the gate block. Terminal and
         // takeover states dispatch no agents and print none (12A §9).
         if let Some(cfg) = find(&repos, &row.repo) {
-            if let Some(spec) = effective_spec(
-                cfg,
-                &tokens_dir,
-                llm.as_deref(),
-                credential.as_deref(),
-                row.id,
-                row.state,
-            ) {
+            if let Some(spec) = effective_spec(cfg, llm.as_deref(), row.id, row.state) {
                 let json = match serde_json::to_string(&spec) {
                     Ok(j) => j,
                     Err(e) => die(format!("task {}: cannot serialize spec: {e}", row.id)),
@@ -1363,7 +1345,15 @@ fn resolve_deploy_spec(deploy: &DeployCfg, require_host: bool) -> Result<DeployS
 fn deploy_runner(spec: &DeploySpec) -> Result<Box<dyn Runner>, ConfigError> {
     match spec.driver {
         Driver::DockerSsh => Ok(Box::new(SshRunner::new(spec)?)),
-        Driver::SelfDriver => Ok(Box::new(LocalRunner::new())),
+        // The self driver validates too (2026-12-11 audit): its LocalRunner
+        // runs `sh -c` templates interpolating the same unquoted registry
+        // strings, so the charset gate must not stop at the ssh seam.
+        // Host PRESENCE stays docker-ssh-only (validate enforces that
+        // itself); this is the character class, for every driver.
+        Driver::SelfDriver => {
+            spec.validate()?;
+            Ok(Box::new(LocalRunner::new()))
+        }
     }
 }
 
@@ -2030,16 +2020,16 @@ secrets = ["SPEC_REPO_TOKEN"]
     }
 
     /// The launch shape a projected state dispatches (11A §8): every
-    /// plan-pending state previews the planner identity (ro worktree, no
-    /// credential), Approved/Implementing the implementer identity (task
-    /// network, ro token bind on the deterministic future mint path, the
-    /// declared registries egress), the PR-side states the reviewer
-    /// identity, and takeover/terminal states nothing (12A §9).
+    /// plan-pending state previews the planner identity (ro worktree),
+    /// Approved/Implementing the implementer identity (task network,
+    /// writable worktree + nested checkout mounts, the declared
+    /// registries egress), the PR-side states the reviewer identity,
+    /// and takeover/terminal states nothing (12A §9). No identity
+    /// carries a credential of any kind (2026-12-11 audit).
     #[test]
     fn effective_spec_shapes_follow_the_projected_state() {
-        use factory_exec::{EgressDest, EgressSource, NetworkPolicy, TOKEN_CONTAINER_PATH};
+        use factory_exec::{EgressDest, EgressSource, NetworkPolicy};
         let cfg = spec_repo_cfg();
-        let tokens = PathBuf::from("/tokens");
         let llm = "192.168.0.126:8088";
         for state in [
             TaskState::Received,
@@ -2047,15 +2037,11 @@ secrets = ["SPEC_REPO_TOKEN"]
             TaskState::AwaitingAnswer,
             TaskState::AwaitingPlanApproval,
         ] {
-            let spec = effective_spec(&cfg, &tokens, Some(llm), Some("ghp_present"), 7, state)
+            let spec = effective_spec(&cfg, Some(llm), 7, state)
                 .expect("dispatching state has a launch shape");
             assert!(spec.worktree_readonly, "{state:?} mounts /work read-only");
             assert_eq!(spec.worktree, PathBuf::from("/src/SpecRepo"));
             assert_eq!(spec.container_name, "factory-task7-planner-0");
-            assert!(
-                spec.token_file.is_none(),
-                "the mint is implementer-only (11A §5), {state:?}"
-            );
             assert_eq!(
                 spec.egress,
                 vec![EgressDest {
@@ -2064,26 +2050,33 @@ secrets = ["SPEC_REPO_TOKEN"]
                 }]
             );
         }
-        let fake = "ghp_FAKEFAKEFAKEFAKEFAKEFAKEFAKE";
         for state in [TaskState::Approved, TaskState::Implementing] {
-            let spec = effective_spec(&cfg, &tokens, Some(llm), Some(fake), 7, state)
+            let spec = effective_spec(&cfg, Some(llm), 7, state)
                 .expect("dispatching state has a launch shape");
             assert_eq!(spec.container_name, "factory-task7-implementer-0");
             assert_eq!(spec.network, NetworkPolicy::GithubOnly, "{state:?}");
             assert!(!spec.worktree_readonly);
             assert_eq!(spec.worktree, PathBuf::from("/worktrees/specrepo/task-7"));
-            let token = spec.token_file.expect("credential present => token bind");
-            assert!(token.read_only);
-            assert_eq!(token.container, PathBuf::from(TOKEN_CONTAINER_PATH));
-            // The deterministic FUTURE mint path (seq 0); nothing minted.
-            assert_eq!(
-                token.host,
-                PathBuf::from("/tokens/factory-task7-implementer-0.token")
-            );
-            assert!(
-                spec.mounts.contains(&token),
-                "token_file and mounts agree, as at launch"
-            );
+            // Nested checkout mounts, mirroring the real launch: RO base
+            // plus the four RW git subtrees, config/hooks stay RO.
+            assert!(spec
+                .mounts
+                .iter()
+                .any(|m| m.repo_store && m.read_only && m.host == cfg.checkout));
+            for sub in [
+                ".git/objects",
+                ".git/refs",
+                ".git/logs",
+                ".git/worktrees/task-7",
+            ] {
+                assert!(
+                    spec.mounts
+                        .iter()
+                        .any(|m| !m.read_only && m.host.ends_with(sub)),
+                    "{sub} RW mount present: {:?}",
+                    spec.mounts
+                );
+            }
             assert!(spec
                 .egress
                 .iter()
@@ -2095,19 +2088,8 @@ secrets = ["SPEC_REPO_TOKEN"]
                 "registry egress mirrors cfg.registries: {:?}",
                 spec.egress
             );
-            // No credential = the honest null row, mirroring the real
-            // mint's skip of an absent or blank credential.
-            for cred in [None, Some("   ")] {
-                assert!(
-                    effective_spec(&cfg, &tokens, Some(llm), cred, 7, state)
-                        .expect("shape exists without a credential")
-                        .token_file
-                        .is_none(),
-                    "no credential => token_file None"
-                );
-            }
             // Unset endpoint = baseline-only, exactly like the real launch.
-            let bare = effective_spec(&cfg, &tokens, None, Some(fake), 7, state).expect("shape");
+            let bare = effective_spec(&cfg, None, 7, state).expect("shape");
             assert!(bare
                 .egress
                 .iter()
@@ -2115,18 +2097,10 @@ secrets = ["SPEC_REPO_TOKEN"]
         }
         // The reviewer identity for the PR-side states: ro worktree + the
         // ro review-guide mirror, model egress only, no credential.
-        let spec = effective_spec(
-            &cfg,
-            &tokens,
-            Some(llm),
-            Some(fake),
-            7,
-            TaskState::ChecksAndReview,
-        )
-        .expect("reviewer shape");
+        let spec =
+            effective_spec(&cfg, Some(llm), 7, TaskState::ChecksAndReview).expect("reviewer shape");
         assert!(spec.worktree_readonly);
         assert_eq!(spec.container_name, "factory-task7-correctness-0");
-        assert!(spec.token_file.is_none());
         assert!(spec
             .mounts
             .iter()
@@ -2147,58 +2121,30 @@ secrets = ["SPEC_REPO_TOKEN"]
             TaskState::Escalated,
         ] {
             assert!(
-                effective_spec(&cfg, &tokens, Some(llm), Some(fake), 7, state).is_none(),
+                effective_spec(&cfg, Some(llm), 7, state).is_none(),
                 "{state:?} dispatches no agents (12A §9)"
             );
         }
     }
 
-    /// The audit line must never carry the secret: the implementer spec's
-    /// JSON names the token's PATH, and walking every string in the
-    /// serialization proves no TaskSpec field can hold the VALUE — the
-    /// token bind is a `Mount`, whose four fields are paths and a flag.
+    /// The audit line carries no credential field at all (2026-12-11
+    /// audit): `TaskSpec` has no token field, so the printed JSON
+    /// structurally cannot leak a secret value — the strongest form of
+    /// the old "path audited, value never serializes" guarantee.
     #[test]
-    fn spec_json_carries_the_token_path_never_its_value() {
-        let fake = "ghp_FAKEFAKEFAKEFAKEFAKEFAKEFAKE";
-        let spec = effective_spec(
-            &spec_repo_cfg(),
-            &PathBuf::from("/tokens"),
-            None,
-            Some(fake),
-            7,
-            TaskState::Implementing,
-        )
-        .expect("implementer shape");
+    fn spec_json_carries_no_credential_field() {
+        let spec = effective_spec(&spec_repo_cfg(), None, 7, TaskState::Implementing)
+            .expect("implementer shape");
         let json = serde_json::to_string(&spec).expect("TaskSpec serializes");
-        assert!(json.contains("factory-task7-implementer-0.token"));
         assert!(
-            !json.contains(fake),
-            "the PATH is audited, the VALUE never serializes: {json}"
+            !json.contains("token"),
+            "no credential field or mount serializes: {json}"
         );
-        fn strings<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
-            match v {
-                serde_json::Value::String(s) => out.push(s),
-                serde_json::Value::Array(items) => items.iter().for_each(|x| strings(x, out)),
-                serde_json::Value::Object(map) => map.values().for_each(|x| strings(x, out)),
-                _ => {}
-            }
-        }
         let value = serde_json::to_value(&spec).expect("to_value");
-        let mut all = Vec::new();
-        strings(&value, &mut all);
         assert!(
-            all.iter().all(|s| !s.contains(fake)),
-            "no string anywhere in the spec holds the token"
+            value.get("token_file").is_none(),
+            "the token_file field is gone from the spec shape"
         );
-        let token = value.get("token_file").expect("token_file present");
-        let mut keys: Vec<&str> = token
-            .as_object()
-            .expect("token bind is an object")
-            .keys()
-            .map(String::as_str)
-            .collect();
-        keys.sort();
-        assert_eq!(keys, ["container", "host", "read_only", "repo_store"]);
     }
 
     /// `factory status` prints the effective launch shape as one compact
@@ -2248,8 +2194,8 @@ secrets = ["SPEC_REPO_TOKEN"]
             "the model endpoint is audited: {line}"
         );
         assert!(
-            line.contains("\"token_file\":null"),
-            "planner carries no credential: {line}"
+            !line.contains("token"),
+            "no credential field on any launch shape: {line}"
         );
         // The M5 outcome aggregate under the table: nothing merged or
         // regressed in this store, and the fixture registry omits the

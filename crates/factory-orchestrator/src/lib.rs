@@ -20,11 +20,11 @@ pub mod flow;
 pub mod review;
 pub mod worker;
 
-/// The crate-root surfaces: every caller that ends a task's right to its
-/// minted launch credential — flow returns, worker recovery/stop, review
-/// merge — goes through `revoke_task_tokens` (docs/specs/11A §5);
-/// `effective_spec` is the status preview of the launch shape (11A §8).
-pub use flow::{effective_spec, revoke_task_tokens};
+/// The crate-root surface: `effective_spec` is the status preview of
+/// the launch shape (11A §8). (Per-launch token revocation left with
+/// the mint itself in the 2026-12-11 audit — containers carry no
+/// credential.)
+pub use flow::effective_spec;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

@@ -128,6 +128,10 @@ protected_paths = [
   "Makefile",
   "Dockerfile",
   "RewritePlan.md",
+  "Cargo.toml",
+  "Cargo.lock",
+  ".gitmodules",
+  "images/**",
   "docs/specs/**",
   "crates/factory-core/**",
   "crates/factory-orchestrator/**",
@@ -137,6 +141,8 @@ protected_paths = [
   "crates/factory-git/**",
   "crates/factory-github/**",
   "crates/factory-agent/**",
+  "crates/factory-deploy/**",
+  "crates/factory-tui/**",
 ]
 env_allowlist = ["PATH", "HOME", "CARGO_TARGET_DIR", "GIT_TERMINAL_PROMPT", "PI_CODING_AGENT_DIR"]
 required_checks = ["policy-recheck"]

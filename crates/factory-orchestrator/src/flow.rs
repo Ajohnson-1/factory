@@ -12,12 +12,10 @@
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
 use factory_agent::{
     parse_implementer, parse_planner, ImplementerVerdict, OmpAdapter, OmpLaunch, RunStatus,
     RuntimeError, VisualEvidence,
 };
-use factory_core::budget::default_budgets;
 use factory_core::event::{EscalationReason, FailureKind, InterruptReason, TaskEvent};
 use factory_core::finding::{Finding, FindingClass};
 use factory_core::plan::{hash_body, scope_drift};
@@ -25,8 +23,7 @@ use factory_core::repo::RepoConfig;
 use factory_core::state::{TaskState, TransitionError};
 use factory_core::tier::RiskTier;
 use factory_exec::{
-    CacheVolume, DockerSandbox, EgressDest, EgressSource, ExecError, Mount, NetworkPolicy,
-    TaskSpec, TOKEN_CONTAINER_PATH,
+    CacheVolume, DockerSandbox, EgressDest, EgressSource, ExecError, Mount, NetworkPolicy, TaskSpec,
 };
 use factory_github::{
     host_pr_image, pr_body, render_visuals, resolve_gist_token, GitHub, OctoGist, PrHead,
@@ -58,21 +55,16 @@ pub struct Deps {
     pub known_hosts: PathBuf,
     pub prompts_dir: PathBuf,
     pub traces_dir: PathBuf,
-    /// Where per-launch token mints land (11A §5): the
-    /// `FACTORY_TOKENS_DIR` knob, default `$HOME/factory-tokens`, created
-    /// by whoever builds the Deps. The mint is a 0400 file copy of the
-    /// daemon credential bind-mounted into exactly one implementer
-    /// container at `TOKEN_CONTAINER_PATH`.
-    pub tokens_dir: PathBuf,
     /// The runtime model endpoint as a firewall destination (`host:port`
     /// stripped from `FACTORY_LLM_API_BASE`; the egress firewall speaks
     /// bare host literals, 11A §2). The one allowed `RuntimeLlm` entry per
     /// spec; `None` = knob unset = baseline GitHub egress only, which fails
     /// a model call loudly rather than opening a hole.
     pub llm_endpoint: Option<String>,
-    /// The daemon's GitHub credential CONTENT (the token-file/env ladder)
-    /// — the bytes every per-launch mint copies, and a trace-redaction
-    /// value in its own right (11A §6). Never handed to a container as env.
+    /// The daemon's GitHub credential CONTENT (the token-file/env
+    /// ladder) — a trace-redaction value (11A §6). Never handed to a
+    /// container: task containers carry no GitHub credential at all
+    /// (2026-12-11 audit); the daemon pushes over the deploy key.
     pub gh_credential: String,
 }
 
@@ -550,112 +542,17 @@ fn cleanup_containers(names: &[String]) {
     }
 }
 
-/// Revoke every live mint of a task (docs/specs/11A §5): delete each 0400
-/// credential file (`revoke` treats already-gone as success) and stamp the
-/// `token_mints` rows; returns how many mints were revoked. Called on EVERY
-/// flow return path next to `cleanup_containers` (a drive that ended left no
-/// container alive; its credential must not outlive it), before a recovery
-/// re-dispatch (the re-claim earns a FRESH mint, 11A §5), in the worker's
-/// stop handling, and on merge. Hygiene never panics and never fails the
-/// caller: a store fault or a vanished file skips that mint, the count is
-/// just honest about what actually died.
-pub fn revoke_task_tokens(store: &Store, task_id: u64) -> usize {
-    let Ok(mints) = store.open_token_mints(task_id) else {
-        return 0;
-    };
-    let now = Utc::now();
-    let mut revoked = 0;
-    for row in mints {
-        // `revoke` reads only `file`; `minted_at` is the row's audit twin,
-        // reconstructed from the stamp time (the pair-delete keeps the
-        // `TokenMint` shape as the single revoke surface).
-        let mint = factory_github::TokenMint {
-            launch: row.launch.clone(),
-            file: PathBuf::from(&row.file),
-            minted_at: now,
-            expires_at: row.expires_at,
-        };
-        if factory_github::revoke(&mint).is_ok()
-            && store.revoke_token_mint(&row.launch, now).is_ok()
-        {
-            revoked += 1;
-        }
-    }
-    revoked
-}
-
-/// Boot/stop sweep across EVERY un-revoked mint (`token_mints WHERE
-/// revoked_at IS NULL`, all tasks including terminal rows — M4-review
-/// defect 7: an `open_tasks` sweep walks past a mint whose task crashed
-/// between the `Merged` append and its revoke, leaking the credential
-/// forever). Same file+row pair-delete as [`revoke_task_tokens`], once per
-/// open row; returns how many died. Hygiene never fails the caller — but
-/// it never fails SILENTLY either (round-2 item 8): "0 stale" printed over
-/// an unreadable store claimed a clean sweep the store never granted, so
-/// every fault path prints a loud `REVOKER-FAULT` line naming what could
-/// not be done before returning the count.
-pub fn revoke_all_open_tokens(store: &Store, out: &mut impl Write) -> usize {
-    let open = match store.all_open_token_mints() {
-        Ok(open) => open,
-        Err(e) => {
-            let _ = writeln!(
-                out,
-                "REVOKER-FAULT: could not enumerate open token mints ({e}) — \
-                 task tokens may survive this bounce; check token_mints"
-            );
-            return 0;
-        }
-    };
-    let now = Utc::now();
-    let mut revoked = 0;
-    for (_, row) in open {
-        let mint = factory_github::TokenMint {
-            launch: row.launch.clone(),
-            file: PathBuf::from(&row.file),
-            minted_at: now,
-            expires_at: row.expires_at,
-        };
-        if let Err(e) = factory_github::revoke(&mint) {
-            let _ = writeln!(
-                out,
-                "REVOKER-FAULT: revoke for {} failed ({e}) — mint may survive",
-                row.launch
-            );
-            continue;
-        }
-        if let Err(e) = store.revoke_token_mint(&row.launch, now) {
-            let _ = writeln!(
-                out,
-                "REVOKER-FAULT: file for {} revoked but the row stamp failed ({e}) — \
-                 next sweep will retry",
-                row.launch
-            );
-            continue;
-        }
-        revoked += 1;
-    }
-    revoked
-}
-
-/// End of any flow pass, whatever the outcome: containers out, then every
-/// live mint revoked (11A §5 — the credential never outlives the launch it
-/// authorized; the planning half mints nothing, so the revoke is a counted
-/// zero there). Every return path in this module runs exactly this pair;
-/// the count prints when it is non-zero.
+/// End of any flow pass, whatever the outcome: launched containers are
+/// removed. Task containers carry no credential (2026-12-11 audit), so
+/// there is no per-launch secret to revoke here — the store parameter
+/// stays for call-site symmetry with earlier drives.
 fn finish_drive(
-    store: &Store,
-    task_id: u64,
+    _store: &Store,
+    _task_id: u64,
     launched: &[String],
-    out: &mut dyn Write,
+    _out: &mut dyn Write,
 ) -> Result<(), FlowError> {
     cleanup_containers(launched);
-    let revoked = revoke_task_tokens(store, task_id);
-    if revoked > 0 {
-        writeln!(
-            out,
-            "task {task_id}: revoked {revoked} minted task token(s)"
-        )?;
-    }
     Ok(())
 }
 
@@ -704,85 +601,48 @@ fn registry_egress(cfg: &RepoConfig) -> Vec<EgressDest> {
     entries
 }
 
-/// Mint the per-launch credential for one implementer container (docs/
-/// specs/11A §5): a mode-0400 file copy of the daemon's repo-scoped
-/// credential, TTL = the task tier's `Budget::wall_clock_secs` (a token
-/// never outlives the run it authorizes), tracked in `token_mints` BEFORE
-/// the launch, bind-mounted read-only at `TOKEN_CONTAINER_PATH`. Returns
-/// (mount, content): the content rides the launch for trace redaction only
-/// (11A §6) — never env, never argv. An empty `gh_credential` (the ladder
-/// found no token at all) mints nothing and returns `(None, None)`: the
-/// spec's `token_file: None` row means exactly "this launch carries no
-/// credential", the honest shape instead of a doomed mint of empty bytes
-/// (which `mint_token` itself refuses).
-fn mint_task_token(
-    store: &Store,
-    tokens_dir: &Path,
-    task_id: u64,
-    launch: &str,
-    tier: RiskTier,
-    gh_credential: &str,
-) -> Result<(Option<Mount>, Option<String>), FlowError> {
-    if gh_credential.trim().is_empty() {
-        return Ok((None, None));
-    }
-    let budgets = default_budgets();
-    let ttl_secs = match tier {
-        RiskTier::Tier1 => budgets.0,
-        RiskTier::Tier2 => budgets.1,
-        RiskTier::Tier3 => budgets.2,
-    }
-    .wall_clock_secs;
-    let mint = factory_github::mint_token(tokens_dir, task_id, launch, ttl_secs, gh_credential)?;
-    // The pair (file, row) must be all-or-nothing: a row insert fault
-    // (SQLite lock — a C2 fault class) after the 0400 file exists would
-    // leak the credential forever, because EVERY revoke path is row-driven
-    // (`token_mints WHERE revoked_at IS NULL`). Undo the file, then
-    // propagate (M4-review defect 7).
-    if let Err(e) = store.insert_token_mint(
-        &mint.launch,
-        task_id,
-        &mint.file.to_string_lossy(),
-        mint.minted_at,
-        mint.expires_at,
-    ) {
-        let _ = factory_github::revoke(&mint);
-        return Err(e.into());
-    }
-    Ok((
-        Some(token_mount(mint.file.clone())),
-        Some(gh_credential.to_string()),
-    ))
-}
-
-/// The read-only credential bind at the reserved container path (11A §5):
-/// minted file on the host, ro at `TOKEN_CONTAINER_PATH`, never the git
-/// store. The real mint (`mint_task_token`) and the status preview
-/// ([`effective_spec`]) share this one construction; the preview's host
-/// path is the deterministic FUTURE mint path, not a live file.
-fn token_mount(host: PathBuf) -> Mount {
-    Mount {
-        host,
-        container: PathBuf::from(TOKEN_CONTAINER_PATH),
-        read_only: true,
-        repo_store: false,
-    }
-}
-
-/// The primary-checkout mount the linked worktree's gitdir needs (live
-/// run 11: without it, git in the container cannot resolve the common dir
-/// at `<checkout>/.git/worktrees/task-N` and the agent invents a private
-/// store with no origin refs). Required at exactly the host path
-/// (container == host, `repo_store: true`) even for the read-only
-/// reviewer identity; the implementer takes it writable, the reviewer and
-/// the status preview mirror it per identity.
-pub(crate) fn checkout_store_mount(cfg: &RepoConfig, read_only: bool) -> Mount {
-    Mount {
+/// The primary-checkout mounts a linked worktree's git identity needs
+/// (live run 11: without them, git in the container cannot resolve the
+/// common dir at `<checkout>/.git/worktrees/task-N` and the agent
+/// invents a private store with no origin refs). Every mount sits at
+/// exactly its host path (`repo_store: true`).
+///
+/// Writable shape (implementer only): the checkout base is READ-ONLY,
+/// and only the four subtrees in-container git actually writes are
+/// re-mounted RW on top — `.git/objects` (new objects),
+/// `.git/refs` (loose ref updates), `.git/logs` (branch reflogs), and
+/// this task's own `.git/worktrees/task-<id>` gitdir (index, HEAD).
+/// `.git/config` and `.git/hooks` stay under the RO base: the agent
+/// can neither plant a hook the daemon would execute on its next
+/// commit/merge (2026-12-11 audit, finding 1) nor rewrite the shared
+/// config (fsmonitor/filter drivers/ssh command). Read-only roles get
+/// the single RO base mount.
+pub(crate) fn checkout_store_mounts(cfg: &RepoConfig, task_id: u64, writable: bool) -> Vec<Mount> {
+    let base = Mount {
         host: cfg.checkout.clone(),
         container: cfg.checkout.clone(),
-        read_only,
+        read_only: true,
         repo_store: true,
+    };
+    if !writable {
+        return vec![base];
     }
+    let mut mounts = vec![base];
+    for sub in [
+        ".git/objects",
+        ".git/refs",
+        ".git/logs",
+        &format!(".git/worktrees/task-{task_id}"),
+    ] {
+        let path = cfg.checkout.join(sub);
+        mounts.push(Mount {
+            host: path.clone(),
+            container: path,
+            read_only: false,
+            repo_store: true,
+        });
+    }
+    mounts
 }
 
 /// The reviewer guide bind (11A §2 "read-only export" row): the guide dir
@@ -805,8 +665,8 @@ pub(crate) fn review_guide_mount() -> Mount {
 /// One planner run: repo checkout read-only at /work, GitHub baseline +
 /// the model endpoint egress (11A §3: every networked omp role needs the
 /// endpoint; the launch is networked because the planner runs `omp`), the
-/// `/agent` scratch plus ro auth files, registry cache warm. NO token
-/// bind: the planner writes no history (11A §5 — mint is implementer-only).
+/// `/agent` scratch plus ro auth files, registry cache warm. No
+/// credential of any kind: the planner writes no history.
 fn planner_launch(
     cfg: &RepoConfig,
     traces_dir: &Path,
@@ -823,44 +683,24 @@ fn planner_launch(
         cache_volumes: cargo_caches(cfg, false),
         network: NetworkPolicy::GithubOnly,
         egress: llm_egress(llm_endpoint).into_iter().collect(),
-        token_file: None,
-        token_content: None,
         container_name: format!("factory-task{task_id}-planner-{seq}"),
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn implementer_launch(
     cfg: &RepoConfig,
-    store: &Store,
-    tokens_dir: &Path,
     llm_endpoint: Option<&str>,
-    gh_credential: &str,
     traces_dir: &Path,
     task_id: u64,
     worktree: &Path,
     seq: u32,
-    tier: RiskTier,
 ) -> Result<OmpLaunch, FlowError> {
     let mut mounts = agent_mounts(traces_dir, task_id)?;
-    mounts.push(checkout_store_mount(cfg, false));
-    // 11A §5: exactly the implementer identity carries a credential — the
-    // per-launch mint, tracked and revoked by the flow. The minted `Mount`
-    // appears BOTH as `token_file` and in `mounts` (the one container path
-    // `/run/secrets/task_token` is reserved for it; `spec_violations`
-    // enforces the pairing at launch).
-    let container_name = format!("factory-task{task_id}-implementer-{seq}");
-    let (token_file, token_content) = mint_task_token(
-        store,
-        tokens_dir,
-        task_id,
-        &container_name,
-        tier,
-        gh_credential,
-    )?;
-    if let Some(mount) = &token_file {
-        mounts.push(mount.clone());
-    }
+    mounts.extend(checkout_store_mounts(cfg, task_id, true));
+    // No credential (2026-12-11 audit): the implementer commits locally
+    // on the task branch; the daemon pushes over the deploy key and
+    // owns branch/PR/merge. A copied PAT in this container was pure
+    // surplus capability — prompt restraint was its only guard.
     let egress = llm_egress(llm_endpoint)
         .into_iter()
         .chain(registry_egress(cfg))
@@ -874,11 +714,17 @@ fn implementer_launch(
         cache_volumes: cargo_caches(cfg, true),
         network: NetworkPolicy::GithubOnly,
         egress,
-        token_file,
-        token_content,
-        container_name,
+        container_name: format!("factory-task{task_id}-implementer-{seq}"),
     })
 }
+
+/// Wall-clock bound for one registry check command (2026-12-11 audit):
+/// checks previously ran unbounded inside `bash -c`, so agent-written
+/// test code that hung wedged the daemon tick loop until a human
+/// removed the container (the heartbeat kill set covers agent runs,
+/// not checks). `timeout` in argv position keeps the bound mechanical;
+/// expiry exits 124, which the check loop treats as an ordinary red.
+pub(crate) const CHECK_TIMEOUT_SECS: u64 = 1800;
 
 pub(crate) fn check_spec(
     cfg: &RepoConfig,
@@ -906,15 +752,21 @@ pub(crate) fn check_spec(
         worktree_readonly: false,
         // Non-login shell: `bash -lc` re-sources /etc/profile, which
         // resets PATH and hides /usr/local/cargo/bin from every check
-        // (live run 9: all checks died with 127).
-        command: vec!["bash".into(), "-c".into(), command.to_string()],
+        // (live run 9: all checks died with 127). The `timeout` bound
+        // rides in argv (see CHECK_TIMEOUT_SECS).
+        command: vec![
+            "timeout".into(),
+            CHECK_TIMEOUT_SECS.to_string(),
+            "bash".into(),
+            "-c".into(),
+            command.to_string(),
+        ],
         env_assignments: env,
         allow_credential_env: false,
         // 11A §2/§5: checks reach the registry hosts only (no model call,
         // no credential: bash gates never push); the GitHub baseline is
         // always open and never needs declaring.
         egress: registry_egress(cfg),
-        token_file: None,
     }
 }
 
@@ -939,42 +791,30 @@ fn agent_spec_env(cargo: bool) -> Vec<(String, String)> {
 ///
 /// * `Received|Planning|AwaitingAnswer|AwaitingPlanApproval` — the
 ///   PLANNER identity: repo checkout read-only at `/work`, GitHub
-///   baseline + the one model-endpoint egress, no credential (the mint
-///   is implementer-only, 11A §5).
+///   baseline + the one model-endpoint egress, no credential.
 /// * `Approved|Implementing` — the IMPLEMENTER identity: the same env,
 ///   cache volumes, network, and egress ([`implementer_launch`] shares
-///   [`token_mount`] / [`checkout_store_mount`] / [`registry_egress`]
-///   with the real launch, so the two cannot drift), worktree writable
-///   plus the checkout gitdir mount, and the token bind when a
-///   credential exists.
+///   [`checkout_store_mounts`] / [`registry_egress`] with the real
+///   launch, so the two cannot drift), worktree writable plus the
+///   checkout gitdir mounts, and NO credential of any kind
+///   (2026-12-11 audit: the daemon pushes over the deploy key).
 /// * `PrOpen|ChecksAndReview|AwaitingMerge` — the REVIEWER identity:
 ///   read-only worktree + read-only checkout and review-guide mounts,
 ///   model egress, no credential. `review::reviewer_launch` is the
 ///   ground truth for this row; both build their mounts from the SAME
-///   helpers ([`checkout_store_mount`], [`review_guide_mount`]), so the
+///   helpers ([`checkout_store_mounts`], [`review_guide_mount`]), so the
 ///   preview and the launch cannot drift (M4-review nit 23).
 ///
 /// Honest-preview caveats (the SHAPE is exact; these are not live facts):
-/// the implementer `token_file` names the deterministic FUTURE mint path
-/// `tokens_dir/factory-task<id>-implementer-0.token` (the
-/// `factory_github::mint_token` naming rule at seq 0) — nothing is
-/// minted here and no TTL/store row is asserted; a blank `gh_credential`
-/// mirrors the real mint's skip of empty bytes and prints the
-/// `token_file: null` "no credential" row, exactly like `None`. The
-/// `/agent` scratch + auth-file mounts derive from the traces-dir knob,
+/// the `/agent` scratch + auth-file mounts derive from the traces-dir knob,
 /// which this preview never sees: they are plumbing, not policy, so the
 /// preview omits them; the audited fields (worktree, readonly, network,
-/// egress, token bind, caches, env) are the launch's. `command` is empty
+/// egress, caches, env) are the launch's. `command` is empty
 /// because the prompt and timeout are task content status does not have
-/// (`spec_violations` judges commands only at launch, never here). The
-/// token VALUE is structurally unserializable: `Mount` carries paths
-/// only and `TaskSpec` has no credential-value field, so the printed
-/// JSON can never leak the secret.
+/// (`spec_violations` judges commands only at launch, never here).
 pub fn effective_spec(
     cfg: &RepoConfig,
-    tokens_dir: &std::path::Path,
     llm_endpoint: Option<&str>,
-    gh_credential: Option<&str>,
     task_id: u64,
     state: TaskState,
 ) -> Option<TaskSpec> {
@@ -993,26 +833,17 @@ pub fn effective_spec(
             Vec::new(),
             cargo_caches(cfg, false),
             llm_egress(llm_endpoint).into_iter().collect::<Vec<_>>(),
-            None,
         ),
         TaskState::Approved | TaskState::Implementing => {
-            let token_file = gh_credential
-                .filter(|content| !content.trim().is_empty())
-                .map(|_| {
-                    token_mount(
-                        tokens_dir.join(format!("factory-task{task_id}-implementer-0.token")),
-                    )
-                });
             let mut egress = llm_egress(llm_endpoint).into_iter().collect::<Vec<_>>();
             egress.extend(registry_egress(cfg));
             (
                 "implementer".to_string(),
                 worktree,
                 false,
-                vec![checkout_store_mount(cfg, false)],
+                checkout_store_mounts(cfg, task_id, true),
                 cargo_caches(cfg, true),
                 egress,
-                token_file,
             )
         }
         TaskState::PrOpen | TaskState::ChecksAndReview | TaskState::AwaitingMerge => {
@@ -1021,7 +852,8 @@ pub fn effective_spec(
                 .first()
                 .cloned()
                 .unwrap_or_else(|| "reviewer".into());
-            let mounts = vec![checkout_store_mount(cfg, true), review_guide_mount()];
+            let mut mounts = checkout_store_mounts(cfg, task_id, false);
+            mounts.push(review_guide_mount());
             (
                 role,
                 worktree,
@@ -1029,19 +861,13 @@ pub fn effective_spec(
                 mounts,
                 Vec::new(),
                 llm_egress(llm_endpoint).into_iter().collect::<Vec<_>>(),
-                None,
             )
         }
         // `HumanTakeover` (the daemon parks it) and every terminal state
         // dispatch no agents (12A §9): nothing to audit.
         _ => return None,
     };
-    let (role, worktree, worktree_readonly, mut mounts, cache_volumes, egress, token_file) = shape;
-    // `token_file` and `mounts` agree exactly as at launch (the flow
-    // mirrors the mint the same way; `spec_violations` judges the pair).
-    if let Some(mount) = &token_file {
-        mounts.push(mount.clone());
-    }
+    let (role, worktree, worktree_readonly, mounts, cache_volumes, egress) = shape;
     let env_assignments = agent_spec_env(cfg.cargo);
     // The same name-only allowlist derivation `build_spec` performs.
     let env_allowlist = env_assignments
@@ -1062,7 +888,6 @@ pub fn effective_spec(
         env_assignments,
         allow_credential_env: false,
         egress,
-        token_file,
     })
 }
 
@@ -1114,7 +939,6 @@ pub fn run_task(
         known_hosts: _,
         prompts_dir,
         traces_dir,
-        tokens_dir: _,
         llm_endpoint,
         gh_credential: _,
     } = deps;
@@ -1159,8 +983,13 @@ pub fn run_task(
 /// the scan sees exactly what GitHub sees on the branch.
 fn pr_image_asset(worktree: &Path) -> Result<Option<PrImageAsset>, FlowError> {
     let root = worktree.join("pr-assets");
-    if !root.is_dir() {
-        return Ok(None);
+    // symlink_metadata, not is_dir: a symlinked pr-assets root would
+    // make the daemon read (and gist-upload) files outside the
+    // worktree. Entry-level symlinks below the root are already
+    // skipped by collect_image_assets' DirEntry::file_type checks.
+    match std::fs::symlink_metadata(&root) {
+        Ok(m) if m.file_type().is_dir() => {}
+        _ => return Ok(None),
     }
     let mut candidates: Vec<(String, PathBuf)> = Vec::new();
     collect_image_assets(&root, "pr-assets", &mut candidates)?;
@@ -1208,6 +1037,51 @@ fn collect_image_assets(
     Ok(())
 }
 
+/// Pre-push secret scan (2026-12-11 audit): labels (never values) for
+/// every secret-pattern hit in this task's commit range — added diff
+/// lines plus whole-file contents of touched files (binary diffs carry
+/// no added lines, so the file pass is what catches a credential
+/// committed inside a binary or an unchanged-context line). Files over
+/// 2 MiB are skipped (the patch pass still covers their text hunks).
+/// Returns deduped `secret_in_diff:<where>` labels; the matched secret
+/// text never leaves this function.
+fn prepush_secret_findings(worktree: &Path, base_branch: &str, touched: &[String]) -> Vec<String> {
+    let mut labels: Vec<String> = Vec::new();
+    let mut push_label = |label: String| {
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    };
+    if let Ok(patch) =
+        factory_git::git_workdir(worktree, &["diff", &format!("origin/{base_branch}...HEAD")])
+    {
+        let hits = factory_verify::security_triggers(&patch, &[], &[]);
+        if hits
+            .iter()
+            .any(|h| matches!(h, factory_verify::SecurityTrigger::SecretInDiff(_)))
+        {
+            push_label("secret_in_diff:patch".to_string());
+        }
+    }
+    for path in touched {
+        let full = worktree.join(path);
+        let Ok(meta) = std::fs::metadata(&full) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&full) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        if !factory_verify::secret_patterns_in_text(&text).is_empty() {
+            push_label(format!("secret_in_diff:{path}"));
+        }
+    }
+    labels
+}
+
 /// The daemon's resumable post-approval chain — one pass over the whole
 /// 6-step sequence, each step check-exists-before-create so a crash replays
 /// it from the store and lands on the existing artifact (docs/specs/12A
@@ -1229,9 +1103,8 @@ pub fn drive_implementation(
         known_hosts,
         prompts_dir,
         traces_dir,
-        tokens_dir,
         llm_endpoint,
-        gh_credential,
+        gh_credential: _,
     } = deps;
     let task_id = *task_id;
     let rec = Recorder::new(store.clone(), task_id);
@@ -1392,9 +1265,7 @@ pub fn drive_implementation(
         &rec,
         omp,
         cfg,
-        tokens_dir,
         llm_endpoint.as_deref(),
-        gh_credential,
         traces_dir,
         task_id,
         &worktree,
@@ -1444,9 +1315,7 @@ pub fn drive_implementation(
                     &rec,
                     omp,
                     cfg,
-                    tokens_dir,
                     llm_endpoint.as_deref(),
-                    gh_credential,
                     traces_dir,
                     task_id,
                     &worktree,
@@ -1685,6 +1554,35 @@ pub fn drive_implementation(
         return Ok(StepOutcome::AwaitingPlanApproval);
     }
 
+    // 5.6. Pre-push secret gate (2026-12-11 audit): the review-side
+    // `secret_in_diff` triggers only fire AFTER the branch is pushed,
+    // by which time a committed credential is already published on
+    // GitHub (closing the PR does not unpublish the branch). Scan
+    // before step 6: any hit raises the same security escalation the
+    // review consolidation raises, parks the task Escalated, and
+    // refuses the push. Labels only — matched secret text is never
+    // printed, logged, or stored by this gate.
+    let head_before_push = factory_git::head_sha(&worktree)?;
+    let secret_labels = prepush_secret_findings(&worktree, &cfg.base_branch, &touched);
+    if !secret_labels.is_empty() {
+        for label in &secret_labels {
+            store.raise_security_escalation(task_id, &head_before_push, label, None)?;
+        }
+        rec.record_keyed(
+            &format!("m3:sec:{task_id}:{head_before_push}"),
+            TaskEvent::Escalated {
+                reason: EscalationReason::SecurityFinding,
+            },
+        )?;
+        writeln!(
+            out,
+            "task {task_id}: {} pre-push secret finding(s) at {head_before_push} — push refused, escalated for human ack",
+            secret_labels.len()
+        )?;
+        finish_drive(store, task_id, &launched, out)?;
+        return Ok(StepOutcome::Escalated);
+    }
+
     // 6. Daemon-side push with the deploy key (mechanical master-guard
     // inside factory-git), then the PR. Idempotence: check GitHub for an
     // open PR from the task branch FIRST and adopt it — a crash between
@@ -1889,9 +1787,7 @@ fn run_implementer_attempt(
     rec: &Recorder,
     omp: &mut OmpAdapter,
     cfg: &RepoConfig,
-    tokens_dir: &Path,
     llm_endpoint: Option<&str>,
-    gh_credential: &str,
     traces_dir: &Path,
     task_id: u64,
     worktree: &Path,
@@ -1916,15 +1812,11 @@ fn run_implementer_attempt(
     )?;
     let launch = implementer_launch(
         cfg,
-        store,
-        tokens_dir,
         llm_endpoint,
-        gh_credential,
         traces_dir,
         task_id,
         worktree,
         attempt as u32,
-        tier,
     )?;
     launched.push(launch.container_name.clone());
     // `Err` here (launch/io) leaves the run row `running`: the worker
@@ -3037,9 +2929,7 @@ secrets = []
     #[test]
     fn effective_spec_drops_cargo_env_and_caches_for_a_non_cargo_repo() {
         let mut cfg = drift_repo("drifty"); // fixture parses with cargo defaulting to true
-        let tokens = PathBuf::from("/tokens");
-        let on =
-            effective_spec(&cfg, &tokens, None, None, 1, TaskState::Implementing).expect("spec");
+        let on = effective_spec(&cfg, None, 1, TaskState::Implementing).expect("spec");
         assert!(on
             .cache_volumes
             .iter()
@@ -3049,8 +2939,7 @@ secrets = []
             .iter()
             .any(|(k, _)| k == "CARGO_TARGET_DIR"));
         cfg.cargo = false;
-        let off =
-            effective_spec(&cfg, &tokens, None, None, 1, TaskState::Implementing).expect("spec");
+        let off = effective_spec(&cfg, None, 1, TaskState::Implementing).expect("spec");
         assert!(
             off.cache_volumes.is_empty(),
             "a non-cargo repo gets no cargo caches"
@@ -3063,6 +2952,91 @@ secrets = []
             .env_assignments
             .iter()
             .any(|(k, _)| k == "GIT_TERMINAL_PROMPT"));
+    }
+
+    #[test]
+    fn checkout_store_mounts_writable_shape_keeps_config_and_hooks_readonly() {
+        // 2026-12-11 audit finding 1: the implementer needs RW git
+        // subtrees to commit in-container, but `.git/config` and
+        // `.git/hooks` must stay under the RO base so no planted hook
+        // or config can execute daemon-side.
+        let cfg = drift_repo("drifty");
+        let mounts = checkout_store_mounts(&cfg, 7, true);
+        assert_eq!(mounts.len(), 5, "RO base + 4 RW submounts: {mounts:?}");
+        assert!(mounts[0].read_only && mounts[0].repo_store && mounts[0].host == cfg.checkout);
+        let rw: Vec<String> = mounts
+            .iter()
+            .filter(|m| !m.read_only)
+            .map(|m| m.host.to_string_lossy().into_owned())
+            .collect();
+        for sub in [
+            ".git/objects",
+            ".git/refs",
+            ".git/logs",
+            ".git/worktrees/task-7",
+        ] {
+            assert!(
+                rw.iter().any(|p| p.ends_with(sub)),
+                "{sub} must be RW: {rw:?}"
+            );
+        }
+        for protected in [".git/config", ".git/hooks"] {
+            let target = cfg.checkout.join(protected);
+            assert!(
+                !mounts
+                    .iter()
+                    .filter(|m| !m.read_only)
+                    .any(|m| target.starts_with(&m.host)),
+                "{protected} must not sit under any RW mount"
+            );
+        }
+        // Read-only roles: exactly the RO base.
+        let ro = checkout_store_mounts(&cfg, 7, false);
+        assert_eq!(ro.len(), 1);
+        assert!(ro[0].read_only);
+    }
+
+    #[test]
+    fn check_spec_bounds_command_with_timeout() {
+        let cfg = drift_repo("drifty");
+        let s = check_spec(&cfg, 1, Path::new("/tmp/wt"), 0, "cargo test");
+        assert_eq!(
+            s.command,
+            vec![
+                "timeout".to_string(),
+                CHECK_TIMEOUT_SECS.to_string(),
+                "bash".to_string(),
+                "-c".to_string(),
+                "cargo test".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn prepush_secret_findings_label_files_without_leaking_values() {
+        let dir = std::env::temp_dir().join(format!(
+            "factory-prepush-secret-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("clean.txt"), "hello\n").unwrap();
+        let secret = "github_pat_11ABCDEFGHIJKLMN0aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789abcd";
+        std::fs::write(dir.join("leak.txt"), format!("pat = {secret}\n")).unwrap();
+        let labels = prepush_secret_findings(
+            &dir,
+            "master",
+            &[
+                "clean.txt".to_string(),
+                "leak.txt".to_string(),
+                "gone.txt".to_string(),
+            ],
+        );
+        assert_eq!(labels, vec!["secret_in_diff:leak.txt".to_string()]);
+        assert!(
+            !labels.iter().any(|l| l.contains(secret)),
+            "labels must never carry the secret value"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Seed `total` tasks in `repo`, the first `drifted` of them with a real

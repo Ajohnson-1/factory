@@ -2,7 +2,7 @@
 
 The sandbox and credential model. Enforcement code: `crates/factory-exec/src/lib.rs` (launch-time),
 `crates/factory-verify/src/lib.rs` (pre-PR policy), the CI re-check job (post-hoc), `crates/factory-github`
-(token mint), `crates/factory-store` (trace storage/redaction). Companion documents:
+(daemon-side GitHub API + push), `crates/factory-store` (trace storage/redaction). Companion documents:
 `docs/specs/8A-verification-contracts.md` (what verification decides) and
 `docs/specs/12A-orchestration-recovery.md` (container lifecycle under crash/stop).
 
@@ -24,12 +24,12 @@ any agent's or reviewer's verdict, and `factory-verify` rejects a policy-violati
 
 | Capability | Task container may | Mechanism (never prompt-based) |
 | --- | --- | --- |
-| Filesystem | Read/write **only the task worktree** (bind-mounted rw) + token file | `TaskSpec::mounts` is constructed by the orchestrator, not the agent; host `$HOME`, `~/.ssh`, `.env` are inside `FORBIDDEN_CONTAINER_PATHS` (§4) and cannot be mounted |
+| Filesystem | Read/write **only the task worktree** (bind-mounted rw) | `TaskSpec::mounts` is constructed by the orchestrator, not the agent; host `$HOME`, `~/.ssh`, `.env` are inside `FORBIDDEN_CONTAINER_PATHS` (§4) and cannot be mounted |
 | Shell | Arbitrary commands **only inside the container** | Every `AgentRuntime::invoke` (planner, implementer, both reviewers) executes in the runner container (`factory-exec`); the host binary is never invoked directly; dev-mode `systemd-run` sits behind the same trait with the same spec checks |
-| git | Push/commit **only the task branch** `factory/task-<id>`, in its own worktree | One worktree + one branch per task (`factory-git`); the minted token (§3) physically cannot write the default branch; other checkouts are not mounted |
-| GitHub | Create/update branch and PR for this repo only | **Short-lived, repo-scoped, task-scoped token via file mount — never an env var** (§5); branch protection forbids push to `master`/`main`, merge, and settings changes |
+| git | Commit **only the task branch** `factory/task-<id>`, in its own worktree; push is daemon-only | One worktree + one branch per task (`factory-git`); the daemon pushes over the deploy key behind a mechanical `factory/task-` namespace guard; containers hold no credential (§5) and the checkout's `.git/config`+`.git/hooks` sit under a read-only mount for every role |
+| GitHub | Nothing directly — all GitHub API traffic is daemon-side | The daemon's octocrab client holds the credential (§5); containers hold none, so there is nothing to exfiltrate from a launch even if its egress were widened |
 | Network | Per-role egress only, **deny-by-default** | `NetworkPolicy` on launch: `None` (reviewers/agents that only need the repo — no egress), `GithubOnly` (implementer: github.com + the repo's declared registries), `Allowlisted` (registry-declared extra egress; adding an entry is a `config/repos.toml` policy change, never an agent decision) |
-| Secrets | See no host credentials at all | No production credentials in any sandbox, v1–present (v0 §11); the only credential the container receives is its own task token; secret values in traces are redacted before insert (§6) |
+| Secrets | See no host credentials at all | No production credentials in any sandbox, v1–present (v0 §11); task containers receive no credential (§5 — the pr-agent advisor is the one declared exception); secret values in traces are redacted before insert (§6) |
 | Processes | See/signal only its own container's processes | Own PID namespace; no host processes; no docker socket inside the task container (`/var/run/docker.sock` ∈ `FORBIDDEN_CONTAINER_PATHS`) |
 | Factory config | Read a per-task **read-only** export | Policy (protected paths, secret inventory, budgets, reviewer domains) lives in the factory DB + `config/repos.toml`, keyed by repo id, **outside every worktree**; only a read-only export of this repo's slice is mounted. The task cannot edit the policy that judges it because it is not in the checkout the task sees |
 | Privilege escalation | Nothing by default | Any widened mount, new network destination, or new env entry is a registry/config change that a **human must approve**; there is no in-task escalation path |
@@ -65,7 +65,7 @@ any agent's or reviewer's verdict, and `factory-verify` rejects a policy-violati
   Registry destinations (crates.io/static.crates.io) are tagged `registry` from the repo entry. Enforcement is
   a pair of nftables generations (`FACTORY-Egress-A`/`FACTORY-Egress-B`, managed via iptables-restore/iptables-nft
   from the daemon's host network namespace with `CAP_NET_ADMIN`, hooked from `DOCKER-USER` position 1 for the task
-  network's 172.30.0.0/16): established + DNS(udp/53) + each allowlisted destination's **resolved IPv4 addresses**,
+  network's 172.30.0.0/16): established + DNS to docker's embedded resolver only (`127.0.0.11:53`, udp+tcp — any other destination is a tunnel, not resolution) + each allowlisted destination's **resolved IPv4 addresses**,
   then a final DROP. IPv4-only by design — iptables is ip-family and an AAAA-only destination is a hard error at
   resolution (a v6-capable allowlist would need an ip6tables twin; the resolved-target probes confirmed this
   choice; live proof: exit run (a)). The sync is **atomic and reconciling** (M4-review findings 1–3): each rebuild
@@ -110,41 +110,33 @@ and the workflow additionally executes only the BASE commit's copy of judge, reg
 can neither edit its judge in the checkout nor judge itself with an edited one (M4-review finding 5; the base copy
 and the scoped per-`[[repos]]`-entry selection are pinned by `scripts/test_check_pr_policy.py`).
 
-## 5. Credentials: mint, lifetime, rotation
+## 5. Credentials: no agent-held credential (2026-12-11 audit)
 
-- `factory-github` mints a **repo-scoped, task-scoped token** (from the repo's provisioned deploy credential, e.g.
-  `factory_github_deploy_discordmod_ed25519`) with permissions limited to: create/update the task branch, open/update
-  the task PR, read checks. It cannot push `master`/`main`, cannot merge, cannot change settings — belt (scopes) and
-  suspenders (branch protection).
-- The token is injected as a **file mount** (rotatable, revocable, and absent from `/proc/*/environ`, so a leaked
-  process listing or a traced shell transcript cannot carry it in plain env), never an env var (§3).
-- **Lifetime:** a minted token's TTL MUST NOT exceed the task's `Budget::wall_clock_secs`; minting happens at
-  `WorktreeCreated` time, per container launch, not per task, so a task that spans restarts never carries a token
-  older than its last launch.
-- **Rotation/revocation:** the token is revoked when the task reaches any terminal state (`Merged`, `Cancelled`,
-  `Rejected`), when the task is parked (`Escalated`, `AwaitingPlanApproval` past lease release), and whenever the
-  lease is re-claimed after expiry (12A §3) — the new container launch mints a fresh token; the old file mount dies
-  with the old container. A suspected compromise revokes every live token by restarting the daemon: tokens are
-  per-launch artifacts, so nothing survives a daemon bounce.
-
-- **Deviation (M4 as landed):** the deploy credential is a fine-grained PAT, which cannot self-mint child tokens,
-  so a "minted token" is a per-launch **file copy of the repo-scoped PAT**, mounted 0400 read-only at
-  `/run/secrets/task_token` and revoked by file deletion + a `token_mints.revoked_at` stamp (TTL enforced at
-  mint time and by boot purge; the per-launch lifecycle of the rows matches this section). The boot and stop
-  sweeps are driven by the `token_mints` rows themselves — every un-revoked mint dies at a daemon bounce,
-  including one whose task row went terminal before its revoke landed (M4-review finding 10), so "nothing
-  survives a daemon bounce" holds across crash windows, not just clean paths. The file is created `O_CREAT`
-  mode 0400 — the bits exist before the secret does (finding 11; a write-then-chmod window left it
-  world-readable, racing the `factory-exec` launch gate that refuses any `token_file` whose mode is not
-  exactly 0400). The permission story
-  therefore leans on GitHub-side repo scope plus the daemon's retained push authority for merges, not on
-  child-token scopes; a GitHub App installation token (true per-task mint, no `master` push permission) is the
-  future drop-in replacement. pr-agent keeps its advisory env credential (`allow_credential_env`), an accepted
-  M3 deviation (it reviews, it does not push). The tokens directory MUST be pinned to a **host path identical
-  inside the daemon** (`FACTORY_TOKENS_DIR`, compose.yaml): the daemon's own `$HOME` is container-local, and
-  dockerd resolves launch binds on the host — a mistargeted dir fabricates an empty directory over the mint
-  (caught live in the M4 exit run; `DockerSandbox::run` now refuses a `token_file` host path that is not a
-  regular file).
+- **Task containers carry no GitHub credential at all.** There is no
+  mint, no token file mount, and no `token_mints` table. The earlier
+  M4 model — a per-launch 0400 *copy* of the daemon's fine-grained PAT,
+  "revoked" by file deletion — was a copy of a static, server-side
+  valid credential: file deletion never invalidated the bytes, and
+  nothing except a prompt ("do not push") restrained its use. It is
+  gone by construction now: nothing to copy, nothing to revoke.
+- **Who pushes:** only the daemon, over the per-repo SSH deploy key
+  (`factory-git::push_branch`, branch-guarded to `factory/task-*`),
+  and only the daemon talks to the GitHub API (octocrab client with
+  the daemon-resident credential). The implementer commits locally on
+  the task branch — the only writes it needs are the nested RW git
+  subtrees (objects/refs/logs/own gitdir) under the read-only
+  checkout base (§2 Filesystem row), so `.git/config` and `.git/hooks`
+  are structurally out of its write reach.
+- **pr-agent exception (unchanged):** the advisory reviewer still
+  takes its GitHub token + model key via env (`allow_credential_env`),
+  its documented interface. It reviews and comments; it does not push.
+  Its image is digest-pinned; the token is the daemon credential
+  scoped read-ish by GitHub-side repo scope.
+- **Future shape:** if a role ever genuinely needs an API credential
+  in-container, it must be a GitHub App installation token — minted
+  server-side, per-repo, minutes-TTL, revocable server-side — never a
+  copied PAT. The `TaskSpec::token_file` field and the whole mint
+  lifecycle were removed rather than left as dead plumbing for it.
 
 ## 6. Traces and redaction
 

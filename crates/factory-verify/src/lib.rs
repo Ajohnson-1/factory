@@ -215,14 +215,74 @@ pub fn undeclared_protected(
 
 /// Hand-rolled matchers for the 8A §5 secret patterns (the `regex` crate is
 /// not a dependency here, and none is added):
-/// `gh[pousr]_[A-Za-z0-9]{20,}`, `AKIA[0-9A-Z]{16}`,
+/// `gh[pousr]_[A-Za-z0-9]{20,}`, `github_pat_[A-Za-z0-9_]{20,}`,
+/// `sk-[A-Za-z0-9_-]{16,}`, `AKIA[0-9A-Z]{16}`,
 /// `-----BEGIN [A-Z ]*PRIVATE KEY-----`,
-/// `(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*['"][^'"]{8,}`.
+/// `(?i)(api[_-]?key|secret|token|password|passwd)\s*[:=]\s*['"][^'"]{8,}`.
+/// The fine-grained prefix matters forensically: the factory's OWN
+/// daemon credential is `github_pat_`-shaped, so a diff carrying one
+/// must trip this gate exactly like a classic `ghp_` token (2026-12-11
+/// audit: both shapes now in the pre-push scan and the review triggers).
 fn secret_on_added_line(line: &str) -> Option<String> {
     match_gh_token(line)
+        .or_else(|| match_github_pat(line))
+        .or_else(|| match_sk_token(line))
         .or_else(|| match_aws_key(line))
         .or_else(|| match_private_key(line))
         .or_else(|| match_secret_kv(line))
+}
+
+/// Whole-text twin of the added-line scan, for pre-push file-content
+/// checks: every pattern hit on every line, deduped in first-hit order.
+/// Callers must not log the returned matches (they ARE the secrets);
+/// report counts/labels instead.
+pub fn secret_patterns_in_text(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if let Some(m) = secret_on_added_line(line) {
+            if !out.contains(&m) {
+                out.push(m);
+            }
+        }
+    }
+    out
+}
+
+fn match_github_pat(line: &str) -> Option<String> {
+    const PREFIX: &[u8] = b"github_pat_";
+    let b = line.as_bytes();
+    let mut i = 0;
+    while i + PREFIX.len() <= b.len() {
+        if &b[i..i + PREFIX.len()] == PREFIX {
+            let mut j = i + PREFIX.len();
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                j += 1;
+            }
+            if j - (i + PREFIX.len()) >= 20 {
+                return Some(line[i..j].to_string());
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn match_sk_token(line: &str) -> Option<String> {
+    let b = line.as_bytes();
+    let mut i = 0;
+    while i + 3 <= b.len() {
+        if b[i] == b's' && b[i + 1] == b'k' && b[i + 2] == b'-' {
+            let mut j = i + 3;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'-') {
+                j += 1;
+            }
+            if j - (i + 3) >= 16 {
+                return Some(line[i..j].to_string());
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn match_gh_token(line: &str) -> Option<String> {
@@ -285,8 +345,8 @@ fn match_private_key(line: &str) -> Option<String> {
 
 /// `(?i)(api[_-]?key|secret|token|password)` alternatives, longest-optional
 /// form first.
-const SECRET_KV_KEYS: [&str; 6] = [
-    "api_key", "api-key", "apikey", "secret", "token", "password",
+const SECRET_KV_KEYS: [&str; 7] = [
+    "api_key", "api-key", "apikey", "secret", "token", "password", "passwd",
 ];
 
 fn match_secret_kv(line: &str) -> Option<String> {
@@ -757,6 +817,25 @@ mod tests {
             security_triggers(short, &[], &[]).is_empty(),
             "sub-threshold shapes must not fire"
         );
+    }
+
+    #[test]
+    fn secret_patterns_cover_fine_grained_pat_and_sk_shapes() {
+        // 2026-12-11 audit: `github_pat_…` (the daemon credential's own
+        // shape) and provider `sk-…` keys previously matched NOTHING —
+        // a committed fine-grained PAT passed the secret gate silently.
+        let added = concat!(
+            "+++\n",
+            "+pat = \"github_pat_11ABCDEFGHIJKLMN0aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789abcd\"\n",
+            "+key = \"sk-abcdef0123456789ABCDEF0123\"\n",
+            "+passwd = \"hunter2hunter2\"\n",
+        );
+        let hits = security_triggers(added, &[], &[]);
+        assert_eq!(hits.len(), 3, "all three new shapes fire: {hits:?}");
+        // Whole-text twin (pre-push file scan): context lines count too.
+        let text = "token: github_pat_11ABCDEFGHIJKLMN0aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789abcd\nclean line\n";
+        assert_eq!(secret_patterns_in_text(text).len(), 1);
+        assert!(secret_patterns_in_text("nothing secret here\n").is_empty());
     }
 
     #[test]

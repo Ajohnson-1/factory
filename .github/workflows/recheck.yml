@@ -25,8 +25,12 @@ name: policy-recheck
 on:
   pull_request:
 jobs:
-  recheck:
-    # The registry pins required_checks = ["policy-recheck"] and
+    name: policy-recheck
+    # Least privilege (2026-12-11 audit): this workflow reads the PR and
+    # runs PR code under cargo test — the token must be read-only and
+    # never persisted into the checkout the test container mounts.
+    permissions:
+      contents: read
     # factory-github matches checks by DISPLAY name (Actions surfaces the
     # job `name`, not the job id — crate contract on list_check_runs):
     # without this line factory CI was unobservable: "policy-recheck"
@@ -34,21 +38,12 @@ jobs:
     name: policy-recheck
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          # HEAD = the PR's own branch tip, NOT GitHub's test-merge ref
-          # (factory PR #22, 2026-12-09): base.sha lags the base tip — on #22
-          # it was 74 min stale at event time — and the test-merge ref
-          # CONTAINS the base-side commits since the branch point, so
-          # `base...HEAD` swept in master's own changes and PR #21's
-          # review.rs gate change failed task 27's PR as UNDECLARED although
-          # the PR never touched it. With HEAD = head.sha, `base...head` =
-          # diff(merge-base, head) = exactly the branch's changes — GitHub
-          # Files Changed semantics (actions/checkout README: "Checkout pull
-          # request HEAD commit instead of merge commit"; a 40-hex ref is
-          # fetched as a commit and checked out detached). Judge, registry,
-          # and judge tests still come from BASE below — the PR cannot
-          # rewrite its judge; only the diffed HEAD moves.
+          persist-credentials: false
+          # HEAD = the PR head sha, NOT the test-merge ref (PR #22:
+          # the merge ref sweeps in master-side changes and false-fails
+          # the judge). Judge/registry/tests still come from BASE below.
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
       - name: protected-path re-check (judge + data + judge tests from BASE)
@@ -82,5 +77,5 @@ jobs:
           python3 /tmp/judge_base.py
       - name: cargo fmt + clippy + test — CI reproduces locally
         run: |
-          docker run --rm -v "$PWD":/work -w /work rust:1-slim-bookworm \
+          docker run --rm -v "$PWD":/work -w /work rust:1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc \
             bash -c "cargo test -p factory-exec -p factory-verify -p factory-core -p factory-orchestrator -p factory-cli"

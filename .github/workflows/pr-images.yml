@@ -32,8 +32,9 @@ name: pr-images
 on:
   pull_request:
 jobs:
-  pr-images:
     name: pr-images
+    permissions:
+      contents: read
     runs-on: ubuntu-24.04
     steps:
       - name: PR body embeds a renderable image (AGENT.MD §9)

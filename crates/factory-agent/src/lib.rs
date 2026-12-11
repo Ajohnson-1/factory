@@ -184,19 +184,6 @@ pub struct OmpLaunch {
     /// agent-chosen. `build_spec` passes the list through untouched; the
     /// launch gate (`spec_violations`) judges it at run time.
     pub egress: Vec<EgressDest>,
-    /// The minted per-launch token bind at `TOKEN_CONTAINER_PATH`
-    /// (11A §5, M4): the 0400 file copy of the repo-scoped credential the
-    /// implementer may push its task branch with. Orchestrator-minted;
-    /// `None` means the launch carries no credential (planner/reviewer/
-    /// check identities). When `Some`, the same `Mount` must also appear
-    /// in `mounts` — the flow mints once and hands both halves down, and
-    /// `build_spec` passes the field through for the launch gate.
-    pub token_file: Option<Mount>,
-    /// The token file's CONTENT, for trace redaction ONLY (11A §6): merged
-    /// into the run's redaction inventory at `run_role` so a trace that
-    /// echoes its own token is scrubbed before disk. Never env, never argv,
-    /// never reaches the container (the file mount carries the bytes).
-    pub token_content: Option<String>,
     /// `factory-task<id>-<role>-<seq>`; doubles as the trace file stem.
     pub container_name: String,
 }
@@ -288,9 +275,12 @@ pub fn build_spec(launch: &OmpLaunch, prompt: &str, timeout_secs: u64) -> TaskSp
         runner_image: launch.runner_image.clone(),
         worktree: launch.worktree.clone(),
         network: launch.network,
-        // Allowlist derivation is name-only and unchanged: the token
-        // CONTENT is never env (it rides the file mount; its only other
-        // appearance is trace redaction, 11A §5/§6).
+        // Allowlist derivation is name-only: every assignment name the
+        // orchestrator built is allowlisted by construction, and
+        // `spec_violations` still judges the merged result at launch.
+        // No credential rides env OR a file mount — task containers
+        // carry no GitHub credential at all (2026-12-11 audit; the
+        // daemon pushes over the deploy key).
         env_allowlist,
         mounts: launch.mounts.clone(),
         cache_volumes: launch.cache_volumes.clone(),
@@ -298,13 +288,10 @@ pub fn build_spec(launch: &OmpLaunch, prompt: &str, timeout_secs: u64) -> TaskSp
         worktree_readonly: launch.worktree_readonly,
         command: omp_argv(prompt, timeout_secs),
         env_assignments,
-        // Agent launches keep the credential-file rule in full (§10).
+        // Agent launches keep the credential-env rule in full (§10).
         allow_credential_env: false,
-        // M4 pass-through: the orchestrator owns both halves; the flow
-        // also mirrors `token_file` into `mounts` so the field and the
-        // mount list agree (`spec_violations` checks the pair).
+        // M4 pass-through: the orchestrator owns the egress list.
         egress: launch.egress.clone(),
-        token_file: launch.token_file.clone(),
     }
 }
 
@@ -323,8 +310,7 @@ pub struct OmpAdapter {
     /// The standing trace-redaction inventory (11A §6, M4): secret NAME →
     /// VALUE pairs resolved daemon-side — `RepoConfig.secrets` names
     /// against the daemon env, plus the GitHub token content — assembled
-    /// at construction by the worker/CLI callers. `run_role` extends it
-    /// per launch with `OmpLaunch.token_content`; the redactor is applied
+    /// at construction by the worker/CLI callers. The redactor is applied
     /// to every trace body before the bytes hit disk.
     pub traces_redactions: Vec<(String, String)>,
 }
@@ -361,19 +347,16 @@ impl OmpAdapter {
             ExecError::SpecViolations(v) => RuntimeError::Launch(format!("launch rejected: {v:?}")),
             ExecError::Docker(d) => RuntimeError::Launch(d),
         })?;
-        // The effective redaction inventory for THIS run: the adapter's
-        // standing pairs (registry secret names + daemon env values + the
-        // GitHub token) plus this launch's minted-token content (11A §6 —
-        // the one pair that is per-launch, hence merged here, not at
-        // construction).
-        let mut redactions: Vec<(&str, &str)> = self
+        // The effective redaction inventory for this run: the adapter's
+        // standing pairs (registry secret names + daemon env values +
+        // the GitHub token), assembled at construction (11A §6). Task
+        // containers carry no credential, so there is no per-launch
+        // pair to merge.
+        let redactions: Vec<(&str, &str)> = self
             .traces_redactions
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .collect();
-        if let Some(token) = &launch.token_content {
-            redactions.push(("task_token", token.as_str()));
-        }
         let trace_path = write_trace(
             &self.traces_dir,
             &launch.container_name,
@@ -821,8 +804,6 @@ mod tests {
             }],
             network: NetworkPolicy::GithubOnly,
             egress: vec![],
-            token_file: None,
-            token_content: None,
             container_name: container_name.into(),
         }
     }
@@ -1250,10 +1231,11 @@ mod tests {
     }
 
     #[test]
-    fn build_spec_passes_egress_and_token_file_through() {
-        // M4 (11A §2/§5): both fields are launch inputs owned by the flow;
-        // `build_spec` mirrors them verbatim and the env gate never sees
-        // the token CONTENT.
+    fn build_spec_passes_egress_through() {
+        // M4 (11A §2): egress is a launch input owned by the flow;
+        // `build_spec` mirrors it verbatim. No credential rides the
+        // spec at all (2026-12-11 audit): allowlist derivation sees
+        // only the orchestrator's env names.
         let mut l = launch("factory-task9-implementer-1", false);
         l.egress = vec![
             factory_exec::EgressDest {
@@ -1265,31 +1247,13 @@ mod tests {
                 source: factory_exec::EgressSource::Registry,
             },
         ];
-        let token = Mount {
-            host: "/home/factory/factory-tokens/factory-task9-implementer-1.token".into(),
-            container: "/run/secrets/task_token".into(),
-            read_only: true,
-            repo_store: false,
-        };
-        l.token_file = Some(token.clone());
-        // The flow mirrors the mint into the mount list (field == mount).
-        l.mounts.push(token.clone());
-        l.token_content = Some("ghp_taskmintedlaunchcopy01".into());
         let s = build_spec(&l, "go", 600);
         assert_eq!(s.egress, l.egress);
-        assert_eq!(s.token_file, Some(token));
-        // Allowlist derivation unchanged: token content is NOT env — the
-        // gate sees the same names as any other implementer launch.
         let names: Vec<&str> = s.env_allowlist.iter().map(String::as_str).collect();
         assert_eq!(
             names,
             vec!["PATH", "HOME", "PI_CODING_AGENT_DIR", "GIT_TERMINAL_PROMPT"]
         );
-        assert!(s
-            .env_assignments
-            .iter()
-            .all(|(_, v)| !v.contains("ghp_taskmintedlaunchcopy01")));
-        // The egress + token pair passes the very gate the launch runs.
         assert!(
             factory_exec::spec_violations(&s).is_empty(),
             "{:?}",

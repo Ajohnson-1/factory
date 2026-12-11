@@ -138,21 +138,6 @@ CREATE TABLE IF NOT EXISTS security_escalations (
     trigger TEXT NOT NULL, finding_id INTEGER, acked_by TEXT, acked_at TEXT, created_at TEXT NOT NULL,
     UNIQUE (task_id, head_sha, trigger));";
 
-/// Per-launch token mints (11A §5, M4): the audit row beside the minted
-/// 0400 file — `file` is the host path, `revoked_at` is stamped on revoke
-/// (NULL while the credential is live). `launch` is the PRIMARY KEY: one
-/// credential per launch identity, minting the same launch twice is an
-/// error, never a silent overwrite of the previous row's audit trail.
-const DDL_TOKEN_MINTS: &str = "
-CREATE TABLE IF NOT EXISTS token_mints (
-    launch     TEXT    PRIMARY KEY,
-    task_id    INTEGER NOT NULL,
-    file       TEXT    NOT NULL,
-    minted_at  TEXT    NOT NULL,
-    expires_at TEXT    NOT NULL,
-    revoked_at TEXT
-);";
-
 /// M3 columns added to the M2 `tasks` shape. Fresh DBs get them from
 /// `DDL_TASKS`; production DBs (created before this change) get them via
 /// idempotent `ALTER TABLE` in `Store::open` (12A: a restart must never
@@ -252,16 +237,6 @@ pub struct RunRow {
     pub finished_at: Option<String>,
 }
 
-/// One live (un-revoked) `token_mints` row (11A §5): the launch, the minted
-/// credential file, and the TTL deadline — the fields a recovery pass needs
-/// to revoke or expire a credential an old launch left behind.
-#[derive(Debug, Clone)]
-pub struct TokenMintRow {
-    pub launch: String,
-    pub file: String,
-    pub expires_at: DateTime<Utc>,
-}
-
 /// One GitHub check-run observation for the current head, as the poller
 /// saw it (`status`/`conclusion` are the raw GitHub names; `conclusion` is
 /// only meaningful once `status == "completed"`).
@@ -324,7 +299,7 @@ impl Store {
              PRAGMA busy_timeout=5000;",
         )?;
         conn.execute_batch(&format!(
-            "{DDL_TASKS}{DDL_TASK_EVENTS}{DDL_PLAN_VERSIONS}{DDL_APPROVALS}{DDL_AGENT_RUNS}{DDL_ESCALATIONS}{DDL_DAEMON_CONTROL}{DDL_CHECK_STATES}{DDL_FINDINGS}{DDL_REVIEW_VERDICTS}{DDL_SECURITY_ESCALATIONS}{DDL_TOKEN_MINTS}"
+            "{DDL_TASKS}{DDL_TASK_EVENTS}{DDL_PLAN_VERSIONS}{DDL_APPROVALS}{DDL_AGENT_RUNS}{DDL_ESCALATIONS}{DDL_DAEMON_CONTROL}{DDL_CHECK_STATES}{DDL_FINDINGS}{DDL_REVIEW_VERDICTS}{DDL_SECURITY_ESCALATIONS}"
         ))?;
         migrate_tasks(&conn)?;
         migrate_plan_versions(&conn)?;
@@ -1640,118 +1615,6 @@ impl Store {
             params![task_id as i64, escalation_id],
         )?;
         Ok(())
-    }
-
-    // ---- M4: per-launch token mints (11A §5) ----
-
-    /// Record a mint beside its file (call right after `factory_github::
-    /// mint_token`). Plain INSERT, not upsert: `launch` is the PRIMARY KEY,
-    /// so minting the same launch twice is a storage error (a second
-    /// credential under one launch identity would orphan the first file's
-    /// audit row). Recovery revokes open mints before re-dispatching.
-    pub fn insert_token_mint(
-        &self,
-        launch: &str,
-        task_id: u64,
-        file: &str,
-        minted_at: DateTime<Utc>,
-        expires_at: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        let conn = self.conn()?;
-        conn.execute(
-            "INSERT INTO token_mints (launch, task_id, file, minted_at, expires_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                launch,
-                task_id as i64,
-                file,
-                minted_at.to_rfc3339(),
-                expires_at.to_rfc3339()
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// Stamp a revoke (call next to `factory_github::revoke`, the file
-    /// delete). The row stays: revoked mints are the audit trail, open
-    /// mints are `revoked_at IS NULL`.
-    pub fn revoke_token_mint(&self, launch: &str, now: DateTime<Utc>) -> Result<(), StoreError> {
-        let conn = self.conn()?;
-        conn.execute(
-            "UPDATE token_mints SET revoked_at = ?1 WHERE launch = ?2",
-            params![now.to_rfc3339(), launch],
-        )?;
-        Ok(())
-    }
-
-    /// Live (un-revoked) mints for a task, launch order: what the recovery
-    /// pass revokes before re-dispatch, and what a drive-error sweep kills
-    /// (`revoke_leaked_mints`). There is deliberately no time-based
-    /// sweeper: a mint's liveness is a fact about its task and containers,
-    /// judged exactly (11A §5; M4-review finding 10), and the one expiry
-    /// that is time-based — the GitHub App installation token itself — is
-    /// enforced at mint time and by GitHub.
-    pub fn open_token_mints(&self, task_id: u64) -> Result<Vec<TokenMintRow>, StoreError> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT launch, file, expires_at FROM token_mints \
-             WHERE task_id = ?1 AND revoked_at IS NULL ORDER BY launch",
-        )?;
-        let rows = stmt
-            .query_map(params![task_id as i64], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows.into_iter()
-            .map(|(launch, file, expires)| {
-                Ok(TokenMintRow {
-                    launch,
-                    file,
-                    expires_at: parse_ts(&expires)?,
-                })
-            })
-            .collect()
-    }
-
-    /// EVERY live (un-revoked) mint, across all tasks INCLUDING terminal
-    /// rows, mint order. The boot/stop revoke must be row-driven, not
-    /// open-task-driven: a crash between `Merged`-append and revoke (or
-    /// any orphaned write) leaves a credential whose task row is terminal,
-    /// and an iteration over open tasks walks right past it — the PAT file
-    /// would survive every future bounce (M4-review defect 7).
-    pub fn all_open_token_mints(&self) -> Result<Vec<(u64, TokenMintRow)>, StoreError> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT task_id, launch, file, expires_at FROM token_mints \
-             WHERE revoked_at IS NULL ORDER BY task_id, launch",
-        )?;
-        let rows = stmt
-            .query_map(params![], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
-        rows.into_iter()
-            .map(|(task_id, launch, file, expires)| {
-                Ok((
-                    task_id.max(0) as u64,
-                    TokenMintRow {
-                        launch,
-                        file,
-                        expires_at: parse_ts(&expires)?,
-                    },
-                ))
-            })
-            .collect()
     }
 
     /// Test support: overwrite the stored projection `state` directly.
@@ -3392,88 +3255,6 @@ CREATE TABLE IF NOT EXISTS plan_versions (
         drop(store);
         let again = Store::open(&db.0).expect("second open stays clean");
         assert_eq!(again.usage(1).unwrap().ci_reruns, 1, "migrated data intact");
-        // The M4 table arrives with the schema concat (CREATE IF NOT EXISTS
-        // on an existing DB: no ALTER migration needed for a new table).
-        assert!(again.open_token_mints(1).unwrap().is_empty());
-    }
-
-    // ---- M4: per-launch token mints (11A §5) ----
-
-    #[test]
-    fn token_mint_insert_open_revoke_roundtrip() {
-        let db = TempDb::new("mints");
-        let store = db.open();
-        let id = store.create_task("p", "r").unwrap();
-        let minted = Utc::now();
-        let expires = minted + TimeDelta::try_hours(2).unwrap();
-        store
-            .insert_token_mint(
-                "factory-task1-implementer-1",
-                id,
-                "/tok/factory-task1-implementer-1.token",
-                minted,
-                expires,
-            )
-            .unwrap();
-        let open = store.open_token_mints(id).unwrap();
-        assert_eq!(open.len(), 1, "inserted mint shows as open");
-        assert_eq!(open[0].launch, "factory-task1-implementer-1");
-        assert_eq!(open[0].file, "/tok/factory-task1-implementer-1.token");
-        assert_eq!(open[0].expires_at, expires, "rfc3339 roundtrip exact");
-        store
-            .revoke_token_mint("factory-task1-implementer-1", Utc::now())
-            .unwrap();
-        assert!(
-            store.open_token_mints(id).unwrap().is_empty(),
-            "revoked mint leaves the open set (the row stays for audit)"
-        );
-        // Re-stamping an already-revoked mint is harmless (terminal revoke
-        // paths run repeatedly).
-        store
-            .revoke_token_mint("factory-task1-implementer-1", Utc::now())
-            .unwrap();
-        assert!(store.open_token_mints(id).unwrap().is_empty());
-    }
-
-    #[test]
-    fn token_mint_duplicate_launch_is_an_error() {
-        let db = TempDb::new("mints-dup");
-        let store = db.open();
-        let id = store.create_task("p", "r").unwrap();
-        let now = Utc::now();
-        store
-            .insert_token_mint("factory-task1-implementer-1", id, "/tok/a.token", now, now)
-            .unwrap();
-        assert!(
-            store
-                .insert_token_mint("factory-task1-implementer-1", id, "/tok/b.token", now, now)
-                .is_err(),
-            "one credential per launch: duplicate insert fails, no overwrite"
-        );
-        let open = store.open_token_mints(id).unwrap();
-        assert_eq!(open.len(), 1);
-        assert_eq!(
-            open[0].file, "/tok/a.token",
-            "the live row survived the dup attempt"
-        );
-    }
-
-    #[test]
-    fn token_mints_are_scoped_per_task() {
-        let db = TempDb::new("mints-scope");
-        let store = db.open();
-        let a = store.create_task("pa", "r").unwrap();
-        let b = store.create_task("pb", "r").unwrap();
-        let now = Utc::now();
-        store
-            .insert_token_mint("factory-task1-implementer-1", a, "/tok/a.token", now, now)
-            .unwrap();
-        assert!(store.open_token_mints(b).unwrap().is_empty(), "no bleed");
-        store
-            .insert_token_mint("factory-task2-implementer-1", b, "/tok/b.token", now, now)
-            .unwrap();
-        assert_eq!(store.open_token_mints(a).unwrap().len(), 1);
-        assert_eq!(store.open_token_mints(b).unwrap().len(), 1);
     }
 
     // ---- M4: plan-version protected-path declarations (11A §3) ----

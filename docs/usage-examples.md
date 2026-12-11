@@ -204,19 +204,19 @@ Footer aggregates:
 
 ## 11. What the agents cannot do (mechanical, not advisory)
 
-- **No host surface**: task containers see only their worktree, a token file,
+- **No host surface**: task containers see only their worktree
   and scrubbed env — no `/home`, no `~/.ssh`, no docker socket, no factory DB.
 - **Egress**: deny-by-default nftables (`FACTORY-Egress` at `DOCKER-USER`):
   github + the registry's crates.io + the single LLM endpoint by resolved
   IPv4, everything else DROP; fail-closed — a resolution failure refuses launch.
-- **Credentials**: per-launch 0400 token file at `/run/secrets/task_token`,
-  TTL-capped, revoked on every flow return, park, lease re-claim, and daemon
-  boot; trace secrets redacted **before** store insert.
+- **Credentials**: none in task containers at all (2026-12-11 audit) —
+  the daemon pushes over the deploy key and owns all GitHub API use;
+  trace secrets redacted **before** store insert.
 - **Protected paths**: the gate runs after scope-drift and **before push** —
   an unauthorized protected touch never becomes a PR; drift∩protected forces a
   Tier 3 delta declaring the paths. CI re-checks judge PRs against the base
   commit's policy outside the daemon (`scripts/check_pr_policy.py`).
-- **Merges**: branch protection makes the agent token unable to merge; on the
+- **Merges**: containers hold no credential that could merge anything; on the
   factory's own repo a human merge parks the row (`Escalated`) for a human to
   apply — the daemon never self-merges (13A §5).
 - **Policy**: the registry lives outside every worktree; a task cannot edit
