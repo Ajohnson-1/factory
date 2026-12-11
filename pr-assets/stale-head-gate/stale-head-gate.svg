@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 440" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+  <defs>
+    <marker id="arr" markerWidth="9" markerHeight="9" refX="7" refY="3.5" orient="auto">
+      <path d="M0 0 L7 3.5 L0 7 z" fill="#8b949e"/>
+    </marker>
+  </defs>
+  <rect width="780" height="440" fill="#0d1117"/>
+  <text x="390" y="34" text-anchor="middle" fill="#e6edf3" font-size="18" font-weight="700">Task-26 — stale-head gate in the daemon's merge closeout</text>
+
+  <rect x="20" y="54" width="362" height="362" rx="10" fill="#161b22" stroke="#f85149" stroke-width="1.5"/>
+  <text x="201" y="82" text-anchor="middle" fill="#f85149" font-size="14.5" font-weight="700">BEFORE — task-17 incident, PR #37</text>
+  <text x="44" y="114" fill="#e6edf3" font-size="12.5">22:01:08Z — fix batch pushes 77aed57</text>
+  <text x="44" y="134" fill="#e6edf3" font-size="12.5">onto the PR branch; the daemon records</text>
+  <text x="44" y="154" fill="#8b949e" font-size="12.5">latest_head = 77aed57 (PrUpdated)</text>
+  <line x1="60" y1="166" x2="60" y2="184" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="44" y="204" fill="#e6edf3" font-size="12.5">moments later GitHub merges the PR</text>
+  <text x="44" y="224" fill="#e6edf3" font-size="12.5">against the PRE-fix head b6bca65</text>
+  <text x="44" y="244" fill="#8b949e" font-size="12.5">(squash 7e16f0d) — the fix leaves master</text>
+  <line x1="60" y1="256" x2="60" y2="274" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="44" y="294" fill="#e6edf3" font-size="12.5">the daemon's closeout checks no head:</text>
+  <text x="44" y="314" fill="#e6edf3" font-size="12.5">Merged recorded · task closed · mints</text>
+  <text x="44" y="334" fill="#e6edf3" font-size="12.5">revoked — the stale merge certified</text>
+  <line x1="60" y1="346" x2="60" y2="364" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="44" y="384" fill="#f85149" font-size="12.5" font-weight="700">the lost fix is silent; recovered by hand</text>
+  <text x="44" y="404" fill="#f85149" font-size="12.5" font-weight="700">days later as 86df14d</text>
+
+  <rect x="398" y="54" width="362" height="362" rx="10" fill="#161b22" stroke="#3fb950" stroke-width="1.5"/>
+  <text x="579" y="82" text-anchor="middle" fill="#3fb950" font-size="14.5" font-weight="700">AFTER — apply_merge_observation, merged branch</text>
+  <text x="422" y="114" fill="#e6edf3" font-size="12.5">sha = merge_sha.unwrap_or(head_sha)</text>
+  <line x1="438" y1="126" x2="438" y2="144" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="422" y="164" fill="#e6edf3" font-size="12.5" font-weight="700">gate: store.latest_head == pr.head_sha ?</text>
+  <text x="422" y="184" fill="#8b949e" font-size="12.5">(the head the daemon last recorded/pushed</text>
+  <text x="422" y="204" fill="#8b949e" font-size="12.5">vs the head the merge consumed)</text>
+  <line x1="438" y1="216" x2="438" y2="234" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="422" y="254" fill="#d29922" font-size="12.5" font-weight="700">MISMATCH or none recorded:</text>
+  <text x="422" y="274" fill="#d29922" font-size="12.5">warn — task, PR #, merged head, recorded</text>
+  <text x="422" y="294" fill="#d29922" font-size="12.5">head — then Waiting: no events, no Merged,</text>
+  <text x="422" y="314" fill="#d29922" font-size="12.5">no park, no revoke; row stays AwaitingMerge;</text>
+  <text x="422" y="334" fill="#d29922" font-size="12.5">repeats every 15s tick until a human acts</text>
+  <text x="422" y="364" fill="#3fb950" font-size="12.5" font-weight="700">MATCH: factory guard → merged_closeout →</text>
+  <text x="422" y="384" fill="#3fb950" font-size="12.5" font-weight="700">revoke → "PR merged at {sha} — task closed"</text>
+  <text x="422" y="404" fill="#8b949e" font-size="12.5">unchanged — gate runs BEFORE the guard</text>
+</svg>
