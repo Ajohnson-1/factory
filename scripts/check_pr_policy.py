@@ -24,7 +24,7 @@ means the PR judged itself with its own edited code. The extracted judge
 reads its sibling registry (`-- REGISTRY from the same base commit --`).
 
 Decision, mirroring the daemon gate's shape:
-  touched = `git diff --name-only $BASE_SHA...HEAD`
+  touched = `git diff --name-status -z --find-renames $BASE_SHA...HEAD` (both sides of renames/copies — rename-out of a protected path is a touch, PR #34 review)
   globs = the protected_paths of the ONE [[repos]] block of the base
     commit's config/repos.toml whose owner/repo match PR_OWNER/PR_REPO —
     never the union across entries (finding 16: DiscordMod's `deploy/**`

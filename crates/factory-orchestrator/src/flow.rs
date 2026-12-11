@@ -29,7 +29,7 @@ use factory_github::{
     host_pr_image, pr_body, render_visuals, resolve_gist_token, GitHub, OctoGist, PrHead,
     PrImageAsset, PrVisual,
 };
-use factory_store::{PlanRow, RunStatusName, Store, StoreError};
+use factory_store::{actor_id, PlanRow, RunStatusName, Store, StoreError};
 
 /// Hard loop cap for the planner Q&A + plan-change cycle (v0 §8): the 4th
 /// round asks a human, not the model, to resolve it.
@@ -62,9 +62,11 @@ pub struct Deps {
     /// a model call loudly rather than opening a hole.
     pub llm_endpoint: Option<String>,
     /// The daemon's GitHub credential CONTENT (the token-file/env
-    /// ladder) — a trace-redaction value (11A §6). Never handed to a
-    /// container: task containers carry no GitHub credential at all
-    /// (2026-12-11 audit); the daemon pushes over the deploy key.
+    /// ladder) — a trace-redaction value (11A §6). Task containers
+    /// carry no GitHub credential at all (2026-12-11 audit); the
+    /// daemon pushes over the deploy key. Sole exception: the
+    /// pr-agent advisor env credential (§10, digest-pinned image),
+    /// which never rides this field into a task container.
     pub gh_credential: String,
 }
 
@@ -190,8 +192,9 @@ pub fn collect_answers(
     for (i, q) in questions.iter().enumerate() {
         writeln!(
             out,
-            "planner question {}/{len}: {q}",
+            "planner question {}/{len}: {}",
             i + 1,
+            display_stripped(q),
             len = questions.len()
         )?;
         write!(out, "> ")?;
@@ -342,6 +345,18 @@ pub fn extend_plan_md_protected(
     md
 }
 
+/// Strip terminal controls from model-supplied text before it is
+/// printed to the operator's terminal (PR #34 review): questions,
+/// plan bodies, and finding rationales are model output — raw
+/// ESC/OSC sequences in them must never act on the terminal during
+/// the interactive approval flow. Display copy only; stored bodies
+/// and hashes are untouched.
+pub(crate) fn display_stripped(s: &str) -> String {
+    s.chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+        .collect()
+}
+
 /// One finding as a fix-packet line: site, severity/class vocabulary, the
 /// reviewer's rationale, and its suggested fix when the reviewer dared one
 /// (contract §7: findings packets carry file:line, severity, class,
@@ -357,10 +372,13 @@ pub(crate) fn finding_line(f: &Finding) -> String {
         .to_string();
     let mut line = format!(
         "- `{}:{}` [{sev}/{class}] (by {}): {}",
-        f.file, f.line, f.reviewer, f.rationale
+        display_stripped(&f.file),
+        f.line,
+        display_stripped(&f.reviewer),
+        display_stripped(&f.rationale)
     );
     if let Some(fix) = &f.suggested_fix {
-        line.push_str(&format!("\n  suggested fix: {fix}"));
+        line.push_str(&format!("\n  suggested fix: {}", display_stripped(fix)));
     }
     line.push('\n');
     line
@@ -544,14 +562,8 @@ fn cleanup_containers(names: &[String]) {
 
 /// End of any flow pass, whatever the outcome: launched containers are
 /// removed. Task containers carry no credential (2026-12-11 audit), so
-/// there is no per-launch secret to revoke here — the store parameter
-/// stays for call-site symmetry with earlier drives.
-fn finish_drive(
-    _store: &Store,
-    _task_id: u64,
-    launched: &[String],
-    _out: &mut dyn Write,
-) -> Result<(), FlowError> {
+/// there is nothing else to clean up.
+fn finish_drive(launched: &[String]) -> Result<(), FlowError> {
     cleanup_containers(launched);
     Ok(())
 }
@@ -610,13 +622,17 @@ fn registry_egress(cfg: &RepoConfig) -> Vec<EgressDest> {
 /// Writable shape (implementer only): the checkout base is READ-ONLY,
 /// and only the four subtrees in-container git actually writes are
 /// re-mounted RW on top — `.git/objects` (new objects),
-/// `.git/refs` (loose ref updates), `.git/logs` (branch reflogs), and
-/// this task's own `.git/worktrees/task-<id>` gitdir (index, HEAD).
+/// `.git/refs/heads/factory` (this task's branch ref; PR #34 review
+/// narrowed from all of `.git/refs` so base/tags cannot move),
+/// `.git/logs/refs/heads/factory` (matching reflogs), and this task's
+/// own `.git/worktrees/task-<id>` gitdir (index, HEAD).
 /// `.git/config` and `.git/hooks` stay under the RO base: the agent
 /// can neither plant a hook the daemon would execute on its next
 /// commit/merge (2026-12-11 audit, finding 1) nor rewrite the shared
 /// config (fsmonitor/filter drivers/ssh command). Read-only roles get
-/// the single RO base mount.
+/// the single RO base mount. Precondition: the daemon created the
+/// task branch ref before launch (`create_worktree`), so the
+/// `factory/` ref directory already exists on the host.
 pub(crate) fn checkout_store_mounts(cfg: &RepoConfig, task_id: u64, writable: bool) -> Vec<Mount> {
     let base = Mount {
         host: cfg.checkout.clone(),
@@ -630,8 +646,8 @@ pub(crate) fn checkout_store_mounts(cfg: &RepoConfig, task_id: u64, writable: bo
     let mut mounts = vec![base];
     for sub in [
         ".git/objects",
-        ".git/refs",
-        ".git/logs",
+        ".git/refs/heads/factory",
+        ".git/logs/refs/heads/factory",
         &format!(".git/worktrees/task-{task_id}"),
     ] {
         let path = cfg.checkout.join(sub);
@@ -722,8 +738,9 @@ fn implementer_launch(
 /// checks previously ran unbounded inside `bash -c`, so agent-written
 /// test code that hung wedged the daemon tick loop until a human
 /// removed the container (the heartbeat kill set covers agent runs,
-/// not checks). `timeout` in argv position keeps the bound mechanical;
-/// expiry exits 124, which the check loop treats as an ordinary red.
+/// not checks). `timeout -k 60s` in argv position keeps the bound
+/// mechanical: TERM at the bound, KILL 60s later for TERM-proof hangs;
+/// either exit is an ordinary red to the check loop.
 pub(crate) const CHECK_TIMEOUT_SECS: u64 = 1800;
 
 pub(crate) fn check_spec(
@@ -756,6 +773,8 @@ pub(crate) fn check_spec(
         // rides in argv (see CHECK_TIMEOUT_SECS).
         command: vec![
             "timeout".into(),
+            "-k".into(),
+            "60".into(),
             CHECK_TIMEOUT_SECS.to_string(),
             "bash".into(),
             "-c".into(),
@@ -969,7 +988,7 @@ pub fn run_task(
         },
         ApprovalPhase::Finished(o) => o,
     };
-    finish_drive(store, task_id, &launched, out)?;
+    finish_drive(&launched)?;
     Ok(outcome)
 }
 
@@ -997,11 +1016,22 @@ fn pr_image_asset(worktree: &Path) -> Result<Option<PrImageAsset>, FlowError> {
     let Some((repo_path, path)) = candidates.into_iter().next() else {
         return Ok(None);
     };
+    // Size cap before the read (PR #34 review): the whole asset loads
+    // into daemon memory for the gist upload — an unbounded agent file
+    // must not OOM the daemon. Over-cap reads as absent (the drive
+    // then fails loud with FlowError::PrImage, naming §9).
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_PR_IMAGE_BYTES) {
+        return Ok(None);
+    }
     Ok(Some(PrImageAsset {
         repo_path,
         bytes: std::fs::read(&path)?,
     }))
 }
+
+/// Upper bound for the §9 gist asset (25 MiB — gist limits are far
+/// below this; the cap exists to bound daemon memory, not GitHub's).
+const MAX_PR_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
 
 /// Recursive collector for [`pr_image_asset`]: `rel` carries the
 /// repo-relative path (both the deterministic sort key and the blob-view
@@ -1037,49 +1067,108 @@ fn collect_image_assets(
     Ok(())
 }
 
-/// Pre-push secret scan (2026-12-11 audit): labels (never values) for
-/// every secret-pattern hit in this task's commit range — added diff
-/// lines plus whole-file contents of touched files (binary diffs carry
-/// no added lines, so the file pass is what catches a credential
-/// committed inside a binary or an unchanged-context line). Files over
-/// 2 MiB are skipped (the patch pass still covers their text hunks).
-/// Returns deduped `secret_in_diff:<where>` labels; the matched secret
-/// text never leaves this function.
-fn prepush_secret_findings(worktree: &Path, base_branch: &str, touched: &[String]) -> Vec<String> {
+/// Does one patch text carry a secret — by pattern (added lines) or by
+/// exact known inventory value (values shorter than 8 chars are prose,
+/// never credentials)?
+fn scan_patch_for_secrets(patch: &str, inventory: &[String]) -> bool {
+    if factory_verify::security_triggers(patch, &[], &[])
+        .iter()
+        .any(|h| matches!(h, factory_verify::SecurityTrigger::SecretInDiff(_)))
+    {
+        return true;
+    }
+    inventory
+        .iter()
+        .any(|v| v.len() >= 8 && patch.contains(v.as_str()))
+}
+
+/// Streaming whole-file secret scan: line by line, so binary or
+/// multi-gigabyte touched files are scanned (patterns are line-local)
+/// instead of skipped by size. A missing file is a deletion — not a
+/// finding; any other I/O error propagates (fail closed).
+fn scan_file_for_secrets(path: &Path, inventory: &[String]) -> Result<bool, FlowError> {
+    use std::io::BufRead;
+    match std::fs::metadata(path) {
+        Ok(m) if !m.is_file() => return Ok(false),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    }
+    let file = std::fs::File::open(path)?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut line_bytes: Vec<u8> = Vec::new();
+    loop {
+        line_bytes.clear();
+        let n = reader.read_until(b'\n', &mut line_bytes)?;
+        if n == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&line_bytes);
+        if !factory_verify::secret_patterns_in_text(&line).is_empty() {
+            return Ok(true);
+        }
+        if inventory
+            .iter()
+            .any(|v| v.len() >= 8 && line.contains(v.as_str()))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Pre-push secret scan (2026-12-11 audit, reworked in PR #34 review):
+/// labels (never values) for secret hits across the whole commit
+/// range `origin/<base>..HEAD` — per-commit patches (a credential in
+/// an intermediate commit counts even if HEAD removed it; the push
+/// publishes full history) plus a streaming whole-file pass over
+/// touched files (binary diffs carry no added lines). Known inventory
+/// values (the redaction inventory + daemon credential) are scanned
+/// exactly, patterns by shape. **Fail closed:** any git or I/O error
+/// is an `Err` — the caller refuses the push rather than scanning
+/// nothing and proceeding.
+fn prepush_secret_findings(
+    worktree: &Path,
+    base_branch: &str,
+    touched: &[String],
+    inventory: &[String],
+) -> Result<Vec<String>, FlowError> {
     let mut labels: Vec<String> = Vec::new();
     let mut push_label = |label: String| {
         if !labels.contains(&label) {
             labels.push(label);
         }
     };
-    if let Ok(patch) =
-        factory_git::git_workdir(worktree, &["diff", &format!("origin/{base_branch}...HEAD")])
-    {
-        let hits = factory_verify::security_triggers(&patch, &[], &[]);
-        if hits
-            .iter()
-            .any(|h| matches!(h, factory_verify::SecurityTrigger::SecretInDiff(_)))
-        {
-            push_label("secret_in_diff:patch".to_string());
+    let range = format!("origin/{base_branch}..HEAD");
+    let revs = factory_git::git_workdir(worktree, &["rev-list", "--reverse", &range])?;
+    for sha in revs.lines() {
+        let sha = sha.trim();
+        if sha.is_empty() {
+            continue;
+        }
+        let patch = factory_git::git_workdir(
+            worktree,
+            &[
+                "diff-tree",
+                "-p",
+                "--root",
+                "--no-commit-id",
+                "--no-textconv",
+                "-r",
+                sha,
+            ],
+        )?;
+        if scan_patch_for_secrets(&patch, inventory) {
+            let short = &sha[..sha.len().min(8)];
+            push_label(format!("secret_in_diff:commit-{short}"));
         }
     }
     for path in touched {
-        let full = worktree.join(path);
-        let Ok(meta) = std::fs::metadata(&full) else {
-            continue;
-        };
-        if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(&full) else {
-            continue;
-        };
-        let text = String::from_utf8_lossy(&bytes);
-        if !factory_verify::secret_patterns_in_text(&text).is_empty() {
+        if scan_file_for_secrets(&worktree.join(path), inventory)? {
             push_label(format!("secret_in_diff:{path}"));
         }
     }
-    labels
+    Ok(labels)
 }
 
 /// The daemon's resumable post-approval chain — one pass over the whole
@@ -1104,7 +1193,7 @@ pub fn drive_implementation(
         prompts_dir,
         traces_dir,
         llm_endpoint,
-        gh_credential: _,
+        gh_credential,
     } = deps;
     let task_id = *task_id;
     let rec = Recorder::new(store.clone(), task_id);
@@ -1274,7 +1363,7 @@ pub fn drive_implementation(
         &mut launched,
     )? {
         AttemptOutcome::Escalated => {
-            finish_drive(store, task_id, &launched, out)?;
+            finish_drive(&launched)?;
             return Ok(StepOutcome::Escalated);
         }
         AttemptOutcome::Done { verdict } => verdict,
@@ -1324,7 +1413,7 @@ pub fn drive_implementation(
                     &mut launched,
                 )? {
                     AttemptOutcome::Escalated => {
-                        finish_drive(store, task_id, &launched, out)?;
+                        finish_drive(&launched)?;
                         return Ok(StepOutcome::Escalated);
                     }
                     AttemptOutcome::Done { .. } => {}
@@ -1357,7 +1446,7 @@ pub fn drive_implementation(
                         &events,
                     ),
                 )?;
-                finish_drive(store, task_id, &launched, out)?;
+                finish_drive(&launched)?;
                 return Ok(StepOutcome::Escalated);
             }
         }
@@ -1468,7 +1557,7 @@ pub fn drive_implementation(
             out,
             "task {task_id}: extended plan v{version} ({delta_tier:?}) awaiting `factory approve` — daemon continues on approval"
         )?;
-        finish_drive(store, task_id, &launched, out)?;
+        finish_drive(&launched)?;
         return Ok(StepOutcome::AwaitingPlanApproval);
     }
 
@@ -1550,7 +1639,7 @@ pub fn drive_implementation(
             out,
             "task {task_id}: extended plan v{version} ({delta_tier:?}, NO push) awaiting `factory approve`"
         )?;
-        finish_drive(store, task_id, &launched, out)?;
+        finish_drive(&launched)?;
         return Ok(StepOutcome::AwaitingPlanApproval);
     }
 
@@ -1563,7 +1652,18 @@ pub fn drive_implementation(
     // refuses the push. Labels only — matched secret text is never
     // printed, logged, or stored by this gate.
     let head_before_push = factory_git::head_sha(&worktree)?;
-    let secret_labels = prepush_secret_findings(&worktree, &cfg.base_branch, &touched);
+    let mut inventory_values: Vec<String> = omp
+        .traces_redactions
+        .iter()
+        .map(|(_, v)| v.clone())
+        .collect();
+    if !gh_credential.is_empty() {
+        inventory_values.push(gh_credential.clone());
+    }
+    // `?` is the fail-closed half: a scan error (git or I/O) aborts the
+    // drive before any push instead of scanning nothing and pushing.
+    let secret_labels =
+        prepush_secret_findings(&worktree, &cfg.base_branch, &touched, &inventory_values)?;
     if !secret_labels.is_empty() {
         for label in &secret_labels {
             store.raise_security_escalation(task_id, &head_before_push, label, None)?;
@@ -1579,7 +1679,7 @@ pub fn drive_implementation(
             "task {task_id}: {} pre-push secret finding(s) at {head_before_push} — push refused, escalated for human ack",
             secret_labels.len()
         )?;
-        finish_drive(store, task_id, &launched, out)?;
+        finish_drive(&launched)?;
         return Ok(StepOutcome::Escalated);
     }
 
@@ -1624,7 +1724,7 @@ pub fn drive_implementation(
                 out,
                 "task {task_id}: pushed {pushed_sha} onto PR #{pr_number}"
             )?;
-            finish_drive(store, task_id, &launched, out)?;
+            finish_drive(&launched)?;
             return Ok(StepOutcome::PrCreated);
         }
     }
@@ -1740,7 +1840,7 @@ pub fn drive_implementation(
             n = pr.number,
             state = rec.state()?
         )?;
-        finish_drive(store, task_id, &launched, out)?;
+        finish_drive(&launched)?;
         return Ok(StepOutcome::PrCreated);
     }
     let appended = rec.record_keyed(
@@ -1760,7 +1860,7 @@ pub fn drive_implementation(
             cfg.github.owner, cfg.github.repo, pr.number
         ),
     )?;
-    finish_drive(store, task_id, &launched, out)?;
+    finish_drive(&launched)?;
     Ok(StepOutcome::PrCreated)
 }
 
@@ -2352,7 +2452,7 @@ fn plan_and_approve(
                         kind: FailureKind::BudgetExhaustion,
                     },
                 )?;
-                finish_drive(store, rec.task_id, launched, out)?;
+                finish_drive(launched)?;
                 return Ok(ApprovalPhase::Finished(RunOutcome {
                     pr: None,
                     state: rec.state()?,
@@ -2371,12 +2471,7 @@ fn plan_and_approve(
             for (q, a) in verdict.questions.iter().zip(answers) {
                 transcript.push((q.clone(), a));
             }
-            rec.record(
-                "answered",
-                TaskEvent::Answered {
-                    actor: "human".into(),
-                },
-            )?;
+            rec.record("answered", TaskEvent::Answered { actor: actor_id() })?;
             continue;
         }
 
@@ -2423,7 +2518,8 @@ fn plan_and_approve(
         )?;
         writeln!(
             out,
-            "\n----- plan v{version} (tier {tier:?}, hash `{hash}`) -----\n{body}"
+            "\n----- plan v{version} (tier {tier:?}, hash `{hash}`) -----\n{}",
+            display_stripped(&body)
         )?;
         match approval_loop(input, out)? {
             Approval::Approve => {
@@ -2431,7 +2527,7 @@ fn plan_and_approve(
                 // approvals row + `PlanApproved` under the canonical
                 // `plan_approved:{task}:{version}` key, so a later CLI
                 // approval finds nothing pending — never a second event.
-                if !store.approve_plan(rec.task_id, "human")? {
+                if !store.approve_plan(rec.task_id, &actor_id())? {
                     return Err(FlowError::Plan(format!(
                         "task {}: plan v{plan_id} left pending before approval",
                         rec.task_id
@@ -2444,10 +2540,10 @@ fn plan_and_approve(
                     "plan_rejected",
                     TaskEvent::PlanRejected {
                         plan_version_id: plan_id,
-                        actor: "human".into(),
+                        actor: actor_id(),
                     },
                 )?;
-                finish_drive(store, rec.task_id, launched, out)?;
+                finish_drive(launched)?;
                 return Ok(ApprovalPhase::Finished(RunOutcome {
                     pr: None,
                     state: rec.state()?,
@@ -2464,7 +2560,7 @@ fn plan_and_approve(
                             kind: FailureKind::BudgetExhaustion,
                         },
                     )?;
-                    finish_drive(store, rec.task_id, launched, out)?;
+                    finish_drive(launched)?;
                     return Ok(ApprovalPhase::Finished(RunOutcome {
                         pr: None,
                         state: rec.state()?,
@@ -2971,8 +3067,8 @@ secrets = []
             .collect();
         for sub in [
             ".git/objects",
-            ".git/refs",
-            ".git/logs",
+            ".git/refs/heads/factory",
+            ".git/logs/refs/heads/factory",
             ".git/worktrees/task-7",
         ] {
             assert!(
@@ -3004,6 +3100,8 @@ secrets = []
             s.command,
             vec![
                 "timeout".to_string(),
+                "-k".to_string(),
+                "60".to_string(),
                 CHECK_TIMEOUT_SECS.to_string(),
                 "bash".to_string(),
                 "-c".to_string(),
@@ -3013,29 +3111,48 @@ secrets = []
     }
 
     #[test]
-    fn prepush_secret_findings_label_files_without_leaking_values() {
+    fn prepush_scan_helpers_label_files_without_leaking_values() {
+        // Fixture secrets are built dynamically (PR #34 review): a
+        // full-length literal in this file would self-trip the very
+        // gate it tests whenever a task touches flow.rs.
         let dir = std::env::temp_dir().join(format!(
             "factory-prepush-secret-test-{}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("clean.txt"), "hello\n").unwrap();
-        let secret = "github_pat_11ABCDEFGHIJKLMN0aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789abcd";
+        let secret = format!("github_pat_{}", "A".repeat(40));
         std::fs::write(dir.join("leak.txt"), format!("pat = {secret}\n")).unwrap();
-        let labels = prepush_secret_findings(
-            &dir,
-            "master",
-            &[
-                "clean.txt".to_string(),
-                "leak.txt".to_string(),
-                "gone.txt".to_string(),
-            ],
-        );
-        assert_eq!(labels, vec!["secret_in_diff:leak.txt".to_string()]);
+        let known = "inventory-value-1234567890";
+        std::fs::write(dir.join("known.txt"), format!("blob {known} blob\n")).unwrap();
         assert!(
-            !labels.iter().any(|l| l.contains(secret)),
-            "labels must never carry the secret value"
+            !scan_file_for_secrets(&dir.join("clean.txt"), &[]).unwrap(),
+            "clean file: no hit"
         );
+        assert!(
+            scan_file_for_secrets(&dir.join("leak.txt"), &[]).unwrap(),
+            "pattern-shaped PAT hits"
+        );
+        assert!(
+            scan_file_for_secrets(&dir.join("known.txt"), &[known.to_string()]).unwrap(),
+            "exact inventory value hits even without a pattern shape"
+        );
+        assert!(
+            !scan_file_for_secrets(&dir.join("known.txt"), &[]).unwrap(),
+            "same bytes without the inventory entry: no hit"
+        );
+        assert!(
+            !scan_file_for_secrets(&dir.join("gone.txt"), &[]).unwrap(),
+            "deleted file is not a finding"
+        );
+        // Patch pass: added-line pattern + inventory substring.
+        let patch = format!("+++\n+pat = {secret}\n");
+        assert!(scan_patch_for_secrets(&patch, &[]));
+        assert!(scan_patch_for_secrets(
+            "+++\n+blob inventory-value-1234567890\n",
+            &[known.to_string()]
+        ));
+        assert!(!scan_patch_for_secrets("+++\n+clean\n", &[]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

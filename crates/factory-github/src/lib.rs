@@ -1,10 +1,10 @@
 //! GitHub integration (octocrab wired in Milestone 1).
 //!
-//! Token model (review P0 + v0 §9/§11): each task gets a short-lived,
-//! repo-scoped token that can push its own `factory/task-<id>` branch and
-//! open/update its PR. It cannot push the base branch, cannot merge, cannot
-//! change settings. Branch protection makes "only the human merges" a
-//! server-side fact, not a factory promise.
+//! Credential model (2026-12-11 audit): the daemon holds the GitHub
+//! credential (fine-grained PAT, repo-scoped) and owns every API call
+//! and push (deploy key, `factory/task-*` namespace guard). Task
+//! containers carry NO credential — there is no per-task mint. The
+//! human merges; branch protection makes that a server-side fact.
 //!
 //! The M1 flow is synchronous end to end, so the API here is synchronous:
 //! [`GitHub::create_pr`] builds a private tokio runtime around the async

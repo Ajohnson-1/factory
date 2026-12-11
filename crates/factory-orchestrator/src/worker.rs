@@ -3662,7 +3662,6 @@ is_factory = true
         std::fs::create_dir_all(&dir).expect("dir");
         std::env::set_var("FACTORY_TRACES_DIR", dir.join("traces"));
         std::env::set_var("FACTORY_PROMPTS_DIR", dir.join("prompts"));
-        std::env::set_var("FACTORY_TOKENS_DIR", dir.join("tokens"));
         std::env::set_var("FACTORY_CONFIG", dir.join("repos.toml"));
         let worker = Worker::new(
             Vec::new(),

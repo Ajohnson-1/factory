@@ -199,24 +199,55 @@ pub const FORBIDDEN_CONTAINER_PATHS: &[&str] = &[
 /// mechanical line, and the orchestrator's assignments are the primary
 /// gate.
 fn credential_shaped(name: &str) -> bool {
-    name.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| {
-        matches!(
-            tok.to_ascii_uppercase().as_str(),
-            "SECRET"
-                | "TOKEN"
-                | "KEY"
-                | "APIKEY"
-                | "PASSWORD"
-                | "PASSWD"
-                | "PASSPHRASE"
-                | "AUTH"
-                | "BEARER"
-                | "SESSION"
-                | "CREDENTIAL"
-                | "CREDENTIALS"
-                | "PRIVATE"
-        )
-    })
+    // Split on non-alphanumerics, then split camelCase humps inside each
+    // piece (`accessToken` → ACCESS, TOKEN; `secretKey` → SECRET, KEY)
+    // so single-token spellings cannot dodge the vocabulary.
+    fn humps(piece: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let chars: Vec<char> = piece.chars().collect();
+        for (i, c) in chars.iter().enumerate() {
+            let boundary = i > 0
+                && c.is_ascii_uppercase()
+                && (chars[i - 1].is_ascii_lowercase()
+                    || chars[i - 1].is_ascii_digit()
+                    || (chars[i - 1].is_ascii_uppercase()
+                        && chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase())));
+            if boundary && !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            cur.push(*c);
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+        out
+    }
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .flat_map(humps)
+        .any(|tok| {
+            matches!(
+                tok.to_ascii_uppercase().as_str(),
+                "SECRET"
+                    | "TOKEN"
+                    | "KEY"
+                    | "APIKEY"
+                    | "PASSWORD"
+                    | "PASSWD"
+                    | "PASSPHRASE"
+                    | "PASS"
+                    | "PWD"
+                    | "AUTH"
+                    | "AUTHORIZATION"
+                    | "BEARER"
+                    | "SESSION"
+                    | "CREDENTIAL"
+                    | "CREDENTIALS"
+                    | "PRIVATE"
+                    | "DSN"
+                    | "DATABASE"
+            )
+        })
 }
 
 /// Host-side sensitive source paths that must never enter a task
@@ -228,19 +259,74 @@ fn credential_shaped(name: &str) -> bool {
 /// the host twin; legit orchestrator mounts (checkouts, worktrees,
 /// omp config files, traces) carry none of these segments.
 fn host_path_sensitive(path: &Path) -> bool {
-    let sensitive_segment = path.components().any(|c| {
-        matches!(
-            c.as_os_str().to_str(),
-            Some(".ssh" | ".aws" | ".gnupg" | ".docker" | ".kube")
-        )
-    });
-    let docker_socket = path.file_name().is_some_and(|n| n == "docker.sock");
-    let etc_account_db = path.starts_with("/etc")
-        && path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| matches!(n, "shadow" | "passwd" | "gshadow" | "group"));
-    sensitive_segment || docker_socket || etc_account_db
+    fn lexical(path: &Path) -> bool {
+        let sensitive_segment = path.components().any(|c| {
+            matches!(
+                c.as_os_str().to_str(),
+                Some(".ssh" | ".aws" | ".gnupg" | ".docker" | ".kube")
+            )
+        });
+        let docker_socket = path.file_name().is_some_and(|n| n == "docker.sock");
+        let etc_account_db = path.starts_with("/etc")
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| matches!(n, "shadow" | "passwd" | "gshadow" | "group"));
+        sensitive_segment || docker_socket || etc_account_db
+    }
+    // Lexical first; canonical form second (a symlinked component can
+    // hide a credential store behind an innocuous prefix). Missing
+    // paths simply have no canonical form to add.
+    lexical(path) || path.canonicalize().is_ok_and(|c| lexical(&c))
+}
+
+/// `-v` spec hygiene (docker parses `host:container[:ro]`): a `:` or
+/// control character in any component truncates/reshapes the spec,
+/// and `.`/`..` components let docker's destination cleaning diverge
+/// from this gate's lexical checks. Both are violations.
+fn mount_path_shape_bad(path: &Path) -> bool {
+    use std::path::Component;
+    path.components()
+        .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+        || path
+            .to_string_lossy()
+            .chars()
+            .any(|c| c == ':' || c.is_control())
+}
+
+/// Docker volume-name shape for cache volumes: a name is a mount
+/// SOURCE in `-v name:container`, so anything else (leading `/`,
+/// `:`, whitespace) is a bind-mount smuggled through the volume door.
+fn valid_cache_volume_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+/// Does `path` end with the given component suffix? (The allowed RW
+/// repo-store subtrees, relative to a checkout's `.git`.)
+fn path_ends_with(path: &Path, suffix: &[&str]) -> bool {
+    let comps: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    comps.len() >= suffix.len()
+        && comps[comps.len() - suffix.len()..]
+            .iter()
+            .map(String::as_str)
+            .eq(suffix.iter().copied())
+}
+
+/// The RW repo-store subtrees in-container git legitimately writes:
+/// objects, this repo's task-branch refs + their reflogs, and the
+/// task's own worktree gitdir. Everything else under `.git` (config,
+/// hooks, other refs) stays inside the read-only base mount.
+fn repo_store_rw_allowed(host: &Path, task_id: u64) -> bool {
+    let task_gitdir = format!("task-{task_id}");
+    path_ends_with(host, &[".git", "objects"])
+        || path_ends_with(host, &["refs", "heads", "factory"])
+        || path_ends_with(host, &["logs", "refs", "heads", "factory"])
+        || path_ends_with(host, &[".git", "worktrees", &task_gitdir])
 }
 
 /// Why `destination` is not a bare `host` / `host:port` literal, or `None`
@@ -289,6 +375,19 @@ pub fn spec_violations(spec: &TaskSpec) -> Vec<String> {
                 m.host.display()
             ));
         }
+        if mount_path_shape_bad(&m.host) || mount_path_shape_bad(&m.container) {
+            violations.push(format!(
+                "mount {}:{} carries `.`/`..` components or `:`/control characters (docker -v parse divergence)",
+                m.host.display(),
+                m.container.display()
+            ));
+        }
+        if !m.container.is_absolute() {
+            violations.push(format!(
+                "mount container path {} is relative; destinations must be absolute",
+                m.container.display()
+            ));
+        }
         let c = m.container.to_string_lossy().into_owned();
         if m.repo_store {
             // The gitdir pointer in the worktree resolves by absolute
@@ -301,20 +400,52 @@ pub fn spec_violations(spec: &TaskSpec) -> Vec<String> {
                     m.host.to_string_lossy()
                 ));
             }
+            // Writable repo-store mounts are confined to the subtrees
+            // in-container git writes (PR #34 review): a writable base
+            // (checkout root) would put .git/config + .git/hooks in
+            // agent write reach — the exact hole the nested mount
+            // shape exists to close.
+            if !m.read_only && !repo_store_rw_allowed(&m.host, spec.task_id) {
+                violations.push(format!(
+                    "writable repo-store mount {} is outside the allowed RW git subtrees (.git/objects, .git/refs/heads/factory, .git/logs/refs/heads/factory, own .git/worktrees/task-{})",
+                    m.host.display(),
+                    spec.task_id
+                ));
+            }
             continue;
         }
         if let Some(bad) = FORBIDDEN_CONTAINER_PATHS
             .iter()
-            .find(|bad| c == **bad || c.starts_with(&format!("{bad}/")))
+            .find(|bad| m.container.starts_with(bad))
         {
             violations.push(format!("mount {c} is under forbidden path {bad}"));
         }
     }
     for v in &spec.cache_volumes {
+        if !valid_cache_volume_name(&v.name) {
+            violations.push(format!(
+                "cache volume name {:?} is not a docker volume name (a `-v` source must never be a path or carry `:`)",
+                v.name
+            ));
+        }
+        if !v.container.is_absolute() {
+            violations.push(format!(
+                "cache volume {} container path {} is relative; destinations must be absolute",
+                v.name,
+                v.container.display()
+            ));
+        }
+        if mount_path_shape_bad(&v.container) {
+            violations.push(format!(
+                "cache volume {} container path {} carries `.`/`..` components or `:`/control characters",
+                v.name,
+                v.container.display()
+            ));
+        }
         let c = v.container.to_string_lossy().into_owned();
         if let Some(bad) = FORBIDDEN_CONTAINER_PATHS
             .iter()
-            .find(|bad| c == **bad || c.starts_with(&format!("{bad}/")))
+            .find(|bad| v.container.starts_with(bad))
         {
             violations.push(format!("cache volume {c} is under forbidden path {bad}"));
         }
@@ -357,6 +488,12 @@ pub fn spec_violations(spec: &TaskSpec) -> Vec<String> {
     if host_path_sensitive(&spec.worktree) {
         violations.push(format!(
             "worktree {} is a sensitive credential path",
+            spec.worktree.display()
+        ));
+    }
+    if mount_path_shape_bad(&spec.worktree) {
+        violations.push(format!(
+            "worktree {} carries `.`/`..` components or `:`/control characters (docker -v parse divergence)",
             spec.worktree.display()
         ));
     }
@@ -448,7 +585,13 @@ pub fn docker_args(spec: &TaskSpec) -> Vec<String> {
         spec.worktree.to_string_lossy(),
         if spec.worktree_readonly { ":ro" } else { "" }
     ));
-    for m in &spec.mounts {
+    // Depth-sort mounts by container path (stable): nested repo-store
+    // submounts must bind AFTER their read-only base regardless of the
+    // caller's vector order, or a submount emitted first is shadowed by
+    // the base bind that follows it (PR #34 review).
+    let mut ordered_mounts: Vec<&Mount> = spec.mounts.iter().collect();
+    ordered_mounts.sort_by_key(|m| m.container.components().count());
+    for m in ordered_mounts {
         args.push("-v".into());
         args.push(format!(
             "{}:{}{}",
@@ -530,6 +673,44 @@ impl DockerSandbox {
         let violations = spec_violations(spec);
         if !violations.is_empty() {
             return Err(ExecError::SpecViolations(violations));
+        }
+        // Hardlink guard (PR #34 review, conditional minor): the RW
+        // repo-store submounts share a superblock with the RO base, so
+        // on a Linux host the agent could hardlink `.git/config` into
+        // an RW subtree and write through the link — defeating the RO
+        // mount. (With `--cap-drop ALL` the usual case is already
+        // blocked by protected_hardlinks; this refuses the launch
+        // outright when the config already has >1 link, observable
+        // host-side.) The `.git` ancestor of each RW repo-store mount
+        // names the config to stat; any linked config fails closed.
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mut checked: Vec<PathBuf> = Vec::new();
+            for m in &spec.mounts {
+                if !m.repo_store || m.read_only {
+                    continue;
+                }
+                let mut cur: Option<&Path> = Some(&m.host);
+                while let Some(p) = cur {
+                    if p.file_name().is_some_and(|n| n == ".git") {
+                        let config = p.join("config");
+                        if !checked.contains(&config) {
+                            checked.push(config.clone());
+                            if let Ok(md) = std::fs::metadata(&config) {
+                                if md.nlink() > 1 {
+                                    return Err(ExecError::SpecViolations(vec![format!(
+                                        "{} has {} hard links (one inside an RW repo-store submount could rewrite the shared git config) — refusing launch",
+                                        config.display(),
+                                        md.nlink()
+                                    )]));
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    cur = p.parent();
+                }
+            }
         }
         // M4 fail-closed ordering: the deny-by-default firewall must be in
         // place BEFORE the container joins the task network — a container
@@ -649,8 +830,26 @@ mod tests {
     }
 
     #[test]
-    fn repo_store_may_mount_under_forbidden_root_at_its_own_path() {
-        let s = spec(
+    fn repo_store_readonly_base_may_mount_under_forbidden_root() {
+        // RO base at its own host path: clean (the reviewer shape). A
+        // WRITABLE root mount is now a violation (PR #34 review): RW
+        // repo-store mounts are confined to the git subtrees
+        // in-container git writes.
+        let ro = spec(
+            vec![Mount {
+                host: "/home/factory/DiscordMod".into(),
+                container: "/home/factory/DiscordMod".into(),
+                read_only: true,
+                repo_store: true,
+            }],
+            vec![],
+        );
+        assert!(
+            spec_violations(&ro).is_empty(),
+            "{:?}",
+            spec_violations(&ro)
+        );
+        let rw_root = spec(
             vec![Mount {
                 host: "/home/factory/DiscordMod".into(),
                 container: "/home/factory/DiscordMod".into(),
@@ -659,7 +858,44 @@ mod tests {
             }],
             vec![],
         );
-        assert!(spec_violations(&s).is_empty());
+        let v = spec_violations(&rw_root);
+        assert!(
+            v.iter().any(|x| x.contains("writable repo-store mount")),
+            "writable checkout root must violate: {v:?}"
+        );
+    }
+
+    #[test]
+    fn writable_repo_store_allowed_only_in_git_subtrees() {
+        // spec() helper task_id is 1.
+        for (sub, ok) in [
+            (".git/objects", true),
+            (".git/refs/heads/factory", true),
+            (".git/logs/refs/heads/factory", true),
+            (".git/worktrees/task-1", true),
+            (".git/refs", false),
+            (".git/logs", false),
+            (".git/worktrees/task-2", false),
+            (".git/hooks", false),
+            (".git/config", false),
+        ] {
+            let host = format!("/home/factory/DiscordMod/{sub}");
+            let s = spec(
+                vec![Mount {
+                    host: host.clone().into(),
+                    container: host.into(),
+                    read_only: false,
+                    repo_store: true,
+                }],
+                vec![],
+            );
+            let v = spec_violations(&s);
+            assert_eq!(
+                v.iter().any(|x| x.contains("writable repo-store mount")),
+                !ok,
+                "{sub} allowed={ok}: {v:?}"
+            );
+        }
     }
 
     #[test]
@@ -668,7 +904,7 @@ mod tests {
             vec![Mount {
                 host: "/home/factory/DiscordMod".into(),
                 container: "/repo".into(),
-                read_only: false,
+                read_only: true,
                 repo_store: true,
             }],
             vec![],
@@ -850,8 +1086,16 @@ mod tests {
             repo_store: false,
         });
         let v = spec_violations(&s);
-        assert_eq!(v.len(), 2);
-        assert!(v.iter().all(|x| x.contains("volume name")), "{v:?}");
+        // Two volume-name violations (relative worktree + relative mount
+        // host) plus the shape violation for the `..` component (PR #34
+        // review path hygiene).
+        assert_eq!(v.len(), 3, "{v:?}");
+        assert_eq!(
+            v.iter().filter(|x| x.contains("volume name")).count(),
+            2,
+            "{v:?}"
+        );
+        assert!(v.iter().any(|x| x.contains("parse divergence")), "{v:?}");
     }
 
     fn dest(destination: &str, source: EgressSource) -> EgressDest {
@@ -1048,6 +1292,12 @@ mod tests {
             "SESSION_ID",
             "APIKEY",
             "client_secret",
+            "AUTHORIZATION",
+            "accessToken",
+            "secretKey",
+            "DATABASE_URL",
+            "DSN",
+            "PWD",
         ] {
             assert!(credential_shaped(bad), "{bad} must flag");
         }
@@ -1060,6 +1310,75 @@ mod tests {
         ] {
             assert!(!credential_shaped(ok), "{ok} must not flag");
         }
+    }
+
+    #[test]
+    fn cache_volume_names_must_be_volume_names() {
+        // A cache "name" is a `-v` SOURCE: `/var/run/docker.sock` there
+        // would bind-mount the socket RW, through the volume door.
+        for bad in ["/var/run/docker.sock", "a:b", "a/b", "", "-lead", "a b"] {
+            let mut s = spec(vec![m("/work")], vec![]);
+            s.cache_volumes = vec![CacheVolume {
+                name: bad.into(),
+                container: "/cache".into(),
+            }];
+            assert!(
+                spec_violations(&s)
+                    .iter()
+                    .any(|x| x.contains("not a docker volume name")),
+                "{bad:?}: {:?}",
+                spec_violations(&s)
+            );
+        }
+        let mut s = spec(vec![m("/work")], vec![]);
+        s.cache_volumes = vec![CacheVolume {
+            name: "factory-task1-cargo-registry".into(),
+            container: "/usr/local/cargo/registry".into(),
+        }];
+        assert!(spec_violations(&s).is_empty(), "{:?}", spec_violations(&s));
+    }
+
+    #[test]
+    fn run_gates_hardlinked_git_config_before_docker() {
+        // PR #34 conditional minor: a hardlinked .git/config inside an
+        // RW submount defeats the RO base on a shared superblock — the
+        // launch refuses before docker spawns.
+        let root =
+            std::env::temp_dir().join(format!("factory-exec-hardlink-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git/objects")).unwrap();
+        std::fs::write(root.join(".git/config"), "[core]\n").unwrap();
+        std::fs::hard_link(
+            root.join(".git/config"),
+            root.join(".git/objects/config-link"),
+        )
+        .unwrap();
+        let base = root.to_string_lossy().into_owned();
+        let objects = format!("{base}/.git/objects");
+        let s = spec(
+            vec![
+                Mount {
+                    host: base.clone().into(),
+                    container: base.into(),
+                    read_only: true,
+                    repo_store: true,
+                },
+                Mount {
+                    host: objects.clone().into(),
+                    container: objects.into(),
+                    read_only: false,
+                    repo_store: true,
+                },
+            ],
+            vec!["PATH".into()],
+        );
+        match DockerSandbox::run(&s, None) {
+            Err(ExecError::SpecViolations(v)) => {
+                assert!(v.iter().any(|x| x.contains("hard link")), "{v:?}")
+            }
+            other => panic!("expected SpecViolations, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

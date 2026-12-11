@@ -210,8 +210,9 @@ Footer aggregates:
   github + the registry's crates.io + the single LLM endpoint by resolved
   IPv4, everything else DROP; fail-closed — a resolution failure refuses launch.
 - **Credentials**: none in task containers at all (2026-12-11 audit) —
-  the daemon pushes over the deploy key and owns all GitHub API use;
-  trace secrets redacted **before** store insert.
+  the daemon pushes over the deploy key and owns all GitHub API use
+  (sole exception: the pr-agent advisor's env credential, §10); trace
+  secrets redacted **before** store insert.
 - **Protected paths**: the gate runs after scope-drift and **before push** —
   an unauthorized protected touch never becomes a PR; drift∩protected forces a
   Tier 3 delta declaring the paths. CI re-checks judge PRs against the base

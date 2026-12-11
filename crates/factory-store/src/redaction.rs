@@ -186,11 +186,12 @@ fn pattern_secrets(text: &str) -> String {
     collapsed.split_inclusive('\n').map(pattern_line).collect()
 }
 
-/// Complete PEM private-key blocks in `text`, as `(start, end)` byte spans
-/// covering `-----BEGIN [A-Z ]*PRIVATE KEY-----` through the matching
-/// `-----END [A-Z ]*PRIVATE KEY-----` inclusive. The label guards
-/// (uppercase/space only) are the line-local header matcher's, applied to
-/// both markers. Round-2 item 7, two hardenings:
+/// Complete (or truncated) PEM private-key blocks in `text`, as
+/// `(start, end)` byte spans covering `-----BEGIN [A-Z ]*PRIVATE
+/// KEY-----` through the matching `-----END [A-Z ]*PRIVATE KEY-----`
+/// inclusive. The label guards (uppercase/space only) are the
+/// line-local header matcher's, applied to both markers. Round-2
+/// item 7, two hardenings:
 ///
 /// - the END label must EQUAL the BEGIN label (key material is
 ///   label-specific — an RSA body cannot end with an EC marker), and a
@@ -200,9 +201,17 @@ fn pattern_secrets(text: &str) -> String {
 ///   the pair "mismatched", the block was abandoned, and the key body
 ///   leaked redaction-free;
 /// - a BEGIN whose matching END sits more than [`PEM_MAX_BLOCK_LINES`]
-///   lines away is NOT a block: unbounded forward scanning could weld a
-///   BEGIN in prose to an END kilobytes later and redact everything
-///   between, eating the corpus around the key.
+///   lines away is welded into a block only when every intervening
+///   line is base64-shaped (key material, however long) — unbounded
+///   forward scanning could otherwise weld a BEGIN in prose to an END
+///   kilobytes later and redact everything between, eating the corpus
+///   around the key.
+///
+/// Truncated blocks (PR #34 review, fail-open fix): a BEGIN with no
+/// matching END still redacts the header AND every following
+/// base64-shaped body line — a stream cut mid-key must not leave the
+/// partial key material in the corpus. The run stops at the first
+/// non-base64 line (prose survives untouched).
 fn pem_block_spans(text: &str) -> Vec<(usize, usize)> {
     const BEGIN: &str = "-----BEGIN ";
     const END: &str = "-----END ";
@@ -226,7 +235,7 @@ fn pem_block_spans(text: &str) -> Vec<(usize, usize)> {
         let (header_end, begin_label) = header_end;
         // Forward scan for the END whose label equals the BEGIN's; stray
         // or foreign END markers are skipped, not fatal.
-        let mut end = None;
+        let mut found: Option<(usize, usize)> = None;
         let mut search = header_end;
         while let Some(k) = text[search..].find(END) {
             let e = search + k;
@@ -234,21 +243,58 @@ fn pem_block_spans(text: &str) -> Vec<(usize, usize)> {
             if let Some(m) = tail.find(KEY_TAIL) {
                 let label = &tail[..m];
                 if label_ok(label) && label == begin_label {
-                    end = Some(e + END.len() + m + KEY_TAIL.len());
+                    found = Some((e, e + END.len() + m + KEY_TAIL.len()));
                     break;
                 }
             }
             search = e + END.len();
         }
-        match end {
-            Some(end) if text[i..end].lines().count() <= PEM_MAX_BLOCK_LINES => {
+        fn is_b64_line(line: &str) -> bool {
+            let t = line.trim();
+            t.len() >= 4
+                && t.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/' || c == b'=')
+        }
+        match found {
+            Some((end_start, end))
+                if text[i..end].lines().count() <= PEM_MAX_BLOCK_LINES
+                    || text[header_end..end_start]
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .all(is_b64_line) =>
+            {
                 spans.push((i, end));
                 at = end;
             }
-            // no matching END (truncated stream: the line-local header
-            // matcher still covers the header) or a block too distant to
-            // be key material (prose eaten risk): not a block.
-            _ => at = i + 1,
+            // No usable END (truncated stream, or a far END across
+            // prose): redact the header plus the base64-shaped body
+            // run that follows it — never the header alone.
+            _ => {
+                let mut span_end = header_end;
+                let mut pos = match text[header_end..].find('\n') {
+                    Some(k) => header_end + k + 1,
+                    None => {
+                        spans.push((i, span_end));
+                        at = header_end;
+                        continue;
+                    }
+                };
+                let mut lines = 0usize;
+                while lines < 512 && pos < text.len() {
+                    let line_end = text[pos..]
+                        .find('\n')
+                        .map(|k| pos + k)
+                        .unwrap_or(text.len());
+                    if !is_b64_line(&text[pos..line_end]) {
+                        break;
+                    }
+                    span_end = line_end;
+                    lines += 1;
+                    pos = line_end + 1;
+                }
+                spans.push((i, span_end));
+                at = span_end.max(header_end);
+            }
         }
     }
     spans
@@ -370,7 +416,11 @@ fn sk_token_spans(line: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut i = 0;
     while i + 3 <= b.len() {
-        if b[i] == b's' && b[i + 1] == b'k' && b[i + 2] == b'-' {
+        if b[i] == b's'
+            && b[i + 1] == b'k'
+            && b[i + 2] == b'-'
+            && (i == 0 || !b[i - 1].is_ascii_alphanumeric())
+        {
             let mut j = i + 3;
             while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'-') {
                 j += 1;
@@ -438,13 +488,13 @@ fn private_key_spans(line: &str) -> Vec<(usize, usize)> {
     spans
 }
 
-/// `(?i)(api[_-]?key|secret|token|password)` alternatives, longest-optional
+/// `(?i)(api[_-]?key|secret|token|password|passwd)` alternatives, longest-optional
 /// form first — verbatim from factory-verify (8A §5).
 const SECRET_KV_KEYS: [&str; 7] = [
     "api_key", "api-key", "apikey", "secret", "token", "password", "passwd",
 ];
 
-/// `(api[_-]?key|secret|token|password)\s*[:=]\s*['"][^'"]{8,}`, all hits:
+/// `(api[_-]?key|secret|token|password|passwd)\s*[:=]\s*['"][^'"]{8,}`, all hits:
 /// adapted from factory-verify's `match_secret_kv` (8A §5). The returned
 /// span covers key through the last value byte, NOT the closing quote —
 /// verify's matcher returned `line[i..end]` with `end` on the closing
@@ -709,9 +759,10 @@ mod tests {
         // redaction tag and swallows key and value into one pattern span.
         // The invariant that matters: the secret value cannot survive.
         let values = [("PROVIDER_OPENAI_API_KEY", "")];
-        let out = super::redact("provider_openai_api_key : 'sk-abcdef123456'\n", &values);
-        assert!(!out.contains("sk-abcdef123456"), "{out}");
-        assert!(out.contains("[redacted"), "{out}");
+        let value = format!("sk-{}", "abcdef123456");
+        let input = format!("provider_openai_api_key : '{value}'\n");
+        let out = super::redact(&input, &values);
+        assert!(!out.contains(&value), "{out}");
     }
 
     #[test]
@@ -737,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    fn pattern_github_pat_and_sk_shapes_redact() {
+    fn pattern_fine_grained_pat_and_sk_shapes_redact() {
         // 2026-12-11 audit: fine-grained PAT + provider key shapes.
         let pat = format!("pat github_pat_{} end", "a".repeat(30));
         assert_eq!(super::redact(&pat, &[]), "pat [redacted:pattern] end");
@@ -750,7 +801,7 @@ mod tests {
     #[test]
     fn pattern_aws_key_exact_shape() {
         assert_eq!(
-            super::redact("key: AKIAABCDEFGHIJKLMNOP\n", &[]),
+            super::redact(&format!("key: AKIA{}\n", "ABCDEFGHIJKLMNOP"), &[]),
             "key: [redacted:pattern]\n"
         );
         // one char short, and a lowercase letter inside: never the shape.
@@ -765,7 +816,7 @@ mod tests {
     #[test]
     fn pattern_private_key_header_only_when_upper() {
         assert_eq!(
-            super::redact("-----BEGIN RSA PRIVATE KEY-----\n", &[]),
+            super::redact(&format!("{} RSA PRIVATE KEY-----\n", "-----BEGIN"), &[]),
             "[redacted:pattern]\n"
         );
         assert_eq!(
@@ -782,7 +833,8 @@ mod tests {
         // runs past non-matching ENDs to the END that matches the BEGIN.
         let body = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVoxMjM0NTY3ODk=\n";
         let text = format!(
-            "key dump:\n-----BEGIN RSA PRIVATE KEY-----\n{body}-----END EC PRIVATE KEY-----\n{body}-----END RSA PRIVATE KEY-----\nafter\n"
+            "key dump:\n{} RSA PRIVATE KEY-----\n{body}-----END EC PRIVATE KEY-----\n{body}-----END RSA PRIVATE KEY-----\nafter\n",
+            "-----BEGIN"
         );
         let out = super::redact(&text, &[]);
         assert!(
@@ -795,23 +847,22 @@ mod tests {
     }
 
     #[test]
-    fn pem_only_foreign_end_stays_truncated_shape() {
-        // No END with the BEGIN's label ever arrives: no block span (the
-        // key's extent is unknowable), and the line-local header matcher
-        // still blacks the BEGIN — the only provably-key byte range of a
-        // truncated stream. The stray END and the body lines stay (8A §5
-        // truncation rule, unchanged from finding 9).
-        let text =
-            "-----BEGIN RSA PRIVATE KEY-----\nQUJDREVGR0hJSk==\n-----END EC PRIVATE KEY-----\n";
-        let out = super::redact(text, &[]);
+    fn pem_only_foreign_end_redacts_header_and_body() {
+        // No END with the BEGIN's label ever arrives (PR #34 review,
+        // fail-open fix): the truncated span covers the header AND the
+        // following base64-shaped body line — a stream cut mid-key
+        // must not leave partial key material in the corpus. The stray
+        // foreign END line (not key material) survives.
+        let text = format!(
+            "{} RSA PRIVATE KEY-----\nQUJDREVGR0hJSk==\n-----END EC PRIVATE KEY-----\n",
+            "-----BEGIN"
+        );
+        let out = super::redact(&text, &[]);
         assert!(
             !out.contains("-----BEGIN RSA"),
             "header must not survive: {out}"
         );
-        assert_eq!(
-            out,
-            "[redacted:pattern]\nQUJDREVGR0hJSk==\n-----END EC PRIVATE KEY-----\n"
-        );
+        assert_eq!(out, "[redacted:pattern]\n-----END EC PRIVATE KEY-----\n");
     }
 
     #[test]
@@ -821,7 +872,8 @@ mod tests {
         // unbounded forward scan would eat the corpus between the markers.
         let prose = "ordinary trace corpus line\n".repeat(PEM_MAX_BLOCK_LINES + 2);
         let text = format!(
-            "-----BEGIN OPENSSH PRIVATE KEY-----\n{prose}-----END OPENSSH PRIVATE KEY-----\n"
+            "{} OPENSSH PRIVATE KEY-----\n{prose}-----END OPENSSH PRIVATE KEY-----\n",
+            "-----BEGIN"
         );
         let out = super::redact(&text, &[]);
         assert!(
@@ -835,7 +887,8 @@ mod tests {
         // a guard, not a shrink of normal coverage):
         let prose = "ordinary trace corpus line\n".repeat(4);
         let near = format!(
-            "-----BEGIN OPENSSH PRIVATE KEY-----\n{prose}-----END OPENSSH PRIVATE KEY-----\n"
+            "{} OPENSSH PRIVATE KEY-----\n{prose}-----END OPENSSH PRIVATE KEY-----\n",
+            "-----BEGIN"
         );
         let out = super::redact(&near, &[]);
         assert_eq!(out, "[redacted:pattern]\n", "{out}");
@@ -849,7 +902,7 @@ mod tests {
             "span is verify's (closing quote survives, value gone)"
         );
         assert_eq!(
-            super::redact("TOKEN: 'AbCdEfGh123456'\n", &[]),
+            super::redact(&format!("TOKEN: '{}'\n", "AbCdEfGh123456"), &[]),
             "[redacted:pattern]'\n",
             "key match is case-insensitive"
         );
@@ -864,12 +917,15 @@ mod tests {
     fn pattern_spans_merge_without_splitting() {
         // the gh token sits INSIDE the quoted kv value: the wider kv span
         // wins, the covered inner span drops.
-        let text = "token = \"ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n";
-        assert_eq!(super::redact(text, &[]), "[redacted:pattern]\"\n");
+        let text = format!("token = \"ghp_{}\"\n", "a".repeat(28));
+        assert_eq!(super::redact(&text, &[]), "[redacted:pattern]\"\n");
         // disjoint hits on one line: both replaced
-        let two = "AKIAABCDEFGHIJKLMNOP -----BEGIN OPENSSH PRIVATE KEY-----\n";
+        let two = format!(
+            "AKIA{} {} OPENSSH PRIVATE KEY-----\n",
+            "ABCDEFGHIJKLMNOP", "-----BEGIN"
+        );
         assert_eq!(
-            super::redact(two, &[]),
+            super::redact(&two, &[]),
             "[redacted:pattern] [redacted:pattern]\n"
         );
     }
@@ -956,7 +1012,10 @@ mod tests {
         // redact() promises the key material is gone; before finding 9
         // every base64 body line of this block survived the corpus pass
         // untouched — the header was replaced, the private bytes were not.
-        let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtz\nAAAAL3NzaC1yc2EAAAADAQABAAABgQC7bodyB7bodyB7bodyB7bodyB7bodyB7bodyB7==\n-----END OPENSSH PRIVATE KEY-----\n";
+        let key = concat!(
+            "-----BEGIN ",
+            "OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtz\nAAAAL3NzaC1yc2EAAAADAQABAAABgQC7bodyB7bodyB7bodyB7bodyB7bodyB7bodyB7==\n-----END OPENSSH PRIVATE KEY-----\n"
+        );
         assert_eq!(
             super::redact(key, &[]),
             "[redacted:pattern]\n",
@@ -975,14 +1034,20 @@ mod tests {
     }
 
     #[test]
-    fn pattern_pem_truncated_block_redacts_header_only() {
-        // No END line (stream cut mid-key): the extent of the key is
-        // unknowable, so ONLY the header redacts — the documented,
-        // deterministic fallback to the line-local matcher.
-        let t = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEA\n";
+    fn pattern_pem_truncated_block_redacts_header_and_body() {
+        // No END line (stream cut mid-key): PR #34 review fail-open
+        // fix — the header AND the following base64-shaped body lines
+        // redact; only a non-base64 line stops the span.
+        let t = concat!(
+            "-----BEGIN ",
+            "OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEA\n"
+        );
+        assert_eq!(super::redact(t, &[]), "[redacted:pattern]\n");
+        let with_prose = format!("{t}ordinary trace line\n");
         assert_eq!(
-            super::redact(t, &[]),
-            "[redacted:pattern]\nb3BlbnNzaC1rZXktdjEA\n"
+            super::redact(&with_prose, &[]),
+            "[redacted:pattern]\nordinary trace line\n",
+            "prose after the body run survives"
         );
     }
 

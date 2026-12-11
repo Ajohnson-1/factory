@@ -1315,14 +1315,16 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let token = "ghp_taskmintedlaunchcopy01";
-        let bot_secret = "discord-bot-secret-value-42";
+        let token = format!("ghp_{}", "taskmintedlaunchcopy01");
+        let bot_secret = format!("discord-bot-secret-value-{}", "42");
         let stdout = format!(
             "{{\"type\":\"session\",\"id\":\"sess-9\"}}\n{{\"note\":\"pushed with {token}; DISCORD_BOT_TOKEN={bot_secret} in env dump\"}}\n"
         );
         let stderr = format!("auth retry with {token}");
-        let redactions: Vec<(&str, &str)> =
-            vec![("task_token", token), ("DISCORD_BOT_TOKEN", bot_secret)];
+        let redactions: Vec<(&str, &str)> = vec![
+            ("task_token", token.as_str()),
+            ("DISCORD_BOT_TOKEN", bot_secret.as_str()),
+        ];
         let path = write_trace(
             &dir,
             "factory-task2-implementer-1",
@@ -1332,8 +1334,8 @@ mod tests {
         )
         .unwrap();
         let body = std::fs::read_to_string(&path).unwrap();
-        assert!(!body.contains(token), "raw token on disk: {body}");
-        assert!(!body.contains(bot_secret), "raw secret on disk: {body}");
+        assert!(!body.contains(&token), "raw token on disk: {body}");
+        assert!(!body.contains(&bot_secret), "raw secret on disk: {body}");
         assert!(body.contains("[redacted:task_token]"), "{body}");
         assert!(body.contains("[redacted:DISCORD_BOT_TOKEN]"), "{body}");
         // Non-secret structure survives: session header and separator.

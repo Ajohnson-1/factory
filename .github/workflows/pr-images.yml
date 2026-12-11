@@ -32,6 +32,7 @@ name: pr-images
 on:
   pull_request:
 jobs:
+  pr-images:
     name: pr-images
     permissions:
       contents: read

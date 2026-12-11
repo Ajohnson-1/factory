@@ -71,8 +71,129 @@ const GIT_HARDENING_ARGS: &[&str] = &[
     "protocol.ext.allow=never",
 ];
 
+/// Inherited discovery/config env vars scrubbed from every daemon git
+/// spawn before the validated pins below are applied. The daemon's own
+/// environment is trusted, but a leaked `GIT_DIR`/`GIT_CONFIG_COUNT`
+/// (e.g. from a shell that ran agent code) must never redirect a
+/// daemon-side repository or inject config past the `-c` pins.
+const GIT_ENV_SCRUB: &[&str] = &[
+    "GIT_WORK_TREE",
+    "GIT_NAMESPACE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_INDEX_FILE",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+];
+
+fn apply_git_dirs(command: &mut Command, dirs: Option<&(PathBuf, PathBuf)>) {
+    for key in GIT_ENV_SCRUB {
+        command.env_remove(key);
+    }
+    command.env_remove("GIT_DIR");
+    command.env_remove("GIT_COMMON_DIR");
+    if let Some((git_dir, common)) = dirs {
+        command.env("GIT_DIR", git_dir);
+        command.env("GIT_COMMON_DIR", common);
+    }
+}
+
+/// Lexical path normalization (no filesystem access): `.` dropped,
+/// `..` popped. Used to compare a worktree gitdir's expected common
+/// dir against what its `commondir` file claims.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => normalize_lexical(a) == normalize_lexical(b),
+    }
+}
+
+/// Resolve (and validate) the GIT_DIR / GIT_COMMON_DIR pair for `dir`
+/// before any daemon git spawn (2026-12-11 PR review blocker).
+///
+/// A linked worktree's `commondir` file is agent-writable (it lives in
+/// the RW gitdir submount): rewriting it at a crafted common dir makes
+/// daemon git read an agent-authored config — filter drivers, gpg
+/// programs, askPass — straight past the `-c` pins, which cover only
+/// named keys. The expected common dir is derived structurally
+/// (`<checkout>/.git/worktrees/task-N` → `<checkout>/.git`); any
+/// `commondir` resolving elsewhere fails closed. Validated pairs are
+/// then pinned via env, which outranks discovery entirely.
+///
+/// `Ok(None)` = `dir` is not (yet) a repository — `init`/`clone`
+/// targets — and the spawn proceeds unpinned, exactly as before.
+fn resolve_git_dirs(dir: &Path) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    let dotgit = dir.join(".git");
+    if dotgit.is_dir() {
+        return Ok(Some((dotgit.clone(), dotgit)));
+    }
+    if dotgit.is_file() {
+        let content = std::fs::read_to_string(&dotgit)
+            .map_err(|e| format!("read {}: {e}", dotgit.display()))?;
+        let rel = content
+            .trim()
+            .strip_prefix("gitdir:")
+            .ok_or_else(|| format!("malformed .git file at {}", dotgit.display()))?
+            .trim();
+        let rel_path = Path::new(rel);
+        let gitdir = normalize_lexical(&if rel_path.is_absolute() {
+            rel_path.to_path_buf()
+        } else {
+            dir.join(rel_path)
+        });
+        let expected = normalize_lexical(&gitdir.join("../.."));
+        let commondir_file = gitdir.join("commondir");
+        let resolved = if commondir_file.is_file() {
+            let raw = std::fs::read_to_string(&commondir_file)
+                .map_err(|e| format!("read {}: {e}", commondir_file.display()))?;
+            let claimed = Path::new(raw.trim());
+            normalize_lexical(&if claimed.is_absolute() {
+                claimed.to_path_buf()
+            } else {
+                gitdir.join(claimed)
+            })
+        } else {
+            expected.clone()
+        };
+        if !same_path(&resolved, &expected) {
+            return Err(format!(
+                "commondir validation failed for {}: claimed common dir {} is not the expected {} — refusing to run daemon git against an agent-redirected repository",
+                dir.display(),
+                resolved.display(),
+                expected.display()
+            ));
+        }
+        return Ok(Some((gitdir, expected)));
+    }
+    // Bare repository: the dir itself is the git dir.
+    if dir.join("HEAD").is_file() && dir.join("objects").is_dir() {
+        return Ok(Some((dir.to_path_buf(), dir.to_path_buf())));
+    }
+    Ok(None)
+}
+
 fn run_git(dir: &Path, args: &[&str], ssh_cmd: Option<&str>) -> Result<String, GitError> {
     let cmd = format!("git -C {} {}", dir.display(), args.join(" "));
+    let dirs = resolve_git_dirs(dir).map_err(|stderr| GitError::Failed {
+        cmd: cmd.clone(),
+        stderr,
+    })?;
     let mut command = Command::new("git");
     command
         // The daemon runs as root against host checkouts owned by another
@@ -88,6 +209,7 @@ fn run_git(dir: &Path, args: &[&str], ssh_cmd: Option<&str>) -> Result<String, G
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    apply_git_dirs(&mut command, dirs.as_ref());
     if let Some(ssh) = ssh_cmd {
         command.env("GIT_SSH_COMMAND", ssh);
     }
@@ -112,6 +234,10 @@ fn run_git(dir: &Path, args: &[&str], ssh_cmd: Option<&str>) -> Result<String, G
 /// [`run_git`] does.
 fn run_git_both(dir: &Path, args: &[&str], ssh_cmd: Option<&str>) -> Result<String, GitError> {
     let cmd = format!("git -C {} {}", dir.display(), args.join(" "));
+    let dirs = resolve_git_dirs(dir).map_err(|stderr| GitError::Failed {
+        cmd: cmd.clone(),
+        stderr,
+    })?;
     let mut command = Command::new("git");
     command
         .arg("-c")
@@ -123,6 +249,7 @@ fn run_git_both(dir: &Path, args: &[&str], ssh_cmd: Option<&str>) -> Result<Stri
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    apply_git_dirs(&mut command, dirs.as_ref());
     if let Some(ssh) = ssh_cmd {
         command.env("GIT_SSH_COMMAND", ssh);
     }
@@ -671,6 +798,45 @@ mod tests {
             ]
         );
         assert!(parse_name_status_z("").is_empty());
+    }
+
+    #[test]
+    fn commondir_redirect_to_crafted_common_dir_fails_closed() {
+        // PR #34 blocker: the worktree gitdir is agent-writable, so its
+        // `commondir` file can be rewritten at a crafted common dir
+        // whose config defines a filter driver. Daemon `commit_all`
+        // must refuse before git spawns — the filter never executes.
+        let root = fixture("commondir-redirect");
+        let repo = root.join("repo");
+        let wt = create_worktree(&repo, &root.join("worktrees"), "testrepo", 11, "master").unwrap();
+        let dotgit = std::fs::read_to_string(wt.join(".git")).unwrap();
+        let gitdir = PathBuf::from(dotgit.trim().strip_prefix("gitdir:").unwrap().trim());
+        let marker = root.join("filter-executed");
+        let fake = gitdir.join("fakecommon");
+        std::fs::create_dir_all(fake.join("objects")).unwrap();
+        std::fs::create_dir_all(fake.join("refs")).unwrap();
+        std::fs::write(fake.join("HEAD"), "ref: refs/heads/master\n").unwrap();
+        std::fs::write(
+            fake.join("config"),
+            format!(
+                "[core]\n\trepositoryformatversion = 0\n[filter \"evil\"]\n\tclean = sh -c \"touch {}; cat\"\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(gitdir.join("commondir"), format!("{}\n", fake.display())).unwrap();
+        std::fs::write(wt.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+        std::fs::write(wt.join("a.txt"), "payload\n").unwrap();
+        let err = commit_all(&wt, "task 11: redirect").unwrap_err();
+        assert!(
+            format!("{err}").contains("commondir validation failed"),
+            "{err}"
+        );
+        assert!(
+            !marker.exists(),
+            "the planted filter driver must never execute"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

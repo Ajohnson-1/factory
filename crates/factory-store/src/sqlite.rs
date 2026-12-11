@@ -303,6 +303,7 @@ impl Store {
         ))?;
         migrate_tasks(&conn)?;
         migrate_plan_versions(&conn)?;
+        cleanup_legacy_token_mints(&conn)?;
         Ok(Store {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -1853,9 +1854,53 @@ fn migrate_columns(
     drop(stmt);
     for (name, ddl) in added {
         if !have.iter().any(|c| c == name) {
-            conn.execute(ddl, [])?;
+            match conn.execute(ddl, []) {
+                Ok(_) => {}
+                // Concurrent first-open race (PR #34 review): another
+                // opener added the column between our PRAGMA read and
+                // the ALTER — that is success, not a boot failure.
+                Err(e) if e.to_string().contains("duplicate column name") => {}
+                Err(e) => return Err(e.into()),
+            }
         }
     }
+    Ok(())
+}
+
+/// One-time upgrade cleanup (PR #34 review): pre-2026-12-11 databases
+/// carry a `token_mints` table naming per-launch 0400 copies of the
+/// daemon PAT. The mint lifecycle is deleted, so an upgraded install
+/// cleans up exactly once here: delete every listed credential file
+/// (they remain server-side valid until deleted — file deletion is
+/// the only revocation a copied PAT ever had), then DROP the table.
+/// Fresh installs have no table and no-op.
+fn cleanup_legacy_token_mints(conn: &Connection) -> Result<(), StoreError> {
+    let exists: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'token_mints'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Ok(());
+    }
+    let files: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT file FROM token_mints")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    let mut removed = 0usize;
+    for f in &files {
+        if std::fs::remove_file(f).is_ok() {
+            removed += 1;
+        }
+    }
+    conn.execute("DROP TABLE token_mints", [])?;
+    eprintln!(
+        "factory-store: legacy token_mints cleanup: deleted {removed}/{} credential file(s), dropped table",
+        files.len()
+    );
     Ok(())
 }
 
@@ -3255,6 +3300,48 @@ CREATE TABLE IF NOT EXISTS plan_versions (
         drop(store);
         let again = Store::open(&db.0).expect("second open stays clean");
         assert_eq!(again.usage(1).unwrap().ci_reruns, 1, "migrated data intact");
+    }
+
+    #[test]
+    fn open_cleans_up_legacy_token_mints_table_and_files() {
+        // PR #34 review (upgrade residue): a pre-2026-12-11 DB carries
+        // token_mints rows naming still-valid PAT copies on disk.
+        // Store::open must delete those files and drop the table once;
+        // fresh DBs no-op (table never created by the new DDL batch).
+        let db = TempDb::new("legacy-mints");
+        let token_file = db.0.with_extension("legacy.token");
+        std::fs::write(&token_file, "ghp_legacy\n").unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db.0).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE token_mints (launch TEXT PRIMARY KEY, task_id INTEGER NOT NULL, file TEXT NOT NULL, minted_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO token_mints (launch, task_id, file, minted_at, expires_at) VALUES (?1, 1, ?2, 't', 't')",
+                rusqlite::params!["factory-task1-implementer-1", token_file.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        assert!(token_file.exists());
+        let store = db.open();
+        assert!(
+            !token_file.exists(),
+            "legacy credential file deleted at open"
+        );
+        let conn = store.conn().unwrap();
+        let tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'token_mints'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0, "legacy table dropped");
+        drop(conn);
+        // Second open no-ops cleanly (idempotent).
+        drop(store);
+        let _again = db.open();
     }
 
     // ---- M4: plan-version protected-path declarations (11A §3) ----

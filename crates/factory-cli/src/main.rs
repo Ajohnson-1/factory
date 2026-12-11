@@ -25,7 +25,7 @@ use factory_github::GitHub;
 use factory_orchestrator::effective_spec;
 use factory_orchestrator::flow::{run_task, Deps};
 use factory_orchestrator::worker::{DaemonExit, Worker, DAEMON_RESTART_EXIT};
-use factory_store::{Store, StoreError, TaskRow};
+use factory_store::{actor_id, Store, StoreError, TaskRow};
 use factory_verify::readiness;
 
 #[derive(Parser)]
@@ -558,12 +558,9 @@ fn load_registry_advisory(config: Option<PathBuf>) -> RegistryAdvice {
 
 fn cmd_approve(db: Option<PathBuf>, task: u64, out: &mut impl Write) {
     let store = open_store(db);
-    // Audit actor = the OS user (2026-12-11 audit: the hardcoded
-    // "human" made every approval indistinguishable in the trail).
-    let actor = std::env::var("USER")
-        .ok()
-        .filter(|u| !u.trim().is_empty())
-        .unwrap_or_else(|| "operator".to_string());
+    // Audit actor: kernel loginuid where available, sanitized $USER
+    // otherwise (factory_store::actor_id — every human-action site).
+    let actor = actor_id();
     let approved = match store.approve_plan(task, &actor) {
         Ok(a) => a,
         Err(e) => die(format!("task {task}: {e}")),
@@ -603,13 +600,7 @@ fn cmd_approve(db: Option<PathBuf>, task: u64, out: &mut impl Write) {
 fn cmd_answer(db: Option<PathBuf>, task: u64, _text: Option<String>) {
     let store = open_store(db);
     let dedup = format!("answer:{task}:{}", Utc::now().to_rfc3339());
-    match store.record(
-        task,
-        &TaskEvent::Answered {
-            actor: "human".into(),
-        },
-        &dedup,
-    ) {
+    match store.record(task, &TaskEvent::Answered { actor: actor_id() }, &dedup) {
         Ok(true) => println!("answer recorded for task {task}"),
         Ok(false) => println!("answer already recorded for task {task}"),
         Err(e) => die(format!("task {task}: {e}")),
@@ -645,7 +636,7 @@ fn cmd_escalate(db: Option<PathBuf>, task: u64, abandon: bool) {
 
 fn cmd_ack(db: Option<PathBuf>, task: u64) {
     let store = open_store(db);
-    let acked = match store.ack_security_escalations(task, "human") {
+    let acked = match store.ack_security_escalations(task, &actor_id()) {
         Ok(n) => n,
         Err(e) => die(format!("task {task}: {e}")),
     };
@@ -686,7 +677,7 @@ fn cmd_ack(db: Option<PathBuf>, task: u64) {
 
 fn cmd_finding(db: Option<PathBuf>, id: i64) {
     let store = open_store(db);
-    let done = match store.reclassify_finding(id, FindingClass::FalsePositive, "human") {
+    let done = match store.reclassify_finding(id, FindingClass::FalsePositive, &actor_id()) {
         Ok(d) => d,
         Err(e) => die(format!("finding {id}: {e}")),
     };
@@ -932,7 +923,7 @@ fn print_gate(store: &Store, repos: &[RepoConfig], row: &TaskRow, sha: &str, out
             let names = r
                 .failed
                 .iter()
-                .map(|f| f.name.as_str())
+                .map(|f| stripped(&f.name))
                 .collect::<Vec<_>>()
                 .join(", ");
             let _ = writeln!(out, "    ci: red({} failed): {names}", r.failed.len());
@@ -1072,11 +1063,16 @@ fn cmd_export(db: Option<PathBuf>, out_path: PathBuf) {
 /// The export scrub inventory: every repo-declared secret NAME from the
 /// registry resolved against this process's env (values the env doesn't
 /// carry pair empty — the name-keyed scrub still arms), plus the GitHub
-/// token content if a ladder file or `GITHUB_TOKEN` exists. Unlike every
-/// other registry reader this one is permissive: an unreadable registry
-/// degrades the scrub (warned on stderr), it never kills an export of
-/// data that is already on disk.
+/// token content if a ladder file or `GITHUB_TOKEN` exists.
+///
+/// Fail-closed when the operator NAMED a registry (`FACTORY_CONFIG`
+/// set): an unreadable/unparseable named registry dies instead of
+/// exporting with a degraded scrub (PR #34 review — a shareable
+/// dataset must never ship because a path typo disarmed the scrub).
+/// With no named registry and no default file present, the degraded
+/// env-token-only inventory is the honest floor and warns on stderr.
 fn laya_inventory() -> Vec<(String, String)> {
+    let named = std::env::var_os("FACTORY_CONFIG").is_some();
     let reg_path = pick(
         None,
         "FACTORY_CONFIG",
@@ -1094,15 +1090,31 @@ fn laya_inventory() -> Vec<(String, String)> {
                     }
                 }
             }
-            Err(e) => eprintln!(
-                "export: registry {} unparseable ({e}) — scrubbing with env token only",
-                reg_path.display()
-            ),
+            Err(e) => {
+                if named {
+                    die(format!(
+                        "export: named registry {} unparseable ({e}) — refusing a degraded scrub",
+                        reg_path.display()
+                    ));
+                }
+                eprintln!(
+                    "export: registry {} unparseable ({e}) — scrubbing with env token only",
+                    reg_path.display()
+                );
+            }
         },
-        Err(_) => eprintln!(
-            "export: no registry at {} — scrub inventory degraded to env token",
-            reg_path.display()
-        ),
+        Err(e) => {
+            if named {
+                die(format!(
+                    "export: named registry {} unreadable ({e}) — refusing a degraded scrub",
+                    reg_path.display()
+                ));
+            }
+            eprintln!(
+                "export: no registry at {} — scrub inventory degraded to env token",
+                reg_path.display()
+            );
+        }
     }
     let gh_token =
         match pick_option_exists(None, "FACTORY_TOKEN_FILE", &["/run/secrets/github_token"]) {
@@ -2065,8 +2077,8 @@ secrets = ["SPEC_REPO_TOKEN"]
                 .any(|m| m.repo_store && m.read_only && m.host == cfg.checkout));
             for sub in [
                 ".git/objects",
-                ".git/refs",
-                ".git/logs",
+                ".git/refs/heads/factory",
+                ".git/logs/refs/heads/factory",
                 ".git/worktrees/task-7",
             ] {
                 assert!(
@@ -2902,16 +2914,16 @@ secrets = ["SPEC_REPO_TOKEN"]
             std::env::temp_dir().join(format!("factory-cli-export-scrub-{pid}-{n}.sqlite3"));
         let _ = std::fs::remove_file(&db_path);
         let store = Store::open(&db_path).expect("open temp store");
-        let secret = "zzzSecretValue123456789";
+        let secret = format!("zzzSecretValue{}", "123456789");
         let id = store
             .create_task(&format!("rotate {secret} and ship it"), "specrepo")
             .expect("create");
         let rows = store.all_tasks().expect("rows");
         let row = rows.iter().find(|r| r.id == id).expect("row");
-        let inv = [("DISCORD_BOT_TOKEN", secret)];
+        let inv = [("DISCORD_BOT_TOKEN", secret.as_str())];
         let line = laya_line(&store, row, &inv).expect("line");
         assert!(
-            !line.contains(secret),
+            !line.contains(&secret),
             "inventory value rode raw into the export: {line}"
         );
         assert!(
@@ -2921,14 +2933,15 @@ secrets = ["SPEC_REPO_TOKEN"]
         serde_json::from_str::<serde_json::Value>(&line).expect("scrubbed line still parses");
         // Pattern pass needs no inventory: a GitHub-shaped token scrubs
         // even when the value is nowhere in the env.
+        let pat = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0Kl");
         let id2 = store
-            .create_task("leak ghp_A1b2C3d4E5f6G7h8I9j0Kl here", "specrepo")
+            .create_task(&format!("leak {pat} here"), "specrepo")
             .expect("create2");
         let rows2 = store.all_tasks().expect("rows2");
         let row2 = rows2.iter().find(|r| r.id == id2).expect("row2");
         let line2 = laya_line(&store, row2, &[]).expect("line2");
         assert!(
-            !line2.contains("ghp_A1b2C3d4E5f6G7h8I9j0Kl"),
+            !line2.contains(&pat),
             "pattern secret survived an empty inventory: {line2}"
         );
         assert!(

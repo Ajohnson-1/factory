@@ -46,6 +46,32 @@ pub use sqlite::{
     CheckObservation, CiRollup, FailedCheck, PlanRow, RunRow, RunStatusName, Store, TaskRow,
 };
 
+/// The audit actor for a human action (approve/answer/ack/reclassify):
+/// the kernel loginuid where the platform exposes one (`uid:<n>` —
+/// indistinguishable-proof, not spoofable via env), else a sanitized
+/// `$USER`, else `operator`. One helper for every human-action site
+/// (PR #34 review): the audit trail must name who actually acted.
+pub fn actor_id() -> String {
+    if let Ok(raw) = std::fs::read_to_string("/proc/self/loginuid") {
+        if let Ok(uid) = raw.trim().parse::<u32>() {
+            if uid != u32::MAX {
+                return format!("uid:{uid}");
+            }
+        }
+    }
+    let cleaned: String = std::env::var("USER")
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "operator".to_string()
+    } else {
+        cleaned
+    }
+}
+
 /// M1's event log: in-memory, same transactional surface the SQLite store
 /// will have in M2 (append + projection update in one step, dedup at insert).
 /// Swapping the backend must not change the flow code, so nothing here leaks

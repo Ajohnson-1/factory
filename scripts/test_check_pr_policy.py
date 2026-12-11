@@ -314,6 +314,24 @@ class JudgeDecisions(unittest.TestCase):
             code, out = verdict(seed, "changes\nProtected paths: config/repos.toml")
             self.assertEqual(code, 0, out)
 
+    def test_rename_into_protected_path_is_flagged(self):
+        # PR #34 review test gap: the mirror direction — renaming an
+        # innocuous file ONTO a protected path replaces the protected
+        # file's content; both sides of the R entry are touches, so the
+        # destination must gate exactly like a direct edit.
+        with SeededRepo() as seed:
+            os.rename(
+                os.path.join(seed.dir, "README.md"),
+                os.path.join(seed.dir, "config/repos.toml"),
+            )
+            git(["add", "-A"], seed.dir)
+            git(["commit", "-q", "-m", "rename-into"], seed.dir)
+            code, out = verdict(seed, "body")
+            self.assertEqual(code, 1, f"rename-into must fail undeclared: {out}")
+            self.assertIn("config/repos.toml", out)
+            code, out = verdict(seed, "changes\nProtected paths: config/repos.toml")
+            self.assertEqual(code, 0, out)
+
     def test_name_status_z_parser(self):
         out = "M\0plain.txt\0R100\0old name.txt\0new name.txt\0A\0added.txt\0"
         self.assertEqual(

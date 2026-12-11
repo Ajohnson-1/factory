@@ -45,8 +45,10 @@ any agent's or reviewer's verdict, and `factory-verify` rejects a policy-violati
   output.
 - **Env is scrubbed to an explicit allowlist** (`env_allowlist`): the container environment starts empty and only
   named non-credential variables are injected. The default allowlist carries no credential-shaped names —
-  `spec_violations` rejects any `env_allowlist` entry whose name contains `SECRET`, `TOKEN`, `KEY`, or
-  `PASSWORD` (case-insensitive): credential material travels as file mounts only.
+  `spec_violations` rejects any `env_allowlist` entry or assignment whose name tokenizes (snake_case and
+  camelCase humps) into the credential vocabulary (`SECRET`, `TOKEN`, `KEY`, `PASSWORD`, `AUTH`,
+  `AUTHORIZATION`, `BEARER`, `SESSION`, …): task containers carry no credential material at all (§5); the
+  one declared exception is the pr-agent advisor's env credential (§10).
 - **`FORBIDDEN_CONTAINER_PATHS`** — `/home`, `/root`, `/run/host`, `/var/run/docker.sock`, `/var/lib/factory` —
   covers host home (ssh keys, `.env`, docker config), the control socket, and the factory's own state. Enforcement
   is **`factory_exec::spec_violations(&spec)` at launch time** (any mount whose container path equals or is under a
@@ -65,7 +67,7 @@ any agent's or reviewer's verdict, and `factory-verify` rejects a policy-violati
   Registry destinations (crates.io/static.crates.io) are tagged `registry` from the repo entry. Enforcement is
   a pair of nftables generations (`FACTORY-Egress-A`/`FACTORY-Egress-B`, managed via iptables-restore/iptables-nft
   from the daemon's host network namespace with `CAP_NET_ADMIN`, hooked from `DOCKER-USER` position 1 for the task
-  network's 172.30.0.0/16): established + DNS to docker's embedded resolver only (`127.0.0.11:53`, udp+tcp — any other destination is a tunnel, not resolution) + each allowlisted destination's **resolved IPv4 addresses**,
+  network's 172.30.0.0/16): established + DNS to docker's embedded resolver only (`127.0.0.11:53`, udp+tcp) + each allowlisted destination's **resolved IPv4 addresses** — residual: queries still recurse upstream host-side, so a low-rate label channel to an attacker authoritative domain remains (bounded by resolver rate/logging), unlike the direct arbitrary-resolver tunnel this closes,
   then a final DROP. IPv4-only by design — iptables is ip-family and an AAAA-only destination is a hard error at
   resolution (a v6-capable allowlist would need an ip6tables twin; the resolved-target probes confirmed this
   choice; live proof: exit run (a)). The sync is **atomic and reconciling** (M4-review findings 1–3): each rebuild
@@ -160,8 +162,8 @@ and the scoped per-`[[repos]]`-entry selection are pinned by `scripts/test_check
 
 The factory repo is a registry entry like any other (v0 §10), and the factory may eventually open PRs to itself.
 **Self-modification is allowed only after the full M4 sandbox enforcement is in place and proven**: complete network
-policy enforcement, mount policy including `FORBIDDEN_CONTAINER_PATHS` + `spec_violations` in CI, file-mounted
-token policy, protected-path rejection with CI re-check, and trace redaction. Until then, a `config/repos.toml`
+policy enforcement, mount policy including `FORBIDDEN_CONTAINER_PATHS` + `spec_violations` in CI, no-credential-in-container policy (§5),
+protected-path rejection with CI re-check, and trace redaction. Until then, a `config/repos.toml`
 entry for the factory repo MUST NOT be schedulable — the orchestrator refuses tasks whose repo is the factory repo
 while the M4 enforcement flag is unset. Rationale: a self-modifying agent edits the prompts, reviewer config, and
 scoring logic that gate it; in task repos those paths are protected and always Tier 3 (8A §4/§6). The factory's own

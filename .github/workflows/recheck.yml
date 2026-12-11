@@ -25,17 +25,17 @@ name: policy-recheck
 on:
   pull_request:
 jobs:
+  recheck:
+    # factory-github matches checks by DISPLAY name (Actions surfaces the
+    # job `name`, not the job id — crate contract on list_check_runs):
+    # without this line factory CI was unobservable: "policy-recheck"
+    # never existed as a check (M4-review round-2 item 2).
     name: policy-recheck
     # Least privilege (2026-12-11 audit): this workflow reads the PR and
     # runs PR code under cargo test — the token must be read-only and
     # never persisted into the checkout the test container mounts.
     permissions:
       contents: read
-    # factory-github matches checks by DISPLAY name (Actions surfaces the
-    # job `name`, not the job id — crate contract on list_check_runs):
-    # without this line factory CI was unobservable: "policy-recheck"
-    # never existed as a check (M4-review round-2 item 2).
-    name: policy-recheck
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
