@@ -2417,7 +2417,29 @@ fn plan_and_approve(
                 text.push_str(&format!("\n- {n}\n"));
             }
         }
+        // The planner always escaped `agent_runs` (budget.rs's "known
+        // accounting gap"): planning tokens were invisible to `usage()`, the
+        // budget gate, and the Laya export, while implementer/reviewer/pr-agent
+        // runs were all booked. Record it here. run_id comes from
+        // `next_attempt`, NOT the loop-local `seq`: `seq` restarts on every
+        // `plan_and_approve` call (drift re-plans) and `run_id` is the
+        // `agent_runs` PRIMARY KEY, so a re-plan would collide on a seq id.
+        let planner_attempt = store.next_attempt(rec.task_id, "planner")?;
+        let planner_run_id = format!("factory-task{}-planner-{}", rec.task_id, planner_attempt);
+        store.start_run(rec.task_id, &planner_run_id, planner_attempt, "planner")?;
         let result = omp.run_role(&launch, &text, AGENT_TIMEOUT_SECS)?;
+        store.finish_run(
+            &planner_run_id,
+            match result.status {
+                RunStatus::Completed => RunStatusName::Completed,
+                RunStatus::Interrupted => RunStatusName::Interrupted,
+                RunStatus::Failed => RunStatusName::Failed,
+            },
+            None,
+            Some(result.tool_trace_path.as_str()),
+            Some(result.usage.tokens as i64),
+            Some(result.usage.tool_calls as i64),
+        )?;
         if result.status != RunStatus::Completed {
             return Err(FlowError::Agent(RuntimeError::Launch(format!(
                 "planner run {} finished as {:?} (trace {})",
