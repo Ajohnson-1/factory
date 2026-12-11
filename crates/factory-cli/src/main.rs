@@ -21,6 +21,7 @@ use factory_deploy::{
     build_ref, deploy_sha, rollback, self_deploy, self_rollback, verify_deploy, DeploySpec,
 };
 use factory_exec::DockerSandbox;
+use factory_git::{remove_worktree, worktree_path};
 use factory_github::GitHub;
 use factory_orchestrator::effective_spec;
 use factory_orchestrator::flow::{run_task, Deps};
@@ -122,7 +123,10 @@ enum Command {
     /// half-submitted `Received`/`Planning` row has neither. Appends
     /// `CancelRequested` (12A §2: legal from every non-terminal state) —
     /// the row lands `Cancelled`, terminal; a terminal row is rejected and
-    /// the projection never moves.
+    /// the projection never moves. The verb also reaps the task's worktree
+    /// (owner decision 2026-12-11): the daemon never revisits a `Cancelled`
+    /// row, so the verb that makes it terminal owns the directory; the
+    /// branch survives.
     Cancel { task: u64 },
     /// Run the orchestrator worker loop (what the daemon container runs).
     Daemon,
@@ -1264,12 +1268,53 @@ fn cmd_resume(db: Option<PathBuf>, task: u64) {
 /// human actuator — rows like `Received`/`Planning` that never reached an
 /// escalation or a branch have no other way out short of the DB. The
 /// dedup key is task-pinned, so a double invocation records one event.
+/// After the event lands, the verb reaps the task's worktree (owner
+/// decision 2026-12-11): the daemon never revisits a `Cancelled` row, so
+/// the verb that makes it terminal owns the directory. The branch
+/// `factory/task-<id>` survives.
 fn cmd_cancel(db: Option<PathBuf>, task: u64) {
     let store = open_store(db);
     match store.record(task, &TaskEvent::CancelRequested, &format!("cancel:{task}")) {
         Ok(true) => println!("task {task}: cancelled — row is terminal (`Cancelled`)"),
         Ok(false) => println!("task {task}: cancellation already recorded"),
         Err(e) => die(format!("task {task}: {e}")),
+    }
+    // Reap on the already-recorded path too: re-running `cancel` is the
+    // repair for a half-cleaned leftover. Cleanup failure prints, never
+    // re-dies — the event is already on the log.
+    reap_worktree(&store, task, &load_registry(None));
+}
+
+/// The cancel path's cleanup: registry-driven (the repo entry names the
+/// checkout and the worktrees root — the same two knobs `create_worktree`
+/// used), branch untouched. Prints the outcome; never fails the verb.
+fn reap_worktree(store: &Store, task: u64, repos: &[RepoConfig]) {
+    let row = match store.all_tasks() {
+        Ok(rows) => rows.into_iter().find(|r| r.id == task),
+        Err(e) => {
+            println!("task {task}: worktree cleanup skipped — store read failed: {e}");
+            return;
+        }
+    };
+    let Some(row) = row else {
+        println!("task {task}: worktree cleanup skipped — no such task");
+        return;
+    };
+    let Some(cfg) = find(repos, &row.repo) else {
+        println!(
+            "task {task}: worktree cleanup skipped — repo `{}` not in the registry",
+            row.repo
+        );
+        return;
+    };
+    let path = worktree_path(&cfg.worktrees_root.to_string_lossy(), &row.repo, task);
+    if !path.exists() {
+        println!("task {task}: no worktree to reap ({})", path.display());
+        return;
+    }
+    match remove_worktree(&cfg.checkout, &path) {
+        Ok(()) => println!("task {task}: worktree reaped ({})", path.display()),
+        Err(e) => println!("task {task}: worktree cleanup FAILED — {e}"),
     }
 }
 
@@ -1996,6 +2041,83 @@ is_factory = true
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+
+    #[test]
+    fn cancel_reap_uses_the_registry_entry_and_is_idempotent() {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "factory-cli-reap-test-{}-{n}.sqlite3",
+            std::process::id(),
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).expect("open temp store");
+        let id = store.create_task("cancel probe", "reaprepo").unwrap();
+
+        // The reaping assertion needs a real git (`remove_worktree` spawns
+        // it); CI's test container (recheck.yml runs rust:1-slim-bookworm,
+        // which ships none) skips it — the local gate (`make test`) and the
+        // factory-git suite exercise the same mechanics end to end. The
+        // git-free paths (no worktree, unknown repo) always assert.
+        let has_git = std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok();
+
+        // A plain directory standing at the deterministic task-worktree path.
+        let root =
+            std::env::temp_dir().join(format!("factory-cli-reap-root-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        if has_git {
+            factory_git::git_workdir(&repo, &["init", "--initial-branch=master"]).unwrap();
+        }
+        let wt_root = root.join("worktrees");
+        let wt = worktree_path(&wt_root.to_string_lossy(), "reaprepo", id);
+        std::fs::create_dir_all(&wt).unwrap();
+
+        let toml = format!(
+            r#"
+[[repos]]
+name = "reaprepo"
+github = {{ owner = "tester", repo = "ReapRepo" }}
+checkout = "{}"
+base_branch = "master"
+runner_image = "factory-runner-rust:local"
+checks = ["cargo test --workspace"]
+protected_paths = []
+env_allowlist = ["PATH"]
+worktrees_root = "{}"
+required_checks = []
+reviewers = ["correctness"]
+registries = ["crates.io"]
+egress_allow = []
+secrets = []
+"#,
+            repo.display(),
+            wt_root.display()
+        );
+        let repos = parse_registry(&toml).expect("fixture registry parses");
+        if has_git {
+            reap_worktree(&store, id, &repos);
+            assert!(!wt.exists(), "worktree reaped");
+            // Idempotent: a second pass finds nothing and changes nothing.
+            reap_worktree(&store, id, &repos);
+        } else {
+            println!("cancel_reap: no git on PATH — reaping assertion skipped");
+        }
+        // Unknown repo: skip honestly, never panic. (git-free)
+        let id2 = store.create_task("unknown repo", "nowhere").unwrap();
+        reap_worktree(&store, id2, &repos);
+        // Known repo, no worktree on disk: no-op. (git-free)
+        let id3 = store.create_task("no worktree", "reaprepo").unwrap();
+        reap_worktree(&store, id3, &repos);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The registry fixture for the status-preview tests (11A §2 explicit
