@@ -1,0 +1,38 @@
+# Discord bridge config example (docs/specs/14A).
+#
+# Copy to ~/factory-secrets/discord-bridge.toml (chmod 600), fill in the
+# IDs, and put the dedicated bot's token alone in
+# ~/factory-secrets/discord_bot_token. Both files are mounted read-only
+# into the factory-discord sidecar ONLY — never into task containers,
+# never in repos.toml (agent-readable), never in git.
+#
+# The bot application (Discord developer portal) needs:
+#   - intents: SERVER MEMBERS intent off; MESSAGE CONTENT intent ON
+#     (privileged — without it thread replies arrive empty)
+#   - bot permissions in each target channel: View Channel,
+#     Send Messages, Embed Links, Create Public Threads,
+#     Manage Messages (to strip buttons at resolution)
+# Invite URL scope: bot. Server = your private ops guild.
+
+# Guild (server) snowflake the bridge operates in. Events from any
+# other guild (or DMs) are ignored entirely.
+guild_id = "000000000000000000"
+
+# Discord user snowflakes allowed to answer/approve from Discord.
+# A reply here is exactly `factory approve`/`answer` in privilege:
+# keep this list to humans you would give the CLI.
+allowlist = [
+  "000000000000000000",
+]
+
+# Repo registry name -> channel snowflake. A parked task whose repo has
+# no entry stays pending in the outbox (loud in bridge logs) — there is
+# deliberately no fallback channel.
+[channels]
+discordmod = "000000000000000000"
+factory = "000000000000000000"
+discord-bot = "000000000000000000"
+
+# Optional overrides (defaults shown):
+# token_file = "/run/secrets/discord_bot_token"
+# poll_secs = 5

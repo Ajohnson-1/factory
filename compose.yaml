@@ -95,6 +95,28 @@ services:
     # deploy key is read by the daemon only (/run/secrets), never mounted
     # into a task container (11A §2).
 
+  # Discord bridge (14A): posts park packets to per-repo channels and
+  # turns allowlisted replies/buttons back into store events. Separate
+  # process so a Discord outage can never stall daemon ticks; profiled
+  # so an unconfigured host (no token/config files yet) is unaffected:
+  # `docker compose --profile discord up -d factory-discord` once
+  # ~/factory-secrets/discord_bot_token and discord-bridge.toml exist
+  # (see config/discord-bridge.example.toml). Host network like the
+  # daemon; the token + config are daemon-side secrets (11A §2) and are
+  # never mounted into task containers — agents get no Discord egress.
+  factory-discord:
+    image: factory:local
+    restart: unless-stopped
+    profiles: ["discord"]
+    command: ["discord-bridge", "--config", "/run/secrets/discord-bridge.toml"]
+    network_mode: host
+    environment:
+      FACTORY_DB: /var/lib/factory/factory.sqlite3
+    volumes:
+      - factory-home:/var/lib/factory
+      - ${HOME}/factory-secrets/discord_bot_token:/run/secrets/discord_bot_token:ro
+      - ${HOME}/factory-secrets/discord-bridge.toml:/run/secrets/discord-bridge.toml:ro
+
   # M5 S4 standing capacity (cybernetic plan A5): the scheduled eval + drift
   # scan, on the same host-docker pattern as the daemon — a container that
   # talks to dockerd through the mounted socket. Weekly loop: `make eval`,

@@ -22,3 +22,5 @@ factory-orchestrator = { path = "../factory-orchestrator" }
 factory-verify = { path = "../factory-verify" }
 factory-deploy = { path = "../factory-deploy" }
 factory-tui = { path = "../factory-tui" }
+factory-discord = { path = "../factory-discord" }
+tokio = { version = "1", features = ["rt-multi-thread"] }

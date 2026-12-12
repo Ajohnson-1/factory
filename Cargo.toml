@@ -12,6 +12,7 @@ members = [
     "crates/factory-deploy",
     "crates/factory-cli",
     "crates/factory-tui",
+    "crates/factory-discord",
 ]
 
 [workspace.package]

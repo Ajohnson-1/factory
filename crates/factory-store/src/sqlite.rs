@@ -137,6 +137,48 @@ CREATE TABLE IF NOT EXISTS security_escalations (
     id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL, head_sha TEXT NOT NULL,
     trigger TEXT NOT NULL, finding_id INTEGER, acked_by TEXT, acked_at TEXT, created_at TEXT NOT NULL,
     UNIQUE (task_id, head_sha, trigger));";
+/// Discord notification outbox + packet (14A): written by the worker at
+/// every human-park (see `enqueue_notification` in `record_in`, and
+/// `raise_security_escalation`), drained by the `factory-discord` bridge
+/// sidecar. `dedup_key` UNIQUE is the exactly-one-thread guarantee: a
+/// bridge restart re-drains `pending` rows and can never double-post an
+/// episode. The packet (title/body/pr_url/plan_version_id) is a stored
+/// projection built where the data exists — never trace excerpts (14A §3).
+const DDL_NOTIFICATIONS: &str = "
+CREATE TABLE IF NOT EXISTS notifications (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id           INTEGER NOT NULL,
+    repo              TEXT    NOT NULL,
+    kind              TEXT    NOT NULL,
+    dedup_key         TEXT    NOT NULL UNIQUE,
+    title             TEXT    NOT NULL,
+    body              TEXT    NOT NULL,
+    pr_url            TEXT,
+    plan_version_id   INTEGER,
+    status            TEXT    NOT NULL DEFAULT 'pending',
+    attempts          INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at   TEXT,
+    discord_message_id TEXT,
+    discord_thread_id  TEXT,
+    created_at        TEXT    NOT NULL,
+    sent_at           TEXT,
+    resolved_at       TEXT
+);";
+
+/// Human answers to agent questions, persisted (14A): the `Answered`
+/// event carries only the actor, and the interactive `factory run` Q&A
+/// transcript lived in process memory — a daemon-mode answer (CLI or
+/// Discord) with nowhere stored made the re-driven planner re-ask the
+/// same question. `plan_and_approve` seeds its transcript from here.
+const DDL_TASK_ANSWERS: &str = "
+CREATE TABLE IF NOT EXISTS task_answers (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id    INTEGER NOT NULL,
+    question   TEXT    NOT NULL,
+    answer     TEXT    NOT NULL,
+    actor      TEXT    NOT NULL,
+    at         TEXT    NOT NULL
+);";
 
 /// M3 columns added to the M2 `tasks` shape. Fresh DBs get them from
 /// `DDL_TASKS`; production DBs (created before this change) get them via
@@ -220,6 +262,42 @@ pub struct TaskRow {
     pub lease_expires_at: Option<String>,
 }
 
+/// Notification kinds (14A), stored as the `notifications.kind` strings.
+/// Each kind maps to the parked state that created it and the bridge verbs
+/// its embed offers; the bridge owns that mapping, the store only carries
+/// the packet.
+pub const NOTIFY_ANSWER: &str = "awaiting_answer";
+pub const NOTIFY_PLAN: &str = "awaiting_plan_approval";
+pub const NOTIFY_ESCALATED: &str = "escalated";
+pub const NOTIFY_SECURITY: &str = "security_escalation";
+
+/// Notification lifecycle: `pending` (in outbox, bridge drains) → `sent`
+/// (posted to Discord, thread mapped) → `resolved` (resolved message
+/// posted, buttons stripped — terminal).
+pub const NOTIFY_PENDING: &str = "pending";
+pub const NOTIFY_SENT: &str = "sent";
+pub const NOTIFY_RESOLVED: &str = "resolved";
+
+/// One `notifications` row: the outbox entry the Discord bridge drains,
+/// carrying the park-time packet (title/body) built where the data lived.
+/// Body and title are truncated at enqueue time to embed-safe sizes.
+#[derive(Debug, Clone)]
+pub struct NotificationRow {
+    pub id: u64,
+    pub task_id: u64,
+    pub repo: String,
+    pub kind: String,
+    pub dedup_key: String,
+    pub title: String,
+    pub body: String,
+    pub pr_url: Option<String>,
+    pub plan_version_id: Option<u64>,
+    pub status: String,
+    pub attempts: u64,
+    pub discord_message_id: Option<String>,
+    pub discord_thread_id: Option<String>,
+}
+
 /// One `agent_runs` row (`status` is the raw stored name). `Serialize` so
 /// the Laya export embeds rows verbatim (M5, docs/specs/12A §2).
 #[derive(Debug, Clone, Serialize)]
@@ -299,7 +377,7 @@ impl Store {
              PRAGMA busy_timeout=5000;",
         )?;
         conn.execute_batch(&format!(
-            "{DDL_TASKS}{DDL_TASK_EVENTS}{DDL_PLAN_VERSIONS}{DDL_APPROVALS}{DDL_AGENT_RUNS}{DDL_ESCALATIONS}{DDL_DAEMON_CONTROL}{DDL_CHECK_STATES}{DDL_FINDINGS}{DDL_REVIEW_VERDICTS}{DDL_SECURITY_ESCALATIONS}"
+"{DDL_TASKS}{DDL_TASK_EVENTS}{DDL_PLAN_VERSIONS}{DDL_APPROVALS}{DDL_AGENT_RUNS}{DDL_ESCALATIONS}{DDL_DAEMON_CONTROL}{DDL_CHECK_STATES}{DDL_FINDINGS}{DDL_REVIEW_VERDICTS}{DDL_SECURITY_ESCALATIONS}{DDL_NOTIFICATIONS}{DDL_TASK_ANSWERS}"
         ))?;
         migrate_tasks(&conn)?;
         migrate_plan_versions(&conn)?;
@@ -1486,11 +1564,71 @@ impl Store {
                 Utc::now().to_rfc3339()
             ],
         ) {
-            Ok(1) => Ok(true),
+            Ok(1) => {
+                self.enqueue_security_packet(&conn, task_id, head_sha, trigger, finding_id)?;
+                Ok(true)
+            }
             Ok(_) => Ok(false), // single-row insert: unreachable
             Err(e) if is_unique_collision(&e) => Ok(false),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Bridge packet for a freshly raised security escalation (14A §2):
+    /// same UNIQUE discipline as the escalation row itself, so a re-poll
+    /// that loses the insert race also posts nothing.
+    fn enqueue_security_packet(
+        &self,
+        conn: &Connection,
+        task_id: u64,
+        head_sha: &str,
+        trigger: &str,
+        finding_id: Option<i64>,
+    ) -> Result<(), StoreError> {
+        let (repo, pr_url): (String, Option<String>) = conn.query_row(
+            "SELECT repo, pr_url FROM tasks WHERE id = ?1",
+            params![task_id as i64],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let finding_line = match finding_id {
+            Some(fid) => conn
+                .query_row(
+                    "SELECT reviewer || ' · ' || file || ':' || line || ' · ' || rationale \
+                     FROM findings WHERE id = ?1",
+                    params![fid],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .map(|s| format!("\n\n{s}"))
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        conn.execute(
+            "INSERT INTO notifications \
+             (task_id, repo, kind, dedup_key, title, body, pr_url, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+             ON CONFLICT(dedup_key) DO NOTHING",
+            params![
+                task_id as i64,
+                repo,
+                NOTIFY_SECURITY,
+                format!("notify:{task_id}:sec:{head_sha}:{trigger}"),
+                trunc_chars(
+                    &format!("Task {task_id}: security escalation needs ack"),
+                    256
+                ),
+                trunc_chars(
+                    &format!(
+                        "Trigger `{trigger}` at head `{head_sha}` blocks merge-ready \
+                         until a human acks it.{finding_line}"
+                    ),
+                    3500
+                ),
+                pr_url,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        Ok(())
     }
 
     /// Security escalations still unacked for this task (any head): the
@@ -1514,6 +1652,215 @@ impl Store {
             "UPDATE security_escalations SET acked_by = ?1, acked_at = ?2 \
              WHERE task_id = ?3 AND acked_by IS NULL",
             params![actor, Utc::now().to_rfc3339(), task_id as i64],
+        )?;
+        Ok(changed)
+    }
+
+    // ---- Discord bridge outbox + answers (14A) ----
+
+    /// `factory ack` semantics shared by CLI and bridge (14A §5): ack all
+    /// pending security escalations; if the task sits `Escalated`, resume
+    /// it with the same `m3:resume:` dedup ladder the CLI has always used.
+    /// Returns the number acked (0 = nothing was pending, no resume).
+    pub fn ack_security_and_resume(&self, task_id: u64, actor: &str) -> Result<usize, StoreError> {
+        let acked = self.ack_security_escalations(task_id, actor)?;
+        if acked == 0 {
+            return Ok(0);
+        }
+        if self.project(task_id)?.state != TaskState::Escalated {
+            return Ok(acked);
+        }
+        let resumes = self
+            .replay(task_id)?
+            .iter()
+            .filter(|r| matches!(r.event, TaskEvent::EscalationResume))
+            .count();
+        self.record(
+            task_id,
+            &TaskEvent::EscalationResume,
+            &format!("m3:resume:{task_id}:{}", resumes + 1),
+        )?;
+        Ok(acked)
+    }
+
+    /// Due outbox rows for the bridge drain, oldest first. A row is due
+    /// when it is `pending` and its backoff has elapsed (or it never ran).
+    pub fn pending_notifications(&self, limit: usize) -> Result<Vec<NotificationRow>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {NOTIFICATION_COLS} FROM notifications \
+             WHERE status = ?1 AND (next_attempt_at IS NULL OR next_attempt_at <= ?2) \
+             ORDER BY id LIMIT ?3"
+        ))?;
+        let rows = stmt
+            .query_map(
+                params![NOTIFY_PENDING, Utc::now().to_rfc3339(), limit as i64],
+                map_notification_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Posted notifications awaiting a resolution sweep (bridge checks the
+    /// task's current state against each row's kind, 14A §5).
+    pub fn sent_notifications(&self) -> Result<Vec<NotificationRow>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {NOTIFICATION_COLS} FROM notifications WHERE status = ?1 ORDER BY id"
+        ))?;
+        let rows = stmt
+            .query_map(params![NOTIFY_SENT], map_notification_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Reply routing: the `sent` notification a Discord thread belongs to.
+    pub fn notification_by_thread(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<NotificationRow>, StoreError> {
+        let conn = self.conn()?;
+        conn.query_row(
+            &format!(
+                "SELECT {NOTIFICATION_COLS} FROM notifications \
+                 WHERE discord_thread_id = ?1 ORDER BY id DESC LIMIT 1"
+            ),
+            params![thread_id],
+            map_notification_row,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    /// Button routing: the notification a Discord message carries
+    /// (buttons live on the parent-channel message, replies in its
+    /// thread — two lookups, one row).
+    pub fn notification_by_message(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<NotificationRow>, StoreError> {
+        let conn = self.conn()?;
+        conn.query_row(
+            &format!(
+                "SELECT {NOTIFICATION_COLS} FROM notifications \
+                 WHERE discord_message_id = ?1 ORDER BY id DESC LIMIT 1"
+            ),
+            params![message_id],
+            map_notification_row,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    /// Record a successful post: message + thread IDs land in the same
+    /// write, so a crash between post and record re-drains as `pending`
+    /// and the UNIQUE dedup is the only guard against a duplicate thread
+    /// (accepted: Discord has no idempotency key here; see 14A §6).
+    pub fn mark_notification_sent(
+        &self,
+        id: u64,
+        message_id: &str,
+        thread_id: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE notifications SET status = ?1, discord_message_id = ?2, \
+             discord_thread_id = ?3, sent_at = ?4 WHERE id = ?5",
+            params![
+                NOTIFY_SENT,
+                message_id,
+                thread_id,
+                Utc::now().to_rfc3339(),
+                id as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Back a failed drain attempt off (bridge-owned schedule): attempts
+    /// are counted, `next_attempt_at` gates the next due poll. The row
+    /// stays `pending` forever — an unconfigured repo channel is loud in
+    /// the bridge log, never a silent drop (14A §4).
+    pub fn bump_notification_attempt(&self, id: u64, delay_secs: i64) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        let next = (Utc::now() + TimeDelta::seconds(delay_secs)).to_rfc3339();
+        conn.execute(
+            "UPDATE notifications SET attempts = attempts + 1, next_attempt_at = ?1 \
+             WHERE id = ?2",
+            params![next, id as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Terminal bridge state: resolved message posted (or attempted) and
+    /// buttons stripped. Reply routing still resolves the thread so late
+    /// replies get the already-resolved notice instead of a fresh append.
+    pub fn mark_notification_resolved(&self, id: u64) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE notifications SET status = ?1, resolved_at = ?2 WHERE id = ?3",
+            params![NOTIFY_RESOLVED, Utc::now().to_rfc3339(), id as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Persist a human answer (CLI text or Discord thread reply) beside
+    /// the log: the planner transcript seed reads these rows (14A §4).
+    pub fn record_task_answer(
+        &self,
+        task_id: u64,
+        question: &str,
+        answer: &str,
+        actor: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO task_answers (task_id, question, answer, actor, at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                task_id as i64,
+                trunc_chars(question, 2000),
+                trunc_chars(answer, 8000),
+                actor,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// All stored Q&A for a task, oldest first — the planner transcript.
+    pub fn task_answers(&self, task_id: u64) -> Result<Vec<(String, String)>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare("SELECT question, answer FROM task_answers WHERE task_id = ?1 ORDER BY id")?;
+        let rows = stmt
+            .query_map(params![task_id as i64], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// The flow site that parsed the planner verdict holds the real
+    /// questions; `record_in` only saw `AskPending { run_id }`. Enrich the
+    /// newest still-pending answer packet for the task with that text
+    /// before the bridge drains it (14A §3). Returns rows updated.
+    pub fn enrich_answer_packet(&self, task_id: u64, body: &str) -> Result<usize, StoreError> {
+        let conn = self.conn()?;
+        let id: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM notifications WHERE task_id = ?1 AND kind = ?2 \
+                 AND status = ?3 ORDER BY id DESC LIMIT 1",
+                params![task_id as i64, NOTIFY_ANSWER, NOTIFY_PENDING],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(id) = id else {
+            return Ok(0);
+        };
+        let changed = conn.execute(
+            "UPDATE notifications SET body = ?1 WHERE id = ?2",
+            params![trunc_chars(body, 3500), id],
         )?;
         Ok(changed)
     }
@@ -1739,6 +2086,7 @@ fn record_in(
         return Err(e.into());
     }
     let task = load_task(conn, task_id)?;
+    let prev_state = task.state;
     // Genesis restatements append as state no-ops (MemoryLog semantics):
     // the flow re-recording TaskCreated with the real prompt is data, not
     // a transition.
@@ -1769,8 +2117,156 @@ fn record_in(
         )?,
         _ => 0,
     };
+    enqueue_notification(conn, task_id, prev_state, &next, event)?;
     Ok(true)
 }
+
+/// Char-bound truncation for packet text: embed bodies cap at 4096 chars,
+/// and a park packet is a decision aid, not a dump — the full artifact
+/// (plan row, PR) stays one link away (14A §3).
+fn trunc_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let head: String = s.chars().take(max.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
+}
+
+/// Park-time packet enqueue (14A §2): called inside `record_in`'s
+/// transaction AFTER the projection update, so a rejected transition or a
+/// dedup collision writes no packet and a committed park always has one.
+/// Only three events park a task with packet data available in-store:
+/// `AskPending` (questions themselves are enriched later by the flow site
+/// that holds the verdict — see `enrich_answer_packet`), `PlanGenerated`
+/// into `AwaitingPlanApproval` (the plan row is the packet), and
+/// `Escalated`. Scope-drift/protected-path re-parks ride the
+/// `PlanGenerated` that immediately follows them in the same drive.
+fn enqueue_notification(
+    conn: &Connection,
+    task_id: u64,
+    prev: TaskState,
+    next: &Task,
+    event: &TaskEvent,
+) -> Result<(), StoreError> {
+    let (kind, dedup_key, plan_version_id, escalated_reason) = match event {
+        TaskEvent::AskPending { .. }
+            if next.state == TaskState::AwaitingAnswer && prev != TaskState::AwaitingAnswer =>
+        {
+            let seq: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM task_events WHERE task_id = ?1",
+                params![task_id as i64],
+                |row| row.get(0),
+            )?;
+            (
+                NOTIFY_ANSWER,
+                format!("notify:{task_id}:answer:{seq}"),
+                None,
+                None,
+            )
+        }
+        TaskEvent::PlanGenerated {
+            plan_version_id, ..
+        } if next.state == TaskState::AwaitingPlanApproval => (
+            NOTIFY_PLAN,
+            format!("notify:{task_id}:plan:{plan_version_id}"),
+            Some(*plan_version_id),
+            None,
+        ),
+        TaskEvent::Escalated { reason }
+            if next.state == TaskState::Escalated && prev != TaskState::Escalated =>
+        {
+            let seq: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM task_events WHERE task_id = ?1",
+                params![task_id as i64],
+                |row| row.get(0),
+            )?;
+            (
+                NOTIFY_ESCALATED,
+                format!("notify:{task_id}:escalated:{seq}"),
+                None,
+                Some(format!("{reason:?}")),
+            )
+        }
+        _ => return Ok(()),
+    };
+    let (repo, prompt, pr_url): (String, String, Option<String>) = conn.query_row(
+        "SELECT repo, prompt, pr_url FROM tasks WHERE id = ?1",
+        params![task_id as i64],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let prompt_excerpt = trunc_chars(&prompt, 600);
+    let (title, body) = match kind {
+        NOTIFY_ANSWER => (
+            format!("Task {task_id} needs your answer"),
+            format!("Repo `{repo}`\n\n{prompt_excerpt}"),
+        ),
+        NOTIFY_PLAN => {
+            let plan_id = plan_version_id.unwrap_or(0);
+            let plan_body: Option<String> = conn
+                .query_row(
+                    "SELECT body FROM plan_versions WHERE id = ?1",
+                    params![plan_id as i64],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let plan_text = plan_body.unwrap_or_else(|| "(plan body unavailable)".into());
+            (
+                format!("Task {task_id}: plan approval needed (v{plan_id})"),
+                format!(
+                    "Repo `{repo}` · plan v{plan_id}\n\n{}",
+                    trunc_chars(&plan_text, 2500)
+                ),
+            )
+        }
+        _ => (
+            format!("Task {task_id} escalated"),
+            format!(
+                "Repo `{repo}` · reason `{}`\n\n{prompt_excerpt}",
+                escalated_reason.as_deref().unwrap_or("Escalated")
+            ),
+        ),
+    };
+    conn.execute(
+        "INSERT INTO notifications \
+         (task_id, repo, kind, dedup_key, title, body, pr_url, plan_version_id, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+         ON CONFLICT(dedup_key) DO NOTHING",
+        params![
+            task_id as i64,
+            repo,
+            kind,
+            dedup_key,
+            trunc_chars(&title, 256),
+            trunc_chars(&body, 3500),
+            pr_url,
+            plan_version_id.map(|v| v as i64),
+            Utc::now().to_rfc3339(),
+        ],
+    )?;
+    Ok(())
+}
+
+fn map_notification_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NotificationRow> {
+    Ok(NotificationRow {
+        id: row.get::<_, i64>(0)?.max(0) as u64,
+        task_id: row.get::<_, i64>(1)?.max(0) as u64,
+        repo: row.get(2)?,
+        kind: row.get(3)?,
+        dedup_key: row.get(4)?,
+        title: row.get(5)?,
+        body: row.get(6)?,
+        pr_url: row.get(7)?,
+        plan_version_id: row.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u64),
+        status: row.get(9)?,
+        attempts: row.get::<_, i64>(10)?.max(0) as u64,
+        discord_message_id: row.get(11)?,
+        discord_thread_id: row.get(12)?,
+    })
+}
+
+const NOTIFICATION_COLS: &str = "id, task_id, repo, kind, dedup_key, title, body, \
+    pr_url, plan_version_id, status, attempts, discord_message_id, discord_thread_id";
 
 /// Newest `plan_versions` row for a task; `unapproved_only` yields `None`
 /// when that newest row already carries an `approvals` row.
@@ -3122,6 +3618,227 @@ mod tests {
         );
         assert_eq!(store.ack_security_escalations(other, "human").unwrap(), 1);
         assert_eq!(store.pending_security_escalations(other).unwrap(), 0);
+    }
+
+    #[test]
+    fn ask_pending_enqueues_answer_packet_once() {
+        let db = TempDb::new("notify-answer");
+        let store = db.open();
+        let id = store.create_task("build the thing", "discordmod").unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::PlanningStarted {
+                    run_id: "r1".into(),
+                },
+                "planning_started:r1",
+            )
+            .unwrap();
+        assert!(store.pending_notifications(10).unwrap().is_empty());
+        assert!(store
+            .record(
+                id,
+                &TaskEvent::AskPending {
+                    run_id: "r1".into()
+                },
+                "ask_pending:r1"
+            )
+            .unwrap());
+        let pending = store.pending_notifications(10).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].kind, NOTIFY_ANSWER);
+        assert_eq!(pending[0].repo, "discordmod");
+        assert!(pending[0].body.contains("build the thing"));
+        // Dedup collision on the event appends nothing — and no packet.
+        assert!(!store
+            .record(
+                id,
+                &TaskEvent::AskPending {
+                    run_id: "r1".into()
+                },
+                "ask_pending:r1"
+            )
+            .unwrap());
+        assert_eq!(store.pending_notifications(10).unwrap().len(), 1);
+        // Flow enrichment replaces the placeholder body with real questions.
+        assert_eq!(
+            store
+                .enrich_answer_packet(id, "Q: which cache?\nA: pending")
+                .unwrap(),
+            1
+        );
+        let pending = store.pending_notifications(10).unwrap();
+        assert!(pending[0].body.contains("which cache?"));
+    }
+
+    #[test]
+    fn plan_generated_enqueues_plan_packet_with_body() {
+        let db = TempDb::new("notify-plan");
+        let store = db.open();
+        let id = store.create_task("p", "factory").unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::PlanningStarted {
+                    run_id: "r1".into(),
+                },
+                "planning_started:r1",
+            )
+            .unwrap();
+        let plan_id = store
+            .insert_plan_version(
+                id,
+                "hash1",
+                "# Plan\nDo the thing",
+                RiskTier::Tier2,
+                &["src/a.rs".into()],
+                &["tests pass".into()],
+                &[],
+            )
+            .unwrap();
+        assert!(store
+            .record(
+                id,
+                &TaskEvent::PlanGenerated {
+                    plan_version_id: plan_id,
+                    hash: "hash1".into(),
+                    tier: RiskTier::Tier2,
+                },
+                &format!("plan_generated:{id}:{plan_id}")
+            )
+            .unwrap());
+        let pending = store.pending_notifications(10).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].kind, NOTIFY_PLAN);
+        assert_eq!(pending[0].plan_version_id, Some(plan_id));
+        assert!(
+            pending[0].body.contains("Do the thing"),
+            "{}",
+            pending[0].body
+        );
+    }
+
+    #[test]
+    fn escalated_and_security_raise_enqueue_packets() {
+        let db = TempDb::new("notify-esc");
+        let store = db.open();
+        let id = store.create_task("ship it", "discordmod").unwrap();
+        open_pr(&store, id, "aaa");
+        assert!(store
+            .raise_security_escalation(id, "aaa", "secret_in_diff", None)
+            .unwrap());
+        assert!(!store
+            .raise_security_escalation(id, "aaa", "secret_in_diff", None)
+            .unwrap());
+        assert!(store
+            .record(
+                id,
+                &TaskEvent::Escalated {
+                    reason: factory_core::event::EscalationReason::LoopCap,
+                },
+                "escalated:loop"
+            )
+            .unwrap());
+        let pending = store.pending_notifications(10).unwrap();
+        assert_eq!(
+            pending.len(),
+            3,
+            "plan (from open_pr) + security + escalated: {pending:?}"
+        );
+        assert!(pending.iter().any(|n| n.kind == NOTIFY_SECURITY));
+        let esc = pending.iter().find(|n| n.kind == NOTIFY_ESCALATED).unwrap();
+        assert!(esc.body.contains("LoopCap"), "{}", esc.body);
+        // ack_security_and_resume mirrors `factory ack`: resume from Escalated.
+        assert_eq!(store.ack_security_and_resume(id, "discord:42").unwrap(), 1);
+        assert_ne!(
+            store.project(id).unwrap().state,
+            TaskState::Escalated,
+            "ack resumes the escalated task"
+        );
+    }
+
+    #[test]
+    fn task_answers_roundtrip_and_sent_lifecycle() {
+        let db = TempDb::new("notify-answers");
+        let store = db.open();
+        let id = store.create_task("p", "r").unwrap();
+        store
+            .record_task_answer(id, "q1", "a1", "discord:42")
+            .unwrap();
+        store.record_task_answer(id, "q2", "a2", "cli").unwrap();
+        assert_eq!(
+            store.task_answers(id).unwrap(),
+            vec![
+                ("q1".to_string(), "a1".to_string()),
+                ("q2".to_string(), "a2".to_string())
+            ]
+        );
+        store
+            .record(
+                id,
+                &TaskEvent::PlanningStarted {
+                    run_id: "r1".into(),
+                },
+                "planning_started:r1",
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::AskPending {
+                    run_id: "r1".into(),
+                },
+                "ask_pending:r1",
+            )
+            .unwrap();
+        let row = store.pending_notifications(10).unwrap()[0].clone();
+        store
+            .mark_notification_sent(row.id, "msg1", "thread1")
+            .unwrap();
+        assert!(store.pending_notifications(10).unwrap().is_empty());
+        let sent = store.sent_notifications().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            store.notification_by_thread("thread1").unwrap().unwrap().id,
+            row.id
+        );
+        store.mark_notification_resolved(row.id).unwrap();
+        assert!(store.sent_notifications().unwrap().is_empty());
+        // Thread routing still resolves after resolution (late-reply notice).
+        assert_eq!(
+            store
+                .notification_by_thread("thread1")
+                .unwrap()
+                .unwrap()
+                .status,
+            NOTIFY_RESOLVED
+        );
+        // Backoff removes a row from the due set.
+        let id2 = store.create_task("p2", "r").unwrap();
+        store
+            .record(
+                id2,
+                &TaskEvent::PlanningStarted {
+                    run_id: "r9".into(),
+                },
+                "planning_started:r9",
+            )
+            .unwrap();
+        store
+            .record(
+                id2,
+                &TaskEvent::AskPending {
+                    run_id: "r9".into(),
+                },
+                "ask_pending:r9",
+            )
+            .unwrap();
+        let row2 = store.pending_notifications(10).unwrap()[0].clone();
+        store.bump_notification_attempt(row2.id, 3600).unwrap();
+        assert!(
+            store.pending_notifications(10).unwrap().is_empty(),
+            "backoff row is not due"
+        );
     }
 
     #[test]

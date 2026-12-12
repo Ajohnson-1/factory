@@ -1,0 +1,203 @@
+//! Discord REST client behind a trait (14A §6): the bridge logic is
+//! generic over `DiscordClient`, production uses `RestClient`, tests use
+//! a recording fake — the same seam discipline as `GistClient` in
+//! `factory-github`. Async fn in trait with a generic bridge parameter
+//! (never `dyn`), so no async-trait dep is needed.
+
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::BridgeError;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostedMessage {
+    pub id: String,
+}
+
+#[allow(async_fn_in_trait)]
+pub trait DiscordClient {
+    /// POST a message payload to a channel (or thread) id.
+    async fn post_message(
+        &self,
+        channel_id: &str,
+        payload: Value,
+    ) -> Result<PostedMessage, BridgeError>;
+
+    /// Create a (public) thread on a message; returns the thread id.
+    async fn create_thread(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        name: &str,
+    ) -> Result<String, BridgeError>;
+
+    /// Edit a message's components (used to strip buttons at resolve).
+    async fn edit_message_components(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        components: Value,
+    ) -> Result<(), BridgeError>;
+
+    /// Answer an interaction ephemerally (type 4 callback, flag 64).
+    async fn respond_interaction(
+        &self,
+        interaction_id: &str,
+        interaction_token: &str,
+        content: &str,
+    ) -> Result<(), BridgeError>;
+}
+
+const API_BASE: &str = "https://discord.com/api/v10";
+
+pub struct RestClient {
+    http: reqwest::Client,
+    token: String,
+}
+
+impl RestClient {
+    pub fn new(token: String) -> Result<Self, BridgeError> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| BridgeError::Discord(format!("http client: {e}")))?;
+        Ok(RestClient { http, token })
+    }
+
+    async fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, BridgeError> {
+        let mut req = self
+            .http
+            .request(method, format!("{API_BASE}{path}"))
+            .bearer_auth(&self.token)
+            .header("Content-Type", "application/json");
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| BridgeError::Discord(format!("{path}: {e}")))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(BridgeError::Discord(format!(
+                "{path}: HTTP {status}: {}",
+                truncate(&text, 400)
+            )));
+        }
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&text).map_err(|e| BridgeError::Discord(format!("{path}: {e}")))
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max).collect()
+    }
+}
+
+impl DiscordClient for RestClient {
+    async fn post_message(
+        &self,
+        channel_id: &str,
+        payload: Value,
+    ) -> Result<PostedMessage, BridgeError> {
+        let v = self
+            .request(
+                reqwest::Method::POST,
+                &format!("/channels/{channel_id}/messages"),
+                Some(payload),
+            )
+            .await?;
+        let id = v["id"].as_str().unwrap_or_default().to_string();
+        if id.is_empty() {
+            return Err(BridgeError::Discord(
+                "post_message: response carried no id".into(),
+            ));
+        }
+        Ok(PostedMessage { id })
+    }
+
+    async fn create_thread(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        name: &str,
+    ) -> Result<String, BridgeError> {
+        // type 11 = public thread (the round-2 visibility pick).
+        let v = self
+            .request(
+                reqwest::Method::POST,
+                &format!("/channels/{channel_id}/messages/{message_id}/threads"),
+                Some(json!({ "name": name, "type": 11, "auto_archive_duration": 10080 })),
+            )
+            .await?;
+        let id = v["id"].as_str().unwrap_or_default().to_string();
+        if id.is_empty() {
+            return Err(BridgeError::Discord(
+                "create_thread: response carried no id".into(),
+            ));
+        }
+        Ok(id)
+    }
+
+    async fn edit_message_components(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        components: Value,
+    ) -> Result<(), BridgeError> {
+        self.request(
+            reqwest::Method::PATCH,
+            &format!("/channels/{channel_id}/messages/{message_id}"),
+            Some(json!({ "components": components })),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn respond_interaction(
+        &self,
+        interaction_id: &str,
+        interaction_token: &str,
+        content: &str,
+    ) -> Result<(), BridgeError> {
+        self.request(
+            reqwest::Method::POST,
+            &format!("/interactions/{interaction_id}/{interaction_token}/callback"),
+            Some(json!({
+                "type": 4,
+                "data": { "content": truncate(content, 2000), "flags": 64 },
+            })),
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+/// GET `/gateway/bot` — the gateway entry point + session limits. Used by
+/// the gateway loop for (re)connects; kept on the REST client so the
+/// token handling lives in exactly one place.
+pub async fn gateway_url(token: &str) -> Result<String, BridgeError> {
+    let client = RestClient::new(token.to_string())?;
+    let v = client
+        .request(reqwest::Method::GET, "/gateway/bot", None)
+        .await?;
+    let url = v["url"].as_str().unwrap_or_default().to_string();
+    if url.is_empty() {
+        return Err(BridgeError::Discord(
+            "gateway/bot: response carried no url".into(),
+        ));
+    }
+    Ok(url)
+}

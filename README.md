@@ -23,6 +23,7 @@ and deterministic verification — humans approve plans and merge PRs.
 | `docs/specs/8A-verification-contracts.md` | Review rounds, findings, merge-readiness |
 | `docs/specs/11A-execution-security.md` | Sandbox, credentials, enforcement |
 | `docs/specs/12A-orchestration-recovery.md` | Events, leases, crash recovery |
+| `docs/specs/14A-discord-bridge.md` | Park notifications to Discord + allowlisted replies/buttons |
 | `docs/onboarding/discordmod.md` | First-repo preflight |
 | `crates/factory-core` | Events, state machine, plans, tiers, budgets, findings (pure, IO-free) |
 | `crates/factory-store` | SQLite event log + projections (M2) |
@@ -33,6 +34,7 @@ and deterministic verification — humans approve plans and merge PRs.
 | `crates/factory-github` | PRs, checks, reviews, scoped tokens |
 | `crates/factory-verify` | Deterministic checks, review aggregation, `merge_ready` |
 | `crates/factory-cli` | The `factory` binary: run/approve/answer/status/stop/takeover/daemon |
+| `crates/factory-discord` | Discord bridge sidecar: outbox drain, gateway, REST (14A) |
 | `review-guide/` | Per-area review ground truth (carried; feeds reviewers + the Laya dataset) |
 | `eval/cases.jsonl` | Golden tasks (carried) |
 | `prompts/` | Stage prompt seeds (being rewritten for the terminal/GitHub contract) |

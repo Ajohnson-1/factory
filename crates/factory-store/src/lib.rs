@@ -43,7 +43,9 @@ mod sqlite;
 
 pub use redaction::redact;
 pub use sqlite::{
-    CheckObservation, CiRollup, FailedCheck, PlanRow, RunRow, RunStatusName, Store, TaskRow,
+    CheckObservation, CiRollup, FailedCheck, NotificationRow, PlanRow, RunRow, RunStatusName,
+    Store, TaskRow, NOTIFY_ANSWER, NOTIFY_ESCALATED, NOTIFY_PENDING, NOTIFY_PLAN, NOTIFY_RESOLVED,
+    NOTIFY_SECURITY, NOTIFY_SENT,
 };
 
 /// The audit actor for a human action (approve/answer/ack/reclassify):
