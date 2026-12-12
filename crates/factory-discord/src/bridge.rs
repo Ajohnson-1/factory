@@ -282,12 +282,10 @@ impl<C: DiscordClient> Bridge<C> {
             .respond_interaction(&interaction_id, &interaction_token, &note)
             .await?;
         if changed {
-            if let Some(thread_id) = &row.discord_thread_id {
-                self.client
-                    .post_message(thread_id, json!({ "content": format!("✅ {note}") }))
-                    .await?;
-            }
-            self.resolve_notification(&row, "Resolved").await?;
+            // One thread message only: the resolve post carries the
+            // action note (posting it here AND in resolve doubled it —
+            // caught in the live smoke thread).
+            self.resolve_notification(&row, &note).await?;
         }
         Ok(())
     }
