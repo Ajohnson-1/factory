@@ -556,6 +556,7 @@ dependencies = [
  "factory-store",
  "futures-util",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror",

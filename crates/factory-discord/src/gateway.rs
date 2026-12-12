@@ -93,6 +93,16 @@ pub fn parse_dispatch(payload: &Value) -> Option<Inbound> {
 /// GUILDS | GUILD_MESSAGES | MESSAGE_CONTENT (privileged, see module doc).
 const INTENTS: u32 = (1 << 0) | (1 << 9) | (1 << 15);
 
+/// `wss://gateway.discord.gg` → `wss://gateway.discord.gg/` (query is
+/// appended by the caller). Pure + tested: the empty-path form 400s.
+fn ensure_path(base: &str) -> String {
+    if base.ends_with('/') {
+        base.to_string()
+    } else {
+        format!("{base}/")
+    }
+}
+
 struct Session {
     id: Option<String>,
     resume_url: Option<String>,
@@ -131,7 +141,10 @@ async fn connect_once(
         Some(u) => u.clone(),
         None => client::gateway_url(token).await?,
     };
-    let url = format!("{base}?v=10&encoding=json");
+    // `/gateway/bot` returns `wss://gateway.discord.gg` with NO path;
+    // appending the query directly (`…gg?v=10`) gets the upgrade
+    // rejected with HTTP 400 (live smoke). Normalize to `/?v=10…`.
+    let url = format!("{}?v=10&encoding=json", ensure_path(&base));
     let (ws, _) = tokio_tungstenite::connect_async(&url)
         .await
         .map_err(|e| BridgeError::Discord(format!("gateway connect: {e}")))?;
@@ -296,5 +309,11 @@ mod tests {
                    "message": { "id": "m", "channel_id": "c" } }
         });
         assert_eq!(parse_dispatch(&v), None);
+    }
+
+    #[test]
+    fn ensure_path_adds_slash() {
+        assert_eq!(ensure_path("wss://gateway.discord.gg"), "wss://gateway.discord.gg/");
+        assert_eq!(ensure_path("wss://gateway.discord.gg/"), "wss://gateway.discord.gg/");
     }
 }

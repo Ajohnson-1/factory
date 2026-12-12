@@ -428,6 +428,11 @@ impl<C: DiscordClient> Bridge<C> {
 /// are logged, never fatal — the bridge is an observer of the task
 /// lifecycle, and a Discord outage must not become a factory outage.
 pub async fn run_bridge(store: Store, config: BridgeConfig) -> Result<(), BridgeError> {
+    // rustls needs an explicit process CryptoProvider when both `ring`
+    // and `aws-lc-rs` are in the tree (reqwest + tungstenite features):
+    // without it the first TLS handshake panics (live smoke, 2026-12-12).
+    // Install is process-global and fails harmlessly if already set.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let token = config.token()?;
     let client = RestClient::new(token.clone())?;
     let bridge = Bridge::new(store, config.clone(), client);

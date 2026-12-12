@@ -49,6 +49,13 @@ pub trait DiscordClient {
     ) -> Result<(), BridgeError>;
 }
 
+/// Discord bot auth scheme. Pure so a unit test pins it — the FakeClient
+/// in bridge tests never sees the wire format (the live smoke caught a
+/// `Bearer` regression that every fake missed).
+fn authorization_value(token: &str) -> String {
+    format!("Bot {token}")
+}
+
 const API_BASE: &str = "https://discord.com/api/v10";
 
 pub struct RestClient {
@@ -71,10 +78,13 @@ impl RestClient {
         path: &str,
         body: Option<Value>,
     ) -> Result<Value, BridgeError> {
+        // Discord bot tokens authenticate as `Bot <token>` — reqwest's
+        // `bearer_auth` sends `Bearer`, which Discord rejects with 401
+        // (caught live in the 14A smoke; unit fakes never saw the wire).
         let mut req = self
             .http
             .request(method, format!("{API_BASE}{path}"))
-            .bearer_auth(&self.token)
+            .header("Authorization", authorization_value(&self.token))
             .header("Content-Type", "application/json");
         if let Some(b) = body {
             req = req.json(&b);
@@ -200,4 +210,16 @@ pub async fn gateway_url(token: &str) -> Result<String, BridgeError> {
         ));
     }
     Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bot_scheme_not_bearer() {
+        // Regression (live smoke 2026-12-12): reqwest bearer_auth sent
+        // `Bearer` and Discord 401'd every call; fakes never saw it.
+        assert_eq!(authorization_value("tok123"), "Bot tok123");
+    }
 }
