@@ -8,13 +8,14 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use chrono::Utc;
 use factory_core::event::TaskEvent;
 use factory_core::state::TaskState;
 use factory_store::{
     NotificationRow, Store, NOTIFY_ANSWER, NOTIFY_ESCALATED, NOTIFY_PENDING, NOTIFY_PLAN,
     NOTIFY_RESOLVED, NOTIFY_SECURITY, NOTIFY_SENT,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::client::{DiscordClient, RestClient};
@@ -190,6 +191,38 @@ impl<C: DiscordClient> Bridge<C> {
                 .await?;
             return Ok(());
         }
+        if row.kind == NOTIFY_PLAN {
+            // 14A v2: while a plan waits, a thread reply IS the change
+            // request — the daemon re-plans carrying these notes, and the
+            // new plan arrives as a new notification. Approve/Reject stay
+            // on the buttons.
+            let notes = content.trim();
+            if notes.is_empty() {
+                return Ok(());
+            }
+            if !self.episode_open(&row)? {
+                self.resolve_notification(&row, "Resolved").await?;
+                return Ok(());
+            }
+            let plan_id = row.plan_version_id.unwrap_or(0);
+            let recorded = self.store.record(
+                row.task_id,
+                &TaskEvent::ChangesRequested {
+                    plan_version_id: plan_id,
+                    notes: notes.to_string(),
+                },
+                &format!("changes:{}:{}", row.task_id, Utc::now().to_rfc3339()),
+            )?;
+            if recorded {
+                self.client
+                    .post_message(
+                        &thread_id,
+                        json!({ "content": "Change notes recorded — the planner re-plans; the new plan arrives as a new notification." }),
+                    )
+                    .await?;
+            }
+            return Ok(());
+        }
         if row.kind != NOTIFY_ANSWER {
             self.client
                 .post_message(
@@ -248,7 +281,7 @@ impl<C: DiscordClient> Bridge<C> {
                 .respond_interaction(
                     &interaction_id,
                     &interaction_token,
-                    "Not authorized for factory actions.",
+                    json!({ "content": "Not authorized for factory actions." }),
                 )
                 .await?;
             return Ok(());
@@ -264,14 +297,18 @@ impl<C: DiscordClient> Bridge<C> {
                 .respond_interaction(
                     &interaction_id,
                     &interaction_token,
-                    "Stale button — ignoring.",
+                    json!({ "content": "Stale button — ignoring." }),
                 )
                 .await?;
             return Ok(());
         }
         if row.status == NOTIFY_RESOLVED {
             self.client
-                .respond_interaction(&interaction_id, &interaction_token, "Already resolved.")
+                .respond_interaction(
+                    &interaction_id,
+                    &interaction_token,
+                    json!({ "content": "Already resolved." }),
+                )
                 .await?;
             return Ok(());
         }
@@ -279,7 +316,11 @@ impl<C: DiscordClient> Bridge<C> {
         let (note, changed) =
             self.apply_verb(&parsed.verb, &row, &actor, parsed.plan_version_id)?;
         self.client
-            .respond_interaction(&interaction_id, &interaction_token, &note)
+            .respond_interaction(
+                &interaction_id,
+                &interaction_token,
+                json!({ "content": note }),
+            )
             .await?;
         if changed {
             // One thread message only: the resolve post carries the
@@ -288,6 +329,121 @@ impl<C: DiscordClient> Bridge<C> {
             self.resolve_notification(&row, &note).await?;
         }
         Ok(())
+    }
+
+    /// 14A v2 slash commands: `/status` (ephemeral board) and `/run`
+    /// (queue a new task). Same authorization gate as every other
+    /// inbound: allowlisted user in our guild, or an ephemeral refusal.
+    async fn handle_command(&self, cmd: Inbound) -> Result<(), BridgeError> {
+        let Inbound::Command {
+            interaction_id,
+            interaction_token,
+            author_id,
+            guild_id,
+            name,
+            options,
+            ..
+        } = cmd
+        else {
+            unreachable!("handle_command only called for Command");
+        };
+        if !self.config.authorized(&author_id, guild_id.as_deref()) {
+            self.client
+                .respond_interaction(
+                    &interaction_id,
+                    &interaction_token,
+                    json!({ "content": "Not authorized for factory commands." }),
+                )
+                .await?;
+            return Ok(());
+        }
+        let opt = |k: &str| options.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        match name.as_str() {
+            "status" => {
+                let embed = self.status_embed()?;
+                self.client
+                    .respond_interaction(
+                        &interaction_id,
+                        &interaction_token,
+                        json!({ "embeds": [embed] }),
+                    )
+                    .await?;
+            }
+            "run" => {
+                let prompt = opt("prompt").unwrap_or_default();
+                let repo = opt("repo").unwrap_or_default();
+                let prompt = prompt.trim();
+                if prompt.is_empty() || repo.trim().is_empty() {
+                    self.client
+                        .respond_interaction(
+                            &interaction_id,
+                            &interaction_token,
+                            json!({ "content": "/run needs both a prompt and a repo." }),
+                        )
+                        .await?;
+                    return Ok(());
+                }
+                let names = registry_repo_names();
+                if !names.contains(&repo) {
+                    self.client
+                        .respond_interaction(
+                            &interaction_id,
+                            &interaction_token,
+                            json!({ "content": format!("repo `{repo}` is not in the factory registry: {}", names.join(", ")) }),
+                        )
+                        .await?;
+                    return Ok(());
+                }
+                let id = self.store.create_task(prompt, &repo)?;
+                self.client
+                    .respond_interaction(
+                        &interaction_id,
+                        &interaction_token,
+                        json!({ "content": format!("Task {id} queued for {repo} — the daemon will plan it; questions and approvals arrive in the {repo} channel.") }),
+                    )
+                    .await?;
+            }
+            other => {
+                self.client
+                    .respond_interaction(
+                        &interaction_id,
+                        &interaction_token,
+                        json!({ "content": format!("unknown command `{other}`") }),
+                    )
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The ephemeral board: every non-terminal task, one line each, capped.
+    fn status_embed(&self) -> Result<Value, BridgeError> {
+        let rows = self.store.all_tasks()?;
+        let open: Vec<String> = rows
+            .iter()
+            .filter(|r| !r.state.is_terminal())
+            .map(|r| {
+                let pr = r
+                    .pr_url
+                    .as_deref()
+                    .map(|u| format!(" · {u}"))
+                    .unwrap_or_default();
+                format!("#{} · {} · {:?}{pr}", r.id, r.repo, r.state)
+            })
+            .collect();
+        let mut description = open.iter().take(25).cloned().collect::<Vec<_>>().join("\n");
+        if open.len() > 25 {
+            description.push_str(&format!("\n… and {} more", open.len() - 25));
+        }
+        if open.is_empty() {
+            description = "no open tasks".into();
+        }
+        Ok(json!({
+            "title": "Factory board",
+            "description": description,
+            "color": 0x5865F2,
+            "footer": { "text": format!("{} open task(s)", open.len()) },
+        }))
     }
 
     /// Apply one button verb through the store's own append paths.
@@ -418,10 +574,63 @@ impl<C: DiscordClient> Bridge<C> {
         match ev {
             Inbound::Reply { .. } => self.handle_reply(ev).await,
             Inbound::Button { .. } => self.handle_button(ev).await,
+            Inbound::Command { .. } => self.handle_command(ev).await,
         }
     }
 }
 
+/// Registry repo names for `/run` choices + validation (14A v2): the same
+/// registry ladder the CLI/TUI use (env, then the image-baked path, then
+/// the worktree copy). Unreadable = empty list = `/run` refuses loudly.
+fn registry_repo_names() -> Vec<String> {
+    let path = std::env::var_os("FACTORY_CONFIG")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            let baked = std::path::PathBuf::from("/opt/factory/config/repos.toml");
+            if baked.exists() {
+                baked
+            } else {
+                std::path::PathBuf::from("config/repos.toml")
+            }
+        });
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    factory_core::repo::parse_registry(&text)
+        .map(|repos| repos.into_iter().map(|r| r.name).collect())
+        .unwrap_or_default()
+}
+
+/// The guild command manifest (14A v2): pure so tests pin the shape.
+pub fn command_manifest(repos: &[String]) -> Value {
+    let repo_option = if repos.is_empty() {
+        json!({
+            "name": "repo",
+            "description": "Target repo (registry name)",
+            "type": 3,
+            "required": true,
+        })
+    } else {
+        json!({
+            "name": "repo",
+            "description": "Target repo",
+            "type": 3,
+            "required": true,
+            "choices": repos.iter().map(|r| json!({ "name": r, "value": r })).collect::<Vec<_>>(),
+        })
+    };
+    json!([
+        { "name": "status", "description": "Factory task board (ephemeral)" },
+        {
+            "name": "run",
+            "description": "Queue a new factory task (the daemon plans it)",
+            "options": [
+                { "name": "prompt", "description": "What to build", "type": 3, "required": true },
+                repo_option,
+            ],
+        },
+    ])
+}
 /// Production entry: gateway task + poll loop. Store errors on a tick
 /// are logged, never fatal — the bridge is an observer of the task
 /// lifecycle, and a Discord outage must not become a factory outage.
@@ -433,6 +642,37 @@ pub async fn run_bridge(store: Store, config: BridgeConfig) -> Result<(), Bridge
     let _ = rustls::crypto::ring::default_provider().install_default();
     let token = config.token()?;
     let client = RestClient::new(token.clone())?;
+    // Register the slash commands (guild-scoped, 14A v2): retry with a
+    // cap so a cold Discord outage cannot leave the bridge mute on
+    // commands forever; a permanent failure logs loudly and leaves the
+    // rest of the bridge (park notifications, replies) unaffected.
+    for attempt in 1..=5 {
+        match client.application_id().await {
+            Err(e) => {
+                eprintln!("factory-discord: app id lookup failed (attempt {attempt}): {e}");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+            Ok(app_id) => {
+                let manifest = command_manifest(&registry_repo_names());
+                match client
+                    .register_guild_commands(&app_id, &config.guild_id, manifest)
+                    .await
+                {
+                    Ok(()) => {
+                        eprintln!("factory-discord: slash commands registered");
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "factory-discord: command registration failed (attempt {attempt}): {e}"
+                        );
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                }
+            }
+        }
+    }
     let bridge = Bridge::new(store, config.clone(), client);
     let (tx, mut rx) = mpsc::channel::<Inbound>(64);
     tokio::spawn(run_gateway(token, tx));
@@ -539,12 +779,13 @@ mod tests {
             &self,
             interaction_id: &str,
             _token: &str,
-            content: &str,
+            data: Value,
         ) -> Result<(), BridgeError> {
+            let content = data["content"].as_str().unwrap_or_default().to_string();
             self.interactions
                 .lock()
                 .unwrap()
-                .push((interaction_id.into(), content.into()));
+                .push((interaction_id.into(), content));
             Ok(())
         }
     }
@@ -797,5 +1038,135 @@ mod tests {
             "answer kind has no buttons to strip"
         );
         let _ = EscalationReason::LoopCap; // silence unused in some cfgs
+    }
+
+    fn cmd(name: &str, options: Vec<(&str, &str)>) -> Inbound {
+        Inbound::Command {
+            interaction_id: "i1".into(),
+            interaction_token: "t1".into(),
+            author_id: "u1".into(),
+            guild_id: Some("g1".into()),
+            channel_id: "c1".into(),
+            name: name.into(),
+            options: options
+                .into_iter()
+                .map(|(n, v)| (n.into(), v.into()))
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn run_command_creates_task_and_confirms() {
+        let (store, _p) = temp_store("run-cmd");
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        // Registry ladder: env first — point it at the worktree copy so
+        // the test never depends on the image-baked path.
+        std::env::set_var("FACTORY_CONFIG", "../../config/repos.toml");
+        bridge
+            .handle_inbound(cmd(
+                "run",
+                vec![("prompt", "add a cache layer"), ("repo", "factory")],
+            ))
+            .await
+            .unwrap();
+        let tasks = store.all_tasks().unwrap();
+        assert_eq!(tasks.len(), 1, "task created: {tasks:?}");
+        assert_eq!(tasks[0].repo, "factory");
+        let interactions = bridge.client.interactions.lock().unwrap().clone();
+        assert!(
+            interactions[0].1.contains("queued for factory"),
+            "{interactions:?}"
+        );
+        // Unknown repo refuses, creates nothing.
+        bridge
+            .handle_inbound(cmd("run", vec![("prompt", "x"), ("repo", "nope")]))
+            .await
+            .unwrap();
+        let interactions = bridge.client.interactions.lock().unwrap().clone();
+        assert!(
+            interactions[1].1.contains("not in the factory registry"),
+            "{interactions:?}"
+        );
+        assert_eq!(store.all_tasks().unwrap().len(), 1);
+        std::env::remove_var("FACTORY_CONFIG");
+    }
+
+    #[tokio::test]
+    async fn status_command_embeds_open_tasks() {
+        let (store, _p) = temp_store("status-cmd");
+        store.create_task("one", "discordmod").unwrap();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge.handle_inbound(cmd("status", vec![])).await.unwrap();
+        let interactions = bridge.client.interactions.lock().unwrap();
+        assert!(interactions[0].1.is_empty(), "status answers with embeds");
+    }
+
+    #[tokio::test]
+    async fn plan_thread_reply_records_change_notes() {
+        let (store, _p) = temp_store("plan-changes");
+        let id = store.create_task("p", "discordmod").unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::PlanningStarted {
+                    run_id: "r1".into(),
+                },
+                "planning_started:r1",
+            )
+            .unwrap();
+        let v1 = store
+            .insert_plan_version(
+                id,
+                "h1",
+                "plan one",
+                RiskTier::Tier2,
+                &["a".into()],
+                &["ok".into()],
+                &[],
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::PlanGenerated {
+                    plan_version_id: v1,
+                    hash: "h1".into(),
+                    tier: RiskTier::Tier2,
+                },
+                &format!("plan_generated:{id}:{v1}"),
+            )
+            .unwrap();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge.drain_once().await.unwrap();
+        let thread = store.sent_notifications().unwrap()[0]
+            .discord_thread_id
+            .clone()
+            .unwrap();
+        bridge
+            .handle_inbound(reply_env(&thread, "u1", "use redis not postgres", "m1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.project(id).unwrap().state,
+            TaskState::Planning,
+            "ChangesRequested returns to Planning"
+        );
+        let log = store.replay(id).unwrap();
+        assert!(log.iter().any(|r| matches!(
+            &r.event,
+            TaskEvent::ChangesRequested { notes, .. } if notes == "use redis not postgres"
+        )));
+    }
+
+    #[test]
+    fn command_manifest_shape() {
+        let m = command_manifest(&["factory".to_string(), "discordmod".to_string()]);
+        assert_eq!(m[0]["name"], "status");
+        assert_eq!(m[1]["name"], "run");
+        let opts = m[1]["options"].as_array().unwrap();
+        assert_eq!(opts[0]["name"], "prompt");
+        assert_eq!(opts[1]["choices"].as_array().unwrap().len(), 2);
+        let m2 = command_manifest(&[]);
+        assert!(m2[1]["options"][1]["choices"].is_null());
     }
 }

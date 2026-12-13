@@ -1656,6 +1656,19 @@ impl Store {
         Ok(changed)
     }
 
+    /// The task's original prompt (14A v2 daemon planning drive): the
+    /// `tasks` row carries it from genesis; the planner prompt is built
+    /// from storage, never from a caller's memory.
+    pub fn task_prompt(&self, task_id: u64) -> Result<String, StoreError> {
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT prompt FROM tasks WHERE id = ?1",
+            params![task_id as i64],
+            |row| row.get(0),
+        )
+        .map_err(StoreError::from)
+    }
+
     // ---- Discord bridge outbox + answers (14A) ----
 
     /// `factory ack` semantics shared by CLI and bridge (14A §5): ack all

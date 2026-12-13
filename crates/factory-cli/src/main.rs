@@ -4,6 +4,12 @@
 
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+/// Interactive-run lease TTL (14A v2): refreshed every 30 s while the run
+/// drives; a crashed run's lease expires and the daemon takes over.
+const CLI_LEASE_TTL_SECS: i64 = 300;
 
 use chrono::Utc;
 use clap::{Parser, Subcommand};
@@ -452,6 +458,30 @@ fn cmd_run(
         Ok(id) => id,
         Err(e) => die(format!("cannot create task: {e}")),
     };
+    // 14A v2: an interactive run owns its row while it drives — the
+    // daemon's planning arm skips leased rows, so the two halves never
+    // plan the same task twice. A crashed run's lease expires (TTL) and
+    // the daemon takes over: that is the resumable-planning promise.
+    let lease_owner = format!("cli:{}", actor_id());
+    match store.claim(task_id, &lease_owner, CLI_LEASE_TTL_SECS) {
+        Ok(true) => {}
+        Ok(false) => die(format!(
+            "task {task_id} is leased by another driver; refusing to double-plan"
+        )),
+        Err(e) => die(format!("cannot lease task {task_id}: {e}")),
+    }
+    let lease_stop = Arc::new(AtomicBool::new(false));
+    {
+        let store = store.clone();
+        let stop = Arc::clone(&lease_stop);
+        let owner = lease_owner.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let _ = store.heartbeat(task_id, &owner, CLI_LEASE_TTL_SECS);
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }
+        });
+    }
     // 11A §6 launch plumbing for the interactive planning half: the
     // model endpoint as a firewall destination and the trace-redaction
     // inventory (repo secret names against this env + the resolved
@@ -469,7 +499,11 @@ fn cmd_run(
         llm_endpoint: llm_endpoint(),
         gh_credential,
     };
-    match run_task(cfg, prompt, &mut deps, &mut io::stdout()) {
+    let outcome = run_task(cfg, prompt, &mut deps, &mut io::stdout());
+    // Release the interactive lease whatever the outcome (14A v2).
+    lease_stop.store(true, Ordering::Relaxed);
+    let _ = deps.store.release(task_id, &lease_owner);
+    match outcome {
         Ok(outcome) => {
             // M2 handoff: the planning half ends here; the daemon leases the
             // task and drives implementation from the stored events.

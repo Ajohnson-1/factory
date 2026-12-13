@@ -40,12 +40,13 @@ pub trait DiscordClient {
         components: Value,
     ) -> Result<(), BridgeError>;
 
-    /// Answer an interaction ephemerally (type 4 callback, flag 64).
+    /// Answer an interaction ephemerally (type 4 callback, flag 64): the
+    /// payload data (content and/or embeds), already shaped by the caller.
     async fn respond_interaction(
         &self,
         interaction_id: &str,
         interaction_token: &str,
-        content: &str,
+        data: Value,
     ) -> Result<(), BridgeError>;
 }
 
@@ -180,15 +181,54 @@ impl DiscordClient for RestClient {
         &self,
         interaction_id: &str,
         interaction_token: &str,
-        content: &str,
+        mut data: Value,
     ) -> Result<(), BridgeError> {
+        // Every interaction answer is ephemeral (flag 64): a command or
+        // board answer is private to the invoker by design (14A).
+        data["flags"] = json!(64);
+        if let Some(Value::String(c)) = data.get_mut("content") {
+            let t = truncate(c, 2000);
+            *c = t;
+        }
         self.request(
             reqwest::Method::POST,
             &format!("/interactions/{interaction_id}/{interaction_token}/callback"),
-            Some(json!({
-                "type": 4,
-                "data": { "content": truncate(content, 2000), "flags": 64 },
-            })),
+            Some(json!({ "type": 4, "data": data })),
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+impl RestClient {
+    /// The bot application's id (same as the bot user id for bot apps):
+    /// the prefix of every command-registration path.
+    pub async fn application_id(&self) -> Result<String, BridgeError> {
+        let v = self
+            .request(reqwest::Method::GET, "/users/@me", None)
+            .await?;
+        let id = v["id"].as_str().unwrap_or_default().to_string();
+        if id.is_empty() {
+            return Err(BridgeError::Discord(
+                "users/@me: response carried no id".into(),
+            ));
+        }
+        Ok(id)
+    }
+
+    /// Guild-scoped command registration (14A v2): guild commands are
+    /// visible immediately (global ones can take an hour) and stay inside
+    /// the one guild the bridge serves.
+    pub async fn register_guild_commands(
+        &self,
+        app_id: &str,
+        guild_id: &str,
+        commands: Value,
+    ) -> Result<(), BridgeError> {
+        self.request(
+            reqwest::Method::PUT,
+            &format!("/applications/{app_id}/guilds/{guild_id}/commands"),
+            Some(commands),
         )
         .await?;
         Ok(())

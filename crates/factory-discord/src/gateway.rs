@@ -41,6 +41,17 @@ pub enum Inbound {
         message_id: String,
         custom_id: String,
     },
+    Command {
+        interaction_id: String,
+        interaction_token: String,
+        author_id: String,
+        guild_id: Option<String>,
+        /// Channel the command was invoked in.
+        channel_id: String,
+        name: String,
+        /// String options as (name, value) pairs.
+        options: Vec<(String, String)>,
+    },
 }
 
 fn s(v: &Value) -> Option<String> {
@@ -67,24 +78,50 @@ pub fn parse_dispatch(payload: &Value) -> Option<Inbound> {
             })
         }
         "INTERACTION_CREATE" => {
-            // type 3 = MESSAGE_COMPONENT (button click).
-            if d["type"].as_i64()? != 3 {
-                return None;
-            }
             let user = if d["member"]["user"]["id"].as_str().is_some() {
                 &d["member"]["user"]
             } else {
                 &d["user"]
             };
-            Some(Inbound::Button {
-                interaction_id: s(&d["id"])?,
-                interaction_token: s(&d["token"])?,
-                author_id: s(&user["id"])?,
-                guild_id: s(&d["guild_id"]),
-                channel_id: s(&d["message"]["channel_id"])?,
-                message_id: s(&d["message"]["id"])?,
-                custom_id: s(&d["data"]["custom_id"])?,
-            })
+            match d["type"].as_i64() {
+                // type 3 = MESSAGE_COMPONENT (button click).
+                Some(3) => Some(Inbound::Button {
+                    interaction_id: s(&d["id"])?,
+                    interaction_token: s(&d["token"])?,
+                    author_id: s(&user["id"])?,
+                    guild_id: s(&d["guild_id"]),
+                    channel_id: s(&d["message"]["channel_id"])?,
+                    message_id: s(&d["message"]["id"])?,
+                    custom_id: s(&d["data"]["custom_id"])?,
+                }),
+                // type 2 = APPLICATION_COMMAND (slash): guild-level
+                // commands carry channel_id at the dispatch level; string
+                // options (type 3) become name/value pairs.
+                Some(2) => {
+                    let mut options = Vec::new();
+                    if let Some(arr) = d["data"]["options"].as_array() {
+                        for o in arr {
+                            if o["type"].as_i64() == Some(3) {
+                                if let (Some(n), Some(v)) =
+                                    (o["name"].as_str(), o["value"].as_str())
+                                {
+                                    options.push((n.to_string(), v.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    Some(Inbound::Command {
+                        interaction_id: s(&d["id"])?,
+                        interaction_token: s(&d["token"])?,
+                        author_id: s(&user["id"])?,
+                        guild_id: s(&d["guild_id"]),
+                        channel_id: s(&d["channel_id"])?,
+                        name: s(&d["data"]["name"])?,
+                        options,
+                    })
+                }
+                _ => None,
+            }
         }
         _ => None,
     }
@@ -313,7 +350,40 @@ mod tests {
 
     #[test]
     fn ensure_path_adds_slash() {
-        assert_eq!(ensure_path("wss://gateway.discord.gg"), "wss://gateway.discord.gg/");
-        assert_eq!(ensure_path("wss://gateway.discord.gg/"), "wss://gateway.discord.gg/");
+        assert_eq!(
+            ensure_path("wss://gateway.discord.gg"),
+            "wss://gateway.discord.gg/"
+        );
+        assert_eq!(
+            ensure_path("wss://gateway.discord.gg/"),
+            "wss://gateway.discord.gg/"
+        );
+    }
+
+    #[test]
+    fn parses_application_command() {
+        let v = json!({
+            "t": "INTERACTION_CREATE",
+            "d": { "id": "i9", "token": "tk", "type": 2, "guild_id": "g1", "channel_id": "c9",
+                   "member": { "user": { "id": "u9" } },
+                   "data": { "name": "run",
+                             "options": [ {"name": "prompt", "type": 3, "value": "fix X"},
+                                          {"name": "repo", "type": 3, "value": "factory"} ] } }
+        });
+        assert_eq!(
+            parse_dispatch(&v),
+            Some(Inbound::Command {
+                interaction_id: "i9".into(),
+                interaction_token: "tk".into(),
+                author_id: "u9".into(),
+                guild_id: Some("g1".into()),
+                channel_id: "c9".into(),
+                name: "run".into(),
+                options: vec![
+                    ("prompt".to_string(), "fix X".to_string()),
+                    ("repo".to_string(), "factory".to_string())
+                ],
+            })
+        );
     }
 }
