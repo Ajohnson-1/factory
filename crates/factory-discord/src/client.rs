@@ -233,6 +233,21 @@ impl RestClient {
         .await?;
         Ok(())
     }
+
+    /// Empty the GLOBAL command list. The bot app predates the bridge —
+    /// an earlier registration left Hermes-era commands there, and global
+    /// commands show beside guild-scoped ones in every picker. The bridge
+    /// is the app's only owner, so it clears the list at boot; guild
+    /// registrations are untouched by this call.
+    pub async fn clear_global_commands(&self, app_id: &str) -> Result<(), BridgeError> {
+        self.request(
+            reqwest::Method::PUT,
+            &format!("/applications/{app_id}/commands"),
+            Some(json!([])),
+        )
+        .await?;
+        Ok(())
+    }
 }
 
 /// GET `/gateway/bot` — the gateway entry point + session limits. Used by

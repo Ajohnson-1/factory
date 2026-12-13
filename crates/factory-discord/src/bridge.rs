@@ -660,6 +660,11 @@ pub async fn run_bridge(store: Store, config: BridgeConfig) -> Result<(), Bridge
                     .await
                 {
                     Ok(()) => {
+                        // The app's old global commands (Hermes-era) would
+                        // show up beside ours in every picker: empty them.
+                        if let Err(e) = client.clear_global_commands(&app_id).await {
+                            eprintln!("factory-discord: global command clear failed: {e}");
+                        }
                         eprintln!("factory-discord: slash commands registered");
                         break;
                     }
