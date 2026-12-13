@@ -5274,9 +5274,7 @@ spot_audit_every = 1
             store
                 .record(
                     id,
-                    &TaskEvent::PlanningStarted {
-                        run_id: "r".into(),
-                    },
+                    &TaskEvent::PlanningStarted { run_id: "r".into() },
                     &format!("planning_started:{id}:r"),
                 )
                 .expect("park");
