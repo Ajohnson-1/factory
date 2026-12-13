@@ -150,6 +150,15 @@ park threads.
 - `planner_once` is the single launch+parse implementation; the
   interactive loop and the daemon drive both consume it, so the two
   halves cannot drift.
+- **v2.1 — aggregated security packets**: a scan raises one escalation
+  row per trigger, but a human gets ONE message per (task, head):
+  `Store::notify_security_scan` (called once after each scan loop, review
+  consolidation and the pre-push gate) builds a packet listing every
+  unacked trigger, what each trigger class means, the task prompt, and
+  the ack paths (Ack button, thread reply `ack`, `factory ack <task>`).
+  Re-scanning the same head refreshes the pending packet in place; a
+  fully-acked head retires an unposted packet instead of posting it
+  late. `escalated` packets carry the prompt and the human verbs.
 
 ## 10. Non-goals
 

@@ -78,6 +78,16 @@ the change, and for UI work a screenshot COMMITTED under
 (`kind: "image"`). The PR body and the committed evidence doc render
 both; nothing outside git survives the run.
 
+Record docs are factory-owned: at the drive's commit step the factory
+writes `docs/factory/task-<N>/plan.md` and
+`docs/factory/task-<N>/evidence.md` from your verdict. Do NOT maintain
+a per-session evidence doc on the branch — a doc that re-states "this
+session's" gate runs is stale the moment you commit it, and every later
+run then "repairs" it (task 41: 30 of 38 branch commits were
+evidence-doc churn). Your verification evidence belongs in the verdict's
+`evidence` field; the only evidence files you commit are the visual
+assets under `docs/factory/task-<N>/images/`.
+
 ## Output contract
 
 End your final message with **exactly one** fenced ` ```json ` block —

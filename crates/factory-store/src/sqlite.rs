@@ -1564,66 +1564,96 @@ impl Store {
                 Utc::now().to_rfc3339()
             ],
         ) {
-            Ok(1) => {
-                self.enqueue_security_packet(&conn, task_id, head_sha, trigger, finding_id)?;
-                Ok(true)
-            }
+            Ok(1) => Ok(true),
             Ok(_) => Ok(false), // single-row insert: unreachable
             Err(e) if is_unique_collision(&e) => Ok(false),
             Err(e) => Err(e.into()),
         }
     }
 
-    /// Bridge packet for a freshly raised security escalation (14A §2):
-    /// same UNIQUE discipline as the escalation row itself, so a re-poll
-    /// that loses the insert race also posts nothing.
-    fn enqueue_security_packet(
-        &self,
-        conn: &Connection,
-        task_id: u64,
-        head_sha: &str,
-        trigger: &str,
-        finding_id: Option<i64>,
-    ) -> Result<(), StoreError> {
-        let (repo, pr_url): (String, Option<String>) = conn.query_row(
-            "SELECT repo, pr_url FROM tasks WHERE id = ?1",
+    /// One aggregated Discord packet per (task, head) security scan
+    /// (14A v2.1): a scan raises one escalation row PER trigger, but a
+    /// human gets ONE message — the body lists every unacked trigger at
+    /// this head, what each trigger class means, and how to ack. Called
+    /// once after a scan loop, never inside it. Re-running for the same
+    /// head refreshes a still-`pending` row in place; a row already
+    /// posted/resolved is left alone (its message is history).
+    pub fn notify_security_scan(&self, task_id: u64, head_sha: &str) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        let (repo, pr_url, prompt): (String, Option<String>, String) = conn.query_row(
+            "SELECT repo, pr_url, prompt FROM tasks WHERE id = ?1",
             params![task_id as i64],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        let finding_line = match finding_id {
-            Some(fid) => conn
-                .query_row(
-                    "SELECT reviewer || ' · ' || file || ':' || line || ' · ' || rationale \
-                     FROM findings WHERE id = ?1",
-                    params![fid],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?
-                .map(|s| format!("\n\n{s}"))
-                .unwrap_or_default(),
-            None => String::new(),
-        };
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT trigger FROM security_escalations \
+             WHERE task_id = ?1 AND head_sha = ?2 AND acked_by IS NULL ORDER BY id",
+        )?;
+        let triggers: Vec<String> = stmt
+            .query_map(params![task_id as i64, head_sha], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if triggers.is_empty() {
+            // Fully acked (or never raised): nothing to say — and a
+            // packet that was queued but never posted must not post now.
+            conn.execute(
+                "UPDATE notifications SET status = 'resolved', resolved_at = ?2 \
+                 WHERE task_id = ?1 AND kind = ?3 \
+                   AND dedup_key = ?4 AND status = 'pending'",
+                params![
+                    task_id as i64,
+                    Utc::now().to_rfc3339(),
+                    NOTIFY_SECURITY,
+                    format!("notify:{task_id}:sec:{head_sha}")
+                ],
+            )?;
+            return Ok(());
+        }
+        let head_short: String = head_sha.chars().take(9).collect();
+        let list = triggers
+            .iter()
+            .map(|t| format!("- `{t}`"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let body = format!(
+            "Repo `{repo}` · head `{head_short}` · {} un-acked trigger(s)\n\n\
+             **Task prompt:** {}\n\n\
+             **Triggers blocking merge-ready:**\n{}\n\n\
+             **What they mean:** `secret_in_diff:<label>` = a secret-like token \
+             matched in the diff (label only — secret text is never stored); \
+             `protected_path:<path>` = the diff touches a protected path; \
+             `finding:<file>:<line>` = a blocking/security review finding; \
+             `escalate:<role>` = a reviewer asked for a human.\n\n\
+             **To act:** press **Ack security escalation** or reply `ack` in \
+             this thread (acks every un-acked escalation of this task and \
+             resumes it); `factory ack {}` on the host does the same. A later \
+             push head re-scans and posts a fresh packet only if triggers \
+             remain.",
+            triggers.len(),
+            trunc_chars(&prompt, 400),
+            list,
+            task_id
+        );
         conn.execute(
             "INSERT INTO notifications \
              (task_id, repo, kind, dedup_key, title, body, pr_url, created_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
-             ON CONFLICT(dedup_key) DO NOTHING",
+             ON CONFLICT(dedup_key) DO UPDATE SET \
+               title = excluded.title, body = excluded.body \
+               WHERE notifications.status = 'pending'",
             params![
                 task_id as i64,
                 repo,
                 NOTIFY_SECURITY,
-                format!("notify:{task_id}:sec:{head_sha}:{trigger}"),
-                trunc_chars(
-                    &format!("Task {task_id}: security escalation needs ack"),
-                    256
-                ),
+                format!("notify:{task_id}:sec:{head_sha}"),
                 trunc_chars(
                     &format!(
-                        "Trigger `{trigger}` at head `{head_sha}` blocks merge-ready \
-                         until a human acks it.{finding_line}"
+                        "Task {task_id}: security escalation needs ack \
+                         ({} triggers)",
+                        triggers.len()
                     ),
-                    3500
+                    256
                 ),
+                trunc_chars(&body, 3500),
                 pr_url,
                 Utc::now().to_rfc3339(),
             ],
@@ -2235,8 +2265,14 @@ fn enqueue_notification(
         _ => (
             format!("Task {task_id} escalated"),
             format!(
-                "Repo `{repo}` · reason `{}`\n\n{prompt_excerpt}",
-                escalated_reason.as_deref().unwrap_or("Escalated")
+                "Repo `{repo}` · reason `{}`\n\n\
+                 **Task prompt:** {}\n\n\
+                 The task is parked: nothing proceeds until a human acts. \
+                 Use the buttons on this message (resume / abandon) or the \
+                 matching `factory` verb on the host (`takeover`, `resume`, \
+                 `cancel`, `ack` for security escalations).",
+                escalated_reason.as_deref().unwrap_or("Escalated"),
+                trunc_chars(&prompt, 400)
             ),
         ),
     };
@@ -3732,17 +3768,47 @@ mod tests {
     }
 
     #[test]
-    fn escalated_and_security_raise_enqueue_packets() {
+    fn security_scan_enqueues_one_aggregated_packet_with_context() {
         let db = TempDb::new("notify-esc");
         let store = db.open();
         let id = store.create_task("ship it", "discordmod").unwrap();
         open_pr(&store, id, "aaa");
+        // A scan raises one row PER trigger but must post ONE message:
+        // raise alone enqueues nothing (v2.1 moved the packet to
+        // notify_security_scan, called once after the loop).
         assert!(store
-            .raise_security_escalation(id, "aaa", "secret_in_diff", None)
+            .raise_security_escalation(id, "aaa", "secret_in_diff:a", None)
             .unwrap());
         assert!(!store
-            .raise_security_escalation(id, "aaa", "secret_in_diff", None)
+            .raise_security_escalation(id, "aaa", "secret_in_diff:a", None)
             .unwrap());
+        assert!(store
+            .raise_security_escalation(id, "aaa", "protected_path:x", None)
+            .unwrap());
+        assert_eq!(store.pending_notifications(10).unwrap().len(), 1);
+        store.notify_security_scan(id, "aaa").unwrap();
+        // Re-scanning the same head refreshes the pending row in place.
+        store.notify_security_scan(id, "aaa").unwrap();
+        let pending = store.pending_notifications(10).unwrap();
+        assert_eq!(
+            pending.len(),
+            2,
+            "plan (from open_pr) + ONE security: {pending:?}"
+        );
+        let sec = pending.iter().find(|n| n.kind == NOTIFY_SECURITY).unwrap();
+        for needle in [
+            "secret_in_diff:a",
+            "protected_path:x",
+            "ship it",
+            "factory ack",
+        ] {
+            assert!(
+                sec.body.contains(needle),
+                "body lacks {needle}: {}",
+                sec.body
+            );
+        }
+        // The escalated packet carries prompt + the human verbs too.
         assert!(store
             .record(
                 id,
@@ -3752,22 +3818,25 @@ mod tests {
                 "escalated:loop"
             )
             .unwrap());
-        let pending = store.pending_notifications(10).unwrap();
-        assert_eq!(
-            pending.len(),
-            3,
-            "plan (from open_pr) + security + escalated: {pending:?}"
-        );
-        assert!(pending.iter().any(|n| n.kind == NOTIFY_SECURITY));
-        let esc = pending.iter().find(|n| n.kind == NOTIFY_ESCALATED).unwrap();
+        let esc = store
+            .pending_notifications(10)
+            .unwrap()
+            .into_iter()
+            .find(|n| n.kind == NOTIFY_ESCALATED)
+            .unwrap();
         assert!(esc.body.contains("LoopCap"), "{}", esc.body);
+        assert!(esc.body.contains("ship it"), "{}", esc.body);
         // ack_security_and_resume mirrors `factory ack`: resume from Escalated.
-        assert_eq!(store.ack_security_and_resume(id, "discord:42").unwrap(), 1);
+        assert_eq!(store.ack_security_and_resume(id, "discord:42").unwrap(), 2);
         assert_ne!(
             store.project(id).unwrap().state,
             TaskState::Escalated,
             "ack resumes the escalated task"
         );
+        // Fully acked head: a later scan posts nothing.
+        store.notify_security_scan(id, "aaa").unwrap();
+        let after = store.pending_notifications(10).unwrap();
+        assert!(!after.iter().any(|n| n.kind == NOTIFY_SECURITY));
     }
 
     #[test]

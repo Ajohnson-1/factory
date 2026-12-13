@@ -1693,6 +1693,9 @@ fn consolidate_round(
         }
     }
     if raised > 0 {
+        // One aggregated Discord packet per scan, after the whole trigger
+        // loop: a 9-trigger scan must not post 9 messages (14A v2.1).
+        store.notify_security_scan(task_id, sha)?;
         writeln!(
             out,
             "task {task_id}: {raised} security escalation(s) raised at {sha}"
