@@ -638,23 +638,31 @@ pub fn stop_bookkeeping(
 /// event — progress, an agent failure, a stop (`Signaled`), a run timeout,
 /// a human touch — resets the count. Pure over the replay so the bound is
 /// derived state, never a mutable counter that can drift from the log.
+///
+/// `ImplementationStarted` is NEUTRAL — neither counted nor a reset (task
+/// 41, 2026-12-12/13): every retry drive records it before its fault
+/// lands, so counting it as a reset pinned the streak at the pre-start
+/// tail across 118 drives and `INFRA_FAULT_BOUND` never fired — the
+/// silent spin the bound exists to stop. A drive's own start is the
+/// retry, not progress; real progress (a PR, an approval, an answer, a
+/// stop, a human touch) still cuts the tail.
 pub fn infra_fail_streak(events: &[Recorded]) -> usize {
-    events
-        .iter()
-        .rev()
-        .take_while(|rec| {
-            matches!(
-                &rec.event,
-                TaskEvent::AgentRunFailed {
-                    kind: FailureKind::Infrastructure,
-                    ..
-                } | TaskEvent::AgentRunInterrupted {
-                    reason: InterruptReason::ProcessExit { .. },
-                    ..
-                }
-            )
-        })
-        .count()
+    let mut streak = 0;
+    for rec in events.iter().rev() {
+        match &rec.event {
+            TaskEvent::AgentRunFailed {
+                kind: FailureKind::Infrastructure,
+                ..
+            }
+            | TaskEvent::AgentRunInterrupted {
+                reason: InterruptReason::ProcessExit { .. },
+                ..
+            } => streak += 1,
+            TaskEvent::ImplementationStarted { .. } => {}
+            _ => break,
+        }
+    }
+    streak
 }
 
 /// How many consecutive Infrastructure faults a task may retry in place
@@ -3766,16 +3774,91 @@ is_factory = true
         // A progress event mid-log cuts the streak; only the tail counts.
         let events = vec![
             rec(infra.clone()),
+            rec(TaskEvent::Answered {
+                actor: "operator".into(),
+            }),
+            rec(infra.clone()),
+            rec(infra.clone()),
+        ];
+        assert_eq!(infra_fail_streak(&events), 2);
+        // Task 41 (2026-12-12/13): the drive's OWN start event is retry,
+        // not progress — it is NEUTRAL to the streak. Every implementer
+        // drive records ImplementationStarted before its fault lands;
+        // counting it as a cut pinned the streak at 1 across 118 drives
+        // and INFRA_FAULT_BOUND never fired (the silent spin the bound
+        // exists to stop).
+        let events = vec![
+            rec(TaskEvent::ImplementationStarted {
+                run_id: "impl-1".into(),
+            }),
+            rec(infra.clone()),
             rec(TaskEvent::ImplementationStarted {
                 run_id: "impl-2".into(),
             }),
             rec(infra.clone()),
             rec(infra.clone()),
         ];
-        assert_eq!(infra_fail_streak(&events), 2);
+        assert_eq!(infra_fail_streak(&events), 3);
         // A different failure kind resets too.
         let events = vec![rec(infra), rec(f(FailureKind::Agent))];
         assert_eq!(infra_fail_streak(&events), 0);
+    }
+
+    #[test]
+    fn infra_bound_parks_through_drive_starts() {
+        // Task 41 (2026-12-12/13), the production loop shape end to end:
+        // every retry drive records ImplementationStarted, the implementer
+        // completes silently, the check-phase fault lands as
+        // AgentRunFailed(Infrastructure), and the next tick starts a new
+        // drive. The drive's own start used to cut the trailing streak to
+        // 1 every tick — INFRA_FAULT_BOUND never fired and the task spun
+        // 118 drives. With the start event neutral the streak grows through
+        // the drives and the bound parks.
+        let (store, db_path) = temp_store("impl-started-bound");
+        let id = implementing_task(&store);
+        let mut out = Vec::new();
+        for i in 1..=INFRA_FAULT_BOUND {
+            let run_id = format!("factory-task{id}-implementer-{i}");
+            store
+                .record(
+                    id,
+                    &TaskEvent::ImplementationStarted {
+                        run_id: run_id.clone(),
+                    },
+                    &format!("impl:{id}:{i}"),
+                )
+                .expect("drive start");
+            store
+                .record(
+                    id,
+                    &TaskEvent::AgentRunFailed {
+                        run_id,
+                        kind: FailureKind::Infrastructure,
+                    },
+                    &format!("infra:{id}:{i}"),
+                )
+                .expect("check-phase fault");
+            enforce_infra_bound(&store, id, &mut out).expect("bound");
+            if i < INFRA_FAULT_BOUND {
+                assert_eq!(
+                    store.project(id).unwrap().state,
+                    TaskState::Implementing,
+                    "tick {i} below the bound: quiet retry"
+                );
+            }
+        }
+        assert_eq!(
+            store.project(id).unwrap().state,
+            TaskState::Escalated,
+            "at the bound the production-shaped loop parks"
+        );
+        assert!(
+            String::from_utf8(out)
+                .expect("utf8")
+                .contains("parked Escalated (infra_fault)"),
+            "the park line prints"
+        );
+        clean(&db_path);
     }
     #[test]
     fn tick_skips_an_anomalous_task_and_parks_scheduling() {
