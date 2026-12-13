@@ -120,12 +120,36 @@ task's current projection (plan rows also compare plan version).
    `make image`), then `make daemon-logs`-style check of
    `docker compose logs factory-discord`.
 
-## 9. v2 (deferred by owner decision)
+## 9. v2 — slash commands + daemon-driven planning (implemented 2026-12-13)
 
-Slash commands: `/factory status` (read-only board) and
-`/factory run` (new task). The interaction plumbing (gateway +
-ephemeral replies + authorization) built for buttons is the intended
-base; command registration sync and modal handling are new work.
+Owner decision: resumable daemon planning, human channel = the existing
+park threads.
+
+- **Slash commands** (guild-scoped, registered at bridge boot with a
+  bounded retry): `/status` answers ephemerally with the open-task board
+  (id · repo · state · PR link, capped); `/run` takes `prompt` + `repo`
+  (choices from the registry) and creates the task — the confirmation is
+  ephemeral. Same guild+allowlist gate as every other inbound; strangers
+  get an ephemeral refusal.
+- **Daemon planning drive** (`TaskAction::Plan`): `Received`/`Planning`
+  rows are the daemon's kickoff — one `planner_once` cycle per drive,
+  parked on its outcome (`AskPending` / `PlanGenerated` + plan version).
+  The human event that returns the row to `Planning` (`Answered`,
+  `ChangesRequested`) makes the next tick run the next cycle: the planner
+  never blocks on a human, the state machine does. Planner cycles are
+  capped (`MAX_PLAN_CYCLES * 2`); exhaustion is a budget failure routed
+  to `Escalated` by `apply`.
+- **Change notes**: while a plan waits, a thread reply IS the change
+  request — `ChangesRequested` now carries `notes` (serde-defaulted so
+  pre-v2 rows replay); the re-plan prompt carries them. Approve/Reject
+  stay on the buttons.
+- **Interactive/daemon mutual exclusion**: `factory run` claims the task
+  lease (`cli:<actor>`, TTL 300 s, heartbeated while it drives) so the
+  daemon's planning arm skips leased rows; a crashed run's lease expires
+  and the daemon takes over — the resumable-planning promise.
+- `planner_once` is the single launch+parse implementation; the
+  interactive loop and the daemon drive both consume it, so the two
+  halves cannot drift.
 
 ## 10. Non-goals
 

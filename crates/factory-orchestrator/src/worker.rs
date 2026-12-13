@@ -38,7 +38,9 @@ use factory_git::SyncOutcome;
 use factory_github::{detect_outcome_regression, GitHub};
 use factory_store::{RunRow, RunStatusName, Store, StoreError, TaskRow};
 
-use crate::flow::{drive_implementation, Deps, FlowError, StepOutcome};
+use crate::flow::{
+    drive_implementation, planner_once, Deps, FlowError, PlannerCycle, StepOutcome, MAX_PLAN_CYCLES,
+};
 use crate::review::{drive_review_cycle, observe_merge, spot_audit_pass, PrPoll};
 
 /// Lease heartbeat cadence while a drive is in flight (12A §4).
@@ -222,6 +224,16 @@ pub enum TaskAction {
     /// Watch steps are replay-idempotent, so a crashed watcher converges
     /// on re-watch with no events owed.
     Watch,
+    /// Daemon-driven planning cycle (14A v2): a `Received`/`Planning` row
+    /// is the daemon's kickoff — one planner cycle, parked on its outcome
+    /// (`AskPending` / `PlanGenerated`), resumed when the human event
+    /// (`Answered`, `ChangesRequested`) returns the row to `Planning`.
+    Plan,
+    /// Recovery bookkeeping first, then the planning cycle.
+    RecoverThenPlan {
+        previous_owner: Option<String>,
+        orphans: Vec<String>,
+    },
     /// Claim replaced evidence of a previous attempt: append the recovery
     /// events (`LeaseExpired` when `previous_owner` is set, one
     /// `AgentRunInterrupted` per orphan run) BEFORE driving (12A §5).
@@ -258,6 +270,7 @@ fn plan_for_task(
         state,
         TaskState::PrOpen | TaskState::ChecksAndReview | TaskState::AwaitingMerge
     );
+    let plan = matches!(state, TaskState::Received | TaskState::Planning);
     if !matches!(
         state,
         TaskState::Approved
@@ -265,6 +278,8 @@ fn plan_for_task(
             | TaskState::PrOpen
             | TaskState::ChecksAndReview
             | TaskState::AwaitingMerge
+            | TaskState::Received
+            | TaskState::Planning
     ) {
         return TaskAction::Skip("awaiting a human or a later milestone");
     }
@@ -279,6 +294,11 @@ fn plan_for_task(
                 previous_owner,
                 orphans,
             }
+        } else if plan {
+            TaskAction::RecoverThenPlan {
+                previous_owner,
+                orphans,
+            }
         } else {
             TaskAction::RecoverThenDrive {
                 previous_owner,
@@ -288,6 +308,8 @@ fn plan_for_task(
     }
     if watch {
         TaskAction::Watch
+    } else if plan {
+        TaskAction::Plan
     } else {
         TaskAction::Drive
     }
@@ -305,7 +327,122 @@ fn launch_eligible(state: TaskState) -> bool {
             | TaskState::Implementing
             | TaskState::PrOpen
             | TaskState::ChecksAndReview
+            | TaskState::Received
+            | TaskState::Planning
     )
+}
+
+/// 14A v2 daemon planning drive: one [`planner_once`] cycle, parked on its
+/// outcome. `AskPending`/`PlanGenerated` are recorded here (the store
+/// funnel enqueues the Discord packet inside the same transaction); the
+/// human event that returns the row to `Planning` (`Answered`,
+/// `ChangesRequested`) makes the next tick run the next cycle — the
+/// planner never blocks on a human, the state machine does.
+fn drive_plan_cycle(
+    cfg: &RepoConfig,
+    d: &mut Deps,
+    o: &mut dyn Write,
+) -> Result<StepOutcome, FlowError> {
+    let task_id = d.task_id;
+    let attempt = d.store.next_attempt(task_id, "planner")?;
+    // Same budget discipline as the interactive loop: planner cycles are
+    // capped; exhaustion is a budget failure, which `apply` routes to
+    // Escalated from `Planning`.
+    if attempt > MAX_PLAN_CYCLES * 2 {
+        d.store.record(
+            task_id,
+            &TaskEvent::AgentRunFailed {
+                run_id: format!("factory-task{task_id}-planner-{attempt}"),
+                kind: FailureKind::BudgetExhaustion,
+            },
+            &format!("planner_budget:{task_id}:{attempt}"),
+        )?;
+        writeln!(o, "task {task_id}: planner cycle cap reached — escalated")?;
+        return Ok(StepOutcome::Escalated);
+    }
+    let prompt = d.store.task_prompt(task_id)?;
+    let transcript = d.store.task_answers(task_id).unwrap_or_default();
+    let change_notes = last_changes_notes(&d.store, task_id)?;
+    match planner_once(
+        cfg,
+        &prompt,
+        &mut d.omp,
+        &d.store,
+        &d.prompts_dir,
+        &d.traces_dir,
+        d.llm_endpoint.as_deref(),
+        task_id,
+        attempt,
+        &transcript,
+        &change_notes,
+    )? {
+        PlannerCycle::Ask { run_id, questions } => {
+            d.store.record(
+                task_id,
+                &TaskEvent::AskPending {
+                    run_id: run_id.clone(),
+                },
+                &format!("ask_pending:{task_id}:{run_id}"),
+            )?;
+            let questions_body = questions
+                .iter()
+                .enumerate()
+                .map(|(i, q)| format!("{}. {q}", i + 1))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let _ = d.store.enrich_answer_packet(task_id, &questions_body);
+            writeln!(
+                o,
+                "task {task_id}: planner asked {} question(s) — parked",
+                questions.len()
+            )?;
+            Ok(StepOutcome::Waiting)
+        }
+        PlannerCycle::Plan {
+            body,
+            hash,
+            tier,
+            scope_paths,
+            acceptance_criteria,
+            protected_path_decls,
+            ..
+        } => {
+            let plan_id = d.store.insert_plan_version(
+                task_id,
+                &hash,
+                &body,
+                tier,
+                &scope_paths,
+                &acceptance_criteria,
+                &protected_path_decls,
+            )?;
+            d.store.record(
+                task_id,
+                &TaskEvent::PlanGenerated {
+                    plan_version_id: plan_id,
+                    hash,
+                    tier,
+                },
+                &format!("plan_generated:{task_id}:{plan_id}"),
+            )?;
+            writeln!(
+                o,
+                "task {task_id}: plan v{plan_id} generated — awaiting approval"
+            )?;
+            Ok(StepOutcome::AwaitingPlanApproval)
+        }
+    }
+}
+
+/// The human's change notes for the current re-plan (14A v2): the latest
+/// `ChangesRequested`'s notes, empty when none.
+fn last_changes_notes(store: &Store, task_id: u64) -> Result<Vec<String>, FlowError> {
+    let log = store.replay(task_id)?;
+    let notes = log.iter().rev().find_map(|rec| match &rec.event {
+        TaskEvent::ChangesRequested { notes, .. } if !notes.is_empty() => Some(notes.clone()),
+        _ => None,
+    });
+    Ok(notes.into_iter().collect())
 }
 
 /// Which unfinished runs the stop must interrupt and account for: graceful
@@ -1711,6 +1848,10 @@ impl Worker {
             | TaskAction::RecoverThenWatch {
                 previous_owner,
                 orphans,
+            }
+            | TaskAction::RecoverThenPlan {
+                previous_owner,
+                orphans,
             } = &action
             {
                 // Stop the orphaned sibling containers first (11A §3: one
@@ -1796,6 +1937,13 @@ impl Worker {
                 TaskState::AwaitingMerge => {
                     self.drive_with_heartbeat(id, drive_start, &mut deps, out, &mut |d, o| {
                         observe_merge(cfg, d, o).map(|(outcome, _)| outcome)
+                    })
+                }
+                TaskState::Received | TaskState::Planning => {
+                    // 14A v2: the daemon drives the planning half too —
+                    // one planner cycle per drive, parked on the outcome.
+                    self.drive_with_heartbeat(id, drive_start, &mut deps, out, &mut |d, o| {
+                        drive_plan_cycle(cfg, d, o)
                     })
                 }
                 _ => self.drive_with_heartbeat(id, drive_start, &mut deps, out, &mut |d, o| {
@@ -2740,8 +2888,6 @@ mod tests {
 
     fn states() -> Vec<TaskState> {
         vec![
-            TaskState::Received,
-            TaskState::Planning,
             TaskState::AwaitingAnswer,
             TaskState::AwaitingPlanApproval,
             TaskState::Escalated,
@@ -2750,12 +2896,21 @@ mod tests {
     }
 
     #[test]
-    fn plan_for_task_drives_only_approved_or_implementing() {
+    fn plan_for_task_drives_the_implementation_and_planning_halves() {
         for st in states() {
             assert_eq!(
                 plan_for_task(st, true, None, "me", &[]),
                 TaskAction::Skip("awaiting a human or a later milestone"),
                 "{st:?} must not be driven"
+            );
+        }
+        // 14A v2: the daemon owns the planning half too — a fresh or
+        // human-answered row is a kickoff/resume, not a skip.
+        for st in [TaskState::Received, TaskState::Planning] {
+            assert_eq!(
+                plan_for_task(st, true, None, "me", &[]),
+                TaskAction::Plan,
+                "{st:?} is the daemon's planning kickoff"
             );
         }
         assert_eq!(
@@ -5111,6 +5266,28 @@ spot_audit_every = 1
         let (store, db_path) = temp_store("claim-cap");
         let a = store.create_task("first", "r").expect("create");
         let b = store.create_task("second", "r").expect("create");
+        // Human-parked rows (real events, so the replay stays consistent):
+        // claimed and walked, but never launch-eligible, so they must not
+        // spend the cap credit (14A v2 moved Received out of this set
+        // into the planning kickoff).
+        for id in [a, b] {
+            store
+                .record(
+                    id,
+                    &TaskEvent::PlanningStarted {
+                        run_id: "r".into(),
+                    },
+                    &format!("planning_started:{id}:r"),
+                )
+                .expect("park");
+            store
+                .record(
+                    id,
+                    &TaskEvent::AskPending { run_id: "r".into() },
+                    &format!("ask_pending:{id}:r"),
+                )
+                .expect("park");
+        }
         let (worker, dir) = worker_on(&db_path, "claim-cap");
         std::fs::write(
             &worker.config_path,
@@ -5354,12 +5531,12 @@ spot_audit_every = 1
             TaskState::Implementing,
             TaskState::PrOpen,
             TaskState::ChecksAndReview,
+            TaskState::Received,
+            TaskState::Planning,
         ] {
             assert!(launch_eligible(s), "{s:?} claims may launch");
         }
         for s in [
-            TaskState::Received,
-            TaskState::Planning,
             TaskState::AwaitingAnswer,
             TaskState::AwaitingPlanApproval,
             TaskState::AwaitingMerge,

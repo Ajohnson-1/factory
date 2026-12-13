@@ -2478,6 +2478,134 @@ enum ApprovalPhase {
     Finished(RunOutcome),
 }
 
+/// One planner invocation's outcome (14A v2): the interactive `factory
+/// run` loop and the daemon's resumable planning drive BOTH consume this,
+/// so launch + verdict parse exist exactly once. The caller owns event
+/// recording and plan-version persistence (the interactive loop records
+/// as it goes; the worker parks on the outcome).
+#[derive(Debug, Clone)]
+pub enum PlannerCycle {
+    /// The planner needs human input: park as `AwaitingAnswer`.
+    Ask {
+        run_id: String,
+        questions: Vec<String>,
+    },
+    /// The planner produced a plan: the caller persists the version and
+    /// parks as `AwaitingPlanApproval`.
+    Plan {
+        run_id: String,
+        body: String,
+        hash: String,
+        tier: RiskTier,
+        scope_paths: Vec<String>,
+        acceptance_criteria: Vec<String>,
+        protected_path_decls: Vec<String>,
+    },
+}
+
+/// A single planner cycle: role prompt + task + repo + stored clarification
+/// transcript + human change notes go in; one `agent_runs` row is booked;
+/// the parsed verdict comes back as [`PlannerCycle`]. No events, no plan
+/// rows: those belong to the caller's loop shape.
+#[allow(clippy::too_many_arguments)]
+pub fn planner_once(
+    cfg: &RepoConfig,
+    prompt: &str,
+    omp: &mut OmpAdapter,
+    store: &Store,
+    prompts_dir: &Path,
+    traces_dir: &Path,
+    llm_endpoint: Option<&str>,
+    task_id: u64,
+    seq: u64,
+    transcript: &[(String, String)],
+    change_notes: &[String],
+) -> Result<PlannerCycle, FlowError> {
+    let role_prompt = read_prompt_file(prompts_dir, "planner.md")?;
+    let launch = planner_launch(cfg, traces_dir, task_id, seq, llm_endpoint)?;
+    let mut text = format!(
+        "{role_prompt}\n\n## Task\n\n{prompt}\n\n## Repo\n\nname: `{}`\nbase branch: `{}`",
+        cfg.name, cfg.base_branch
+    );
+    if !transcript.is_empty() {
+        text.push_str("\n\n## Clarification transcript\n");
+        for (q, a) in transcript {
+            text.push_str(&format!("\nQ: {q}\nA: {a}\n"));
+        }
+    }
+    if !change_notes.is_empty() {
+        text.push_str("\n\n## Human change requests (latest plan was rejected with these)\n");
+        for n in change_notes {
+            text.push_str(&format!("\n- {n}\n"));
+        }
+    }
+    // The planner always escaped `agent_runs` (budget.rs's "known accounting
+    // gap"): planning tokens were invisible to `usage()`, the budget gate,
+    // and the Laya export, while implementer/reviewer/pr-agent runs were all
+    // booked. Record it here. run_id comes from `next_attempt`, NOT the
+    // loop-local `seq`: `seq` restarts on every `plan_and_approve` call
+    // (drift re-plans) and `run_id` is the `agent_runs` PRIMARY KEY, so a
+    // re-plan would collide on a seq id.
+    let planner_attempt = store.next_attempt(task_id, "planner")?;
+    let planner_run_id = format!("factory-task{task_id}-planner-{planner_attempt}");
+    store.start_run(task_id, &planner_run_id, planner_attempt, "planner")?;
+    let result = omp.run_role(&launch, &text, AGENT_TIMEOUT_SECS)?;
+    store.finish_run(
+        &planner_run_id,
+        match result.status {
+            RunStatus::Completed => RunStatusName::Completed,
+            RunStatus::Interrupted => RunStatusName::Interrupted,
+            RunStatus::Failed => RunStatusName::Failed,
+        },
+        None,
+        Some(result.tool_trace_path.as_str()),
+        Some(result.usage.tokens as i64),
+        Some(result.usage.tool_calls as i64),
+    )?;
+    if result.status != RunStatus::Completed {
+        return Err(FlowError::Agent(RuntimeError::Launch(format!(
+            "planner run {} finished as {:?} (trace {})",
+            launch.container_name, result.status, result.tool_trace_path
+        ))));
+    }
+    let verdict = parse_planner(&result.output)?;
+    match verdict.status.as_str() {
+        "ask" => Ok(PlannerCycle::Ask {
+            run_id: launch.container_name.clone(),
+            questions: verdict.questions,
+        }),
+        "plan" => {
+            let tier = map_tier(verdict.tier.as_deref().unwrap_or(""))?;
+            let summary = verdict.summary.clone().unwrap_or_default();
+            // The PR/commit title, bound into the body as its first heading:
+            // approving the plan approves the exact title that ships.
+            let title = plan_title_from_summary(&summary, verdict.title.as_deref());
+            let scope_paths = verdict.scope_paths.clone().unwrap_or_default();
+            let protected = verdict.protected_path_decls.clone().unwrap_or_default();
+            let criteria = verdict.acceptance_criteria.clone().unwrap_or_default();
+            if scope_paths.is_empty() || criteria.is_empty() {
+                return Err(FlowError::Plan(
+                    "plan verdict carries no scope_paths or acceptance_criteria".into(),
+                ));
+            }
+            let body = assemble_plan_md(&title, &summary, &scope_paths, &protected, &criteria);
+            let hash = hash_body(&body);
+            Ok(PlannerCycle::Plan {
+                run_id: launch.container_name.clone(),
+                body,
+                hash,
+                tier,
+                scope_paths,
+                acceptance_criteria: criteria,
+                protected_path_decls: protected,
+            })
+        }
+        other => Err(FlowError::Plan(format!(
+            "planner status {other:?} is not ask|plan"
+        ))),
+    }
+}
+
 /// The planning half: planner runs, Q&A cycles, plan assembly (every
 /// version persisted as a `plan_versions` row, hash-bound), terminal
 /// approval via `store.approve_plan` — the same transactional path the
@@ -2513,7 +2641,6 @@ fn plan_and_approve(
         "planning_started",
         TaskEvent::PlanningStarted { run_id: first_run },
     )?;
-    let role_prompt = read_prompt_file(prompts_dir, "planner.md")?;
     // Seed from stored answers (14A): a daemon-mode re-drive after a CLI /
     // Discord answer starts here — without this the planner re-asks the
     // same question forever, because the transcript used to be
@@ -2526,179 +2653,29 @@ fn plan_and_approve(
 
     loop {
         let seq = version + cycles + 1;
-        let launch = planner_launch(cfg, traces_dir, rec.task_id, seq, llm_endpoint)?;
-        launched.push(launch.container_name.clone());
-        let mut text = format!(
-            "{role_prompt}\n\n## Task\n\n{prompt}\n\n## Repo\n\nname: `{}`\nbase branch: `{}`",
-            cfg.name, cfg.base_branch
-        );
-        if !transcript.is_empty() {
-            text.push_str("\n\n## Clarification transcript\n");
-            for (q, a) in &transcript {
-                text.push_str(&format!("\nQ: {q}\nA: {a}\n"));
-            }
-        }
-        if !change_notes.is_empty() {
-            text.push_str("\n\n## Human change requests (latest plan was rejected with these)\n");
-            for n in &change_notes {
-                text.push_str(&format!("\n- {n}\n"));
-            }
-        }
-        // The planner always escaped `agent_runs` (budget.rs's "known
-        // accounting gap"): planning tokens were invisible to `usage()`, the
-        // budget gate, and the Laya export, while implementer/reviewer/pr-agent
-        // runs were all booked. Record it here. run_id comes from
-        // `next_attempt`, NOT the loop-local `seq`: `seq` restarts on every
-        // `plan_and_approve` call (drift re-plans) and `run_id` is the
-        // `agent_runs` PRIMARY KEY, so a re-plan would collide on a seq id.
-        let planner_attempt = store.next_attempt(rec.task_id, "planner")?;
-        let planner_run_id = format!("factory-task{}-planner-{}", rec.task_id, planner_attempt);
-        store.start_run(rec.task_id, &planner_run_id, planner_attempt, "planner")?;
-        let result = omp.run_role(&launch, &text, AGENT_TIMEOUT_SECS)?;
-        store.finish_run(
-            &planner_run_id,
-            match result.status {
-                RunStatus::Completed => RunStatusName::Completed,
-                RunStatus::Interrupted => RunStatusName::Interrupted,
-                RunStatus::Failed => RunStatusName::Failed,
-            },
-            None,
-            Some(result.tool_trace_path.as_str()),
-            Some(result.usage.tokens as i64),
-            Some(result.usage.tool_calls as i64),
-        )?;
-        if result.status != RunStatus::Completed {
-            return Err(FlowError::Agent(RuntimeError::Launch(format!(
-                "planner run {} finished as {:?} (trace {})",
-                launch.container_name, result.status, result.tool_trace_path
-            ))));
-        }
-        let verdict = parse_planner(&result.output)?;
-        if verdict.status == "ask" {
-            if cycles >= MAX_PLAN_CYCLES {
-                // `Escalated` is illegal from Planning/Planning-answer states;
-                // the taxonomy's route there from any state is a run failure
-                // whose kind decides escalate (12A). Loop exhaustion is a
-                // budget event, so BudgetExhaustion is the honest kind.
-                rec.record(
-                    "planner_run_failed",
-                    TaskEvent::AgentRunFailed {
-                        run_id: launch.container_name.clone(),
-                        kind: FailureKind::BudgetExhaustion,
-                    },
-                )?;
-                finish_drive(launched)?;
-                return Ok(ApprovalPhase::Finished(RunOutcome {
-                    pr: None,
-                    state: rec.state()?,
-                    plan_hash: String::new(),
-                    pr_url: String::new(),
-                }));
-            }
-            cycles += 1;
-            rec.record(
-                "ask_pending",
-                TaskEvent::AskPending {
-                    run_id: launch.container_name.clone(),
-                },
-            )?;
-            // The packet was enqueued by `record_in` with a placeholder
-            // body (the store never saw the verdict); replace it with the
-            // real questions while still pending, before the bridge drains.
-            let questions_body = verdict
-                .questions
-                .iter()
-                .enumerate()
-                .map(|(i, q)| format!("{}. {q}", i + 1))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let _ = store.enrich_answer_packet(rec.task_id, &questions_body);
-            let answers = collect_answers(&verdict.questions, input, out)?;
-            for (q, a) in verdict.questions.iter().zip(answers) {
-                transcript.push((q.clone(), a));
-            }
-            rec.record("answered", TaskEvent::Answered { actor: actor_id() })?;
-            continue;
-        }
-
-        // status == "plan": assemble the approval-bound body.
-        let tier = map_tier(verdict.tier.as_deref().unwrap_or(""))?;
-        let summary = verdict.summary.clone().unwrap_or_default();
-        // The PR/commit title, bound into the body as its first heading:
-        // approving the plan approves the exact title that ships.
-        let title = plan_title_from_summary(&summary, verdict.title.as_deref());
-        let scope_paths = verdict.scope_paths.clone().unwrap_or_default();
-        let protected = verdict.protected_path_decls.clone().unwrap_or_default();
-        let criteria = verdict.acceptance_criteria.clone().unwrap_or_default();
-        if scope_paths.is_empty() || criteria.is_empty() {
-            return Err(FlowError::Plan(
-                "plan verdict carries no scope_paths or acceptance_criteria".into(),
-            ));
-        }
-        version += 1;
-        let body = assemble_plan_md(&title, &summary, &scope_paths, &protected, &criteria);
-        let hash = hash_body(&body);
-        // The plan body becomes a stored row BEFORE it is an event: approval
-        // binds to `(row id, hash)` and the daemon reads the implementation
-        // contract from storage, never from this process's memory. The
-        // verdict's protected-path declarations ride as the row's
-        // `protected_path_decls` column (11A §3): the pre-PR gate judges
-        // every future protected touch against THIS approved row, outside
-        // the worktree — the planner declares, the machine enforces.
-        let plan_id = store.insert_plan_version(
+        match planner_once(
+            cfg,
+            prompt,
+            omp,
+            store,
+            prompts_dir,
+            traces_dir,
+            llm_endpoint,
             rec.task_id,
-            &hash,
-            &body,
-            tier,
-            &scope_paths,
-            &criteria,
-            &protected,
-        )?;
-        rec.record_keyed(
-            &format!("plan_generated:{}:{plan_id}", rec.task_id),
-            TaskEvent::PlanGenerated {
-                plan_version_id: plan_id,
-                hash: hash.clone(),
-                tier,
-            },
-        )?;
-        writeln!(
-            out,
-            "\n----- plan v{version} (tier {tier:?}, hash `{hash}`) -----\n{}",
-            display_stripped(&body)
-        )?;
-        match approval_loop(input, out)? {
-            Approval::Approve => {
-                // The same transactional path `factory approve` uses:
-                // approvals row + `PlanApproved` under the canonical
-                // `plan_approved:{task}:{version}` key, so a later CLI
-                // approval finds nothing pending — never a second event.
-                if !store.approve_plan(rec.task_id, &actor_id())? {
-                    return Err(FlowError::Plan(format!(
-                        "task {}: plan v{plan_id} left pending before approval",
-                        rec.task_id
-                    )));
-                }
-                return Ok(ApprovalPhase::Approved(ApprovedPlan { hash }));
-            }
-            Approval::Reject => {
-                rec.record(
-                    "plan_rejected",
-                    TaskEvent::PlanRejected {
-                        plan_version_id: plan_id,
-                        actor: actor_id(),
-                    },
-                )?;
-                finish_drive(launched)?;
-                return Ok(ApprovalPhase::Finished(RunOutcome {
-                    pr: None,
-                    state: rec.state()?,
-                    plan_hash: hash,
-                    pr_url: String::new(),
-                }));
-            }
-            Approval::Changes(notes) => {
+            seq,
+            &transcript,
+            &change_notes,
+        )? {
+            PlannerCycle::Ask { run_id, questions } => {
+                // The planner container is ours to clean (12A §5): track it
+                // so `finish_drive` removes it on every exit path.
+                launched.push(run_id.clone());
                 if cycles >= MAX_PLAN_CYCLES {
+                    // `Escalated` is illegal from Planning/Planning-answer
+                    // states; the taxonomy's route there from any state is a
+                    // run failure whose kind decides escalate (12A). Loop
+                    // exhaustion is a budget event, so BudgetExhaustion is
+                    // the honest kind.
                     rec.record(
                         "planner_run_failed",
                         TaskEvent::AgentRunFailed {
@@ -2710,19 +2687,135 @@ fn plan_and_approve(
                     return Ok(ApprovalPhase::Finished(RunOutcome {
                         pr: None,
                         state: rec.state()?,
-                        plan_hash: hash,
+                        plan_hash: String::new(),
                         pr_url: String::new(),
                     }));
                 }
                 cycles += 1;
-                change_notes.push(notes);
                 rec.record(
-                    "changes_requested",
-                    TaskEvent::ChangesRequested {
-                        plan_version_id: plan_id,
+                    "ask_pending",
+                    TaskEvent::AskPending {
+                        run_id: run_id.clone(),
                     },
                 )?;
+                // The packet was enqueued by `record_in` with a placeholder
+                // body (the store never saw the verdict); replace it with
+                // the real questions while still pending, before the bridge
+                // drains.
+                let questions_body = questions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, q)| format!("{}. {q}", i + 1))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let _ = store.enrich_answer_packet(rec.task_id, &questions_body);
+                let answers = collect_answers(&questions, input, out)?;
+                for (q, a) in questions.iter().zip(answers) {
+                    transcript.push((q.clone(), a));
+                }
+                rec.record("answered", TaskEvent::Answered { actor: actor_id() })?;
                 continue;
+            }
+            PlannerCycle::Plan {
+                body,
+                hash,
+                tier,
+                scope_paths,
+                acceptance_criteria,
+                protected_path_decls,
+                run_id,
+            } => {
+                launched.push(run_id.clone());
+                version += 1;
+                // The plan body becomes a stored row BEFORE it is an event:
+                // approval binds to `(row id, hash)` and the daemon reads
+                // the implementation contract from storage, never from this
+                // process's memory. The verdict's protected-path
+                // declarations ride as the row's `protected_path_decls`
+                // column (11A §3): the pre-PR gate judges every future
+                // protected touch against THIS approved row, outside the
+                // worktree — the planner declares, the machine enforces.
+                let plan_id = store.insert_plan_version(
+                    rec.task_id,
+                    &hash,
+                    &body,
+                    tier,
+                    &scope_paths,
+                    &acceptance_criteria,
+                    &protected_path_decls,
+                )?;
+                rec.record_keyed(
+                    &format!("plan_generated:{}:{plan_id}", rec.task_id),
+                    TaskEvent::PlanGenerated {
+                        plan_version_id: plan_id,
+                        hash: hash.clone(),
+                        tier,
+                    },
+                )?;
+                writeln!(
+                    out,
+                    "\n----- plan v{version} (tier {tier:?}, hash `{hash}`) -----\n{}",
+                    display_stripped(&body)
+                )?;
+                match approval_loop(input, out)? {
+                    Approval::Approve => {
+                        // The same transactional path `factory approve`
+                        // uses: approvals row + `PlanApproved` under the
+                        // canonical key, so a later CLI approval finds
+                        // nothing pending — never a second event.
+                        if !store.approve_plan(rec.task_id, &actor_id())? {
+                            return Err(FlowError::Plan(format!(
+                                "task {}: plan v{plan_id} left pending before approval",
+                                rec.task_id
+                            )));
+                        }
+                        return Ok(ApprovalPhase::Approved(ApprovedPlan { hash }));
+                    }
+                    Approval::Reject => {
+                        rec.record(
+                            "plan_rejected",
+                            TaskEvent::PlanRejected {
+                                plan_version_id: plan_id,
+                                actor: actor_id(),
+                            },
+                        )?;
+                        finish_drive(launched)?;
+                        return Ok(ApprovalPhase::Finished(RunOutcome {
+                            pr: None,
+                            state: rec.state()?,
+                            plan_hash: hash,
+                            pr_url: String::new(),
+                        }));
+                    }
+                    Approval::Changes(notes) => {
+                        if cycles >= MAX_PLAN_CYCLES {
+                            rec.record(
+                                "planner_run_failed",
+                                TaskEvent::AgentRunFailed {
+                                    run_id: format!("factory-task{}-planner-{seq}", rec.task_id),
+                                    kind: FailureKind::BudgetExhaustion,
+                                },
+                            )?;
+                            finish_drive(launched)?;
+                            return Ok(ApprovalPhase::Finished(RunOutcome {
+                                pr: None,
+                                state: rec.state()?,
+                                plan_hash: hash,
+                                pr_url: String::new(),
+                            }));
+                        }
+                        cycles += 1;
+                        change_notes.push(notes.clone());
+                        rec.record(
+                            "changes_requested",
+                            TaskEvent::ChangesRequested {
+                                plan_version_id: plan_id,
+                                notes,
+                            },
+                        )?;
+                        continue;
+                    }
+                }
             }
         }
     }

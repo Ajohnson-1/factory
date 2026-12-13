@@ -37,8 +37,13 @@ pub enum TaskEvent {
         plan_version_id: u64,
         actor: String,
     },
+    /// Human asked for plan changes: the daemon re-plans with these
+    /// notes. `notes` is `serde(default)` so pre-14A rows (which carry
+    /// only the version id) still replay.
     ChangesRequested {
         plan_version_id: u64,
+        #[serde(default)]
+        notes: String,
     },
     WorktreeCreated {
         path: String,
