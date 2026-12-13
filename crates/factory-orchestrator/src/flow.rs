@@ -2514,7 +2514,12 @@ fn plan_and_approve(
         TaskEvent::PlanningStarted { run_id: first_run },
     )?;
     let role_prompt = read_prompt_file(prompts_dir, "planner.md")?;
-    let mut transcript: Vec<(String, String)> = Vec::new();
+    // Seed from stored answers (14A): a daemon-mode re-drive after a CLI /
+    // Discord answer starts here — without this the planner re-asks the
+    // same question forever, because the transcript used to be
+    // process-memory only. Best-effort: an unreadable store seeds empty
+    // (pre-14A DBs have no rows), never a failed drive.
+    let mut transcript: Vec<(String, String)> = store.task_answers(rec.task_id).unwrap_or_default();
     let mut change_notes: Vec<String> = Vec::new();
     let mut cycles: u64 = 0;
     let mut version: u64 = 0;
@@ -2597,6 +2602,17 @@ fn plan_and_approve(
                     run_id: launch.container_name.clone(),
                 },
             )?;
+            // The packet was enqueued by `record_in` with a placeholder
+            // body (the store never saw the verdict); replace it with the
+            // real questions while still pending, before the bridge drains.
+            let questions_body = verdict
+                .questions
+                .iter()
+                .enumerate()
+                .map(|(i, q)| format!("{}. {q}", i + 1))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let _ = store.enrich_answer_packet(rec.task_id, &questions_body);
             let answers = collect_answers(&verdict.questions, input, out)?;
             for (q, a) in verdict.questions.iter().zip(answers) {
                 transcript.push((q.clone(), a));

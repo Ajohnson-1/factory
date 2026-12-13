@@ -1,0 +1,135 @@
+# 14A — Discord bridge: park notifications + human replies
+
+Status: v1 implemented (2026-12-12, owner-approved plan). Slash
+commands (`/status`, `/run`) are explicitly v2 (§7).
+
+## 1. Purpose
+
+When a factory task parks needing a human — an agent question
+(`AwaitingAnswer`), a plan approval (`AwaitingPlanApproval`, incl.
+scope-drift / protected-path re-parks), an escalation (`Escalated`, all
+reasons), or a pending security escalation — the human learns it in
+Discord with enough context to decide, and can decide there. The
+bridge is an observer of the task lifecycle: a Discord outage must
+never affect task parking or daemon ticks.
+
+## 2. Packet production (worker side, `factory-store`)
+
+`record_in` is the single append funnel for every event. After the
+projection update, inside the same transaction, it enqueues a packet
+row when the transition parks the task:
+
+| Park | Trigger in funnel | Packet body |
+|---|---|---|
+| `AwaitingAnswer` | `AskPending` entered | placeholder; the flow site that parsed the planner verdict enriches it with the real questions (`enrich_answer_packet`) before the bridge drains |
+| `AwaitingPlanApproval` | `PlanGenerated` | plan body from `plan_versions` (truncated) |
+| `Escalated` | `Escalated` entered | reason + prompt excerpt |
+| security escalation | `raise_security_escalation` insert | trigger + head (+ finding line when bound) |
+
+Scope-drift and protected-path re-parks ride the `PlanGenerated` that
+follows them in the same drive (no duplicate packet).
+
+Packets are a stored projection in `notifications` (UNIQUE
+`dedup_key` = exactly one thread per episode), **not** new
+`TaskEvent` fields: the event log stays the state source of truth and
+`factory_core::state::apply` is untouched. Packet text is stored
+artifacts only (prompt excerpt, plan body, finding rationale) —
+truncated at enqueue; never trace excerpts, never secret values.
+
+## 3. Bridge (outbound)
+
+Separate compose service `factory-discord` (profile `discord`, same
+image, `factory discord-bridge` command, host network, shared SQLite
+volume). It polls the outbox, posts `embed + buttons` to the repo's
+configured channel, opens a public thread per episode, and records
+message/thread IDs (`pending → sent`). Failures back off per row; a
+repo with no configured channel stays `pending` with a loud log —
+there is no fallback channel and no silent drop.
+
+Buttons by kind: plan → Approve/Reject; escalated → Resume/Abandon;
+security → Ack; answer → none (free text in thread). A crash between
+post and record can re-post once on restart (Discord has no
+idempotency key) — accepted in v1; the duplicate is visible, the
+dedup key still bounds it to one extra.
+
+## 4. Answers persist (fix the daemon-mode gap)
+
+The `Answered` event carries only the actor, and the interactive
+`factory run` transcript was process-memory only — a daemon-mode
+`factory answer` (whose text the CLI ignored) left the re-driven
+planner re-asking the same question. `task_answers` now persists
+`(question, answer, actor)`; `plan_and_approve` seeds its transcript
+from the store on every drive. Discord thread replies write the same
+rows, then the `Answered` event.
+
+## 5. Inbound (replies + buttons)
+
+Hand-rolled gateway client (`factory-discord/src/gateway.rs`):
+IDENTIFY/RESUME + heartbeat, `MESSAGE_CREATE` + `INTERACTION_CREATE`
+only. Requires the privileged MESSAGE_CONTENT intent on the bot app.
+
+Every inbound event must pass `BridgeConfig::authorized`: guild match
+AND allowlisted user ID. Unauthorized replies are silently ignored;
+unauthorized clicks get an ephemeral refusal. Authorized actions
+append through the store's own paths with actor `discord:<user id>`:
+
+| Inbound | Store effect |
+|---|---|
+| thread reply on `AwaitingAnswer` | `record_task_answer` + `Answered` |
+| Approve button | `approve_plan` — only if the click's `plan_version_id` is still latest (stale clicks refused, ephemeral note) |
+| Reject button | `PlanRejected` (same stale guard) |
+| Resume / Abandon | `EscalationResume` / `EscalationAbandon` |
+| Ack | `ack_security_and_resume` (shared with CLI semantics) |
+
+Gateway replays are deduped in-memory (512 ids) and again by store
+dedup keys. Thread replies on non-answer episodes get a buttons hint;
+replies after resolution get an already-resolved notice. Nothing
+appends twice.
+
+## 6. Resolution
+
+When an episode closes — by Discord, by CLI, or by the daemon moving
+on — the bridge posts a `✅ Resolved…` message **in the thread**
+(owner pick over editing the original), strips the original buttons
+(best-effort edit), and marks the row `resolved`. Resolution is
+detected by a poll sweep comparing each `sent` row's kind against the
+task's current projection (plan rows also compare plan version).
+
+## 7. Security posture
+
+- Dedicated bot; token and config are daemon-side secret files
+  (`~/factory-secrets/`, ro-mounted into the sidecar only, §11A §2).
+  Never in `repos.toml`, never in task containers; agents receive no
+  Discord egress and cannot post as the bridge.
+- Allowlist + guild + per-repo channels live in the bridge config.
+  A Discord reply is privilege-equivalent to the CLI verbs.
+- The bridge never writes task state directly: all writes are store
+  events through the same append paths as the CLI; `state::apply`
+  remains the only transition function.
+
+## 8. Prerequisites (operator, one-time)
+
+1. Create the dedicated Discord bot application; enable MESSAGE
+   CONTENT intent.
+2. Invite with View Channel / Send Messages / Embed Links / Create
+   Public Threads / Manage Messages in each target channel.
+3. `~/factory-secrets/discord_bot_token` (token only) and
+   `~/factory-secrets/discord-bridge.toml` (from
+   `config/discord-bridge.example.toml`), both chmod 600.
+4. `docker compose --profile discord up -d factory-discord` (after
+   `make image`), then `make daemon-logs`-style check of
+   `docker compose logs factory-discord`.
+
+## 9. v2 (deferred by owner decision)
+
+Slash commands: `/factory status` (read-only board) and
+`/factory run` (new task). The interaction plumbing (gateway +
+ephemeral replies + authorization) built for buttons is the intended
+base; command registration sync and modal handling are new work.
+
+## 10. Non-goals
+
+Agent-posted Discord messages; editing the original notification in
+place at resolution; generating fresh screenshots/renders at park
+time (packets link the PR and reuse its §9 imagery line); posting
+`Merged`/`AwaitingMerge` notices.

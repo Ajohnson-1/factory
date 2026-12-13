@@ -130,6 +130,15 @@ enum Command {
     Cancel { task: u64 },
     /// Run the orchestrator worker loop (what the daemon container runs).
     Daemon,
+    /// Run the Discord bridge (docs/specs/14A): the sidecar service that
+    /// posts park packets to per-repo channels and turns allowlisted
+    /// thread replies/buttons back into store events. Config defaults to
+    /// $FACTORY_DISCORD_CONFIG, then /run/secrets/discord-bridge.toml.
+    DiscordBridge {
+        /// Bridge config TOML (guild, per-repo channels, allowlist).
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// `factory deploy <repo> <stage>` (M5 deploy ownership): the factory,
     /// not a human, drives its deploys. This is a daemon-side/operator-side
     /// privileged op, NEVER a task: the task sandbox sees no docker socket
@@ -601,8 +610,16 @@ fn cmd_approve(db: Option<PathBuf>, task: u64, out: &mut impl Write) {
     }
 }
 
-fn cmd_answer(db: Option<PathBuf>, task: u64, _text: Option<String>) {
+fn cmd_answer(db: Option<PathBuf>, task: u64, text: Option<String>) {
     let store = open_store(db);
+    // Persist the text when given (14A §4): the re-driven planner seeds
+    // its transcript from `task_answers`, so a text answer dropped here
+    // would make it re-ask.
+    if let Some(text) = text.filter(|t| !t.trim().is_empty()) {
+        if let Err(e) = store.record_task_answer(task, "", &text, &actor_id()) {
+            die(format!("task {task}: {e}"));
+        }
+    }
     let dedup = format!("answer:{task}:{}", Utc::now().to_rfc3339());
     match store.record(task, &TaskEvent::Answered { actor: actor_id() }, &dedup) {
         Ok(true) => println!("answer recorded for task {task}"),
@@ -1333,6 +1350,32 @@ fn cmd_daemon(db: Option<PathBuf>) {
     }
 }
 
+/// `factory discord-bridge` (14A): config ladder mirrors the registry's
+/// (explicit flag, then env, then the mounted secret path). A missing or
+/// unparseable config is a loud exit — the sidecar must never run mute
+/// with an empty allowlist. Runs until killed (compose restart policy);
+/// the tokio runtime lives here so the rest of the CLI stays sync.
+fn cmd_discord_bridge(db: Option<PathBuf>, config: Option<PathBuf>) {
+    let path = config
+        .or_else(|| std::env::var_os("FACTORY_DISCORD_CONFIG").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("/run/secrets/discord-bridge.toml"));
+    let cfg = match factory_discord::BridgeConfig::load(&path) {
+        Ok(c) => c,
+        Err(e) => die(format!("discord-bridge: {e}")),
+    };
+    let store = open_store(db);
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => die(format!("discord-bridge: runtime: {e}")),
+    };
+    if let Err(e) = runtime.block_on(factory_discord::run_bridge(store, cfg)) {
+        die(format!("discord-bridge: {e}"));
+    }
+}
+
 /// The registry's `deploy.driver` string parsed into the crate's driver:
 /// kebab-case names only ("docker-ssh" | "self"); anything else is the
 /// config-failure path (exit 2, ZERO remote calls) — a typo'd transport in
@@ -1680,6 +1723,7 @@ fn main() {
         Command::Resume { task } => cmd_resume(cli.db, task),
         Command::Cancel { task } => cmd_cancel(cli.db, task),
         Command::Daemon => cmd_daemon(cli.db),
+        Command::DiscordBridge { config } => cmd_discord_bridge(cli.db, config),
         Command::Deploy {
             repo,
             config,

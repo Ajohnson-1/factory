@@ -1,0 +1,226 @@
+//! Packet → Discord embed + buttons (14A §3), and button `custom_id`
+//! round-trip. Pure rendering: no IO, so the truncation/field rules are
+//! pinned by unit tests. Discord caps: embed title 256, description
+//! 4096, custom_id 100 chars — the store already truncates packets, and
+//! rendering truncates again (defence in depth: a hand-written packet
+//! row must never produce an API-rejected payload).
+
+use factory_store::{NotificationRow, NOTIFY_ESCALATED, NOTIFY_PLAN, NOTIFY_SECURITY};
+use serde_json::{json, Value};
+
+/// Button verbs carried in `custom_id`s. One verb per discrete human
+/// decision; free-text answers ride thread replies, never buttons.
+pub const VERB_APPROVE: &str = "approve";
+pub const VERB_REJECT: &str = "reject";
+pub const VERB_RESUME: &str = "resume";
+pub const VERB_ABANDON: &str = "abandon";
+pub const VERB_ACK: &str = "ack";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedButton {
+    pub verb: String,
+    pub task_id: u64,
+    pub notification_id: u64,
+    pub plan_version_id: u64,
+}
+
+pub fn custom_id(verb: &str, row: &NotificationRow) -> String {
+    format!(
+        "fct:{verb}:{}:{}:{}",
+        row.task_id,
+        row.id,
+        row.plan_version_id.unwrap_or(0)
+    )
+}
+
+pub fn parse_custom_id(raw: &str) -> Option<ParsedButton> {
+    let mut parts = raw.split(':');
+    if parts.next()? != "fct" {
+        return None;
+    }
+    let verb = parts.next()?.to_string();
+    if !matches!(
+        verb.as_str(),
+        VERB_APPROVE | VERB_REJECT | VERB_RESUME | VERB_ABANDON | VERB_ACK
+    ) {
+        return None;
+    }
+    let task_id: u64 = parts.next()?.parse().ok()?;
+    let notification_id: u64 = parts.next()?.parse().ok()?;
+    let plan_version_id: u64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(ParsedButton {
+        verb,
+        task_id,
+        notification_id,
+        plan_version_id,
+    })
+}
+
+fn trunc(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let head: String = s.chars().take(max.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
+}
+
+fn color_for(kind: &str) -> u32 {
+    match kind {
+        NOTIFY_PLAN => 0x5865F2,      // blurple: a decision is offered
+        NOTIFY_SECURITY => 0xED4245,  // red: merge blocked until ack
+        NOTIFY_ESCALATED => 0xFEE75C, // yellow: parked, needs a human
+        _ => 0x57F287,                // green: question awaiting answer
+    }
+}
+
+/// Buttons offered per park kind. `AwaitingAnswer` offers none: its verb
+/// is free text in the thread (a button cannot carry the answer).
+pub fn buttons_for(row: &NotificationRow) -> Vec<Value> {
+    let btn = |verb: &str, label: &str, style: u32| {
+        json!({
+            "type": 2,
+            "style": style,
+            "label": label,
+            "custom_id": custom_id(verb, row),
+        })
+    };
+    match row.kind.as_str() {
+        NOTIFY_PLAN => vec![
+            btn(VERB_APPROVE, "Approve plan", 3),
+            btn(VERB_REJECT, "Reject plan", 4),
+        ],
+        NOTIFY_ESCALATED => vec![
+            btn(VERB_RESUME, "Resume task", 3),
+            btn(VERB_ABANDON, "Abandon task", 4),
+        ],
+        NOTIFY_SECURITY => vec![btn(VERB_ACK, "Ack security escalation", 3)],
+        _ => Vec::new(),
+    }
+}
+
+pub fn embed_for(row: &NotificationRow) -> Value {
+    let mut fields = vec![
+        json!({ "name": "Task", "value": format!("#{}", row.task_id), "inline": true }),
+        json!({ "name": "Repo", "value": row.repo, "inline": true }),
+        json!({ "name": "State", "value": row.kind, "inline": true }),
+    ];
+    if let Some(url) = &row.pr_url {
+        fields.push(json!({ "name": "PR", "value": url, "inline": false }));
+    }
+    json!({
+        "title": trunc(&row.title, 256),
+        "description": trunc(&row.body, 4096),
+        "color": color_for(&row.kind),
+        "fields": fields,
+        "footer": { "text": format!("factory task {} · notification {}", row.task_id, row.id) },
+    })
+}
+
+/// Full `POST /channels/{id}/messages` payload for a packet.
+pub fn post_payload(row: &NotificationRow) -> Value {
+    let buttons = buttons_for(row);
+    let mut payload = json!({ "embeds": [embed_for(row)] });
+    if !buttons.is_empty() {
+        payload["components"] = json!([{ "type": 1, "components": buttons }]);
+    }
+    payload
+}
+
+/// Thread name for a packet: `task-<id> <kind>`, Discord thread names
+/// cap at 100 chars (ours are far below).
+pub fn thread_name(row: &NotificationRow) -> String {
+    trunc(&format!("task-{} {}", row.task_id, row.kind), 100)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use factory_store::{NOTIFY_ANSWER, NOTIFY_PENDING};
+
+    fn row(kind: &str) -> NotificationRow {
+        NotificationRow {
+            id: 7,
+            task_id: 42,
+            repo: "discordmod".into(),
+            kind: kind.into(),
+            dedup_key: format!("notify:42:{kind}:1"),
+            title: "Task 42 needs your answer".into(),
+            body: "Which cache?".into(),
+            pr_url: Some("https://github.com/x/y/pull/3".into()),
+            plan_version_id: Some(3),
+            status: NOTIFY_PENDING.into(),
+            attempts: 0,
+            discord_message_id: None,
+            discord_thread_id: None,
+        }
+    }
+
+    #[test]
+    fn buttons_per_kind() {
+        let ids = |r: &NotificationRow| {
+            buttons_for(r)
+                .iter()
+                .map(|b| b["custom_id"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(&row(NOTIFY_PLAN)),
+            vec!["fct:approve:42:7:3", "fct:reject:42:7:3"]
+        );
+        assert_eq!(
+            ids(&row(NOTIFY_ESCALATED)),
+            vec!["fct:resume:42:7:3", "fct:abandon:42:7:3"]
+        );
+        assert_eq!(ids(&row(NOTIFY_SECURITY)), vec!["fct:ack:42:7:3"]);
+        assert!(
+            ids(&row(NOTIFY_ANSWER)).is_empty(),
+            "answer rides thread text"
+        );
+    }
+
+    #[test]
+    fn custom_id_roundtrip() {
+        let r = row(NOTIFY_PLAN);
+        let id = custom_id(VERB_APPROVE, &r);
+        let p = parse_custom_id(&id).unwrap();
+        assert_eq!(p.verb, VERB_APPROVE);
+        assert_eq!(p.task_id, 42);
+        assert_eq!(p.notification_id, 7);
+        assert_eq!(p.plan_version_id, 3);
+        assert!(parse_custom_id("fct:approve:42:7").is_none());
+        assert!(parse_custom_id("fct:explode:42:7:3").is_none());
+        assert!(parse_custom_id("other:approve:42:7:3").is_none());
+        assert!(parse_custom_id("fct:approve:42:7:3:extra").is_none());
+    }
+
+    #[test]
+    fn embed_carries_pr_link_and_truncates() {
+        let mut r = row(NOTIFY_ANSWER);
+        r.body = "x".repeat(9000);
+        let e = embed_for(&r);
+        assert_eq!(e["title"], "Task 42 needs your answer");
+        assert!(e["description"].as_str().unwrap().chars().count() <= 4096);
+        let desc = e["description"].as_str().unwrap().to_string();
+        assert!(desc.ends_with('…'));
+        let fields = e["fields"].as_array().unwrap();
+        assert!(fields
+            .iter()
+            .any(|f| f["value"] == "https://github.com/x/y/pull/3"));
+    }
+
+    #[test]
+    fn post_payload_omits_components_without_buttons() {
+        assert!(post_payload(&row(NOTIFY_ANSWER))
+            .get("components")
+            .is_none());
+        let p = post_payload(&row(NOTIFY_PLAN));
+        assert_eq!(
+            p["components"][0]["components"].as_array().unwrap().len(),
+            2
+        );
+    }
+}
