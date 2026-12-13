@@ -1798,6 +1798,8 @@ pub fn drive_implementation(
         for label in &secret_labels {
             store.raise_security_escalation(task_id, &head_before_push, label, None)?;
         }
+        // One aggregated packet after the loop, not per label (14A v2.1).
+        store.notify_security_scan(task_id, &head_before_push)?;
         rec.record_keyed(
             &format!("m3:sec:{task_id}:{head_before_push}"),
             TaskEvent::Escalated {
