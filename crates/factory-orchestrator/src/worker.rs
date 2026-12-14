@@ -338,6 +338,26 @@ fn launch_eligible(state: TaskState) -> bool {
 /// human event that returns the row to `Planning` (`Answered`,
 /// `ChangesRequested`) makes the next tick run the next cycle — the
 /// planner never blocks on a human, the state machine does.
+///
+/// `apply` accepts `PlanningStarted` only from `Received`, and the plan
+/// outcomes only from `Planning`. This is the single place the daemon
+/// drive performs that move, so a fresh row can never receive a plan
+/// event straight from `Received`.
+fn ensure_planning_started(store: &Store, task_id: u64, attempt: u64) -> Result<bool, FlowError> {
+    if store.project(task_id)?.state != TaskState::Received {
+        return Ok(false);
+    }
+    let run_id = format!("factory-task{task_id}-planner-{attempt}");
+    store.record(
+        task_id,
+        &TaskEvent::PlanningStarted {
+            run_id: run_id.clone(),
+        },
+        &format!("planning_started:{task_id}:{run_id}"),
+    )?;
+    Ok(true)
+}
+
 fn drive_plan_cycle(
     cfg: &RepoConfig,
     d: &mut Deps,
@@ -360,6 +380,13 @@ fn drive_plan_cycle(
         writeln!(o, "task {task_id}: planner cycle cap reached — escalated")?;
         return Ok(StepOutcome::Escalated);
     }
+    // `apply` takes the plan outcomes only from `Planning`: the interactive
+    // loop recorded `PlanningStarted` before each cycle and the daemon
+    // drive skipped it, so the first `PlanGenerated`/`AskPending` from a
+    // fresh `Received` row was rejected ("Received cannot handle
+    // PlanGenerated", task 43, 2026-12-14). Record the move here; a row
+    // already in `Planning` (resume / re-plan cycle) is a no-op.
+    ensure_planning_started(&d.store, task_id, attempt)?;
     let prompt = d.store.task_prompt(task_id)?;
     let transcript = d.store.task_answers(task_id).unwrap_or_default();
     let change_notes = last_changes_notes(&d.store, task_id)?;
@@ -2929,6 +2956,36 @@ mod tests {
             plan_for_task(TaskState::Implementing, true, None, "me", &[]),
             TaskAction::Drive
         );
+    }
+
+    #[test]
+    fn planning_drive_moves_received_rows_to_planning_before_cycle() {
+        // Task 43 (2026-12-14): the daemon drive recorded its plan
+        // outcome straight from `Received` and `apply` rejected it. The
+        // drive must perform the `PlanningStarted` move first; a row
+        // already in `Planning` (resume cycle) must not double-record.
+        let (store, db_path) = temp_store("plan-start");
+        let id = store.create_task("p", "r").expect("create");
+        assert_eq!(store.project(id).expect("proj").state, TaskState::Received);
+        assert!(ensure_planning_started(&store, id, 1).expect("move"));
+        assert_eq!(store.project(id).expect("proj").state, TaskState::Planning);
+        assert!(!ensure_planning_started(&store, id, 2).expect("noop"));
+        // The rejection the helper exists for, pinned at the machine:
+        // a fresh row cannot take a plan outcome directly.
+        let id2 = store.create_task("q", "r").expect("create");
+        assert!(store
+            .record(
+                id2,
+                &TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h1".into(),
+                    tier: RiskTier::Tier2,
+                },
+                "pg:direct",
+            )
+            .is_err());
+        assert_eq!(store.project(id2).expect("proj").state, TaskState::Received);
+        clean(&db_path);
     }
 
     #[test]
