@@ -1,29 +1,29 @@
-<!-- factory task 46 · plan-hash 9eac3dd2725449fda268207efd149f6c4fd61da73fa8c6d9374baab45c67d7a1 -->
+<!-- factory task 46 · plan-hash 56d1a838d51f4d82ed0b49105e24bb13a2937054aca33a1188c5fbe021c13d13 -->
 
 # Implementation evidence
 
 ## Evidence
 
-RED (before implementation): cargo test --workspace -> EXIT=101 with 'error[E0004]: non-exhaustive patterns: EscalationReason::ResultsGate not covered' at worker.rs:926; cargo test -p factory-core --no-run -> EXIT=101 with 'error[E0425]: cannot find function large_spend_tokens' in the budget.rs test. GREEN (after): cargo test --workspace -> EXIT=0, '586 tests passed total' across 23 test binaries, 0 failed; new tests observed ok: budget::tests::large_spend_tokens_matches_the_tier_token_caps, state::tests::results_gate_parks_from_every_dispatch_state_and_resumes, flow::tests::spend_gate_parks_large_spend_without_results, flow::tests::results_gate_escalation_parks_resumes_and_reparks; contract pins observed ok: budget_caps_disabled_usage_never_gates, token_breakdown_separates_per_stage_usage, budget_re_escalation_after_resume_parks_instead_of_spinning, any_state_budget_re_escalation_after_resume_appends_fresh, each_cap_is_detected_independently. cargo clippy --workspace --all-targets -- -Dwarnings -> EXIT=0 ('Finished dev profile'). cargo fmt --all --check -> clean. Post-blocker re-verify: git diff --stat unchanged (392 insertions/7 deletions, 6 files), the 4 new tests re-run ok. What the checks would NOT catch: live daemon dispatch (run_implementer_attempt is exercised only by unit tests, never through a real drive), the Discord/laya surfaces (reason-agnostic by construction, not runtime-verified here), and the commit/push/PR step itself. COMMIT BLOCKER (all observed in-container): git add -A -> 'error: insufficient permission for adding an object to repository database /home/factory/factory/.git/objects'; eval commit bridge -> 'git apply write blob: Could not create named temp file in /home/factory/factory/.git/worktrees/task-46/../../objects'; touch into .git/objects, .git/refs/heads/factory, .git/logs/refs/heads/factory -> 'Permission denied'. Facts: stat shows objects/refs/logs dirs '1000:996 drwxr-xr-x'; /proc/self/uid_map '0 100000 65536'; /proc/self/status CapBnd/CapEff = 0000000000000000; worktree gitdir + /work are '0:0' (writable, proven). Preservation proof: git archive feaa3bc | tar -x -C /tmp/pristine && git apply /tmp/task-46-tracked.patch -> diff -r against /work shows only the untracked new SVG; Trilium handoff note 2PXuLlsiF8Pz created under handoffs/ with the verified patch, SVG source, intended commit message 'factory(task-46): impl - enforceable results-based spend gate for large-spend tasks', and recovery steps.
+(1) RED reproduced in-place: removed production fn budget::large_spend_tokens keeping its test → `cargo test -p factory-core` → EXIT=101, 'error[E0425]: cannot find function `large_spend_tokens` in this scope' ×3 (budget.rs:195-197) + unused-import warning; restored via git checkout, worktree verified clean. Original red-before-implementation capture on the branch: docs/factory/task-46/evidence.md records EXIT=101 E0004 (worker.rs:926 non-exhaustive ResultsGate) + E0425. (2) GREEN `cargo test --workspace` → EXIT=0: 586 passed / 0 failed / 23 test binaries; new tests observed ok: budget::tests::large_spend_tokens_matches_the_tier_token_caps, state::tests::results_gate_parks_from_every_dispatch_state_and_resumes, flow::tests::spend_gate_parks_large_spend_without_results, flow::tests::results_gate_escalation_parks_resumes_and_reparks; contract pins observed ok: budget_caps_disabled_usage_never_gates, sqlite::tests::token_breakdown_separates_per_stage_usage, flow::tests::budget_re_escalation_after_resume_parks_instead_of_spinning, any_state_budget_re_escalation_after_resume_appends_fresh, budget::tests::each_cap_is_detected_independently. (3) `cargo clippy --workspace --all-targets -- -Dwarnings` → EXIT=0, zero warnings/errors (factory-core + dependents re-checked after the red-repro mtime change; the 4 non-listed crates have no factory deps, cache valid). (4) `cargo fmt --all -- --check` → EXIT=0, no diff. (5) pr-assets/results-spend-gate/spend-gate.svg parses as well-formed XML (python3 xml.dom.minidom). Would NOT catch: live-daemon behavior against the production event pipeline (unit tests use temp SQLite stores, not real dispatches); container-vs-host toolchain differences (no docker here to compare images); end-to-end Discord/laya rendering of the new reason (those paths are reason-agnostic by construction but were not exercised).
 
 ## Risk
 
-Nothing is committed, so nothing can ship from this run as-is. If the work is later committed/merged as built: the gate parks a task at its next implementer dispatch once cumulative tokens cross the tier cap (5M/10M/20M) with no PR open - the cap-derived thresholds may park legitimate long-running tasks before they open a PR (the plan accepts this; retuning with live data is a named follow-up); a single in-flight run blowing past a threshold remains uncovered by design (pre-dispatch gate); no feature flag exists - the commit itself is the only switch. Raw-cap gate behavior is unchanged (still dormant), so no regression risk to existing dispatch paths beyond the new gate firing.
+If merged: the gate parks a task Escalated{ResultsGate} at its next implementer dispatch once cumulative tokens cross the tier cap (5M/10M/20M) with no PR open. Worst case: a legitimate task that burns 5M+ tokens before opening its first PR is parked until a human opens the PR and resumes, or abandons/takes over — the plan accepts this; retuning with live data is a named follow-up. A single in-flight run blowing past a threshold stays uncovered (pre-dispatch gate, by design — per-run loop caps/attempt-streak bounds remain the instruments). Raw-cap gate untouched (still dormant, budget_exhausted returns None). No state-machine change (existing Escalated park arm); Discord/laya/TUI handle the new reason via reason-agnostic paths. Verification spend on an open PR passes at any spend, so no regression to done tasks (task-23 shape).
 
 ## How to revert
 
-No commit exists on factory/task-46 - revert = discard the worktree changes (git restore the 6 modified files and delete pr-assets/results-spend-gate/, or delete the branch factory/task-46). If a human commits per the Trilium handoff (2PXuLlsiF8Pz) and later needs to undo: git revert that commit, or delete factory/task-46 before any PR is opened. No config flip or feature flag applies.
+git revert 799487f — the single commit on factory/task-46 containing the entire change (code, tests, docs, SVG); or delete the branch before any PR is opened. No config flip or feature flag exists — the commit is the only switch.
 
 ## Visual evidence
 
 ```mermaid
 flowchart LR
-    D[implementer dispatch] --> G{budget_exhausted\ndormant raw caps}
-    G -->|None| S{spend_gate}
+    D[implementer dispatch] --> G{budget_exhausted}
+    G -->|None - dormant raw caps| S{spend_gate}
     S -->|below tier threshold| L[launch]
     S -->|at/over + PR open| L
-    S -->|at/over + no PR| E[Escalated ResultsGate\nresults_gate packet\nkey results_gate:task:tail]
+    S -->|at/over + no PR| E[Escalated ResultsGate + results_gate packet, key results_gate:task:tail]
     E -->|resume without a result| E
-    E -->|PR opened, then resume| L
+    E -->|PR opened then resume| L
 ```
 

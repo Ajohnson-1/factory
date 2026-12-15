@@ -1,4 +1,4 @@
-<!-- factory task 46 · plan-hash 9eac3dd2725449fda268207efd149f6c4fd61da73fa8c6d9374baab45c67d7a1 · tier Tier3 -->
+<!-- factory task 46 · plan-hash 56d1a838d51f4d82ed0b49105e24bb13a2937054aca33a1188c5fbe021c13d13 · tier Tier3 -->
 
 # Add an enforceable results-based spend gate for large-spend tasks
 
@@ -127,4 +127,8 @@ Against the factory repo's own registry entry (config/repos.toml:127-150): `crat
 - Planner tokens count toward the gate (a task whose only at/over-threshold spend is role-"planner" agent_runs trips it), and the stale budget.rs comment claiming planner runs are uncounted is corrected
 - docs/specs/12A §10 documents the gate: threshold source, PR-existence predicate, escalation shape, and what it does not cover (single-run blowouts, verification spend on an open PR)
 - Red `make test` output (new tests failing) is captured before implementation; green `make test`, `make clippy`, and `make fmt` follow, all run in-container via the Makefile
+
+## Scope extension (approved drift)
+
+- `pr-assets/results-spend-gate/spend-gate.svg`
 
