@@ -184,6 +184,31 @@ The compose `factory-eval` service reruns the scan weekly; dormant-control
 drills follow `docs/drills.md`; the quarterly regulator review is
 `docs/ops-quarterly.md`. Judge scoring is informational, never gating.
 
+Human-alignment loop (gap G2 — does the judge agree with HUMANS?):
+
+```bash
+make cli ARGS='export laya --out eval/laya-refresh.jsonl'  # refresh the corpus (as it grows)
+make alignment ARGS='eval/laya-refresh.jsonl seed'         # machine ground truth from outcome_regressions
+make alignment ARGS='eval/laya-refresh.jsonl pack'         # worksheet + inbox TSV (eval/alignment/packets/)
+# … a human fills PASS/FAIL per failure mode in the inbox (blank = skip) …
+make alignment ARGS='ingest eval/alignment/packets/inbox-<sha>.tsv --labeler jane'
+make alignment ARGS='seed eval/laya-refresh.jsonl'         # re-seed after refresh (idempotent)
+make alignment ARGS='kappa'                                 # Cohen's kappa on the double-labeled subset
+make alignment ARGS='eval/laya-refresh.jsonl report'        # judge TPR/TNR/precision/recall, test split
+make alignment ARGS='eval/laya-refresh.jsonl report --split all --human-only'
+make alignment ARGS='eval/laya-refresh.jsonl findings'      # reviewer FP-rate tranche (precision side)
+```
+
+The loop, its label-file format, the no-self-labeling rule (judge output is
+never a label source), κ thresholds, the split salt, and the exact human
+backlog live in `eval/alignment/README.md`; the binary PASS/FAIL cuts and
+worked examples in `eval/alignment/RUBRIC.md`. `report` runs the live
+judge (same fail-soft ladder as `judge`: exit 2 pre-flight when the
+endpoint or key is missing) and pins model + questions/labels sha256 +
+rubric version in every header. Alignment metrics are informational, never
+gating — but the rubric's gating rule binds: question/rubric changes bump
+the version and must be re-scored against the same label set before merge.
+
 ## 10. Reading `factory status`
 
 Per task: `id repo state tier lease expires pr`, then the escalation packet

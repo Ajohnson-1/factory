@@ -1212,7 +1212,7 @@ fn laya_line(store: &Store, row: &TaskRow, inventory: &[(&str, &str)]) -> Result
         .runs_for(row.id)
         .map_err(|e| format!("task {}: {e}", row.id))?;
     let findings = store
-        .findings_all(row.id)
+        .findings_all_with_reclass(row.id)
         .map_err(|e| format!("task {}: {e}", row.id))?;
     let verdicts = store
         .verdicts_for(row.id)
@@ -1231,8 +1231,11 @@ fn laya_line(store: &Store, row: &TaskRow, inventory: &[(&str, &str)]) -> Result
         "runs": runs,
         "findings": findings
             .into_iter()
-            .map(|(id, head_sha, f)| {
-                serde_json::json!({"id": id, "head_sha": head_sha, "finding": f})
+            .map(|(id, head_sha, f, reclassified_by)| {
+                serde_json::json!({
+                    "id": id, "head_sha": head_sha, "finding": f,
+                    "reclassified_by": reclassified_by,
+                })
             })
             .collect::<Vec<_>>(),
         "verdicts": verdicts
@@ -3049,6 +3052,46 @@ secrets = ["SPEC_REPO_TOKEN"]
                 "exp:plan",
             )
             .expect("record");
+        // G2 alignment export contract: findings ship with the human
+        // reclassification stamp. Insert two, reclassify one to
+        // false_positive; the export must carry the actor (and null for
+        // the untouched row) — without the stamp a reclassification and a
+        // reviewer-self-filed false positive are indistinguishable.
+        use factory_core::finding::{Finding, Severity};
+        let mk_finding = |file: &str, line: u32, class: FindingClass| Finding {
+            reviewer: "correctness".into(),
+            head_sha: "sha-exp".into(),
+            file: file.into(),
+            line,
+            severity: Severity::Minor,
+            class,
+            rationale: "r".into(),
+            suggested_fix: None,
+        };
+        assert!(store
+            .insert_finding(
+                id,
+                "rev-exp-1",
+                &mk_finding("src/a.rs", 3, FindingClass::BlockingDefect)
+            )
+            .expect("insert finding 1"));
+        assert!(store
+            .insert_finding(
+                id,
+                "rev-exp-2",
+                &mk_finding("src/b.rs", 9, FindingClass::NonBlockingSuggestion)
+            )
+            .expect("insert finding 2"));
+        let exp_findings = store
+            .findings_all_with_reclass(id)
+            .expect("findings with reclass");
+        assert!(store
+            .reclassify_finding(
+                exp_findings[1].0,
+                FindingClass::FalsePositive,
+                "export-actor"
+            )
+            .expect("reclassify"));
         let id2 = store.create_task("second task", "other").expect("create");
         drop(store);
         cmd_export(Some(db_path.clone()), out_path.clone());
@@ -3090,6 +3133,18 @@ secrets = ["SPEC_REPO_TOKEN"]
                 lines[0]
             );
         }
+        // G2: the reclassification stamp ships — null on the untouched
+        // row, the human actor on the reclassified one, with `class`
+        // overwritten in place (the seed reads exactly this key).
+        let exp_lines_findings = lines[0]["findings"].as_array().expect("findings array");
+        assert_eq!(exp_lines_findings.len(), 2);
+        assert!(
+            exp_lines_findings[0]["reclassified_by"].is_null(),
+            "untouched finding stamps null: {}",
+            exp_lines_findings[0]
+        );
+        assert_eq!(exp_lines_findings[1]["reclassified_by"], "export-actor");
+        assert_eq!(exp_lines_findings[1]["finding"]["class"], "false_positive");
         // The second task's line is empty-collection clean and one line
         // (no embedded newline broke the JSONL framing).
         assert_eq!(lines[1]["plan_versions"].as_array().unwrap().len(), 0);

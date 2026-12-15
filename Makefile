@@ -14,7 +14,7 @@ CARGO := $(DOCKER) run --rm \
 	-v $(REGISTRY_VOL):/usr/local/cargo/registry \
 	--entrypoint cargo $(RUST_IMAGE)
 
-.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs egress-smoke judge eval sync-trilium
+.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs egress-smoke judge eval alignment sync-trilium
 
 # M5 operator-side LLM judge: score an exported laya dataset through the live
 # OpenJev decision model (omlx /v1/systemone on 192.168.0.126:8088 — a host
@@ -37,6 +37,29 @@ judge:
 		-e OPENJEV_API_KEY=$${OPENJEV_API_KEY:-} \
 		--entrypoint python3 $(RUST_IMAGE) \
 		scripts/judge_openjev.py $(if $(ARGS),$(ARGS),$(LAST_LAYA_EXPORT))
+
+# G2 human-alignment loop (scripts/judge_alignment.py): seed machine ground
+# truth from outcome_regressions, pack the labeling worksheet + inbox,
+# ingest human labels, Cohen's kappa on the double-labeled subset, and the
+# deliverable — judge TPR/TNR/precision/recall per question on the held-out
+# split (report runs the LIVE judge; pack/ingest/seed/kappa/findings are
+# offline). One-shot python3 in the runner image, host network so the LAN
+# model server is reached, same key mount as `judge`. The script accepts
+# both `<export> <subcommand>` (this target's ARGS style, mirroring `judge`'s
+# dataset-first form) and subcommand-first invocation.
+# ARGS='<file>.jsonl <pack|ingest|seed|kappa|findings|report> [args...]';
+# bare `make alignment` runs `report` on the newest eval/laya-*.jsonl export
+# if present.
+alignment:
+	@if [ -z "$(ARGS)$(LAST_LAYA_EXPORT)" ]; then \
+		echo 'alignment: pass ARGS=<file>.jsonl <pack|ingest|seed|kappa|findings|report> [...]' >&2; exit 1; fi
+	$(DOCKER) run --rm --network=host \
+		-v $(CURDIR):$(CURDIR) -w $(CURDIR) \
+		$(if $(wildcard /opt/discordmod/.env),-v /opt/discordmod/.env:/opt/discordmod/.env:ro,) \
+		-e OPENJEV_BASE_URL=$${OPENJEV_BASE_URL:-} \
+		-e OPENJEV_API_KEY=$${OPENJEV_API_KEY:-} \
+		--entrypoint python3 $(RUST_IMAGE) \
+		scripts/judge_alignment.py $(if $(ARGS),$(ARGS),$(LAST_LAYA_EXPORT) report)
 
 # M5 S4 standing capacity (cybernetic plan A5): the scheduled eval scan.
 # Three modes, one entry: fixtures (GitHub API-shape canaries, offline),
