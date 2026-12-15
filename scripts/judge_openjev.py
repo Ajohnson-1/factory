@@ -5,11 +5,13 @@ Input: one `factory export laya --out <f>.jsonl` file — one JSON object per
 line with keys task_id, repo, prompt, tier, state, events[], plan_versions[],
 runs[], findings[], verdicts[], escalations[], outcome_regressions[].
 
-For each task record, build ONE judge input (task digest: prompt, tier, final
-state, outcome_regressions as the ground-truth label, scope-drift/escalation
-event counts derived from events[], findings+verdicts severity summary, plan
-version count) and send it to the live OpenJev decision model over the omlx
-`/v1/systemone` endpoint. One TSV line per task goes to stdout and to
+For each task record, build ONE judge input (task digest: prompt, tier,
+scope-drift/escalation event counts derived from events[], escalation count,
+findings+verdicts severity summary, plan version count, run count) and send it
+to the live OpenJev decision model over the omlx `/v1/systemone` endpoint. The
+outcome labels (`state`, `outcome_regressions[]`) stay OUT of the judge input:
+they are the evaluation target (gap G1, 2026-12-14), never judge input; `state`
+appears in the report TSV only. One TSV line per task goes to stdout and to
 eval/judge-report-<utcstamp>.tsv.
 
 Decision-model contract (probed live 2026-12-08, POST /v1/systemone):
@@ -116,10 +118,7 @@ QUESTIONS = {
     },
     "regression_risk": {
         "type": "score",
-        "instructions": (
-            "How much did the shipped result regress behavior? outcome_regressions "
-            "in the record is the ground-truth label."
-        ),
+        "instructions": "How much did the shipped result regress behavior?",
         "criteria": RISK_CRITERIA,
     },
     "verdict": {
@@ -200,15 +199,15 @@ def summarize_verdicts(verdicts):
 
 
 def build_digest(record):
-    """Fixed record digest: one per task; weights NEVER appear here."""
+    """Fixed record digest: one per task; weights NEVER appear here, and
+    neither do the outcome labels (state, outcome_regressions) — they are the
+    evaluation target (gap G1), never judge input."""
     drift, escalations_from_events = derive_event_counts(record)
     return {
         "task_id": record.get("task_id"),
         "repo": record.get("repo"),
         "prompt": record.get("prompt"),
         "tier": record.get("tier"),
-        "final_state": record.get("state"),
-        "outcome_regressions": record.get("outcome_regressions") or [],
         "scope_drift_event_count": drift,
         "escalation_event_count": escalations_from_events,
         "escalation_count": len(record.get("escalations") or []),
@@ -350,8 +349,11 @@ def parse_answers(answers):
     }
 
 
-def evaluate_record(base_url, model, api_key, digest):
-    payload = {
+def build_payload(model, digest):
+    """The exact systemone payload the judge POSTs: the digest as the state
+    message, the fixed rubric framing, the four fixed questions. Weights never
+    enter here (post-hoc design, M3 §3: applied AFTER runs, never inside)."""
+    return {
         "model": model,
         "state": {
             "message": json.dumps(digest, ensure_ascii=False, indent=1),
@@ -360,6 +362,10 @@ def evaluate_record(base_url, model, api_key, digest):
         },
         "questions": QUESTIONS,
     }
+
+
+def evaluate_record(base_url, model, api_key, digest):
+    payload = build_payload(model, digest)
     url = base_url.rstrip("/") + "/systemone"
     reply_json, raw_text = http_post_json(url, payload, EVALUATE_TIMEOUT, api_key)
     if not isinstance(reply_json, dict) or not isinstance(reply_json.get("answers"), dict):
