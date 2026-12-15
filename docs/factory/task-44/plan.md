@@ -1,4 +1,4 @@
-<!-- factory task 44 · plan-hash c9a585426b9f0b3002eb2b8eb5854ad871f8bc42d6d882d5b1ab47ac0c2c3d56 · tier Tier3 -->
+<!-- factory task 44 · plan-hash 21fbf7f42e477da4bf1e6ae2a9d545cc595cd92f41de58c8adcf448ee2c864a0 · tier Tier3 -->
 
 # Add per-role model selection and provider failover to agent launches
 
@@ -175,4 +175,9 @@ No other protected path is touched (`scripts/**`, `Makefile`, `Dockerfile`, `com
 - Failover: provider-class failures (launch error, non-zero exit) advance the chain in declared order with per-attempt container-name suffix and summed usage across attempts; Completed and Parse outcomes end the chain unchanged; exhaustion returns the last Failed result (summed usage) or a launch error naming the tried models
 - make fmt, make clippy (-D warnings), and make test (in-container cargo test --workspace) all green, with each new test failing before its implementation lands
 - config/repos.toml diff adds commented shape documentation only — no pinned model values, zero behavior change until a human pins one
+
+## Scope extension (approved drift)
+
+- `crates/factory-cli/src/main.rs`
+- `pr-assets/per-role-model-selection/model-failover.svg`
 
