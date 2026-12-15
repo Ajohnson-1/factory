@@ -218,7 +218,7 @@ nothing. In-flight agent runs are not recorded as `AgentRunFailed`; the cancel i
 
 ## 10. Escalation summaries and the cleanup reserve
 
-On `Escalated { reason }` (loop cap, budget cap, security finding, unresolved scope drift, reviewer disagreement, infrastructure fault, closed-unmerged PR)
+On `Escalated { reason }` (loop cap, budget cap, results gate, security finding, unresolved scope drift, reviewer disagreement, infrastructure fault, closed-unmerged PR)
 and on `BudgetExhausted { budget }`, the orchestrator MUST write an escalation summary as a store row (beside the
 events) with exactly three sections — this is the human's decision packet:
 
@@ -245,3 +245,23 @@ returns `None`, usage is recorded and reported as a metric only (agent_runs rows
 laya export). The `Budget` numbers, `escalate_budget`, and this section's reserve rule stay wired and dormant as the
 restore point; enforcement returns by re-enabling the gate. Why: task 23 — a cold-cache implementer run (14.97M
 tokens) tripped the 10M Tier2 cap and parked a done task behind the review gate.
+
+**Results-based spend gate (live enforcement, gap P1.2 close):** spend governance is no longer metric-only.
+`factory_core::budget::large_spend_tokens(tier)` returns the tier's own token cap (5M/10M/20M — the disabled caps'
+numbers, one source) as the LARGE-SPEND threshold, and `flow::spend_gate` fires when `usage().tokens >= threshold`
+AND `store.latest_head(task_id)` is `None`: "result" = PR existence, deliberately not merge-ready (red-CI fix
+batches are not merge-ready by definition and must not be parked). Planner tokens count — `planner_once` books
+role "planner" into `agent_runs` (since 7b0fc69), so `usage` includes them and a planner-only over-threshold
+spend trips the gate. The gate is wired at the implementer dispatch only (`run_implementer_attempt`, after the
+dormant `budget_exhausted` call and before `start_run` — a refused dispatch leaves no run row); the reviewer
+dispatch takes its head sha from `latest_head`, so PR existence is a precondition there and the gate is
+structurally a no-op. Firing parks the task `Escalated { reason: ResultsGate }` (dedup key
+`results_gate:{task}:{tail}` — tail-keyed like every park: post-resume re-escalation appends fresh, crashed-tick
+re-runs collide) plus an escalations row (reason `results_gate`) whose packet states tokens spent, threshold, and
+the missing result. `EscalationResume` restores the prior state; a re-gate after resume parks again — never a
+silent spin (the budget-gate discipline). Resolutions: produce the result (open the PR, then resume),
+`factory escalate abandon` (resubmit smaller), or `factory takeover`. **Not covered:** a single in-flight run
+blowing past any threshold (task-23 shape — the gate is pre-dispatch; per-run loop caps and the attempt-streak
+bound remain the instruments there); verification spend on an open PR passes at any spend (the PR is the result
+the gate exists to require). Tokens dimension only — the other budget dimensions stay metric-only, and the
+raw-cap machinery stays the dormant restore point.
