@@ -1590,6 +1590,9 @@ fn reviewer_launch(
         // No credential crosses into a reviewer container: read-only
         // identity, and no role carries one any more (11A §5).
         container_name: format!("factory-task{task_id}-{role_name}-{attempt}"),
+        // Gap P1.1: the registry chain for THIS reviewer role (the wire
+        // name from the `reviewers` list); empty vec = host default.
+        models: cfg.model_chain_for_role(role_name),
     })
 }
 
@@ -3449,5 +3452,67 @@ secrets = []
             "the maintainability approval for THIS sha flips merge_ready"
         );
         tri_clean(&path);
+    }
+
+    #[test]
+    fn reviewer_launch_carries_the_role_model_chain_independently() {
+        // Gap P1.1: the reviewer launch resolves the failover chain for
+        // ITS role name (the wire name from the `reviewers` list); two
+        // roles resolve independently, and a role without an explicit
+        // pin gets the empty vec even when the repo has a models table
+        // (failover is insurance for an explicit commitment).
+        use crate::flow::{stage_omp_config_fixtures, MOUNTS_ENV_GUARD};
+        use factory_core::repo::parse_registry;
+        let _guard = MOUNTS_ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("factory-review-{}-modelchain", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        stage_omp_config_fixtures(&dir);
+        let traces = dir.join("traces");
+        let worktree = std::path::Path::new("/w/task/7");
+        // correctness pins a primary; security pins a DIFFERENT one; the
+        // repo fallback is shared. maintainability pins nothing.
+        let text = format!(
+            "{TRI_REVIEWER_REGISTRY}\n[repos.models]\ncorrectness = \"m-corr\"\nsecurity = \"m-sec\"\nfallback = [\"m-fb\"]\n"
+        );
+        let repos = parse_registry(&text).expect("registry parses");
+        let cfg = repos.iter().find(|r| r.name == "demo").expect("demo entry");
+        let correctness = reviewer_launch(cfg, &traces, 7, worktree, "correctness", 1, None)
+            .expect("correctness launch");
+        assert_eq!(
+            correctness.models,
+            vec!["m-corr".to_string(), "m-fb".to_string()],
+            "the correctness chain is its primary + the repo fallback"
+        );
+        let security = reviewer_launch(cfg, &traces, 7, worktree, "security", 1, None)
+            .expect("security launch");
+        assert_eq!(
+            security.models,
+            vec!["m-sec".to_string(), "m-fb".to_string()],
+            "the security chain resolves independently of correctness's"
+        );
+        let maintainability =
+            reviewer_launch(cfg, &traces, 7, worktree, "maintainability", 1, None)
+                .expect("maintainability launch");
+        assert!(
+            maintainability.models.is_empty(),
+            "an unpinned role runs the host default even with a fallback set"
+        );
+
+        // Without the models table: every reviewer launch is empty.
+        let repos = parse_registry(TRI_REVIEWER_REGISTRY).expect("registry parses");
+        let cfg = repos.iter().find(|r| r.name == "demo").expect("demo entry");
+        for role in ["correctness", "security", "maintainability"] {
+            let launch = reviewer_launch(cfg, &traces, 7, worktree, role, 1, None).expect("launch");
+            assert!(
+                launch.models.is_empty(),
+                "{role} has no chain without the table"
+            );
+        }
+
+        std::env::remove_var("FACTORY_OMP_CONFIG");
+        std::env::remove_var("FACTORY_OMP_MODELS");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
