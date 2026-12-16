@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 560" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+  <defs>
+    <marker id="arr" markerWidth="9" markerHeight="9" refX="7" refY="3.5" orient="auto">
+      <path d="M0 0 L7 3.5 L0 7 z" fill="#8b949e"/>
+    </marker>
+  </defs>
+  <rect width="940" height="560" fill="#0d1117"/>
+  <text x="470" y="34" text-anchor="middle" fill="#e6edf3" font-size="19" font-weight="700">task-54 (gap G6) — every judge score pins its instrument</text>
+  <text x="470" y="56" text-anchor="middle" fill="#8b949e" font-size="12">model id + instructions_sha (sha256 at import) + rubric_version travel with every score</text>
+
+  <!-- instrument text -->
+  <rect x="24" y="86" width="280" height="150" rx="10" fill="#161b22" stroke="#58a6ff" stroke-width="1.5"/>
+  <text x="164" y="110" text-anchor="middle" fill="#58a6ff" font-size="13" font-weight="700">FIXED instrument text</text>
+  <text x="40" y="134" fill="#e6edf3" font-size="12" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">judge_openjev.py</text>
+  <text x="40" y="152" fill="#8b949e" font-size="11">RUBRIC_INSTRUCTIONS + QUESTIONS</text>
+  <text x="40" y="180" fill="#e6edf3" font-size="12" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">run_eval.py</text>
+  <text x="40" y="198" fill="#8b949e" font-size="11">SERVER_INSTRUCTIONS + PROBE_INSTRUCTIONS</text>
+  <text x="40" y="220" fill="#8b949e" font-size="10" font-style="italic">never reword casually — part of the instrument</text>
+
+  <!-- derived sha -->
+  <rect x="390" y="86" width="240" height="96" rx="10" fill="#161b22" stroke="#3fb950" stroke-width="1.5"/>
+  <text x="510" y="110" text-anchor="middle" fill="#3fb950" font-size="13" font-weight="700">INSTRUCTIONS_SHA</text>
+  <text x="510" y="132" text-anchor="middle" fill="#e6edf3" font-size="11" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">sha256(canonical JSON)</text>
+  <text x="510" y="152" text-anchor="middle" fill="#8b949e" font-size="11">computed at import — never stored;</text>
+  <text x="510" y="168" text-anchor="middle" fill="#8b949e" font-size="11">a silent reword can never keep the sha</text>
+
+  <!-- version bump register -->
+  <rect x="390" y="204" width="240" height="96" rx="10" fill="#161b22" stroke="#d29922" stroke-width="1.5"/>
+  <text x="510" y="228" text-anchor="middle" fill="#d29922" font-size="13" font-weight="700">RUBRIC_VERSION</text>
+  <text x="510" y="250" text-anchor="middle" fill="#e6edf3" font-size="12" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">v1-2026-12-16</text>
+  <text x="510" y="270" text-anchor="middle" fill="#8b949e" font-size="11">deliberate bump + dated line in the</text>
+  <text x="510" y="286" text-anchor="middle" fill="#8b949e" font-size="11">in-code history register, never silently</text>
+
+  <line x1="304" y1="140" x2="386" y2="132" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="345" y="122" text-anchor="middle" fill="#8b949e" font-size="10">hash</text>
+  <line x1="304" y1="190" x2="386" y2="240" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="330" y="228" text-anchor="middle" fill="#8b949e" font-size="10">edit + bump</text>
+
+  <!-- model -->
+  <rect x="390" y="330" width="240" height="60" rx="10" fill="#161b22" stroke="#bc8cff" stroke-width="1.5"/>
+  <text x="510" y="354" text-anchor="middle" fill="#bc8cff" font-size="13" font-weight="700">model id</text>
+  <text x="510" y="374" text-anchor="middle" fill="#8b949e" font-size="11" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">OPENJEV_MODEL / DEFAULT_MODEL</text>
+
+  <!-- outputs -->
+  <rect x="700" y="86" width="216" height="150" rx="10" fill="#161b22" stroke="#f0883e" stroke-width="1.5"/>
+  <text x="808" y="110" text-anchor="middle" fill="#f0883e" font-size="13" font-weight="700">judge TSV report</text>
+  <text x="714" y="134" fill="#e6edf3" font-size="10.5" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">task_id repo tier state</text>
+  <text x="714" y="152" fill="#3fb950" font-size="10.5" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">model instructions_sha</text>
+  <text x="714" y="170" fill="#d29922" font-size="10.5" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">rubric_version</text>
+  <text x="714" y="188" fill="#e6edf3" font-size="10.5" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">quality plan_accuracy ...</text>
+  <text x="714" y="212" fill="#8b949e" font-size="10">fail-soft rows pinned too;</text>
+  <text x="714" y="226" fill="#8b949e" font-size="10">rank_score last (--post-hoc)</text>
+
+  <rect x="700" y="300" width="216" height="130" rx="10" fill="#161b22" stroke="#f0883e" stroke-width="1.5"/>
+  <text x="808" y="324" text-anchor="middle" fill="#f0883e" font-size="13" font-weight="700">cases log lines</text>
+  <text x="714" y="348" fill="#8b949e" font-size="10.5">header per run + every</text>
+  <text x="714" y="364" fill="#8b949e" font-size="10.5">PASS/FAIL/SKIP line:</text>
+  <text x="714" y="386" fill="#3fb950" font-size="10" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">model= … instructions_sha= …</text>
+  <text x="714" y="402" fill="#d29922" font-size="10" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">rubric_version=</text>
+  <text x="714" y="422" fill="#8b949e" font-size="10">&lt;- JUDGE DRIFT marker still last</text>
+
+  <line x1="630" y1="130" x2="696" y2="140" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="630" y1="250" x2="696" y2="190" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="630" y1="352" x2="696" y2="352" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="630" y1="270" x2="696" y2="330" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- cross-version rule -->
+  <rect x="24" y="440" width="892" height="88" rx="10" fill="#161b22" stroke="#f85149" stroke-width="1.5"/>
+  <text x="470" y="466" text-anchor="middle" fill="#f85149" font-size="13" font-weight="700">cross-version rule (docs/usage-examples.md §9)</text>
+  <text x="470" y="490" text-anchor="middle" fill="#e6edf3" font-size="12">scores from different model / instructions_sha / rubric_version are different measurements —</text>
+  <text x="470" y="510" text-anchor="middle" fill="#e6edf3" font-size="12">never trend or diff across a pin change; re-judge instead. Reports before pinning (2026-12-03 laya era,</text>
+  <text x="470" y="526" text-anchor="middle" fill="#e6edf3" font-size="12">2026-12-08 openjev) carry no instrument identity.</text>
+</svg>

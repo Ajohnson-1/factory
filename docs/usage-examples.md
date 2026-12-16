@@ -184,6 +184,17 @@ The compose `factory-eval` service reruns the scan weekly; dormant-control
 drills follow `docs/drills.md`; the quarterly regulator review is
 `docs/ops-quarterly.md`. Judge scoring is informational, never gating.
 
+Every judge score pins its instrument (gap G6). Judge reports
+(`eval/judge-report-*.tsv`) carry `model`, `instructions_sha` (sha256 over
+the rubric text + questions, computed at import — never stored), and
+`rubric_version` columns; every `make eval` cases line prints the same
+three pins, plus one instrument header line per run. **Cross-version rule:**
+scores from different `model` / `instructions_sha` / `rubric_version` are
+different measurements — never trend or diff across a pin change, re-judge
+instead. Instrument edits are deliberate: any change to the rubric text,
+questions, or eval bands bumps `RUBRIC_VERSION` with a dated line in the
+script's version-history comment, never silently.
+
 ## 10. Reading `factory status`
 
 Per task: `id repo state tier lease expires pr`, then the escalation packet
