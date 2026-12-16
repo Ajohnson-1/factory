@@ -1,4 +1,4 @@
-<!-- factory task 62 · plan-hash 45f1ba5828e243d5973209c40407034ad9ce5abfb047c436a6907d8c4241a57f · tier Tier3 -->
+<!-- factory task 62 · plan-hash f1e0a23b23e13d5aa1ce2e152bddee89b6bc8a08d1462e0fb0d0bd7da18b9bcc · tier Tier3 -->
 
 # Add confidence-threshold spot-check routing to the OpenJev judge
 
@@ -151,4 +151,8 @@ Run: `python3 scripts/test_judge_openjev.py` (plain python3, matching repo conve
 - python3 scripts/test_judge_openjev.py passes offline with no network access, covering confidence parsing, flagging, outcome-label semantics, precision math, and a stubbed end-to-end main() run
 - Exit codes, the reachability gate (exit 2), and fail-soft per-record behavior are unchanged; make judge invocation shape unchanged; no code path invokes factory CLI, store, or daemon APIs
 - Module docstring, Makefile judge ARGS comment, and docs/usage-examples.md section 9 document the threshold, section format, precision semantics and caveats, and the never-gate statement
+
+## Scope extension (approved drift)
+
+- `pr-assets/judge-confidence-routing/spot-check-routing.svg`
 
