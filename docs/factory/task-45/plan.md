@@ -1,4 +1,4 @@
-<!-- factory task 45 · plan-hash 14f9dec9badf7de01fefeb123318beebf7149a52043a5a331ad2bbda063df9c4 · tier Tier3 -->
+<!-- factory task 45 · plan-hash 6fa10b59df34d985764b7c218a83c0967478bc556a4c9b9c5d092e8561d14c9e · tier Tier3 -->
 
 # judge: keep outcome labels out of the judge input (G1)
 
@@ -142,4 +142,8 @@ Fallback if the endpoint is unreachable/unauthenticated at implementation time: 
 - scripts/test_check_pr_policy.py still exits 0; `python3 -m py_compile` clean on judge_openjev.py and run_eval.py; run_eval.py's `resolve_api_key` import unaffected
 - PR body documents the with-label vs without-label comparison on eval/laya-x.jsonl (10 tasks): per-task quality/plan_accuracy/regression_risk deltas, verdict flips, mean deltas, endpoint/model/date, and the n=10 single-run caveat
 - Diff touches exactly scripts/judge_openjev.py (modified) and scripts/test_judge_openjev.py (new); no generated judge-report TSVs committed; PR body declares Protected paths: scripts/**
+
+## Scope extension (approved drift)
+
+- `pr-assets/g1-judge-label-leak/g1-judge-label-leak.svg`
 
