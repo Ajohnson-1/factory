@@ -1,4 +1,4 @@
-<!-- factory task 49 · plan-hash 123de96559b4927681d7165bf5802d94a9960f283667ecb2afcb85f91e000b33 · tier Tier3 -->
+<!-- factory task 49 · plan-hash 26cbe9ee2be5f30eef8939366eba20ecf82031d7f0c7f34394f0ad52f6b911ce · tier Tier3 -->
 
 # Add the C-M11 reviewer replay scorer with a --min-score keep gate
 
@@ -182,4 +182,8 @@ Stdlib unittest only, no pytest, no network (model call via a module-level `chat
 - `prompts/README.md` §Scoring hook no longer declares C-M11 out of scope and names the scorer + make target; `docs/usage-examples.md` §9 documents the pre-merge gate command.
 - The TSV report's meta lines pin the instrument (model id, old/new prompt blob SHAs, case-file hash, role, min_score, gate verdict) and `eval/replay-report-*.tsv` is gitignored.
 - `make fmt clippy test` remain green (no Rust behavior changes; workspace gates per DoD).
+
+## Scope extension (approved drift)
+
+- `pr-assets/replay-scorer/replay-gate.svg`
 
