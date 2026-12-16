@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 540" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+  <defs>
+    <marker id="arr" markerWidth="9" markerHeight="9" refX="7" refY="3.5" orient="auto">
+      <path d="M0 0 L7 3.5 L0 7 z" fill="#8b949e"/>
+    </marker>
+  </defs>
+  <rect width="980" height="540" fill="#0d1117"/>
+  <text x="490" y="34" text-anchor="middle" fill="#e6edf3" font-size="19" font-weight="700">C-M11 reviewer replay scorer — the pre-merge keep gate for prompts/*.md</text>
+  <text x="490" y="54" text-anchor="middle" fill="#8b949e" font-size="12">gap G3 · scripts/replay_reviewers.py · make replay / make replay-harvest · reviewer roles only</text>
+
+  <!-- stage 1: frozen cases -->
+  <rect x="18" y="74" width="222" height="212" rx="10" fill="#161b22" stroke="#79c0ff" stroke-width="1.5"/>
+  <text x="129" y="98" text-anchor="middle" fill="#79c0ff" font-size="14" font-weight="700">1 · FROZEN CASES</text>
+  <text x="34" y="124" fill="#e6edf3" font-size="11.5" font-family="ui-monospace,SFMono-Regular,monospace">eval/replay-cases.jsonl</text>
+  <text x="34" y="142" fill="#8b949e" font-size="11.5">committed · curated sign-off</text>
+  <text x="34" y="168" fill="#3fb950" font-size="11.5" font-weight="700">capability</text>
+  <text x="34" y="184" fill="#e6edf3" font-size="11.5">past blocking-finding round</text>
+  <text x="34" y="200" fill="#e6edf3" font-size="11.5">— reviewer must re-file it</text>
+  <text x="34" y="224" fill="#d29922" font-size="11.5" font-weight="700">known-good</text>
+  <text x="34" y="240" fill="#e6edf3" font-size="11.5">clean merged round —</text>
+  <text x="34" y="256" fill="#e6edf3" font-size="11.5">must NOT over-flag</text>
+  <text x="34" y="278" fill="#8b949e" font-size="11.5">inline diff + plan; no checkout</text>
+
+  <line x1="240" y1="180" x2="266" y2="180" stroke="#8b949e" stroke-width="2.5" marker-end="url(#arr)"/>
+
+  <!-- stage 2: prompt pair -->
+  <rect x="268" y="74" width="222" height="212" rx="10" fill="#161b22" stroke="#79c0ff" stroke-width="1.5"/>
+  <text x="379" y="98" text-anchor="middle" fill="#79c0ff" font-size="14" font-weight="700">2 · PROMPT PAIR</text>
+  <text x="284" y="124" fill="#f85149" font-size="11.5" font-family="ui-monospace,SFMono-Regular,monospace">old: prompts/&lt;role&gt;.md</text>
+  <text x="298" y="140" fill="#8b949e" font-size="11.5">@ --old-ref (master)</text>
+  <text x="284" y="162" fill="#3fb950" font-size="11.5" font-family="ui-monospace,SFMono-Regular,monospace">new: working tree</text>
+  <text x="284" y="190" fill="#e6edf3" font-size="11.5">--role auto: the single</text>
+  <text x="284" y="206" fill="#e6edf3" font-size="11.5">changed REVIEWER prompt</text>
+  <text x="284" y="230" fill="#f85149" font-size="11.5">planner / implementer / qa</text>
+  <text x="284" y="246" fill="#f85149" font-size="11.5">→ exit 2 (reviewer-only)</text>
+  <text x="284" y="270" fill="#8b949e" font-size="11.5">identical old/new → exit 2</text>
+
+  <line x1="490" y1="180" x2="516" y2="180" stroke="#8b949e" stroke-width="2.5" marker-end="url(#arr)"/>
+
+  <!-- stage 3: replay -->
+  <rect x="518" y="74" width="222" height="212" rx="10" fill="#161b22" stroke="#79c0ff" stroke-width="1.5"/>
+  <text x="629" y="98" text-anchor="middle" fill="#79c0ff" font-size="14" font-weight="700">3 · REPLAY BOTH SIDES</text>
+  <text x="534" y="124" fill="#e6edf3" font-size="11.5" font-family="ui-monospace,SFMono-Regular,monospace">per case × side (old/new):</text>
+  <text x="534" y="142" fill="#e6edf3" font-size="11.5">chat/completions, temp 0</text>
+  <text x="534" y="160" fill="#8b949e" font-size="11.5">→ omlx Qwen4 reviewer model</text>
+  <text x="534" y="186" fill="#e6edf3" font-size="11.5">verdict parsed (Python mirror</text>
+  <text x="534" y="202" fill="#e6edf3" font-size="11.5">of parse_reviewer +</text>
+  <text x="548" y="218" fill="#e6edf3" font-size="11.5">Finding::blocks())</text>
+  <text x="534" y="244" fill="#e6edf3" font-size="11.5">scored against the recorded</text>
+  <text x="534" y="260" fill="#e6edf3" font-size="11.5">historical reviewer outcome</text>
+
+  <line x1="740" y1="180" x2="766" y2="180" stroke="#8b949e" stroke-width="2.5" marker-end="url(#arr)"/>
+
+  <!-- stage 4: gate -->
+  <rect x="768" y="74" width="194" height="212" rx="10" fill="#161b22" stroke="#3fb950" stroke-width="1.5"/>
+  <text x="865" y="98" text-anchor="middle" fill="#3fb950" font-size="14" font-weight="700">4 · GATE</text>
+  <text x="784" y="124" fill="#e6edf3" font-size="11.5" font-weight="700">KEEP ⟺ new_overall ≥ floor</text>
+  <text x="784" y="142" fill="#e6edf3" font-size="11.5">AND capability passes</text>
+  <text x="798" y="158" fill="#e6edf3" font-size="11.5">did NOT drop</text>
+  <text x="784" y="184" fill="#8b949e" font-size="11.5">--min-score FLOAT | baseline</text>
+  <text x="784" y="212" fill="#3fb950" font-size="12" font-family="ui-monospace,SFMono-Regular,monospace">exit 0 · KEEP</text>
+  <text x="784" y="232" fill="#f85149" font-size="12" font-family="ui-monospace,SFMono-Regular,monospace">exit 1 · REJECT</text>
+  <text x="784" y="252" fill="#d29922" font-size="12" font-family="ui-monospace,SFMono-Regular,monospace">exit 2 · infrastructure</text>
+  <text x="784" y="276" fill="#8b949e" font-size="11">never in CI (operator act)</text>
+
+  <!-- bottom: scoring + anti-mask -->
+  <rect x="18" y="304" width="944" height="216" rx="10" fill="#161b22" stroke="#8b949e" stroke-width="1.2"/>
+  <text x="38" y="330" fill="#e6edf3" font-size="14" font-weight="700">Scoring + the anti-mask hard rule</text>
+
+  <text x="38" y="358" fill="#3fb950" font-size="12" font-weight="700">capability PASS</text>
+  <text x="150" y="358" fill="#e6edf3" font-size="12">status changes|escalate AND every expected finding matched</text>
+  <text x="150" y="376" fill="#8b949e" font-size="12">(same file + class, severity in severity_any, ≥1 contains substring)</text>
+
+  <text x="38" y="402" fill="#d29922" font-size="12" font-weight="700">known-good PASS</text>
+  <text x="150" y="402" fill="#e6edf3" font-size="12">no blocking finding filed (Finding::blocks() mirror);</text>
+  <text x="150" y="420" fill="#8b949e" font-size="12">approve / changes / escalate all pass when nothing blocks</text>
+
+  <text x="38" y="448" fill="#f85149" font-size="12" font-weight="700">anti-mask</text>
+  <text x="150" y="448" fill="#e6edf3" font-size="12">an aggregate gain cannot mask a lost detection — capability</text>
+  <text x="150" y="466" fill="#e6edf3" font-size="12">non-regression is a hard rule (new_capability ≥ old_capability)</text>
+
+  <text x="38" y="494" fill="#79c0ff" font-size="12" font-weight="700">report</text>
+  <text x="150" y="494" fill="#8b949e" font-size="12">eval/replay-report-*.tsv (gitignored) pins the instrument: model ·</text>
+  <text x="150" y="510" fill="#8b949e" font-size="12">old/new prompt blob SHAs · case-file hash · role · min_score · gate</text>
+</svg>
