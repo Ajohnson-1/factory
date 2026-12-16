@@ -182,7 +182,11 @@ make cli ARGS='export laya --out eval/laya-manual.jsonl'
 
 The compose `factory-eval` service reruns the scan weekly; dormant-control
 drills follow `docs/drills.md`; the quarterly regulator review is
-`docs/ops-quarterly.md`. Judge scoring is informational, never gating.
+`docs/ops-quarterly.md`. Judge scoring is informational, never gating. The
+judge also flags records whose minimum answer confidence falls below
+`--confidence-threshold` (default 0.5) into a `#`-comment spot-check section
+appended to the report, for human review; that routing is informational too —
+never gating.
 
 ## 10. Reading `factory status`
 
