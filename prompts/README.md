@@ -50,6 +50,9 @@ checklist is `docs/specs/8A-verification-contracts.md` §5, embedded in
   evidence rules, and prohibitions**.
 - `crates/factory-agent/src/lib.rs` tests pin the verdict parsing in
   sync with the prompts' output contracts.
+- The class/severity judgment layer (definitions, PASS/FAIL, edge rules,
+  examples, ignore-lists, versions) is `review-guide/rubric.md`, mounted
+  at `/review-guide` for every reviewer run.
 
 ## Roles with no prompt file
 
