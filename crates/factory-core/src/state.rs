@@ -1135,4 +1135,72 @@ mod tests {
         escalated.pre_escalation = Some(TaskState::Approved);
         check(&escalated);
     }
+
+    #[test]
+    fn results_gate_parks_from_every_dispatch_state_and_resumes() {
+        // The results-based spend gate (12A §10) parks through
+        // `Escalated { ResultsGate }`. The park arm is already legal
+        // from all three dispatch states (Approved/Implementing/
+        // ChecksAndReview), so the gate needed NO state-machine
+        // change; this test pins that contract plus the resume
+        // round-trip.
+        let approved = through(
+            Task::new(),
+            &[
+                PlanningStarted {
+                    run_id: "r1".into(),
+                },
+                PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h1".into(),
+                    tier: RiskTier::Tier2,
+                },
+                PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+            ],
+        );
+        let implementing = through(
+            approved.clone(),
+            &[
+                WorktreeCreated { path: "/w".into() },
+                ImplementationStarted {
+                    run_id: "r2".into(),
+                },
+            ],
+        );
+        let checks = through(
+            implementing.clone(),
+            &[
+                PrCreated {
+                    pr_number: 7,
+                    head_sha: "sha1".into(),
+                },
+                CiStarted {
+                    head_sha: "sha1".into(),
+                },
+            ],
+        );
+        assert_eq!(approved.state, TaskState::Approved);
+        assert_eq!(implementing.state, TaskState::Implementing);
+        assert_eq!(checks.state, TaskState::ChecksAndReview);
+        for (origin, t) in [
+            (TaskState::Approved, approved),
+            (TaskState::Implementing, implementing),
+            (TaskState::ChecksAndReview, checks),
+        ] {
+            let parked = ev(
+                &t,
+                &Escalated {
+                    reason: EscalationReason::ResultsGate,
+                },
+            );
+            assert_eq!(parked.state, TaskState::Escalated, "park from {origin:?}");
+            assert_eq!(parked.pre_escalation, Some(origin));
+            let resumed = ev(&parked, &EscalationResume);
+            assert_eq!(resumed.state, origin, "resume returns to {origin:?}");
+            assert_eq!(resumed.pre_escalation, None);
+        }
+    }
 }

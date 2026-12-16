@@ -931,6 +931,9 @@ pub fn escalation_summary(
         EscalationReason::BudgetCap => {
             format!("abandon (`factory resume` with EscalationAbandon, then resubmit a smaller task) — reason: {reason_name}")
         }
+        EscalationReason::ResultsGate => format!(
+            "produce the missing result — open the PR for the task branch, then `factory escalate resume` (resume without a result re-parks); or `factory escalate abandon` to resubmit smaller, or `factory takeover` to drive by hand — reason: {reason_name}"
+        ),
         EscalationReason::LoopCap
         | EscalationReason::SecurityFinding
         | EscalationReason::ReviewerDisagreement => {

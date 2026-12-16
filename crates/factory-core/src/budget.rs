@@ -6,7 +6,14 @@
 //! orchestrator's `budget_exhausted` gate is disabled and usage is tracked
 //! as a metric only. The numbers below remain the restore point and the
 //! gh-token TTL source (`wall_clock_secs`).
+//!
+//! The LIVE spend enforcement is the results gate beside the dormant caps:
+//! [`large_spend_tokens`] turns the tier's token cap into the LARGE-SPEND
+//! threshold, and the orchestrator's `spend_gate` requires a result (an open
+//! PR) once spend crosses it (12A §10, gap P1.2) — the talk's prescription:
+//! require results for large spend rather than cap.
 
+use crate::tier::RiskTier;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,9 +91,13 @@ impl Usage {
 /// too. The token caps tripled (Tier 1 → 3M, keeping the 1:2:4 tier ratio);
 /// every other budget dimension — invocations, tool calls, CI reruns, PR
 /// updates, review rounds, wall clock — is untouched, because those measured
-/// behavior, not transport overhead. Planner runs are still not counted in
-/// `usage` (they run CLI-side; recorded as a known accounting gap, not a
-/// silent one).
+/// behavior, not transport overhead. Planner runs ARE counted: since
+/// 7b0fc69 (2026-12-11) `planner_once` books every planner run into
+/// `agent_runs` (role "planner", container-side via `planner_launch`), so
+/// `usage`, `token_breakdown`, `overhead_stats`, and the laya export all
+/// include planner tokens — the historical "CLI-side, uncounted" accounting
+/// gap this comment once claimed is closed, and planner tokens count toward
+/// the results gate ([`large_spend_tokens`] below).
 pub fn default_budgets() -> (Budget, Budget, Budget) {
     let review_rounds = crate::state::MAX_REVIEW_ROUNDS;
     (
@@ -142,6 +153,21 @@ pub fn default_budgets() -> (Budget, Budget, Budget) {
     )
 }
 
+/// The results-gate threshold for a tier: the tier's own token cap from
+/// [`default_budgets`]. The numbers keep their data-tuned calibration; only
+/// the SEMANTICS changed — 2026-12-09 disabled the caps as stop signs
+/// (owner directive), and this function is the restore point's other use:
+/// spend at or above it REQUIRES a result (an open PR) before the next
+/// implementer dispatch (`flow::spend_gate`, 12A §10), rather than stopping.
+pub fn large_spend_tokens(tier: RiskTier) -> u64 {
+    let (tier1, tier2, tier3) = default_budgets();
+    match tier {
+        RiskTier::Tier1 => tier1.tokens,
+        RiskTier::Tier2 => tier2.tokens,
+        RiskTier::Tier3 => tier3.tokens,
+    }
+}
+
 /// Small operational budget always reserved on top of the task budget, spent
 /// only to preserve state, redact, and escalate on exhaustion.
 pub const CLEANUP_RESERVE_CENTS: u64 = 100;
@@ -172,5 +198,19 @@ mod tests {
         let mut u = base;
         u.dollars_cents = b1.dollars_cents;
         assert_eq!(u.first_exhausted(&b1), Some("dollars"));
+    }
+
+    #[test]
+    fn large_spend_tokens_matches_the_tier_token_caps() {
+        // The results gate (12A §10) rides the tier's token cap: the
+        // data-tuned numbers are the numbers — one source for the
+        // dormant restore point and the live large-spend threshold.
+        let (b1, b2, b3) = default_budgets();
+        assert_eq!(large_spend_tokens(RiskTier::Tier1), b1.tokens);
+        assert_eq!(large_spend_tokens(RiskTier::Tier2), b2.tokens);
+        assert_eq!(large_spend_tokens(RiskTier::Tier3), b3.tokens);
+        assert_eq!(b1.tokens, 5_000_000);
+        assert_eq!(b2.tokens, 10_000_000);
+        assert_eq!(b3.tokens, 20_000_000);
     }
 }

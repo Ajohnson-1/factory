@@ -2005,9 +2005,10 @@ pub fn drive_implementation(
 enum AttemptOutcome {
     /// The run completed and its verdict parsed.
     Done { verdict: ImplementerVerdict },
-    /// A budget spent: `BudgetExhausted` (or its Approved-state routing,
-    /// see [`escalate_budget`]) recorded with its summary row; nothing
-    /// launched.
+    /// A gate refused the dispatch: `BudgetExhausted` (dormant raw caps,
+    /// see [`escalate_budget`]) or the results gate `Escalated {
+    /// ResultsGate }` (see [`escalate_results_gate`]) recorded with its
+    /// summary row; nothing launched.
     Escalated,
 }
 
@@ -2033,6 +2034,19 @@ fn run_implementer_attempt(
     // launches nothing — never start an agent the caps have no room for.
     if let Some(name) = budget_exhausted(store, task_id, tier)? {
         escalate_budget(store, task_id, name, &run_id)?;
+        return Ok(AttemptOutcome::Escalated);
+    }
+    // Results-based spend gate (12A §10) — the LIVE spend enforcement
+    // beside the dormant raw caps above: once cumulative spend crosses
+    // the tier's large-spend token threshold, the next dispatch requires
+    // a RESULT (an open PR) — the talk's prescription ("require results
+    // for large spend rather than cap") — and parks Escalated{ResultsGate}
+    // without one. Pre-dispatch by construction: a refused dispatch
+    // leaves no run row. NOT wired at the reviewer dispatch (review.rs):
+    // that gate takes its head sha from `latest_head` — PR existence is
+    // its precondition, so the gate would be structurally a no-op there.
+    if spend_gate(store, task_id, tier)?.is_some() {
+        escalate_results_gate(store, task_id, tier, &run_id)?;
         return Ok(AttemptOutcome::Escalated);
     }
     store.start_run(task_id, &run_id, attempt, "implementer")?;
@@ -2146,12 +2160,41 @@ fn run_implementer_attempt(
 /// Tier2 `tokens` cap and parked a done task (CI green, PR open) behind the
 /// review gate. The caps remain the source of the gh-token TTL
 /// (`wall_clock_secs` in the launch plumbing) and the numbers to restore.
+/// The live spend enforcement is the results gate beside it
+/// ([`spend_gate`]): large spend REQUIRES a result rather than stopping.
 pub(crate) fn budget_exhausted(
     _store: &Store,
     _task_id: u64,
     _tier: RiskTier,
 ) -> Result<Option<&'static str>, FlowError> {
     Ok(None)
+}
+
+/// The results-based spend gate (12A §10, gap P1.2) — the LIVE spend
+/// enforcement beside the dormant raw caps: `Some("spend_without_results")`
+/// iff the task's cumulative `usage().tokens` reached the tier's large-spend
+/// threshold ([`factory_core::budget::large_spend_tokens`] — the tier's own
+/// token cap, one source) AND no PR is open (`latest_head` is `None`).
+/// "Result" = PR existence, deliberately NOT merge-ready: red-CI fix
+/// batches are by definition not merge-ready, and a merge_ready predicate
+/// would park the fix loop — the wrong target. Pre-dispatch only: it gates
+/// the NEXT launch, never an in-flight run (a single-run blowout — the
+/// task-23 shape — stays the per-run instruments' job). Planner tokens
+/// count: `planner_once` books them (since 7b0fc69), and `usage` sums every
+/// role.
+pub(crate) fn spend_gate(
+    store: &Store,
+    task_id: u64,
+    tier: RiskTier,
+) -> Result<Option<&'static str>, FlowError> {
+    let usage = store.usage(task_id)?;
+    if usage.tokens < factory_core::budget::large_spend_tokens(tier) {
+        return Ok(None);
+    }
+    if store.latest_head(task_id)?.is_some() {
+        return Ok(None); // result exists
+    }
+    Ok(Some("spend_without_results"))
 }
 
 /// Record budget exhaustion + its decision packet. From
@@ -2217,6 +2260,43 @@ pub(crate) fn escalate_budget(
         &events,
     );
     store.write_escalation(task_id, "budget_cap", &summary)?;
+    Ok(())
+}
+
+/// Record the results-gate escalation + its decision packet (12A §10).
+/// `Escalated { ResultsGate }` is legal from every dispatch state
+/// (Approved/Implementing/ChecksAndReview — state.rs's park arm), so one
+/// event parks from wherever the gate fired; no `AgentRunFailed` routing
+/// like [`escalate_budget`]'s Approved arm. Dedup key rides the replay
+/// tail (`results_gate:{task}:{tail}`, the M5 task-10 lesson): post-resume
+/// re-escalation appends fresh, a crashed-tick re-run still collides.
+/// `planned_run_id` names the launch the gate just refused.
+pub(crate) fn escalate_results_gate(
+    store: &Store,
+    task_id: u64,
+    tier: RiskTier,
+    planned_run_id: &str,
+) -> Result<(), FlowError> {
+    let usage = store.usage(task_id)?;
+    let threshold = factory_core::budget::large_spend_tokens(tier);
+    let events = store.replay(task_id)?;
+    let tail = crate::worker::replay_tail_seq(&events);
+    store.record(
+        task_id,
+        &TaskEvent::Escalated {
+            reason: EscalationReason::ResultsGate,
+        },
+        &format!("results_gate:{task_id}:{tail}"),
+    )?;
+    let summary = crate::worker::escalation_summary(
+        EscalationReason::ResultsGate,
+        &[format!(
+            "tokens {} ≥ {threshold} with no PR open — a result is required before further spend (refused launch: {planned_run_id})",
+            usage.tokens
+        )],
+        &events,
+    );
+    store.write_escalation(task_id, "results_gate", &summary)?;
     Ok(())
 }
 
@@ -3825,6 +3905,175 @@ secrets = []
                     TaskEvent::AgentRunFailed {
                         kind: FailureKind::BudgetExhaustion,
                         ..
+                    }
+                ))
+                .count(),
+            2,
+            "both escalations are log facts, not swallowed collisions"
+        );
+        clean(&db_path);
+    }
+
+    /// Book one finished agent run of `role` with `tokens` usage — the
+    /// `agent_runs` shape `planner_once`/`run_implementer_attempt` write.
+    fn seed_run(store: &Store, id: u64, role: &str, tokens: i64) {
+        let attempt = store.next_attempt(id, role).expect("attempt");
+        let run_id = format!("factory-task{id}-{role}-{attempt}");
+        store.start_run(id, &run_id, attempt, role).expect("start");
+        store
+            .finish_run(
+                &run_id,
+                RunStatusName::Completed,
+                None,
+                None,
+                Some(tokens),
+                Some(1),
+            )
+            .expect("finish");
+    }
+
+    #[test]
+    fn spend_gate_parks_large_spend_without_results() {
+        // The results-based spend gate (12A §10, gap P1.2): spend at/over
+        // the tier's large-spend threshold with no PR open fires; below
+        // it or with a PR open, it never does.
+        let (store, db_path) = temp_store("results-gate");
+        let id = store.create_task("spend gate", "r").expect("create");
+        to_implementing(&store, id);
+
+        // Below the Tier-1 threshold (5M): nothing.
+        seed_run(&store, id, "implementer", 4_999_999);
+        assert_eq!(
+            spend_gate(&store, id, RiskTier::Tier1).expect("gate"),
+            None,
+            "below threshold never gates"
+        );
+
+        // Exactly AT the threshold: >= semantics — the gate fires.
+        seed_run(&store, id, "implementer", 1);
+        assert_eq!(store.usage(id).expect("usage").tokens, 5_000_000);
+        assert_eq!(
+            spend_gate(&store, id, RiskTier::Tier1).expect("gate"),
+            Some("spend_without_results"),
+            "at threshold with no PR fires"
+        );
+        // The other tiers keep their own thresholds: the same 5M spend
+        // is below Tier-2 (10M) and Tier-3 (20M).
+        assert_eq!(spend_gate(&store, id, RiskTier::Tier2).expect("gate"), None);
+        assert_eq!(spend_gate(&store, id, RiskTier::Tier3).expect("gate"), None);
+
+        // Planner tokens count toward the gate (the accounting-to-
+        // enforcement tie, 7b0fc69): a task whose ONLY over-threshold
+        // spend is role-"planner" runs trips it.
+        let pid = store.create_task("planner spend", "r").expect("create2");
+        to_implementing(&store, pid);
+        seed_run(&store, pid, "planner", 5_000_000);
+        assert_eq!(
+            spend_gate(&store, pid, RiskTier::Tier1).expect("gate"),
+            Some("spend_without_results"),
+            "planner-role tokens count toward the gate"
+        );
+
+        // A PR open passes at ANY spend — the task-23 done-task shape
+        // (result exists) is never gated.
+        store
+            .record(
+                id,
+                &TaskEvent::PrCreated {
+                    pr_number: 7,
+                    head_sha: "abc123".into(),
+                },
+                &format!("pr:{id}"),
+            )
+            .expect("pr");
+        assert!(store.latest_head(id).expect("head").is_some());
+        assert_eq!(
+            spend_gate(&store, id, RiskTier::Tier1).expect("gate"),
+            None,
+            "PR open = result exists: never gated, any spend"
+        );
+        clean(&db_path);
+    }
+
+    #[test]
+    fn results_gate_escalation_parks_resumes_and_reparks() {
+        // Mirror of `budget_re_escalation_after_resume_parks_instead_of_
+        // spinning` for the results gate: gate fires -> escalate -> park
+        // with the packet; resume restores; re-gate parks again (two
+        // fresh tail-keyed events, no swallowed collision).
+        let (store, db_path) = temp_store("results-gate-esc");
+        let id = store.create_task("results gate", "r").expect("create");
+        to_implementing(&store, id);
+        seed_run(&store, id, "planner", 5_000_000);
+        assert_eq!(
+            spend_gate(&store, id, RiskTier::Tier1).expect("gate"),
+            Some("spend_without_results")
+        );
+
+        let run_id = format!("factory-task{id}-implementer-1");
+        escalate_results_gate(&store, id, RiskTier::Tier1, &run_id).expect("e1");
+        assert_eq!(
+            store.project(id).expect("p1").state,
+            TaskState::Escalated,
+            "the gate parks the task"
+        );
+        let events = store.replay(id).expect("replay");
+        let parks: Vec<_> = events
+            .iter()
+            .filter(|r| {
+                matches!(
+                    &r.event,
+                    TaskEvent::Escalated {
+                        reason: EscalationReason::ResultsGate
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(parks.len(), 1, "one park event");
+        assert!(
+            parks[0]
+                .dedup_key
+                .starts_with(&format!("results_gate:{id}:")),
+            "tail-keyed dedup: {}",
+            parks[0].dedup_key
+        );
+        let packets = store.escalations_for(id).expect("packets");
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].0, "results_gate", "escalations row reason");
+        let threshold = factory_core::budget::large_spend_tokens(RiskTier::Tier1);
+        assert!(
+            packets[0].1.contains("5000000") && packets[0].1.contains(&threshold.to_string()),
+            "packet states tokens spent and threshold: {}",
+            packets[0].1
+        );
+        assert!(
+            packets[0].1.contains("no PR open"),
+            "packet states the missing result: {}",
+            packets[0].1
+        );
+
+        store
+            .record(id, &TaskEvent::EscalationResume, &format!("esc:{id}"))
+            .expect("resume");
+        assert_eq!(
+            store.project(id).expect("p2").state,
+            TaskState::Implementing,
+            "resume restores the parked state"
+        );
+        escalate_results_gate(&store, id, RiskTier::Tier1, &run_id).expect("e2");
+        assert_eq!(
+            store.project(id).expect("p3").state,
+            TaskState::Escalated,
+            "re-gate after resume parks again — never a silent spin"
+        );
+        let events = store.replay(id).expect("replay2");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|r| matches!(
+                    &r.event,
+                    TaskEvent::Escalated {
+                        reason: EscalationReason::ResultsGate
                     }
                 ))
                 .count(),
