@@ -14,7 +14,7 @@ const CLI_LEASE_TTL_SECS: i64 = 300;
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use factory_agent::OmpAdapter;
-use factory_core::event::TaskEvent;
+use factory_core::event::{Recorded, TaskEvent};
 use factory_core::finding::FindingClass;
 use factory_core::repo::{
     find, load_settings, parse_registry, schedulable, DeployCfg, RepoConfig,
@@ -134,6 +134,21 @@ enum Command {
     /// row, so the verb that makes it terminal owns the directory; the
     /// branch survives.
     Cancel { task: u64 },
+    /// List merged tasks carrying an outcome regression with no follow-up
+    /// proposal yet: every observation plus the drafted follow-up prompt
+    /// `factory followup <task>` would commit.
+    Followups,
+    /// Propose a follow-up task for a regressed merged task — the human
+    /// approval gate of the outcome loop (gap 11). Creates the task in the
+    /// same repo (the daemon plans it next tick; it parks for plan
+    /// approval) and appends `FollowUpProposed` to the regressed row
+    /// (dedup `followup:<task>`: one proposal per regressed task).
+    Followup {
+        task: u64,
+        /// Repo registry TOML (same `pick` ladder as `run --config`).
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// Run the orchestrator worker loop (what the daemon container runs).
     Daemon,
     /// Run the Discord bridge (docs/specs/14A): the sidecar service that
@@ -854,7 +869,10 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
     // names its actuator — every regression wrote an `outcome_regression`
     // escalation packet on its task row, readable with
     // `factory status <task>`; the row itself stays `Merged` (the event
-    // is a no-op self-loop), so the packet is the handle a human pulls.
+    // is a no-op self-loop), so the packet is the handle a human pulls —
+    // and `factory followups` / `factory followup <task>` close the loop
+    // (gap 11): the verb commits the drafted follow-up task and appends
+    // `FollowUpProposed` to the regressed row.
     let (merged, regressed) = match store.outcome_stats() {
         Ok(s) => s,
         Err(e) => die(format!("cannot read outcome stats: {e}")),
@@ -868,7 +886,7 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
     };
     let _ = writeln!(
         out,
-        "outcome: {regressed}/{merged} merged tasks regressed (watched {watched_days}d; each carries an outcome_regression packet — the labels ride `factory export laya`; a Merged row is terminal and no verb reopens it)"
+        "outcome: {regressed}/{merged} merged tasks regressed (watched {watched_days}d; each carries an outcome_regression packet — the labels ride `factory export laya`; propagate with `factory followups` / `factory followup <task>` — the Merged row stays terminal and no verb reopens it)"
     );
     // M6 exit instrument: the weekly merge rate, the number the milestone is
     // judged on — read from `Merged` event timestamps (`merged_counts_since`),
@@ -1330,6 +1348,276 @@ fn cmd_cancel(db: Option<PathBuf>, task: u64) {
     reap_worktree(&store, task, &load_registry(None));
 }
 
+/// One outcome observation on a regressed row, shaped for the proposal
+/// print and the drafted prompt alike: the observation's timestamp, its
+/// observed SHA, and the watcher's summary.
+#[derive(Debug)]
+struct FollowupObservation {
+    at: String,
+    observed_sha: String,
+    summary: String,
+}
+
+/// The regressed row's facts once every gate has passed: its repo and its
+/// outcome observations.
+#[derive(Debug)]
+struct FollowupFacts {
+    repo: String,
+    observations: Vec<FollowupObservation>,
+}
+
+/// What `followup_gates` found: the gate verdict, not an error type — the
+/// three outcomes the verb prints differently.
+#[derive(Debug)]
+enum FollowupGate {
+    /// Every gate passed: the facts the act needs.
+    Go(FollowupFacts),
+    /// Idempotent re-run: the proposal already exists on the log.
+    AlreadyProposed { followup_task_id: u64 },
+    /// Refusal: operator-facing reason; nothing was written.
+    Refuse(String),
+}
+
+/// The outcome observations on a replayed log, oldest first.
+fn outcome_observations(log: &[Recorded]) -> Vec<FollowupObservation> {
+    log.iter()
+        .filter_map(|rec| match &rec.event {
+            TaskEvent::OutcomeRegression {
+                observed_sha,
+                summary,
+            } => Some(FollowupObservation {
+                at: rec.at.to_rfc3339(),
+                observed_sha: observed_sha.clone(),
+                summary: summary.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The id of the follow-up this log already proposed, if any.
+fn proposed_followup_id(log: &[Recorded]) -> Option<u64> {
+    log.iter().find_map(|rec| match &rec.event {
+        TaskEvent::FollowUpProposed { followup_task_id } => Some(*followup_task_id),
+        _ => None,
+    })
+}
+
+/// The read-only gate walk `factory followup` runs BEFORE any write, in
+/// the plan's order: the row exists and is `Merged`; the registry entry is
+/// schedulable (the daemon's claim walk skips unknown-repo and
+/// unschedulable rows forever — a task created against them would be a
+/// zombie, so the verb refuses where `cmd_run` refuses); the log carries
+/// ≥1 `OutcomeRegression` and no `FollowUpProposed`. `Refuse` carries the
+/// operator-facing reason; nothing is written on that path. Kept separate
+/// from `cmd_followup` (which dies on refusal, exiting the process) so the
+/// refusal cases are testable in-process.
+fn followup_gates(store: &Store, task: u64, config: Option<PathBuf>) -> FollowupGate {
+    let rows = match store.all_tasks() {
+        Ok(r) => r,
+        Err(e) => return FollowupGate::Refuse(format!("cannot read tasks: {e}")),
+    };
+    let Some(row) = rows.iter().find(|r| r.id == task) else {
+        return FollowupGate::Refuse(format!("task {task}: no such task"));
+    };
+    if row.state != TaskState::Merged {
+        return FollowupGate::Refuse(format!(
+            "task {task}: {:?} is not Merged — only merged tasks regress",
+            row.state
+        ));
+    }
+    // Registry gates, the exact composition `cmd_run` runs: one read feeds
+    // both the repos parse and the `[settings]` gate.
+    let config_path = registry_path(config);
+    let registry_text = match std::fs::read_to_string(&config_path) {
+        Ok(t) => t,
+        Err(e) => {
+            return FollowupGate::Refuse(format!(
+                "cannot read registry {}: {e}",
+                config_path.display()
+            ))
+        }
+    };
+    let repos = match parse_registry(&registry_text) {
+        Ok(r) => r,
+        Err(e) => return FollowupGate::Refuse(format!("registry parse: {e}")),
+    };
+    let Some(cfg) = find(&repos, &row.repo) else {
+        return FollowupGate::Refuse(format!(
+            "repo {:?} not in registry (have: {:?}) — the daemon claim walk \
+             would skip a follow-up task against it forever",
+            row.repo,
+            repos.iter().map(|r| &r.name).collect::<Vec<_>>()
+        ));
+    };
+    if let Err(reason) = schedulable(&load_settings(&registry_text), cfg) {
+        return FollowupGate::Refuse(reason);
+    }
+    let log = match store.replay(task) {
+        Ok(l) => l,
+        Err(e) => return FollowupGate::Refuse(format!("task {task}: {e}")),
+    };
+    if let Some(n) = proposed_followup_id(&log) {
+        return FollowupGate::AlreadyProposed {
+            followup_task_id: n,
+        };
+    }
+    let observations = outcome_observations(&log);
+    if observations.is_empty() {
+        return FollowupGate::Refuse(format!(
+            "task {task}: no outcome_regression event on the log — nothing regressed"
+        ));
+    }
+    FollowupGate::Go(FollowupFacts {
+        repo: row.repo.clone(),
+        observations,
+    })
+}
+
+/// The drafted follow-up prompt (the plan's fixed shape): every
+/// observation line, the original task prompt, the instruction.
+/// Mechanical — the planner gets context via Trilium/repo as always, but
+/// the prompt is self-contained.
+fn draft_followup_prompt(task: u64, facts: &FollowupFacts, original_prompt: &str) -> String {
+    let mut out = format!(
+        "Follow-up for task {task} ({}): post-merge outcome regression.\n\nObservations on task {task}:\n",
+        facts.repo
+    );
+    for obs in &facts.observations {
+        out.push_str(&format!(
+            "- {} ({}): {}\n",
+            obs.at, obs.observed_sha, obs.summary
+        ));
+    }
+    out.push_str(&format!(
+        "\nOriginal task prompt:\n{original_prompt}\n\nInvestigate the regression and ship the fix.\n"
+    ));
+    out
+}
+
+/// `factory followups`: the outcome loop's proposal list — a pure log
+/// walk (no registry read, no writes): every `Merged` row carrying ≥1
+/// `OutcomeRegression` and no `FollowUpProposed` gets a proposal block —
+/// task, repo, every observation, and the drafted prompt
+/// `factory followup <task>` would commit.
+fn cmd_followups(db: Option<PathBuf>, out: &mut impl Write) {
+    let store = open_store(db);
+    let rows = match store.all_tasks() {
+        Ok(r) => r,
+        Err(e) => die(format!("cannot read tasks: {e}")),
+    };
+    let mut pending = 0usize;
+    for row in rows.into_iter().filter(|r| r.state == TaskState::Merged) {
+        let log = match store.replay(row.id) {
+            Ok(l) => l,
+            Err(e) => die(format!("task {}: {e}", row.id)),
+        };
+        let observations = outcome_observations(&log);
+        if observations.is_empty() || proposed_followup_id(&log).is_some() {
+            continue;
+        }
+        let original_prompt = match store.task_prompt(row.id) {
+            Ok(p) => p,
+            Err(e) => die(format!("task {}: {e}", row.id)),
+        };
+        let facts = FollowupFacts {
+            repo: row.repo.clone(),
+            observations,
+        };
+        pending += 1;
+        let _ = writeln!(
+            out,
+            "task {} ({}): {} outcome regression(s), no follow-up proposed",
+            row.id,
+            row.repo,
+            facts.observations.len()
+        );
+        for obs in &facts.observations {
+            let _ = writeln!(
+                out,
+                "  - {} ({}): {}",
+                obs.at, obs.observed_sha, obs.summary
+            );
+        }
+        let _ = writeln!(out, "drafted prompt:");
+        // Same `| ` gutter the status escalation packets print: the draft
+        // is a review artifact here; `factory followup <task>` commits it
+        // verbatim, unprefixed.
+        for line in draft_followup_prompt(row.id, &facts, &original_prompt).lines() {
+            let _ = writeln!(out, "  | {line}");
+        }
+        let _ = writeln!(out, "propose: factory followup {}", row.id);
+        let _ = writeln!(out);
+    }
+    if pending == 0 {
+        let _ = writeln!(out, "no pending follow-up proposals");
+    }
+}
+
+/// `factory followup <task>`: the outcome loop's human actuator (gap 11's
+/// approval gate). Ordered so nothing is written before every gate passes
+/// (the `cmd_run` discipline): gates (row + registry + log), then
+/// `create_task`, then the `FollowUpProposed` marker under dedup
+/// `followup:<task>`. The follow-up is a plain `Received` row: the daemon
+/// plans it on its next tick and it parks for plan approval — task
+/// creation stays human (daemon-auto-created tasks are gap P1.4's front
+/// door, a different gap).
+fn cmd_followup(db: Option<PathBuf>, task: u64, config: Option<PathBuf>, out: &mut impl Write) {
+    let store = open_store(db);
+    let facts = match followup_gates(&store, task, config) {
+        FollowupGate::Go(f) => f,
+        FollowupGate::AlreadyProposed { followup_task_id } => {
+            // Idempotent re-run (the `cmd_cancel` pattern): the proposal
+            // exists, nothing is created a second time.
+            let _ = writeln!(
+                out,
+                "task {task}: follow-up already proposed as task {followup_task_id}"
+            );
+            return;
+        }
+        FollowupGate::Refuse(reason) => die(reason),
+    };
+    let original_prompt = match store.task_prompt(task) {
+        Ok(p) => p,
+        Err(e) => die(format!("task {task}: {e}")),
+    };
+    let prompt = draft_followup_prompt(task, &facts, &original_prompt);
+    let new = match store.create_task(&prompt, &facts.repo) {
+        Ok(id) => id,
+        Err(e) => die(format!("cannot create follow-up task: {e}")),
+    };
+    match store.record(
+        task,
+        &TaskEvent::FollowUpProposed {
+            followup_task_id: new,
+        },
+        &format!("followup:{task}"),
+    ) {
+        Ok(true) => {
+            let _ = writeln!(
+                out,
+                "task {task}: follow-up proposed as task {new} ({repo}) — \
+                 the daemon plans it next tick; it parks for plan approval \
+                 (factory approve {new})",
+                repo = facts.repo
+            );
+        }
+        Ok(false) => {
+            // A concurrent verb won the dedup race: the created task has
+            // no proposal marker, and no rollback primitive exists. Loud,
+            // with the id first — single-operator race, the human resolves.
+            die(format!(
+                "task {task}: follow-up task {new} was created, but a concurrent \
+                 `factory followup {task}` won the dedup race — keep it or \
+                 `factory cancel {new}`"
+            ));
+        }
+        Err(e) => die(format!(
+            "task {task}: {e} — follow-up task {new} was created before the rejection"
+        )),
+    }
+}
+
 /// The cancel path's cleanup: registry-driven (the repo entry names the
 /// checkout and the worktrees root — the same two knobs `create_worktree`
 /// used), branch untouched. Prints the outcome; never fails the verb.
@@ -1756,6 +2044,8 @@ fn main() {
         Command::Takeover { task } => cmd_takeover(cli.db, task),
         Command::Resume { task } => cmd_resume(cli.db, task),
         Command::Cancel { task } => cmd_cancel(cli.db, task),
+        Command::Followups => cmd_followups(cli.db, &mut io::stdout()),
+        Command::Followup { task, config } => cmd_followup(cli.db, task, config, &mut io::stdout()),
         Command::Daemon => cmd_daemon(cli.db),
         Command::DiscordBridge { config } => cmd_discord_bridge(cli.db, config),
         Command::Deploy {
@@ -2413,7 +2703,8 @@ secrets = ["SPEC_REPO_TOKEN"]
         // regressed in this store, and the fixture registry omits the
         // `outcome_watch_days` knob — the core getter answers the default.
         assert!(
-            text.contains("outcome: 0/0 merged tasks regressed (watched 7d; each carries an outcome_regression packet"),
+            text.contains("outcome: 0/0 merged tasks regressed (watched 7d; each carries an outcome_regression packet")
+                && text.contains("propagate with `factory followups` / `factory followup <task>`"),
             "outcome aggregate line missing: {text}"
         );
         // The A2 drift aggregate under the table: one task, nothing
@@ -3528,5 +3819,378 @@ secrets = ["SPEC_REPO_TOKEN"]
         ] {
             std::env::remove_var(k);
         }
+    }
+
+    /// Two-repo follow-up fixture: `followrepo` (schedulable) and
+    /// `selfrepo` (the factory's own entry — refused while the
+    /// self-modification gate is down, the composition
+    /// `settings_gate_refuses_factory_entry_in_cmd_run` asserts). No
+    /// `[settings]` table at all: every gate closed (11A §2).
+    const FOLLOWUP_REPO_TOML: &str = r#"
+[[repos]]
+name = "followrepo"
+github = { owner = "tester", repo = "FollowRepo" }
+checkout = "/src/FollowRepo"
+base_branch = "master"
+runner_image = "factory-runner-rust:local"
+checks = ["cargo test --workspace"]
+protected_paths = ["Makefile"]
+env_allowlist = ["PATH"]
+worktrees_root = "/worktrees"
+required_checks = []
+reviewers = ["correctness"]
+registries = ["crates.io"]
+egress_allow = []
+secrets = []
+
+[[repos]]
+name = "selfrepo"
+github = { owner = "tester", repo = "SelfRepo" }
+checkout = "/src/SelfRepo"
+base_branch = "master"
+runner_image = "factory-runner-rust:local"
+checks = ["make test"]
+protected_paths = ["Makefile"]
+env_allowlist = ["PATH"]
+worktrees_root = "/worktrees"
+required_checks = []
+reviewers = ["correctness"]
+registries = []
+egress_allow = []
+secrets = []
+is_factory = true
+"#;
+
+    /// Seed a `Merged` row by walking the event chain — the same
+    /// `store.record` steps the daemon's drive arms append.
+    fn seed_merged_row(store: &Store, prompt: &str, repo: &str) -> u64 {
+        let id = store.create_task(prompt, repo).unwrap();
+        let steps = [
+            TaskEvent::PlanningStarted {
+                run_id: format!("p{id}"),
+            },
+            TaskEvent::PlanGenerated {
+                plan_version_id: 1,
+                hash: format!("h{id}"),
+                tier: factory_core::tier::RiskTier::Tier2,
+            },
+            TaskEvent::PlanApproved {
+                plan_version_id: 1,
+                actor: "human".into(),
+            },
+            TaskEvent::WorktreeCreated {
+                path: format!("/w{id}"),
+            },
+            TaskEvent::ImplementationStarted {
+                run_id: format!("i{id}"),
+            },
+            TaskEvent::PrCreated {
+                pr_number: 7,
+                head_sha: "sha1".into(),
+            },
+            TaskEvent::CiStarted {
+                head_sha: "sha1".into(),
+            },
+            TaskEvent::ReviewStarted {
+                head_sha: "sha1".into(),
+            },
+            TaskEvent::FindingsConsolidated {
+                head_sha: "sha1".into(),
+                blocking: 0,
+            },
+            TaskEvent::Merged { sha: "sha1".into() },
+        ];
+        for (i, ev) in steps.iter().enumerate() {
+            assert!(
+                store.record(id, ev, &format!("merge-{id}-{i}")).unwrap(),
+                "step {i}"
+            );
+        }
+        id
+    }
+
+    /// The watcher's post-merge append (worker.rs `observe_merged_outcomes`
+    /// shape): `OutcomeRegression` under the outcome dedup key + an
+    /// `outcome_regression` escalation packet.
+    fn seed_regression(store: &Store, id: u64, sha: &str, summary: &str) {
+        assert!(
+            store
+                .record(
+                    id,
+                    &TaskEvent::OutcomeRegression {
+                        observed_sha: sha.into(),
+                        summary: summary.into(),
+                    },
+                    &factory_core::event::outcome_dedup_key(id, sha),
+                )
+                .unwrap(),
+            "regression append"
+        );
+        store
+            .write_escalation(id, "outcome_regression", summary)
+            .unwrap();
+    }
+
+    /// Temp-store fixture pair for the follow-up tests (unique per call,
+    /// same convention as the gate/takeover tests).
+    fn followup_fixture(tag: &str) -> (PathBuf, PathBuf) {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let pid = std::process::id();
+        let db_path = std::env::temp_dir().join(format!("factory-cli-{tag}-{pid}-{n}.sqlite3"));
+        let reg_path = std::env::temp_dir().join(format!("factory-cli-{tag}-{pid}-{n}.toml"));
+        let _ = std::fs::remove_file(&db_path);
+        std::fs::write(&reg_path, FOLLOWUP_REPO_TOML).expect("write fixture registry");
+        (db_path, reg_path)
+    }
+
+    /// `factory followup <task>` (gap 11's actuator): on a Merged row
+    /// carrying outcome regressions it creates the follow-up task in the
+    /// same repo — the prompt carries the original prompt and EVERY
+    /// observation — and appends `FollowUpProposed` under dedup
+    /// `followup:<task>`. Re-running prints the existing id and creates
+    /// nothing (the `cmd_cancel` idempotence pattern).
+    #[test]
+    fn cmd_followup_creates_the_task_then_dedups() {
+        let (db_path, reg_path) = followup_fixture("followup-act");
+        let store = Store::open(&db_path).expect("open temp store");
+        let orig = seed_merged_row(&store, "the original prompt", "followrepo");
+        seed_regression(&store, orig, "cafe1234", "reverted by follow-up commit");
+        seed_regression(
+            &store,
+            orig,
+            "beef5678",
+            "CI regression on the touched files",
+        );
+        let before = store.all_tasks().unwrap().len();
+
+        let mut buf = Vec::new();
+        cmd_followup(
+            Some(db_path.clone()),
+            orig,
+            Some(reg_path.clone()),
+            &mut buf,
+        );
+        let text = String::from_utf8(buf).expect("utf8");
+        // The proposal marker on the regressed row carries the new id,
+        // under the plan's dedup key.
+        let rec = store
+            .replay(orig)
+            .unwrap()
+            .into_iter()
+            .find(|r| matches!(r.event, TaskEvent::FollowUpProposed { .. }))
+            .expect("FollowUpProposed on the regressed row");
+        assert_eq!(rec.dedup_key, format!("followup:{orig}"));
+        let proposed = match &rec.event {
+            TaskEvent::FollowUpProposed { followup_task_id } => *followup_task_id,
+            _ => unreachable!(),
+        };
+        assert_ne!(proposed, orig);
+        assert!(
+            text.contains(&format!("follow-up proposed as task {proposed}")),
+            "{text}"
+        );
+        assert!(text.contains("factory approve"), "{text}");
+        // The new row: same repo, plain `Received` (the daemon plans it).
+        let row = store
+            .all_tasks()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == proposed)
+            .expect("new row");
+        assert_eq!(row.repo, "followrepo");
+        assert_eq!(row.state, TaskState::Received);
+        // The drafted prompt: original prompt + every observation summary.
+        let prompt = store.task_prompt(proposed).unwrap();
+        assert!(prompt.contains("the original prompt"), "{prompt}");
+        assert!(prompt.contains("reverted by follow-up commit"), "{prompt}");
+        assert!(
+            prompt.contains("CI regression on the touched files"),
+            "{prompt}"
+        );
+        assert!(prompt.contains(&format!("task {orig}")), "{prompt}");
+        // The regressed row stays Merged, terminal.
+        assert_eq!(store.project(orig).unwrap().state, TaskState::Merged);
+
+        // Idempotent re-run: the existing id, no second task.
+        let mut buf = Vec::new();
+        cmd_followup(
+            Some(db_path.clone()),
+            orig,
+            Some(reg_path.clone()),
+            &mut buf,
+        );
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(
+            text.contains(&format!(
+                "task {orig}: follow-up already proposed as task {proposed}"
+            )),
+            "{text}"
+        );
+        assert_eq!(
+            store.all_tasks().unwrap().len(),
+            before + 1,
+            "no second task"
+        );
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+        }
+        let _ = std::fs::remove_file(&reg_path);
+    }
+
+    /// `factory followups`: the proposal list — the pending row gets its
+    /// block (observations + drafted prompt + propose line); proposed,
+    /// non-merged, and regression-free rows are excluded; an empty store
+    /// prints the empty case.
+    #[test]
+    fn cmd_followups_lists_pending_proposals_only() {
+        let (db_path, reg_path) = followup_fixture("followup-list");
+        let store = Store::open(&db_path).expect("open temp store");
+        // Empty store: the empty case.
+        let mut buf = Vec::new();
+        cmd_followups(Some(db_path.clone()), &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert_eq!(text.trim(), "no pending follow-up proposals");
+        // The pending row: merged + regressed, no proposal.
+        let pending = seed_merged_row(&store, "pending prompt", "followrepo");
+        seed_regression(&store, pending, "cafe1234", "reverted by follow-up commit");
+        // Excluded: merged + regressed + ALREADY proposed.
+        let proposed_row = seed_merged_row(&store, "proposed prompt", "followrepo");
+        seed_regression(
+            &store,
+            proposed_row,
+            "cafe1234",
+            "reverted by follow-up commit",
+        );
+        store
+            .record(
+                proposed_row,
+                &TaskEvent::FollowUpProposed {
+                    followup_task_id: proposed_row + 100,
+                },
+                &format!("followup:{proposed_row}"),
+            )
+            .unwrap();
+        // Excluded: merged, no regression.
+        let clean = seed_merged_row(&store, "clean prompt", "followrepo");
+        assert_eq!(store.project(clean).unwrap().state, TaskState::Merged);
+        // Excluded: not merged.
+        let received = store.create_task("plain prompt", "followrepo").unwrap();
+        assert_eq!(store.project(received).unwrap().state, TaskState::Received);
+
+        let mut buf = Vec::new();
+        cmd_followups(Some(db_path.clone()), &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        // The pending row is listed with its observations and draft.
+        assert!(
+            text.contains(&format!(
+                "task {pending} (followrepo): 1 outcome regression(s), no follow-up proposed"
+            )),
+            "{text}"
+        );
+        assert!(text.contains("reverted by follow-up commit"), "{text}");
+        assert!(text.contains("Follow-up for task"), "{text}");
+        assert!(text.contains("pending prompt"), "{text}");
+        assert!(
+            text.contains(&format!("propose: factory followup {pending}")),
+            "{text}"
+        );
+        // The excluded rows render no block.
+        assert!(!text.contains("proposed prompt"), "{text}");
+        assert!(!text.contains("clean prompt"), "{text}");
+        assert!(!text.contains("plain prompt"), "{text}");
+        assert!(!text.contains("no pending follow-up proposals"), "{text}");
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+        }
+        let _ = std::fs::remove_file(&reg_path);
+    }
+
+    /// The refusal gates (nothing written on any path): unknown id; row
+    /// not Merged; Merged without a regression; repo absent from the
+    /// registry; the closed self-modification gate against the factory's
+    /// own entry; plus the already-proposed verdict. `cmd_followup` dies
+    /// on a refusal (process exit), so the cases are asserted at the
+    /// `followup_gates` walk the command runs — the same discipline as
+    /// the takeover tests.
+    #[test]
+    fn followup_refusals_write_nothing() {
+        let (db_path, reg_path) = followup_fixture("followup-refuse");
+        let store = Store::open(&db_path).expect("open temp store");
+        let cfg = Some(reg_path.clone());
+        // Fixture setup (these writes are setup, not the verb's).
+        let received = store.create_task("plain", "followrepo").unwrap();
+        let clean = seed_merged_row(&store, "clean prompt", "followrepo");
+        let orphan = seed_merged_row(&store, "orphan prompt", "nosuchrepo");
+        let factory_row = seed_merged_row(&store, "factory probe", "selfrepo");
+        let regressed = seed_merged_row(&store, "regressed prompt", "followrepo");
+        seed_regression(&store, regressed, "cafe1234", "reverted");
+        let before = store.all_tasks().unwrap().len();
+
+        // Unknown id.
+        match followup_gates(&store, 999, cfg.clone()) {
+            FollowupGate::Refuse(reason) => {
+                assert!(reason.contains("no such task"), "{reason}")
+            }
+            other => panic!("expected refusal, got {other:?}"),
+        }
+        // Row not Merged.
+        match followup_gates(&store, received, cfg.clone()) {
+            FollowupGate::Refuse(reason) => {
+                assert!(reason.contains("not Merged"), "{reason}")
+            }
+            other => panic!("expected refusal, got {other:?}"),
+        }
+        // Merged without a regression.
+        match followup_gates(&store, clean, cfg.clone()) {
+            FollowupGate::Refuse(reason) => {
+                assert!(reason.contains("no outcome_regression"), "{reason}")
+            }
+            other => panic!("expected refusal, got {other:?}"),
+        }
+        // Repo absent from the registry.
+        match followup_gates(&store, orphan, cfg.clone()) {
+            FollowupGate::Refuse(reason) => {
+                assert!(reason.contains("not in registry"), "{reason}")
+            }
+            other => panic!("expected refusal, got {other:?}"),
+        }
+        // The closed self-modification gate (factory entry, no [settings]).
+        match followup_gates(&store, factory_row, cfg.clone()) {
+            FollowupGate::Refuse(reason) => {
+                assert!(reason.contains("self-modification gate"), "{reason}")
+            }
+            other => panic!("expected refusal, got {other:?}"),
+        }
+        // The happy gate still passes on the regressed row.
+        match followup_gates(&store, regressed, cfg.clone()) {
+            FollowupGate::Go(facts) => {
+                assert_eq!(facts.repo, "followrepo");
+                assert_eq!(facts.observations.len(), 1);
+            }
+            other => panic!("expected Go, got {other:?}"),
+        }
+        // Already proposed: the gate reports the existing id, no write.
+        store
+            .record(
+                regressed,
+                &TaskEvent::FollowUpProposed {
+                    followup_task_id: 77,
+                },
+                &format!("followup:{regressed}"),
+            )
+            .unwrap();
+        match followup_gates(&store, regressed, cfg.clone()) {
+            FollowupGate::AlreadyProposed { followup_task_id } => {
+                assert_eq!(followup_task_id, 77)
+            }
+            other => panic!("expected AlreadyProposed, got {other:?}"),
+        }
+        // No gate walk wrote a task (the marker record is an event row).
+        assert_eq!(store.all_tasks().unwrap().len(), before);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+        }
+        let _ = std::fs::remove_file(&reg_path);
     }
 }
