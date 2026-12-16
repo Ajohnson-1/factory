@@ -1,4 +1,4 @@
-<!-- factory task 47 · plan-hash 2715fe62321499f1d904b05239950b0674dcaeba0893471df17619f4b88b83d2 · tier Tier3 -->
+<!-- factory task 47 · plan-hash bfab86cc09bd6f83765074967f4ff1a9d184aff86a08a535a11b831ebabed1fe · tier Tier3 -->
 
 # Add human-alignment labeling pack and judge TPR/TNR report
 
@@ -143,4 +143,8 @@ Still needs a human (stated precisely, per the task):
 - `make alignment ARGS='eval/laya-x.jsonl report'` runs the report through the runner image (host network + key mount, mirroring `make judge`); Makefile target documented in docs/usage-examples.md §9
 - .gitignore ignores eval/alignment/packets/ and alignment report TSVs while labels.jsonl/RUBRIC.md/README.md stay tracked; `pack` writes worksheet + inbox TSV for eval/laya-x.jsonl and prints labeled-vs-target-100 progress
 - PR body carries a `Protected paths:` declaration listing scripts/**, Makefile, crates/factory-store/** (check_pr_policy.py marker discipline)
+
+## Scope extension (approved drift)
+
+- `pr-assets/human-alignment/alignment-loop.svg`
 

@@ -42,9 +42,10 @@ files.
   machine row. Machine seeds are provisional ground truth a human can
   override — write a human row and it wins, in any file order.
 - **Machine rows are derived data**: `seed` regenerates them wholesale from
-  the given export (their `labeled_at` is the seed run). Re-running seed is
-  idempotent at the row-set level. **Human rows are append-only and never
-  machine-touched.**
+  the given export. Re-running seed on an unchanged export is byte-stable —
+  a machine row whose content did not change keeps its original
+  `labeled_at`; a row whose content changed (export refresh) gets a fresh
+  one. **Human rows are append-only and never machine-touched.**
 - `provenance` on machine rows carries the outcome-sensor evidence
   (`observed_sha` for FAIL; `merged_at`/`watch_days`/`window_elapsed` for
   PASS; `provisional: true` while the 7-day watch window is open).

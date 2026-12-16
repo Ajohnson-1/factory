@@ -323,6 +323,55 @@ class SeedTests(AlignmentTestCase):
         self.assertEqual(eff[(1, "regression_risk")]["label"], "PASS")
         self.assertEqual(eff[(1, "regression_risk")]["label_kind"], "machine")
 
+    def test_reseed_of_unchanged_export_is_byte_stable(self):
+        """Acceptance: re-running seed on an unchanged export adds nothing —
+        not even timestamp churn. labels.jsonl is tracked, so a
+        timestamp-only rewrite would dirty the tree (self-driver
+        dirty-check); unchanged rows keep their original labeled_at."""
+        self.write_export([make_record(
+            1, merged_at=iso_days_ago(14),
+            findings=[make_finding(11, cls="false_positive",
+                                   reclassified_by="stirmmy")])])
+        self.run_main(["seed", self.export_path])
+        with open(self.labels_path, "rb") as fh:
+            first_labels = fh.read()
+        with open(self.finding_labels_path, "rb") as fh:
+            first_findings = fh.read()
+        self.run_main(["seed", self.export_path])
+        with open(self.labels_path, "rb") as fh:
+            self.assertEqual(fh.read(), first_labels,
+                             "labels.jsonl must be byte-identical on re-seed")
+        with open(self.finding_labels_path, "rb") as fh:
+            self.assertEqual(fh.read(), first_findings,
+                             "finding-labels.jsonl must be byte-identical "
+                             "on re-seed")
+
+    def test_changed_seed_content_gets_a_fresh_timestamp(self):
+        """Carryover is for IDENTICAL rows only: a row whose content
+        actually changed on export refresh must not keep a stale timestamp."""
+        old_row = {
+            "task_id": 1, "question": "regression_risk", "label": "PASS",
+            "labeler": ja.MACHINE_LABELER, "label_kind": "machine",
+            "provenance": {"merged_at": iso_days_ago(14), "watch_days": 7,
+                           "window_elapsed": True},
+            "split": ja.split_for(1), "labeled_at": "2020-01-01T00:00:00Z",
+            "rubric": "v1",
+        }
+        ja.write_jsonl(self.labels_path, [old_row])
+        # Identical content -> the old timestamp carries over.
+        self.write_export([make_record(1, merged_at=iso_days_ago(14))])
+        self.run_main(["seed", self.export_path])
+        self.assertEqual(self.read_labels()[0]["labeled_at"],
+                         "2020-01-01T00:00:00Z")
+        # Content changed (a regression appeared) -> fresh timestamp.
+        self.write_export([make_record(
+            1, merged_at=iso_days_ago(14),
+            regressions=[{"observed_sha": "x", "summary": "s"}])])
+        self.run_main(["seed", self.export_path])
+        row = self.read_labels()[0]
+        self.assertEqual(row["label"], "FAIL")
+        self.assertNotEqual(row["labeled_at"], "2020-01-01T00:00:00Z")
+
     def test_seed_prints_the_honest_counts(self):
         self.seed([make_record(1, merged_at=iso_days_ago(14)),
                    make_record(2, merged_at=iso_days_ago(1)),

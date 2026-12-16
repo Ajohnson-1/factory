@@ -427,21 +427,54 @@ def seed_machine_labels(records, registry, now=None):
     return machine_rows, finding_rows, stats
 
 
+def _carry_stable_labeled_at(new_rows, existing_rows, key_fields, kind=None):
+    """Byte-stable re-seed: a regenerated row that is identical to an
+    existing row except for `labeled_at` keeps the existing timestamp, so
+    re-running `seed` on an unchanged export never dirties the tracked label
+    files (labels.jsonl is tracked — timestamp-only churn would trip the
+    self-driver dirty-check). A row whose content actually changed (export
+    refresh altered the seed) gets a fresh timestamp."""
+    if not existing_rows:
+        return
+
+    def strip(row):
+        return {k: v for k, v in row.items() if k != "labeled_at"}
+
+    by_key = {}
+    for row in existing_rows:
+        if kind is not None and row.get("label_kind") != kind:
+            continue
+        by_key[tuple(row.get(field) for field in key_fields)] = row
+    for row in new_rows:
+        old = by_key.get(tuple(row.get(field) for field in key_fields))
+        if old is not None and strip(old) == strip(row):
+            row["labeled_at"] = old.get("labeled_at", row["labeled_at"])
+
+
 def cmd_seed(args):
     records = read_records(args.export)
     registry = load_registry()
     machine_rows, finding_rows, stats = seed_machine_labels(records, registry)
     existing = read_jsonl_rows(LABELS_PATH)
     human_rows = [row for row in existing if row.get("label_kind") == "human"]
-    # Machine rows regenerate wholesale (derived data; labeled_at is this
-    # run); human rows persist untouched — the code-level guarantee that
-    # machine passes never rewrite a human judgment.
+    # Machine rows regenerate wholesale (derived data); human rows persist
+    # untouched — the code-level guarantee that machine passes never rewrite
+    # a human judgment. Unchanged machine rows keep their original
+    # labeled_at so re-seeding an unchanged export is byte-stable.
+    machine_existing = [row for row in existing
+                        if row.get("label_kind") == "machine"]
+    _carry_stable_labeled_at(machine_rows, machine_existing,
+                             ("task_id", "question"), kind="machine")
     write_jsonl(LABELS_PATH, human_rows + machine_rows)
     # finding-labels.jsonl derives wholesale from the export (the human
     # action lives in the store's reclassified_by stamp; this file only
     # surfaces it). Written when the export carries reclassified findings;
-    # otherwise left as-is (absent for the committed export).
+    # otherwise left as-is (absent for the committed export). Same
+    # timestamp carryover for byte-stability.
     if finding_rows:
+        _carry_stable_labeled_at(
+            finding_rows, read_jsonl_rows(FINDING_LABELS_PATH),
+            ("task_id", "finding_id"))
         write_jsonl(FINDING_LABELS_PATH, finding_rows)
     print("seed: %d task(s) read from %s" % (len(records), args.export))
     print("seed: %d machine regression_risk row(s) — %d FAIL (observed "
