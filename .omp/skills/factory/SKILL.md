@@ -2,6 +2,7 @@
 name: factory
 description: Use when operating the factory repo — building/testing via make gates, driving the daemon and cli, eval/judge, egress smoke, runner image, and the docs→Trilium upkeep loop. Everything runs in containers; nothing installs on the host.
 ---
+<!-- Twin: `skills/factory/SKILL.md` is the staged copy mounted read-only at `/skills` into opted-in task containers (P3.10). Keep the two copies in sync when editing. -->
 
 # Factory repo operations
 

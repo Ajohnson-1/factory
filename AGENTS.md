@@ -27,6 +27,7 @@ CI-green PRs. Read `RewritePlan.md` before changing anything architectural.
 - Sandbox/credentials: `docs/specs/11A-*.md` + `crates/factory-exec/`
 - Per-repo facts (build/test commands, protected paths): `docs/onboarding/`
 - Reviewer ground truth: `review-guide/`
+- Factory-curated skill packages (staged read-only at `/skills` into opted-in task containers): `skills/`
 
 ## Docs, memory & Trilium
 
