@@ -1,4 +1,4 @@
-<!-- factory task 48 · plan-hash d499a0d6115402dfe11b1cf9507efdbbb343618dbab77a2207e0e3d1fe17e79b · tier Tier3 -->
+<!-- factory task 48 · plan-hash 1dcc5b014199f8d3dac4dc552131ddcd7e956fa9e5463e4ce1f0034011b64686 · tier Tier3 -->
 
 # Add a black-box user-testing validator role to review rounds
 
@@ -178,4 +178,8 @@ flowchart TD
 - config/repos.toml parses (tomllib) and the discordmod reviewers list ends with "user-testing"; the factory and discord-bot reviewer lists are unchanged
 - docs/specs/8A §6, the repo.rs reviewers doc comment, and the sqlite.rs overhead_stats doc table all name the user-testing domain
 - The PR body declares all six matched protected patterns (config/repos.toml, crates/factory-core/**, crates/factory-orchestrator/**, crates/factory-store/**, docs/specs/**, crates/factory-agent/**) under the Protected paths: marker so the policy-recheck CI job passes
+
+## Scope extension (approved drift)
+
+- `pr-assets/user-testing-role/user-testing-round.svg`
 
