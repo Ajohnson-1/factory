@@ -8,9 +8,10 @@ runs[], findings[], verdicts[], escalations[], outcome_regressions[].
 For each task record, build ONE judge input (task digest: prompt, tier, final
 state, outcome_regressions as the ground-truth label, scope-drift/escalation
 event counts derived from events[], findings+verdicts severity summary, plan
-version count) and send it to the live OpenJev decision model over the omlx
-`/v1/systemone` endpoint. One TSV line per task goes to stdout and to
-eval/judge-report-<utcstamp>.tsv.
+version count, run-cost totals tokens_total/duration_secs_total — unknown
+when NO run carries the field, never zero) and send it to the live OpenJev
+decision model over the omlx `/v1/systemone` endpoint. One TSV line per task
+goes to stdout and to eval/judge-report-<utcstamp>.tsv.
 
 Decision-model contract (probed live 2026-12-08, POST /v1/systemone):
 
@@ -134,8 +135,9 @@ SCORE_FIELDS = (("quality", QUALITY_CRITERIA),
                 ("regression_risk", RISK_CRITERIA))
 
 TSV_COLUMNS = [
-    "task_id", "repo", "tier", "state", "quality",
-    "plan_accuracy", "regression_risk", "verdict", "rationale",
+    "task_id", "repo", "tier", "state",
+    "tokens_total", "duration_secs_total",
+    "quality", "plan_accuracy", "regression_risk", "verdict", "rationale",
 ]
 
 
@@ -199,9 +201,30 @@ def summarize_verdicts(verdicts):
     return counts
 
 
+def summarize_run_usage(runs):
+    """Task-level token + wall-clock totals over the export's runs[].
+
+    Unknown never renders as zero: a field NO run carries stays None —
+    pre-2026-12-15 exports carry no `duration_secs` key at all, and
+    unfinished runs carry nulls; mixed coverage sums the runs that do
+    carry it. Booleans are rejected (`True` would otherwise sum as 1).
+    """
+    totals = {"tokens": None, "duration_secs": None}
+    for run in runs or []:
+        if not isinstance(run, dict):
+            continue
+        for key in totals:
+            value = run.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            totals[key] = value if totals[key] is None else totals[key] + value
+    return totals["tokens"], totals["duration_secs"]
+
+
 def build_digest(record):
     """Fixed record digest: one per task; weights NEVER appear here."""
     drift, escalations_from_events = derive_event_counts(record)
+    tokens_total, duration_secs_total = summarize_run_usage(record.get("runs"))
     return {
         "task_id": record.get("task_id"),
         "repo": record.get("repo"),
@@ -216,6 +239,8 @@ def build_digest(record):
         "verdicts_summary": summarize_verdicts(record.get("verdicts")),
         "plan_version_count": len(record.get("plan_versions") or []),
         "run_count": len(record.get("runs") or []),
+        "tokens_total": tokens_total,
+        "duration_secs_total": duration_secs_total,
     }
 
 
@@ -396,6 +421,11 @@ def tsv_cell(value):
     return str(value).replace("\t", " ").replace("\r", " ").replace("\n", " ")
 
 
+def tsv_number(value):
+    """Numeric TSV cell: unknown (None) renders empty, never "None"."""
+    return "" if value is None else tsv_cell(value)
+
+
 def read_records(path):
     records = []
     with open(path, "r", encoding="utf-8") as fh:
@@ -468,6 +498,8 @@ def main(argv=None):
             "repo": record.get("repo", ""),
             "tier": record.get("tier", ""),
             "state": record.get("state", ""),
+            "tokens_total": tsv_number(digest["tokens_total"]),
+            "duration_secs_total": tsv_number(digest["duration_secs_total"]),
         }
         row.update(score)
         if args.post_hoc:

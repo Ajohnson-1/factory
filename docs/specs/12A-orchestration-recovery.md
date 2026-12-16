@@ -90,7 +90,10 @@ closed from open). The daemon never merges; a human merges, on every repo.
 One JSONL line per task: the full event log (the `Recorded` rows verbatim —
 `seq`/`dedup_key`/`at` envelope around the event payload), the projected
 state, plan versions, run rows, findings, verdicts, escalation summaries,
-and the outcome labels above. **Traces ship as REFERENCES, not bodies**: the
+and the outcome labels above. Run rows also carry `duration_secs`
+(2026-12-15, G12): the wall-clock seconds from `started_at` to `finished_at`
+recorded at finish — unknown (null) for rows finished before this change and
+for runs never finished. **Traces ship as REFERENCES, not bodies**: the
 run rows carry `trace_path` — the path of the redacted trace file on the
 daemon host (redacted at write time, 11A §6) — and the dataset itself
 embeds the path, never the trace content. That is the deliberate reading of

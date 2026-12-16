@@ -83,7 +83,8 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     tokens       INTEGER,
     tool_calls   INTEGER,
     started_at   TEXT    NOT NULL,
-    finished_at  TEXT
+    finished_at  TEXT,
+    duration_secs INTEGER
 );";
 
 const DDL_ESCALATIONS: &str = "
@@ -209,6 +210,19 @@ const PLAN_ADDED_COLUMNS: [(&str, &str); 1] = [(
     "ALTER TABLE plan_versions ADD COLUMN protected_path_decls TEXT NOT NULL DEFAULT '[]'",
 )];
 
+/// G12 column added to the pre-G12 `agent_runs` shape: per-run wall-clock
+/// duration (seconds) recorded at finish. Fresh DBs get it from
+/// `DDL_AGENT_RUNS` — deliberately the LAST column there, because
+/// `ALTER TABLE ADD COLUMN` appends at the end on migrated DBs and
+/// `map_run_row` reads the positional SELECTs by index (the `tasks`
+/// DDL-vs-append position mismatch is the trap this avoids). Older DBs
+/// get it via idempotent `ALTER TABLE` in `Store::open`; old rows read
+/// NULL (unknown, never zero).
+const RUN_ADDED_COLUMNS: [(&str, &str); 1] = [(
+    "duration_secs",
+    "ALTER TABLE agent_runs ADD COLUMN duration_secs INTEGER",
+)];
+
 /// Terminal projection states (`TaskState::is_terminal`): excluded from
 /// `open_tasks`.
 const TERMINAL_NAMES: [TaskState; 3] =
@@ -313,6 +327,10 @@ pub struct RunRow {
     pub tool_calls: Option<i64>,
     pub started_at: String,
     pub finished_at: Option<String>,
+    /// Wall-clock seconds from `started_at` to `finished_at`, recorded by
+    /// `finish_run` (G12). `None` for a run never finished and for rows
+    /// finished before the column existed — unknown, never zero.
+    pub duration_secs: Option<i64>,
 }
 
 /// One GitHub check-run observation for the current head, as the poller
@@ -381,6 +399,7 @@ impl Store {
         ))?;
         migrate_tasks(&conn)?;
         migrate_plan_versions(&conn)?;
+        migrate_agent_runs(&conn)?;
         cleanup_legacy_token_mints(&conn)?;
         Ok(Store {
             conn: Arc::new(Mutex::new(conn)),
@@ -806,7 +825,10 @@ impl Store {
     }
 
     /// Close a run row with its outcome; `detail` carries the
-    /// InterruptReason/FailureKind JSON when set.
+    /// InterruptReason/FailureKind JSON when set. Also records the run's
+    /// wall-clock duration (`duration_secs`, G12) from `started_at` to
+    /// now — missing run or unparseable `started_at` degrades to a NULL
+    /// duration: accounting never fails a run.
     #[allow(clippy::too_many_arguments)]
     pub fn finish_run(
         &self,
@@ -818,9 +840,24 @@ impl Store {
         tool_calls: Option<i64>,
     ) -> Result<(), StoreError> {
         let conn = self.conn()?;
+        // Wall-clock at finish (G12): computed Rust-side like usage()'s
+        // task-age wall clock (no julianday/SQL-time precedent in the
+        // store). Row lifetime = dispatch→close: factory-observed
+        // wall-clock, orchestration overhead included.
+        let started: Option<String> = conn
+            .query_row(
+                "SELECT started_at FROM agent_runs WHERE run_id = ?1",
+                params![run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let duration_secs = started
+            .as_deref()
+            .and_then(|s| parse_ts(s).ok())
+            .map(|started| (Utc::now() - started).num_seconds().max(0));
         conn.execute(
             "UPDATE agent_runs SET status = ?2, detail = ?3, trace_path = ?4, tokens = ?5, \
-             tool_calls = ?6, finished_at = ?7 WHERE run_id = ?1",
+             tool_calls = ?6, finished_at = ?7, duration_secs = ?8 WHERE run_id = ?1",
             params![
                 run_id,
                 status.as_str(),
@@ -829,6 +866,7 @@ impl Store {
                 tokens,
                 tool_calls,
                 Utc::now().to_rfc3339(),
+                duration_secs,
             ],
         )?;
         Ok(())
@@ -839,7 +877,7 @@ impl Store {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
             "SELECT run_id, task_id, attempt, role, status, detail, trace_path, tokens, \
-             tool_calls, started_at, finished_at \
+             tool_calls, started_at, finished_at, duration_secs \
              FROM agent_runs WHERE task_id = ?1 AND status = 'running' ORDER BY started_at, run_id",
         )?;
         let rows = stmt
@@ -877,11 +915,12 @@ impl Store {
     /// persisted; `ci_reruns`/`pr_updates`/`review_round` are real columns).
     pub fn usage(&self, task_id: u64) -> Result<Usage, StoreError> {
         let conn = self.conn()?;
-        let (tokens, tool_calls): (i64, i64) = conn.query_row(
-            "SELECT COALESCE(SUM(tokens), 0), COALESCE(SUM(tool_calls), 0) \
+        let (tokens, tool_calls, run_wall): (i64, i64, i64) = conn.query_row(
+            "SELECT COALESCE(SUM(tokens), 0), COALESCE(SUM(tool_calls), 0), \
+             COALESCE(SUM(duration_secs), 0) \
              FROM agent_runs WHERE task_id = ?1",
             params![task_id as i64],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         let invocations: i64 = conn.query_row(
             "SELECT COUNT(*) FROM agent_runs WHERE task_id = ?1",
@@ -901,6 +940,7 @@ impl Store {
         Ok(Usage {
             tokens: tokens.max(0) as u64,
             wall_clock_secs: wall,
+            run_wall_clock_secs: run_wall.max(0) as u64,
             agent_invocations: invocations.max(0) as u64,
             tool_calls: tool_calls.max(0) as u64,
             ci_reruns: ci_reruns.max(0) as u64,
@@ -910,18 +950,23 @@ impl Store {
         })
     }
 
-    /// Per-stage token/tool-call breakdown for one task — the "usage by
-    /// stage" view: planner vs implementer vs each reviewer vs pr-agent, the
-    /// separation `usage()`'s single aggregate hides. Unfinished runs (NULL
-    /// tokens) contribute zero, never vanish. Ordered by tokens descending.
-    /// Returns `(role, tokens, tool_calls, run_count)`.
+    /// Per-stage token/tool-call/wall-clock breakdown for one task — the
+    /// "usage by stage" view: planner vs implementer vs each reviewer vs
+    /// pr-agent, the separation `usage()`'s single aggregate hides.
+    /// Unfinished runs (NULL tokens, NULL duration) contribute zero, never
+    /// vanish. Ordered by tokens descending. Returns
+    /// `(role, tokens, tool_calls, duration_secs, run_count)`.
+    // The 5-tuple is the plan's per-role view shape (G12); a named struct
+    // would be churn for a test-only consumer.
+    #[allow(clippy::type_complexity)]
     pub fn token_breakdown(
         &self,
         task_id: u64,
-    ) -> Result<Vec<(String, i64, i64, i64)>, StoreError> {
+    ) -> Result<Vec<(String, i64, i64, i64, i64)>, StoreError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT role, COALESCE(SUM(tokens), 0), COALESCE(SUM(tool_calls), 0), COUNT(*) \
+            "SELECT role, COALESCE(SUM(tokens), 0), COALESCE(SUM(tool_calls), 0), \
+             COALESCE(SUM(duration_secs), 0), COUNT(*) \
              FROM agent_runs WHERE task_id = ?1 \
              GROUP BY role ORDER BY COALESCE(SUM(tokens), 0) DESC",
         )?;
@@ -932,6 +977,7 @@ impl Store {
                     row.get::<_, i64>(1)?,
                     row.get::<_, i64>(2)?,
                     row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1030,7 +1076,7 @@ impl Store {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
             "SELECT run_id, task_id, attempt, role, status, detail, trace_path, tokens, \
-             tool_calls, started_at, finished_at \
+             tool_calls, started_at, finished_at, duration_secs \
              FROM agent_runs WHERE task_id = ?1 ORDER BY attempt, run_id",
         )?;
         let rows = stmt
@@ -2099,6 +2145,7 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
         tool_calls: row.get(8)?,
         started_at: row.get(9)?,
         finished_at: row.get(10)?,
+        duration_secs: row.get(11)?,
     })
 }
 
@@ -2383,6 +2430,13 @@ fn migrate_plan_versions(conn: &Connection) -> Result<(), StoreError> {
     migrate_columns(conn, "plan_versions", &PLAN_ADDED_COLUMNS)
 }
 
+/// Same idempotent `ADD COLUMN` pattern for `agent_runs` (G12:
+/// `duration_secs`, per-run wall-clock). Old rows keep the column's
+/// implicit NULL default — unknown, never backfilled as zero.
+fn migrate_agent_runs(conn: &Connection) -> Result<(), StoreError> {
+    migrate_columns(conn, "agent_runs", &RUN_ADDED_COLUMNS)
+}
+
 /// `PRAGMA table_info(<table>)` says what exists; everything in `added` that
 /// is missing gets its `ALTER TABLE` (which backfills existing rows with the
 /// column's declared default). Idempotent: a fresh DB matches the DDL and
@@ -2510,6 +2564,19 @@ mod tests {
                 let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
             }
         }
+    }
+
+    /// Raw-overwrite a run's `started_at` to `age` ago (the redaction.rs
+    /// helper pattern): the duration `finish_run` records is then the
+    /// run's own backdated lifetime.
+    fn backdate_started(store: &Store, run_id: &str, age: TimeDelta) {
+        let at = (Utc::now() - age).to_rfc3339();
+        let conn = store.conn().unwrap();
+        conn.execute(
+            "UPDATE agent_runs SET started_at = ?1 WHERE run_id = ?2",
+            params![at, run_id],
+        )
+        .unwrap();
     }
 
     /// Received → AwaitingPlanApproval with plan v1 stored + recorded.
@@ -3193,9 +3260,18 @@ mod tests {
         let id = store.create_task("p", "r").unwrap();
         // planner / implementer (one completed, one interrupted with NULL
         // usage) / security — the per-stage split `usage()`'s total hides.
+        // `started_at` is backdated before each finish (the G12 duration is
+        // then the run's own backdated lifetime, ± a second of test wall
+        // time); implementer-2 finishes immediately with NULL usage, so it
+        // contributes ~zero duration.
         store
             .start_run(id, "factory-task1-planner-1", 1, "planner")
             .unwrap();
+        backdate_started(
+            &store,
+            "factory-task1-planner-1",
+            TimeDelta::try_hours(2).unwrap(),
+        );
         store
             .finish_run(
                 "factory-task1-planner-1",
@@ -3209,6 +3285,11 @@ mod tests {
         store
             .start_run(id, "factory-task1-implementer-1", 1, "implementer")
             .unwrap();
+        backdate_started(
+            &store,
+            "factory-task1-implementer-1",
+            TimeDelta::try_hours(1).unwrap(),
+        );
         store
             .finish_run(
                 "factory-task1-implementer-1",
@@ -3235,6 +3316,11 @@ mod tests {
         store
             .start_run(id, "factory-task1-security-1", 1, "security")
             .unwrap();
+        backdate_started(
+            &store,
+            "factory-task1-security-1",
+            TimeDelta::try_minutes(30).unwrap(),
+        );
         store
             .finish_run(
                 "factory-task1-security-1",
@@ -3250,10 +3336,36 @@ mod tests {
         let bd = store.token_breakdown(id).unwrap();
         assert_eq!(bd.len(), 3, "one row per role");
         // Tokens descending; the NULL-usage interrupted run adds zero tokens
-        // but still counts as an implementer run (2).
-        assert_eq!(bd[0], ("implementer".to_string(), 5000, 20, 2));
-        assert_eq!(bd[1], ("planner".to_string(), 1000, 5, 1));
-        assert_eq!(bd[2], ("security".to_string(), 800, 3, 1));
+        // and ~zero duration but still counts as an implementer run (2).
+        assert_eq!(bd[0].0, "implementer");
+        assert_eq!((bd[0].1, bd[0].2, bd[0].4), (5000, 20, 2));
+        assert!(
+            (3500..=3701).contains(&bd[0].3),
+            "1 h backdate + an immediate finish: {}",
+            bd[0].3
+        );
+        assert_eq!(bd[1].0, "planner");
+        assert_eq!((bd[1].1, bd[1].2, bd[1].4), (1000, 5, 1));
+        assert!(
+            (7100..=7301).contains(&bd[1].3),
+            "2 h backdate: {}",
+            bd[1].3
+        );
+        assert_eq!(bd[2].0, "security");
+        assert_eq!((bd[2].1, bd[2].2, bd[2].4), (800, 3, 1));
+        assert!(
+            (1700..=1901).contains(&bd[2].3),
+            "30 m backdate: {}",
+            bd[2].3
+        );
+        // The usage aggregate carries the same wall clock: the sum over the
+        // finished runs (NULL durations coalesce to zero).
+        let u = store.usage(id).unwrap();
+        assert_eq!(
+            u.run_wall_clock_secs as i64,
+            bd[0].3 + bd[1].3 + bd[2].3,
+            "run_wall_clock_secs is the sum of finished-run durations"
+        );
     }
 
     // ---- M3: CI states, findings, verdicts, escalations, head ----
@@ -4101,6 +4213,97 @@ CREATE TABLE IF NOT EXISTS plan_versions (
         assert_eq!(again.usage(1).unwrap().ci_reruns, 1, "migrated data intact");
     }
 
+    /// G12 migration: a pre-change `agent_runs` table (no duration_secs)
+    /// opens clean — old rows read duration NULL (unknown, never 0), a
+    /// fresh finish on the migrated DB writes Some, and a second open is
+    /// idempotent.
+    #[test]
+    fn agent_runs_migration_keeps_old_rows_unknown() {
+        const OLD_TASKS: &str = "
+CREATE TABLE IF NOT EXISTS tasks (
+    id               INTEGER PRIMARY KEY,
+    prompt           TEXT    NOT NULL,
+    repo             TEXT    NOT NULL,
+    state            TEXT    NOT NULL,
+    asked_from       TEXT,
+    pre_escalation   TEXT,
+    pre_takeover     TEXT,
+    review_round     INTEGER NOT NULL DEFAULT 0,
+    tier             TEXT,
+    lease_owner      TEXT,
+    lease_expires_at TEXT,
+    pr_number        INTEGER,
+    pr_url           TEXT,
+    pr_updates       INTEGER NOT NULL DEFAULT 0,
+    created_at       TEXT    NOT NULL
+);";
+        const OLD_AGENT_RUNS: &str = "
+CREATE TABLE IF NOT EXISTS agent_runs (
+    run_id       TEXT    PRIMARY KEY,
+    task_id      INTEGER NOT NULL,
+    attempt      INTEGER NOT NULL,
+    role         TEXT    NOT NULL,
+    status       TEXT    NOT NULL,
+    detail       TEXT,
+    trace_path   TEXT,
+    tokens       INTEGER,
+    tool_calls   INTEGER,
+    started_at   TEXT    NOT NULL,
+    finished_at  TEXT
+);";
+        let db = TempDb::new("run-migrate");
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = Connection::open(&db.0).unwrap();
+            conn.execute_batch(&format!("{OLD_TASKS}{OLD_AGENT_RUNS}"))
+                .unwrap();
+            conn.execute(
+                "INSERT INTO tasks (id, prompt, repo, state, review_round, pr_updates, created_at) \
+                 VALUES (1, 'old task', 'discordmod', 'Received', 0, 0, ?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO agent_runs \
+                 (run_id, task_id, attempt, role, status, tokens, tool_calls, started_at, finished_at) \
+                 VALUES ('old-run', 1, 1, 'implementer', 'completed', 999, 7, ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db.0).expect("open migrates the old run shape");
+        // The old row survives with its usage; its duration stays UNKNOWN.
+        let runs = store.runs_for(1).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].tokens, Some(999), "old usage intact");
+        assert_eq!(runs[0].duration_secs, None, "old row stays unknown");
+        assert_eq!(
+            store.usage(1).unwrap().run_wall_clock_secs,
+            0,
+            "NULL durations coalesce to zero in the aggregate"
+        );
+        // A new run on the migrated DB records duration like on a fresh one.
+        store.start_run(1, "new-run", 2, "implementer").unwrap();
+        store
+            .finish_run(
+                "new-run",
+                RunStatusName::Completed,
+                None,
+                None,
+                Some(5),
+                None,
+            )
+            .unwrap();
+        let runs = store.runs_for(1).unwrap();
+        assert!(runs[1].duration_secs.is_some_and(|d| d >= 0));
+        // Re-opening the migrated DB migrates zero columns (idempotent).
+        drop(store);
+        let again = Store::open(&db.0).expect("second open stays clean");
+        let runs = again.runs_for(1).unwrap();
+        assert_eq!(runs[0].duration_secs, None, "unknown stays unknown");
+        assert!(runs[1].duration_secs.is_some());
+    }
+
     #[test]
     fn open_cleans_up_legacy_token_mints_table_and_files() {
         // PR #34 review (upgrade residue): a pre-2026-12-11 DB carries
@@ -4658,6 +4861,68 @@ CREATE TABLE IF NOT EXISTS plan_versions (
         // Scoped per task: a fresh task sees none of these rows.
         let other = store.create_task("other", "r").unwrap();
         assert!(store.runs_for(other).unwrap().is_empty());
+    }
+
+    /// G12: a finished run records its wall clock — started_at backdated
+    /// 1 h comes out ≈3600 s; an immediate finish is Some(≥0); a run never
+    /// finished keeps NULL (unknown, never zero).
+    #[test]
+    fn finish_run_records_wall_clock_duration() {
+        let db = TempDb::new("run-duration");
+        let store = db.open();
+        let id = store.create_task("p", "r").unwrap();
+        store
+            .start_run(id, "factory-task1-implementer-1", 1, "implementer")
+            .unwrap();
+        backdate_started(
+            &store,
+            "factory-task1-implementer-1",
+            TimeDelta::try_hours(1).unwrap(),
+        );
+        store
+            .finish_run(
+                "factory-task1-implementer-1",
+                RunStatusName::Completed,
+                None,
+                None,
+                Some(10),
+                Some(1),
+            )
+            .unwrap();
+        let runs = store.runs_for(id).unwrap();
+        let d = runs[0]
+            .duration_secs
+            .expect("finished run records duration");
+        assert!(
+            (3500..=3700).contains(&d),
+            "started 1 h ago, duration {d} is the row's own lifetime"
+        );
+        // An immediate finish: small, non-negative, known.
+        store
+            .start_run(id, "factory-task1-implementer-2", 2, "implementer")
+            .unwrap();
+        store
+            .finish_run(
+                "factory-task1-implementer-2",
+                RunStatusName::Completed,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let runs = store.runs_for(id).unwrap();
+        assert!(
+            runs[1].duration_secs.is_some_and(|d| d >= 0),
+            "immediate finish: {:?}",
+            runs[1].duration_secs
+        );
+        // A run never finished keeps NULL — unknown, never zero.
+        store
+            .start_run(id, "factory-task1-implementer-3", 3, "implementer")
+            .unwrap();
+        let runs = store.runs_for(id).unwrap();
+        assert_eq!(runs[2].duration_secs, None);
     }
 
     /// Every version in version order — `latest_plan_version` answers
