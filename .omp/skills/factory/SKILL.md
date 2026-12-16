@@ -40,6 +40,7 @@ All gates run in `factory-runner-rust:local` with named volumes
 | `make cli ARGS='...'` | one-shot CLI against the daemon's shared SQLite volume (below) |
 | `make eval` | standing eval scan: fixtures (offline canaries), env (toolchain drift), cases (live OpenJev judge) |
 | `make judge ARGS='<file>.jsonl [--post-hoc --weights q,p,r]'` | score an exported laya dataset through the live OpenJev decision model (omlx `/v1/systemone`, 192.168.0.126:8088); bare `make judge` judges the newest `eval/laya-*.jsonl` |
+| `make prod-tranche [ARGS='--fraction 0.1']` | G9 sampled production tranche: export the live laya corpus, sample a fraction (default 5%, the midpoint of the course's 1-10% band), judge the sample through the fixed instrument; appends `eval/prod-tranche-summary.tsv` + dated report (weekly via the `factory-eval` loop) |
 | `make egress-smoke PROBE=<script.py>` | launch a container on `factory-task-net` behind the FACTORY-Egress chain and print what a task agent can see |
 | `make sync-trilium` | mirror repo docs + host omp memories → Trilium (edit-safe, see below) |
 
