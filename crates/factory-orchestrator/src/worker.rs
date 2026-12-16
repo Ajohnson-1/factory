@@ -2297,6 +2297,13 @@ impl Worker {
     /// nothing, and the DAEMON's latch stays clear: a GitHub blip on a
     /// closed task is not a state-machine fault, the same fault-vs-anomaly
     /// split as `tick`'s verify-fault arm.
+    /// The loop-closing half (gap 4): every `Some` observation ALSO
+    /// attempts an auto follow-up task — `create_followup_task` at
+    /// priority 1, origin-guarded to at most ONE per source — regardless
+    /// of the append's dedup outcome (the 12A §7 idempotent side effect:
+    /// the origin UNIQUE guard is the check-exists, a replay lands on the
+    /// existing artifact). The follow-up is a plain `Received` task: the
+    /// human plan-approval gate is its only proposal state.
     fn observe_merged_outcomes(
         &self,
         now: DateTime<Utc>,
@@ -2370,7 +2377,7 @@ impl Worker {
                         &self.store,
                         id,
                         TaskEvent::OutcomeRegression {
-                            observed_sha,
+                            observed_sha: observed_sha.clone(),
                             summary: summary.clone(),
                         },
                         &key,
@@ -2379,6 +2386,27 @@ impl Worker {
                         self.store
                             .write_escalation(id, "outcome_regression", &summary)?;
                         writeln!(out, "OUTCOME-REGRESSION task {id}: {summary}")?;
+                    }
+                    // Auto follow-up: attempted on EVERY observation,
+                    // appended or deduped — the 12A §7 crash-window close:
+                    // event committed then a crash before task creation,
+                    // restart re-runs the probe (the day-stamp is
+                    // process-local), the append dedups, the origin guard
+                    // is still free, the follow-up gets created. A
+                    // collided origin (restart re-observation, or a second
+                    // distinct-sha observation on a source that already
+                    // has its follow-up) is silent: the guard is the
+                    // loop guard, not an error.
+                    if let Some(new_id) = self.store.create_followup_task(
+                        &followup_prompt(id, pr_number, &observed_sha, &summary),
+                        &row.repo,
+                        id,
+                        &format!("followup:{id}:{observed_sha}"),
+                    )? {
+                        writeln!(
+                            out,
+                            "FOLLOWUP-CREATED task {new_id} for task {id}: {summary}"
+                        )?;
                     }
                 }
                 Ok(None) => {}
@@ -2679,6 +2707,22 @@ impl Worker {
     fn return_gh(&self, gh: GitHub) {
         let _ = self.gh.replace(gh);
     }
+}
+
+/// The auto follow-up prompt (the outcome-regression loop, 12A §2): pure,
+/// facts only, no agent judgment — the planner reads it cold. Names the
+/// source task, the PR number, the FULL observed sha, and the detector's
+/// one-line summary; the ask is to investigate what regressed on the
+/// merged work and land a fix or document why the observation stands,
+/// citing source + sha so the follow-up's own plan is traceable.
+fn followup_prompt(source_task: u64, pr_number: u64, observed_sha: &str, summary: &str) -> String {
+    format!(
+        "Post-merge outcome regression detected on task {source_task} (PR #{pr_number}): \
+         commit {observed_sha} touched the PR's changed files after the merge — \
+         {summary}. Investigate what regressed on the merged work; land a fix or \
+         document why the observed follow-up stands; cite task {source_task} and sha \
+         {observed_sha} in the plan."
+    )
 }
 
 /// Append one worker event; an illegal transition is an anomaly print (the
@@ -4529,6 +4573,11 @@ outcome_watch_days = 0
             "window expiry evicts the throttle entry"
         );
         assert_eq!(outcome_events(&store, expired), 0, "nothing recorded");
+        assert_eq!(
+            followup_rows(&db_path).len(),
+            0,
+            "no probe, no event, no follow-up: the opt-out covers the loop too"
+        );
         let _ = std::fs::remove_dir_all(&dir);
         clean(&db_path);
     }
@@ -4728,6 +4777,266 @@ outcome_watch_days = 0
             probe.last_call().map(|c| c.0),
             Some(25),
             "the probe sees the real PR number, not the synthetic zero"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    /// Every auto follow-up row in the DB, oldest first: `(id, prompt)`.
+    /// `origin_task_id IS NOT NULL` IS the follow-up marker — the
+    /// partial UNIQUE index keeps it one per source.
+    fn followup_rows(db_path: &std::path::Path) -> Vec<(u64, String)> {
+        let conn = rusqlite::Connection::open(db_path).expect("read conn");
+        let mut stmt = conn
+            .prepare("SELECT id, prompt FROM tasks WHERE origin_task_id IS NOT NULL ORDER BY id")
+            .expect("prepare");
+        stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?))
+        })
+        .expect("query")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("rows")
+    }
+
+    /// The stored `(priority, origin_task_id)` of one task row.
+    fn followup_columns(db_path: &std::path::Path, id: u64) -> (i64, Option<i64>) {
+        let conn = rusqlite::Connection::open(db_path).expect("read conn");
+        conn.query_row(
+            "SELECT priority, origin_task_id FROM tasks WHERE id = ?1",
+            rusqlite::params![id as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("row")
+    }
+
+    #[test]
+    fn outcome_regression_creates_one_prioritized_followup() {
+        // Gap 4, the loop closed: a `Some` observation fires the event +
+        // packet EXACTLY as before AND creates exactly one priority-1
+        // follow-up task at `Received` (the human plan-approval gate is
+        // its proposal state), origin-recorded, with the deterministic
+        // seed event and the FOLLOWUP-CREATED daemon line.
+        let (store, db_path) = temp_store("outcome-followup");
+        let merged_at = outcome_now();
+        let id = merged_task_at(&store, &db_path, "watched", merged_at);
+        let (mut worker, dir) = outcome_worker(&db_path, "outcome-followup");
+        let sha = "b".repeat(40);
+        let summary = format!(
+            "revert {}: one fixup commit touching 2 of the PR's files",
+            &sha[..7]
+        );
+        let probe = ScriptedProbe::new(Ok(Some((sha.clone(), summary.clone()))));
+        worker.outcome_probe = Box::new(probe.clone());
+        let mut o1 = Vec::new();
+        worker
+            .observe_merged_outcomes(merged_at + TimeDelta::hours(1), &mut o1)
+            .expect("observe");
+        let log1 = String::from_utf8(o1).expect("utf8");
+        // The event + packet leg is unchanged.
+        assert_eq!(outcome_events(&store, id), 1, "one observation event");
+        assert_eq!(
+            count_escalations(&db_path, "outcome_regression"),
+            1,
+            "packet on the append"
+        );
+        assert!(
+            log1.contains(&format!("OUTCOME-REGRESSION task {id}: {summary}")),
+            "{log1}"
+        );
+        // The follow-up leg: exactly one row, priority 1, origin = source,
+        // `Received`, prompt self-contained for the planner.
+        let rows = followup_rows(&db_path);
+        assert_eq!(rows.len(), 1, "exactly one follow-up: {rows:?}");
+        let (fid, prompt) = &rows[0];
+        assert_eq!(
+            store.project(*fid).expect("project").state,
+            TaskState::Received,
+            "the follow-up parks at the human-gated genesis state"
+        );
+        assert_eq!(
+            followup_columns(&db_path, *fid),
+            (1, Some(id as i64)),
+            "priority 1, origin is the regressed source"
+        );
+        for wanted in [
+            format!("task {id}"),
+            "PR #25".to_string(),
+            sha.clone(),
+            summary.clone(),
+        ] {
+            assert!(
+                prompt.contains(&wanted),
+                "the prompt names {wanted:?} (no agent judgment, facts only): {prompt}"
+            );
+        }
+        assert!(
+            log1.contains(&format!(
+                "FOLLOWUP-CREATED task {fid} for task {id}: {summary}"
+            )),
+            "the daemon line names new task, source, summary: {log1}"
+        );
+        // The seed event carries the deterministic follow-up key, and the
+        // projection verifies (genesis shape).
+        let seed = store.replay(*fid).expect("replay");
+        assert_eq!(seed.len(), 1, "one seed event, exactly like genesis");
+        assert_eq!(seed[0].dedup_key, format!("followup:{id}:{sha}"));
+        assert!(store.verify_projection(*fid).expect("verify"));
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn outcome_followup_survives_restart_without_duplication() {
+        // The restart shape: a FRESH worker over the same DB (the
+        // process-local day-stamp is gone) re-observes the merged row and
+        // the probe answers the SAME sha — the append dedups and the
+        // origin guard blocks a second task. The new probe's call count
+        // proves the re-observation happened; the guard collision is
+        // silent (the §7 idempotent side effect landing on its artifact).
+        let (store, db_path) = temp_store("outcome-followup-restart");
+        let merged_at = outcome_now();
+        let id = merged_task_at(&store, &db_path, "watched", merged_at);
+        let sha = "b".repeat(40);
+        let summary = "revert bbbb: one fixup commit touching 2 of the PR's files".to_string();
+        let (mut worker, dir) = outcome_worker(&db_path, "outcome-followup-restart");
+        worker.outcome_probe =
+            Box::new(ScriptedProbe::new(Ok(Some((sha.clone(), summary.clone())))));
+        worker
+            .observe_merged_outcomes(merged_at + TimeDelta::hours(1), &mut Vec::new())
+            .expect("observe 1");
+        assert_eq!(
+            followup_rows(&db_path).len(),
+            1,
+            "first observation creates"
+        );
+        // Restart: fresh worker, fresh throttle, probe answers Some again.
+        let (mut worker2, dir2) = outcome_worker(&db_path, "outcome-followup-restart-2");
+        let probe2 = ScriptedProbe::new(Ok(Some((sha.clone(), summary.clone()))));
+        worker2.outcome_probe = Box::new(probe2.clone());
+        let mut o2 = Vec::new();
+        worker2
+            .observe_merged_outcomes(merged_at + TimeDelta::hours(2), &mut o2)
+            .expect("observe 2");
+        let log2 = String::from_utf8(o2).expect("utf8");
+        assert_eq!(probe2.calls(), 1, "the restart re-observed the row");
+        assert_eq!(outcome_events(&store, id), 1, "the append deduped");
+        assert_eq!(
+            count_escalations(&db_path, "outcome_regression"),
+            1,
+            "dedup-false writes no second packet"
+        );
+        assert_eq!(
+            followup_rows(&db_path).len(),
+            1,
+            "the origin guard holds: no second task for the same source"
+        );
+        assert!(
+            !log2.contains("FOLLOWUP-CREATED"),
+            "the guard collision is silent: {log2}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn outcome_second_distinct_sha_appends_event_no_second_task() {
+        // A second DISTINCT sha on the same source (e.g. a revert after
+        // the first fix): its `OutcomeRegression` event + packet fire
+        // exactly as today — deeper triage stays human-mediated — but the
+        // origin guard creates no second task and prints no second
+        // FOLLOWUP-CREATED.
+        let (store, db_path) = temp_store("outcome-followup-second");
+        let merged_at = outcome_now();
+        let id = merged_task_at(&store, &db_path, "watched", merged_at);
+        let sha1 = "b".repeat(40);
+        let sha2 = "c".repeat(40);
+        let summary1 = "revert b: first fixup commit".to_string();
+        let summary2 = "follow-up fix c: second observation".to_string();
+        let (mut worker, dir) = outcome_worker(&db_path, "outcome-followup-second");
+        worker.outcome_probe = Box::new(ScriptedProbe::new(Ok(Some((
+            sha1.clone(),
+            summary1.clone(),
+        )))));
+        worker
+            .observe_merged_outcomes(merged_at + TimeDelta::hours(1), &mut Vec::new())
+            .expect("observe 1");
+        assert_eq!(
+            followup_rows(&db_path).len(),
+            1,
+            "first observation creates"
+        );
+        // Next calendar day, a second distinct sha.
+        worker.outcome_probe = Box::new(ScriptedProbe::new(Ok(Some((
+            sha2.clone(),
+            summary2.clone(),
+        )))));
+        let mut o2 = Vec::new();
+        worker
+            .observe_merged_outcomes(merged_at + TimeDelta::hours(25), &mut o2)
+            .expect("observe 2");
+        let log2 = String::from_utf8(o2).expect("utf8");
+        assert_eq!(
+            outcome_events(&store, id),
+            2,
+            "the second observation appends its own event (existing behavior)"
+        );
+        assert_eq!(
+            count_escalations(&db_path, "outcome_regression"),
+            2,
+            "its packet fires as today"
+        );
+        assert!(
+            log2.contains(&format!("OUTCOME-REGRESSION task {id}: {summary2}")),
+            "{log2}"
+        );
+        assert_eq!(
+            followup_rows(&db_path).len(),
+            1,
+            "the origin guard holds: no second task"
+        );
+        assert!(!log2.contains("FOLLOWUP-CREATED"), "{log2}");
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn tick_walk_claims_the_followup_before_the_backlog() {
+        // The claim-boundary allocation: `open_tasks` walks priority DESC,
+        // id — the priority-1 follow-up's claim trace precedes the OLDER
+        // priority-0 row. Empty registry (worker_on): every claimed row
+        // prints the registry refusal AFTER claiming, so the trace order
+        // IS the walk order. In-flight completion is untouched (no
+        // in-flight rows here; the claim-cap pin covers that side).
+        let (store, db_path) = temp_store("followup-walk");
+        let older = store.create_task("backlog one", "r").expect("create");
+        let followup = store
+            .create_followup_task(
+                "regression follow-up",
+                "r",
+                older,
+                &format!("followup:{older}:x"),
+            )
+            .expect("create")
+            .expect("lands");
+        let (worker, dir) = worker_on(&db_path, "followup-walk");
+        std::fs::write(
+            &worker.config_path,
+            "[settings]\nself_modification = false\nmax_parallel_tasks = 4\n",
+        )
+        .expect("registry settings");
+        let mut out = Vec::new();
+        worker.tick(&mut out).expect("tick");
+        let log = String::from_utf8(out).expect("utf8");
+        let f_at = log
+            .find(&format!("task {followup}:"))
+            .unwrap_or_else(|| panic!("follow-up left no trace: {log}"));
+        let o_at = log
+            .find(&format!("task {older}:"))
+            .unwrap_or_else(|| panic!("backlog row left no trace: {log}"));
+        assert!(
+            f_at < o_at,
+            "the priority-1 follow-up claims before the older priority-0 row: {log}"
         );
         let _ = std::fs::remove_dir_all(&dir);
         clean(&db_path);
