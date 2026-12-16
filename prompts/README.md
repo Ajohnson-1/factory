@@ -37,6 +37,29 @@ severity/class vocabularies are the 8A §2 enum wire names; the security
 checklist is `docs/specs/8A-verification-contracts.md` §5, embedded in
 `security.md` as the role procedure.
 
+## Shared launch-surface artifacts
+
+Not role prompts — artifacts the flow stages into every omp role launch:
+
+| Artifact | File | Status |
+| --- | --- | --- |
+| Tool disclosure (gap 7) | [tool-disclosure.md](tool-disclosure.md) | active |
+
+- [tool-disclosure.md](tool-disclosure.md) — the progressive tool
+  disclosure catalog: the staged MCP surface (every Trilium tool, name +
+  one-line purpose, no inlined JSON schemas) plus the on-demand protocol
+  (`read`/`write xd://mcp__<server>_<tool>` for full docs and dispatch).
+  The flow (`factory-orchestrator::flow::stage_tool_disclosure`) reads it
+  from `prompts_dir`, stages the pinned `tools.xdev` / `tools.xdevDocs`
+  overlay into the task's `/agent` scratch, and the block is injected
+  above every role prompt by `factory_agent::with_tool_disclosure`
+  (paired with the `--config` overlay flag in `build_spec` — atomic).
+  Missing/unreadable catalog = no overlay, no block, baseline launch.
+  Budget pinned by `tool_disclosure_block_budget` in
+  `crates/factory-agent` (≤ 800 estimated tokens, every current tool
+  name, the protocol lines, no schema text). Reviewed and versioned
+  like the role prompts above: a catalog change is a normal code change.
+
 ## Ownership split (single sources of truth)
 
 - `crates/factory-core/src/state.rs` (`apply`) is authoritative for

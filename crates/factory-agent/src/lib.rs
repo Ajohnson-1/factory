@@ -184,6 +184,13 @@ pub struct OmpLaunch {
     /// agent-chosen. `build_spec` passes the list through untouched; the
     /// launch gate (`spec_violations`) judges it at run time.
     pub egress: Vec<EgressDest>,
+    /// Progressive tool disclosure (gap 7): the flow-staged catalog —
+    /// the staged-MCP tool list + on-demand protocol block injected
+    /// above the role prompt by [`run_role`]. `Some` ALSO pins the
+    /// `--config` overlay in [`build_spec`] (atomic pair: the block,
+    /// the flag, and the staged file are all-or-nothing); `None` keeps
+    /// the launch byte-identical to the pre-disclosure baseline.
+    pub tool_disclosure: Option<String>,
     /// `factory-task<id>-<role>-<seq>`; doubles as the trace file stem.
     pub container_name: String,
 }
@@ -199,12 +206,14 @@ pub struct OmpLaunch {
 /// (safe default, not a firewall); `--no-rules`, `--no-context-files`,
 /// `--no-extensions`, `--no-skills`, `--no-lsp` pin the run to this
 /// prompt + tools only — no host or repo settings can steer a role;
-/// `--max-time` caps session wall time. The prompt is the trailing
+/// `--max-time` caps session wall time; `--config <path>` (only when the
+/// flow staged the tool-disclosure overlay — gap 7) loads the pinned
+/// stance on top of the agent config. The prompt is the trailing
 /// positional and needs no `--` separator (verified). This function is
 /// the single source for the argv shape; `build_spec` and the parsers
 /// must not depend on its specifics.
-pub fn omp_argv(prompt: &str, timeout_secs: u64) -> Vec<String> {
-    vec![
+pub fn omp_argv(prompt: &str, timeout_secs: u64, overlay: Option<&str>) -> Vec<String> {
+    let mut argv: Vec<String> = vec![
         "omp".into(),
         "-p".into(),
         "--mode".into(),
@@ -221,8 +230,18 @@ pub fn omp_argv(prompt: &str, timeout_secs: u64) -> Vec<String> {
         "--no-lsp".into(),
         "--max-time".into(),
         timeout_secs.to_string(),
-        prompt.into(),
-    ]
+    ];
+    // The disclosure overlay rides between the fixed flags and the
+    // trailing prompt positional, and ONLY when the flow staged the
+    // pinned stance (`OmpLaunch.tool_disclosure` is the atomic pair's
+    // other half — see `build_spec`): absent = baseline argv, byte-
+    // identical to the pre-disclosure shape.
+    if let Some(path) = overlay {
+        argv.push("--config".into());
+        argv.push(path.into());
+    }
+    argv.push(prompt.into());
+    argv
 }
 
 /// Minimal env every task container gets (recon-verified): the
@@ -310,6 +329,30 @@ pub fn with_user_agents_md(prompt: &str, context: Option<&str>) -> String {
     )
 }
 
+/// The fixed container path of the tool-disclosure overlay: the flow
+/// stages `disclosure.yml` (the pinned `tools.xdev` / `tools.xdevDocs`
+/// stance) into the per-task `/agent` scratch — a mount every launch
+/// already carries, so no new `Mount` and nothing new for
+/// `factory-exec::spec_violations` to judge. [`build_spec`] passes this
+/// path via `--config` exactly when the launch carries a disclosure
+/// block (the atomic pair).
+pub const DISCLOSURE_OVERLAY_PATH: &str = "/agent/disclosure.yml";
+
+/// Prepend the tool-disclosure block (the staged-MCP catalog: tool list
+/// and on-demand `xd://` protocol, `prompts/tool-disclosure.md`) above a
+/// role prompt. `None`/blank returns the prompt unchanged — the same
+/// additive-never-fails shape as [`with_user_agents_md`]. The block
+/// carries its own title; the `---` separator ends the standing-context
+/// region the same way [`with_user_agents_md`] does. Composition:
+/// `run_role` applies this INSIDE the user-context wrap, so the final
+/// prompt reads `[user AGENTS.md] --- [tool disclosure] --- [role prompt]`.
+pub fn with_tool_disclosure(prompt: &str, disclosure: Option<&str>) -> String {
+    let Some(block) = disclosure.map(str::trim).filter(|b| !b.is_empty()) else {
+        return prompt.to_string();
+    };
+    format!("{block}\n\n---\n\n{prompt}")
+}
+
 /// The env a built agent spec carries: `DEFAULT_ENV` plus the launch's
 /// assignments, DEFAULT_ENV first with assignments OVERRIDING by name
 /// (never a duplicate name). One function because the status preview
@@ -340,6 +383,17 @@ pub fn merge_env_assignments(extra: &[(String, String)]) -> Vec<(String, String)
 pub fn build_spec(launch: &OmpLaunch, prompt: &str, timeout_secs: u64) -> TaskSpec {
     let env_assignments = merge_env_assignments(&launch.env_assignments);
     let env_allowlist = env_assignments.iter().map(|(k, _)| k.clone()).collect();
+    // Atomic disclosure pair (gap 7): the `--config` overlay rides ONLY
+    // with the disclosure block — one `Option` drives both halves, so a
+    // launch can never carry the pinned stance without the block that
+    // advertises the surface (or vice versa). The path is the fixed
+    // container location the flow stages `disclosure.yml` into; the
+    // spec otherwise differs from baseline in `command` alone (no new
+    // mounts, env, or egress — `spec_violations` never sees the file).
+    let overlay = launch
+        .tool_disclosure
+        .as_ref()
+        .map(|_| DISCLOSURE_OVERLAY_PATH);
     TaskSpec {
         task_id: task_id_from_container_name(&launch.container_name),
         runner_image: launch.runner_image.clone(),
@@ -356,7 +410,7 @@ pub fn build_spec(launch: &OmpLaunch, prompt: &str, timeout_secs: u64) -> TaskSp
         cache_volumes: launch.cache_volumes.clone(),
         container_name: launch.container_name.clone(),
         worktree_readonly: launch.worktree_readonly,
-        command: omp_argv(prompt, timeout_secs),
+        command: omp_argv(prompt, timeout_secs, overlay),
         env_assignments,
         // Agent launches keep the credential-env rule in full (§10).
         allow_credential_env: false,
@@ -412,11 +466,17 @@ impl OmpAdapter {
         prompt_text: &str,
         timeout_secs: u64,
     ) -> Result<AgentResult, RuntimeError> {
+        // Progressive tool disclosure (gap 7): the flow-staged catalog
+        // block sits between the user context and the role prompt —
+        // applied FIRST so the final prompt reads `[user AGENTS.md]
+        // --- [tool disclosure] --- [role prompt]`. The same field pins
+        // the `--config` overlay in `build_spec` (atomic pair).
+        let prompt_text = with_tool_disclosure(prompt_text, launch.tool_disclosure.as_deref());
         // Standing user context (see [`with_user_agents_md`]): the same
         // host AGENTS.md host sessions get injected natively, prepended
         // here because the argv pins `--no-context-files`.
         let user_context = load_user_agents_md(&user_agents_md_path());
-        let prompt_text = with_user_agents_md(prompt_text, user_context.as_deref());
+        let prompt_text = with_user_agents_md(&prompt_text, user_context.as_deref());
         let spec = build_spec(launch, &prompt_text, timeout_secs);
         let exec = DockerSandbox::run(&spec, None).map_err(|e| match e {
             ExecError::SpecViolations(v) => RuntimeError::Launch(format!("launch rejected: {v:?}")),
@@ -886,6 +946,7 @@ mod tests {
             }],
             network: NetworkPolicy::GithubOnly,
             egress: vec![],
+            tool_disclosure: None,
             container_name: container_name.into(),
         }
     }
@@ -1262,7 +1323,9 @@ mod tests {
         assert_eq!(s.worktree, PathBuf::from("/worktrees/discordmod/7"));
         assert!(!s.worktree_readonly);
         assert_eq!(s.network, NetworkPolicy::GithubOnly);
-        assert_eq!(s.command, omp_argv("do the thing", 900));
+        // Baseline launch (no disclosure): argv carries no `--config`.
+        assert_eq!(s.command, omp_argv("do the thing", 900, None));
+        assert!(!s.command.iter().any(|a| a == "--config"));
         assert_eq!(s.mounts, l.mounts);
         assert_eq!(s.cache_volumes, l.cache_volumes);
         // env is exactly the recon default triple plus the launch
@@ -1344,8 +1407,57 @@ mod tests {
     }
 
     #[test]
+    fn build_spec_disclosure_overlay_is_atomic_and_spec_clean() {
+        // Gap 7 safety: the pinned launch differs from baseline in
+        // `command` ALONE — the `--config` overlay appears iff the
+        // launch carries the disclosure block, and no mount, env
+        // assignment, cache volume, or egress destination changes.
+        // `spec_violations` (mounts/env/egress/worktree judge) must
+        // stay empty for BOTH shapes (it never inspects argv flags,
+        // so `--config` cannot weaken it; pinned here anyway).
+        let mut baseline_launch = launch("factory-task9-implementer-1", false);
+        baseline_launch.tool_disclosure = None;
+        let baseline = build_spec(&baseline_launch, "go", 600);
+        assert!(
+            factory_exec::spec_violations(&baseline).is_empty(),
+            "{:?}",
+            factory_exec::spec_violations(&baseline)
+        );
+
+        let mut pinned_launch = launch("factory-task9-implementer-1", false);
+        pinned_launch.tool_disclosure = Some("catalog block".into());
+        let pinned = build_spec(&pinned_launch, "go", 600);
+        assert!(
+            factory_exec::spec_violations(&pinned).is_empty(),
+            "{:?}",
+            factory_exec::spec_violations(&pinned)
+        );
+
+        // The one allowed delta: `--config <path>` in the command,
+        // prompt still trailing.
+        let cfg_pos = pinned.command.iter().position(|a| a == "--config");
+        assert!(cfg_pos.is_some(), "pinned command carries --config");
+        let cfg_pos = cfg_pos.unwrap();
+        assert_eq!(pinned.command[cfg_pos + 1], DISCLOSURE_OVERLAY_PATH);
+        assert_eq!(*pinned.command.last().unwrap(), "go");
+        assert_eq!(pinned.command.len(), baseline.command.len() + 2);
+        // Everything else is byte-identical to the baseline spec.
+        assert_eq!(pinned.mounts, baseline.mounts);
+        assert_eq!(pinned.env_assignments, baseline.env_assignments);
+        assert_eq!(pinned.env_allowlist, baseline.env_allowlist);
+        assert_eq!(pinned.cache_volumes, baseline.cache_volumes);
+        assert_eq!(pinned.egress, baseline.egress);
+        assert_eq!(pinned.network, baseline.network);
+        // Degradation: None block ⇒ no overlay, argv = baseline.
+        assert_eq!(baseline.command, omp_argv("go", 600, None));
+        assert!(!baseline.command.iter().any(|a| a == "--config"));
+    }
+
+    #[test]
     fn omp_argv_shape() {
-        let argv = omp_argv("hello world", 600);
+        // Baseline (no overlay): byte-identical to the pre-disclosure
+        // argv — 17 elements, prompt trailing, no `--config`.
+        let argv = omp_argv("hello world", 600, None);
         assert_eq!(
             &argv[..14],
             [
@@ -1369,6 +1481,15 @@ mod tests {
         // prompt is the trailing positional; no `--` separator (recon).
         assert_eq!(&argv[16..], ["hello world"]);
         assert_eq!(argv.len(), 17);
+
+        // With the disclosure overlay: `--config <path>` rides between
+        // the fixed flags and the trailing prompt; the prompt stays
+        // last, the fixed prefix is untouched.
+        let pinned = omp_argv("hello world", 600, Some("/agent/disclosure.yml"));
+        assert_eq!(&pinned[..16], &argv[..16]);
+        assert_eq!(&pinned[16..18], ["--config", "/agent/disclosure.yml"]);
+        assert_eq!(&pinned[18..], ["hello world"]);
+        assert_eq!(pinned.len(), 19);
     }
 
     #[test]
@@ -1601,6 +1722,128 @@ mod tests {
         for ctx in [None, Some(""), Some("   \n ")] {
             assert_eq!(with_user_agents_md("DO THE TASK", ctx), "DO THE TASK");
         }
+    }
+
+    #[test]
+    fn tool_disclosure_block_budget() {
+        // The shipped catalog (prompts/tool-disclosure.md) stays a
+        // SHORT list: <= 800 estimated tokens (bytes/4 — the documented
+        // approximation), every current Trilium tool named, the on-demand
+        // protocol present, and NO inlined JSON-schema text. include_str!
+        // makes the build fail if the artifact vanishes.
+        const CATALOG: &str = include_str!("../../../prompts/tool-disclosure.md");
+        assert!(
+            CATALOG.len() / 4 <= 800,
+            "catalog over budget: {} bytes ~= {} est tokens",
+            CATALOG.len(),
+            CATALOG.len() / 4
+        );
+        // Every tool of the staged Trilium surface (23 at pin time) is
+        // listed by its full device name.
+        const TRILIUM_TOOLS: [&str; 23] = [
+            "append_to_note",
+            "clone_note",
+            "create_note",
+            "delete_attribute",
+            "delete_note",
+            "edit_note_content",
+            "get_attachment",
+            "get_attachment_content",
+            "get_attribute",
+            "get_attributes",
+            "get_child_notes",
+            "get_help_toc",
+            "get_note",
+            "get_note_content",
+            "get_subtree",
+            "load_skill",
+            "move_note",
+            "rename_note",
+            "search_help",
+            "search_icons",
+            "search_notes",
+            "set_attribute",
+            "set_note_content",
+        ];
+        for tool in TRILIUM_TOOLS {
+            assert!(
+                CATALOG.contains(&format!("mcp__trilium_{tool}")),
+                "catalog misses staged tool mcp__trilium_{tool}"
+            );
+        }
+        // The on-demand protocol: docs and dispatch both ride the same
+        // xd:// device path.
+        assert!(
+            CATALOG.contains("read xd://mcp__trilium_"),
+            "read protocol line missing"
+        );
+        assert!(
+            CATALOG.contains("write xd://mcp__trilium_"),
+            "write protocol line missing"
+        );
+        // No schema text inlined — the whole point of disclosure.
+        assert!(!CATALOG.contains("inputSchema"), "schema text inlined");
+        assert!(
+            !CATALOG.contains("\"type\": \"object\""),
+            "schema text inlined"
+        );
+    }
+
+    #[test]
+    fn tool_disclosure_growth_100_tools() {
+        // The talk's 100+-tool world: the catalog's initial-context cost
+        // is fixed scaffold + ONE line per tool. Pins the marginal cost —
+        // an added integration costs <= 24 estimated tokens (one catalog
+        // line), never a schema.
+        const CATALOG: &str = include_str!("../../../prompts/tool-disclosure.md");
+        let entries: Vec<&str> = CATALOG
+            .lines()
+            .filter(|l| l.starts_with("- `mcp__"))
+            .collect();
+        assert!(
+            entries.len() >= 23,
+            "the shipped catalog lists the current surface"
+        );
+        let max_entry = entries
+            .iter()
+            .map(|l| l.len())
+            .max()
+            .expect("entries non-empty");
+        // 24 estimated tokens x 4 bytes/token: the per-tool line budget.
+        assert!(max_entry <= 96, "entry line over budget: {max_entry} bytes");
+        // Synthetic 100-tool catalog in the shipped entry format: the
+        // marginal bytes per added tool are one worst-case line.
+        let entry_bytes: usize = entries.iter().map(|l| l.len() + 1).sum();
+        let scaffold = CATALOG.len() - entry_bytes;
+        let synthetic_100 = scaffold + 100 * (max_entry + 1);
+        let per_added_tool = (synthetic_100 - scaffold) / 100 / 4;
+        assert!(
+            per_added_tool <= 24,
+            "growth over 24 est tokens/tool: {per_added_tool}"
+        );
+    }
+
+    #[test]
+    fn with_tool_disclosure_prepends_block_and_degrades_to_identity() {
+        // Degradation (the safety invariant): None/blank returns the
+        // prompt unchanged — mirrors with_user_agents_md.
+        for ctx in [None, Some(""), Some("   \n ")] {
+            assert_eq!(with_tool_disclosure("DO THE TASK", ctx), "DO THE TASK");
+        }
+        let out = with_tool_disclosure("DO THE TASK", Some("DISCLOSURE BLOCK"));
+        assert!(out.starts_with("DISCLOSURE BLOCK"), "{out}");
+        assert!(out.ends_with("---\n\nDO THE TASK"), "{out}");
+        // Composition order pinned: run_role applies the disclosure
+        // INSIDE the user-context wrap, so the final prompt reads
+        // [user AGENTS.md] --- [tool disclosure] --- [role prompt].
+        let composed = with_user_agents_md(
+            &with_tool_disclosure("ROLE PROMPT", Some("DISCLOSURE BLOCK")),
+            Some("USER CTX"),
+        );
+        let user = composed.find("USER CTX").expect("user ctx");
+        let disc = composed.find("DISCLOSURE BLOCK").expect("block");
+        let role = composed.find("ROLE PROMPT").expect("role");
+        assert!(user < disc && disc < role, "order: {composed}");
     }
 
     #[test]
