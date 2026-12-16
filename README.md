@@ -35,6 +35,7 @@ and deterministic verification — humans approve plans and merge PRs.
 | `crates/factory-verify` | Deterministic checks, review aggregation, `merge_ready` |
 | `crates/factory-cli` | The `factory` binary: run/approve/answer/status/stop/takeover/daemon |
 | `crates/factory-discord` | Discord bridge sidecar: outbox drain, gateway, REST (14A) |
+| `crates/factory-web` | Web interface: dashboards, task actions, settings (compose-network-internal 4380, Caddy-fronted; docs/web-ui.md) |
 | `review-guide/` | Per-area review ground truth (carried; feeds reviewers + the Laya dataset) |
 | `eval/cases.jsonl` | Golden tasks (carried) |
 | `prompts/` | Stage prompt seeds (being rewritten for the terminal/GitHub contract) |
@@ -61,6 +62,9 @@ make cli ARGS='status'    # one-shot CLI against the daemon's shared SQLite volu
 # /run/secrets/github_token) is needed for PR creation. Mounts: docker.sock,
 # DiscordMod checkout, worktrees root, factory-home volume (the event DB),
 # deploy key + known_hosts, omp config.
+# Web interface: `factory web` — compose service `factory-web`, internal 4380
+# behind Caddy only (no published port by construction): dashboards, task
+# actions, settings editing; docs/web-ui.md.
 make eval      # M5 S4 standing capacity (cybernetic plan A5): the scheduled eval
                # scan — eval/cases.jsonl through the OpenJev decision-model judge (detects JUDGE
                # drift), environment drift (runner image, policy script, repos.toml),

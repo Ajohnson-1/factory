@@ -39,6 +39,14 @@ use factory_core::state::{apply, Task, TaskState, TransitionError};
 /// slices ahead of every trace write.
 pub mod redaction;
 
+/// The shared status aggregate (the one source of the `factory status`
+/// numbers, web dashboard included) + the additive dashboard reads.
+pub mod metrics;
+
+/// DB-persisted settings (web UI, plans/web-ui-spec-2026-12-16 Q2/Q3):
+/// seed baseline, pending desired state, audit trail, boot snapshot.
+pub mod settings;
+
 mod sqlite;
 
 pub use redaction::redact;
