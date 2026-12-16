@@ -3,6 +3,7 @@
 //! covers all of it. Everything else in the factory reads or feeds these types.
 
 pub mod budget;
+pub mod criterion;
 pub mod event;
 pub mod finding;
 pub mod plan;

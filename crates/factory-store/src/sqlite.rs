@@ -110,6 +110,22 @@ CREATE TABLE IF NOT EXISTS check_states (
     status TEXT NOT NULL, conclusion TEXT, details_url TEXT, observed_at TEXT NOT NULL,
     PRIMARY KEY (task_id, head_sha, name));";
 
+/// Criterion-check results (8A §3, criterion evidence record): the bound
+/// checks the orchestrator executed, per (task, head, criterion).
+/// Latest-wins upsert — a re-driven drive re-runs and overwrites (the
+/// `check_states` pattern). An observation, never a merge predicate:
+/// `merge_ready` does not consume this record in this slice.
+const DDL_CRITERION_CHECKS: &str = "
+CREATE TABLE IF NOT EXISTS criterion_checks (
+    task_id     INTEGER NOT NULL,
+    head_sha    TEXT    NOT NULL,
+    criterion   TEXT    NOT NULL,
+    command     TEXT    NOT NULL,
+    status      TEXT    NOT NULL,
+    exit_code   INTEGER,
+    output_tail TEXT    NOT NULL DEFAULT '',
+    ran_at      TEXT    NOT NULL,
+    PRIMARY KEY (task_id, head_sha, criterion));";
 /// Reviewer findings, SHA-bound and deduplicated by site: three reviewers
 /// filing the same defect at the same file+line+class on the same head
 /// collapse to one row (8A §2). `severity`/`class` carry the serde
@@ -326,6 +342,20 @@ pub struct CheckObservation {
     pub details_url: Option<String>,
 }
 
+/// One recorded criterion-check result for one head (8A §3, criterion
+/// evidence record): the row the reviewer prompt and `factory status`
+/// consume. `status` is `pass`/`fail`/`error`; `exit_code` is `None` for
+/// launch/exec errors (no exit code exists there). `ran_at` is stamped by
+/// the caller that ran the check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CriterionResult {
+    pub criterion: String,
+    pub command: String,
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub output_tail: String,
+    pub ran_at: String,
+}
 /// A required check that completed without success; `url` is the
 /// details-URL to click (CI-fix packet content, 8A §3).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -377,7 +407,7 @@ impl Store {
              PRAGMA busy_timeout=5000;",
         )?;
         conn.execute_batch(&format!(
-"{DDL_TASKS}{DDL_TASK_EVENTS}{DDL_PLAN_VERSIONS}{DDL_APPROVALS}{DDL_AGENT_RUNS}{DDL_ESCALATIONS}{DDL_DAEMON_CONTROL}{DDL_CHECK_STATES}{DDL_FINDINGS}{DDL_REVIEW_VERDICTS}{DDL_SECURITY_ESCALATIONS}{DDL_NOTIFICATIONS}{DDL_TASK_ANSWERS}"
+"{DDL_TASKS}{DDL_TASK_EVENTS}{DDL_PLAN_VERSIONS}{DDL_APPROVALS}{DDL_AGENT_RUNS}{DDL_ESCALATIONS}{DDL_DAEMON_CONTROL}{DDL_CHECK_STATES}{DDL_CRITERION_CHECKS}{DDL_FINDINGS}{DDL_REVIEW_VERDICTS}{DDL_SECURITY_ESCALATIONS}{DDL_NOTIFICATIONS}{DDL_TASK_ANSWERS}"
         ))?;
         migrate_tasks(&conn)?;
         migrate_plan_versions(&conn)?;
@@ -1367,6 +1397,72 @@ impl Store {
         }
         rollup.green = rollup.failed.is_empty() && !rollup.pending;
         Ok(rollup)
+    }
+
+    // ---- Criterion evidence record (8A §3) ----
+
+    /// Record one bound criterion check's result for one head: UPSERT keyed
+    /// (task, head, criterion), latest wins — a re-driven drive re-runs the
+    /// checks and overwrites, never duplicates (the `record_check_states`
+    /// pattern; 12A recovery). Duplicate criterion text collapses to one row
+    /// (the PK); planner guidance already forbids duplicates.
+    pub fn record_criterion_check(
+        &self,
+        task_id: u64,
+        head_sha: &str,
+        result: &CriterionResult,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO criterion_checks \
+             (task_id, head_sha, criterion, command, status, exit_code, output_tail, ran_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+             ON CONFLICT(task_id, head_sha, criterion) DO UPDATE SET \
+             command = excluded.command, status = excluded.status, \
+             exit_code = excluded.exit_code, output_tail = excluded.output_tail, \
+             ran_at = excluded.ran_at",
+            params![
+                task_id as i64,
+                head_sha,
+                result.criterion,
+                result.command,
+                result.status,
+                result.exit_code,
+                result.output_tail,
+                result.ran_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The recorded criterion checks for one head, in recording order
+    /// (insertion order — the drive's execution order; upserts keep the
+    /// original row position). Consumed by the reviewer prompt and
+    /// `factory status`; `merge_ready` does not consume this record in
+    /// this slice (8A §3).
+    pub fn criterion_results(
+        &self,
+        task_id: u64,
+        head_sha: &str,
+    ) -> Result<Vec<CriterionResult>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT criterion, command, status, exit_code, output_tail, ran_at \
+             FROM criterion_checks WHERE task_id = ?1 AND head_sha = ?2 ORDER BY rowid",
+        )?;
+        let rows = stmt
+            .query_map(params![task_id as i64, head_sha], |row| {
+                Ok(CriterionResult {
+                    criterion: row.get(0)?,
+                    command: row.get(1)?,
+                    status: row.get(2)?,
+                    exit_code: row.get(3)?,
+                    output_tail: row.get(4)?,
+                    ran_at: row.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     // ---- M3: reviewer findings (8A §2) ----
@@ -3403,6 +3499,61 @@ mod tests {
             .unwrap();
         let r = store.ci_rollup(id, "sha1", &required).unwrap();
         assert!(!r.green, "rollup is per head");
+    }
+
+    #[test]
+    fn criterion_checks_record_latest_wins_and_filter() {
+        let db = TempDb::new("criterion");
+        let store = db.open();
+        let id = store.create_task("p", "r").unwrap();
+        let other = store.create_task("p2", "r").unwrap();
+        // No rows ⇒ empty.
+        assert!(store.criterion_results(id, "sha1").unwrap().is_empty());
+        let pass = CriterionResult {
+            criterion: "cargo test green".into(),
+            command: "cargo test --workspace".into(),
+            status: "pass".into(),
+            exit_code: Some(0),
+            output_tail: "test result: ok".into(),
+            ran_at: "t1".into(),
+        };
+        store.record_criterion_check(id, "sha1", &pass).unwrap();
+        let rows = store.criterion_results(id, "sha1").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, "pass");
+        assert_eq!(rows[0].exit_code, Some(0));
+        assert_eq!(rows[0].ran_at, "t1");
+        // Re-record the same (task, head, criterion): latest wins, one row
+        // (the re-driven drive overwrites, never duplicates — 12A replay).
+        let fail = CriterionResult {
+            status: "fail".into(),
+            exit_code: Some(1),
+            output_tail: "red".into(),
+            ran_at: "t2".into(),
+            ..pass.clone()
+        };
+        store.record_criterion_check(id, "sha1", &fail).unwrap();
+        let rows = store.criterion_results(id, "sha1").unwrap();
+        assert_eq!(rows.len(), 1, "re-record collapses to one row");
+        assert_eq!(rows[0].status, "fail");
+        assert_eq!(rows[0].ran_at, "t2");
+        // Error rows carry no exit code.
+        let err = CriterionResult {
+            criterion: "launch failed".into(),
+            command: "true".into(),
+            status: "error".into(),
+            exit_code: None,
+            output_tail: String::new(),
+            ran_at: "t3".into(),
+        };
+        store.record_criterion_check(id, "sha1", &err).unwrap();
+        // Filters by task + head.
+        store.record_criterion_check(other, "sha1", &pass).unwrap();
+        store.record_criterion_check(id, "sha2", &pass).unwrap();
+        assert_eq!(store.criterion_results(id, "sha1").unwrap().len(), 2);
+        assert_eq!(store.criterion_results(other, "sha1").unwrap().len(), 1);
+        assert_eq!(store.criterion_results(id, "sha2").unwrap().len(), 1);
+        assert!(store.criterion_results(other, "sha2").unwrap().is_empty());
     }
 
     #[test]
