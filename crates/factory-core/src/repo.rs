@@ -85,8 +85,10 @@ pub struct RepoConfig {
     #[serde(default)]
     pub ci_repro: Vec<CheckRepro>,
     /// Required reviewer roles, in tier priority order: names
-    /// "correctness" | "security" | "maintainability". Tier 1 runs only the
-    /// first; tier 2/3 run all (8A §6 gates).
+    /// "correctness" | "security" | "maintainability" | "user-testing".
+    /// Tier 1 runs only the first; tier 2/3 run all (8A §6 gates).
+    /// `user-testing` is the black-box validator (P1.3 slice): registry
+    /// opt-in per entry, discordmod first.
     pub reviewers: Vec<String>,
     /// Declared build registries, `host[:port]`: the egress firewall opens
     /// exactly these for cargo fetches under a networked policy (11A §2
@@ -612,11 +614,23 @@ secrets = ["DISCORD_BOT_TOKEN", "DISCORD_LOGIN_CLIENT_SECRET", "PROVIDER_OPENAI_
                 command: "python3 scripts/check_floorplan.py".into(),
             }]
         );
-        // M5: maintainability joined every repo's required set.
+        // M5: maintainability joined every repo's required set. P1.3:
+        // discordmod opted IN to `user-testing` (listed LAST — Tier 1's
+        // truncate keeps correctness-first); the other repos stay on the
+        // three code-review domains until their app shape is
+        // container-drivable.
         assert_eq!(
             cfg.reviewers,
-            vec!["correctness", "security", "maintainability"]
+            vec!["correctness", "security", "maintainability", "user-testing"]
         );
+        for other in ["factory", "discord-bot"] {
+            let cfg = find(&repos, other).expect("repo registered");
+            assert_eq!(
+                cfg.reviewers,
+                vec!["correctness", "security", "maintainability"],
+                "{other} did not opt into user-testing"
+            );
+        }
         assert_eq!(
             cfg.worktrees_root,
             PathBuf::from("/home/factory/factory-worktrees")

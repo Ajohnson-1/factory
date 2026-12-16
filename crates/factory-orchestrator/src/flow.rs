@@ -588,7 +588,10 @@ fn target_cache(repo: &str) -> CacheVolume {
 /// The cargo cache volumes for a repo, gated on its `cargo` flag: a
 /// non-cargo repo (e.g. node) gets none — the caches belong to the rust
 /// toolchain the flag marks, and mounting them elsewhere is pointless.
-fn cargo_caches(cfg: &RepoConfig, with_target: bool) -> Vec<CacheVolume> {
+/// The user-testing validator (P1.3) rides this with the target volume:
+/// its builds write only to `/tmp/omp-target`, never to the read-only
+/// worktree. Single source (M4-review nit 23) — no re-inlined volumes.
+pub(crate) fn cargo_caches(cfg: &RepoConfig, with_target: bool) -> Vec<CacheVolume> {
     if !cfg.cargo {
         return Vec::new();
     }
@@ -696,8 +699,10 @@ pub(crate) fn llm_egress(llm_endpoint: Option<&str>) -> Option<EgressDest> {
 /// reach exactly the `registries` hosts; `egress_allow` is the same
 /// file-declared channel for anything else a repo's builds need — both are
 /// `config/repos.toml` policy changes, auditable by source tag; deduped so
-/// a host listed twice yields one rule).
-fn registry_egress(cfg: &RepoConfig) -> Vec<EgressDest> {
+/// a host listed twice yields one rule). The user-testing validator (P1.3)
+/// rides the FULL list — it builds the app in-container, so its fetches are
+/// the implementer's fetches, not the reviewers' read-only ones.
+pub(crate) fn registry_egress(cfg: &RepoConfig) -> Vec<EgressDest> {
     let mut entries: Vec<EgressDest> = cfg
         .registries
         .iter()
@@ -2886,6 +2891,16 @@ fn implementer_prompt(
     )
 }
 
+/// Process-wide serialization for the `FACTORY_OMP_*` env-override tests
+/// (worker.rs nit-22 guard): `set_var`/`remove_var` are process-global and
+/// `agent_mounts` reads the overrides at call time. Module-level (not
+/// test-module-local) because the review.rs user-tester launch tests stage
+/// configs through the same env knobs — one lock shared by every module
+/// that touches them, so a fixture env in one test is never deleted under
+/// another's read. Test-only.
+#[cfg(test)]
+pub(crate) static MOUNTS_ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4027,11 +4042,6 @@ secrets = []
         scoped.push(factory_github::RECORD_DOCS_SCOPE.to_string());
         assert_eq!(scope_drift(&scoped, &touched), Vec::<String>::new());
     }
-
-    /// Process-wide serialization for the env-override test below (the
-    /// worker.rs nit-22 guard): `set_var`/`remove_var` are process-global
-    /// and `agent_mounts` reads the overrides at call time.
-    static MOUNTS_ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn agent_mounts_stage_configs_and_carry_scratch_and_memory() {

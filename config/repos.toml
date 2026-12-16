@@ -50,7 +50,14 @@ required_checks = [
 ci_repro = [
   { name = "floorplan matches the code (AGENT.MD §10)", command = "python3 scripts/check_floorplan.py" },
 ]
-reviewers = ["correctness", "security", "maintainability"]
+# P1.3 opt-in: `user-testing` LAST — the black-box user-testing validator
+# (builds the app at the frozen head, drives its real interface without
+# reading source) joins the required set at Tier 2/3; Tier 1's truncate
+# keeps correctness-first. Opt-out = drop the name from this list (a
+# registry edit; 8A §3 unavailable-reviewer semantics then never demand
+# its verdict). Other repos stay on the three code-review domains until
+# their app shape is container-drivable.
+reviewers = ["correctness", "security", "maintainability", "user-testing"]
 # M5 P2: post-merge outcome watch window, days (12A §2); `0` opts a repo out.
 outcome_watch_days = 7
 # The M6 P2 scope-drift sensor (docs/specs/8A §4): at or above this rate the
