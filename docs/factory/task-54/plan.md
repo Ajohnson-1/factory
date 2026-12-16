@@ -1,4 +1,4 @@
-<!-- factory task 54 · plan-hash 39090b2cef2ad6239444b89af2c2b19304d3b74b296b3b2d292e4ad299d61498 · tier Tier3 -->
+<!-- factory task 54 · plan-hash 5aee0ae743e2a85dbf685992f46a3bf0738bc040e5ba75fb38592915c3a83a28 · tier Tier3 -->
 
 # Pin model, instructions-sha, and rubric version on every judge score
 
@@ -146,4 +146,8 @@ Trilium applied: task-50 (G4) handoff in `notes/factory/handoffs` (stdlib-unitte
 - python3 scripts/test_instrument_pinning.py passes (stdlib unittest, no pytest, no network); scripts/test_check_pr_policy.py still passes; run_eval fixtures and env modes behave identically to before the change.
 - docs/usage-examples.md §9 and docs/onboarding/discordmod.md document the pinned fields and the rule that scores across different model/instructions_sha/rubric_version are never compared; make sync-trilium run after the doc edits.
 - PR body declares 'Protected paths: scripts/**' so policy-recheck passes on the tier3 change.
+
+## Scope extension (approved drift)
+
+- `pr-assets/instrument-pinning/instrument-pinning.svg`
 

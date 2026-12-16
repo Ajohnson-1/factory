@@ -1,29 +1,29 @@
-<!-- factory task 54 · plan-hash 39090b2cef2ad6239444b89af2c2b19304d3b74b296b3b2d292e4ad299d61498 -->
+<!-- factory task 54 · plan-hash 5aee0ae743e2a85dbf685992f46a3bf0738bc040e5ba75fb38592915c3a83a28 -->
 
 # Implementation evidence
 
 ## Evidence
 
-Ran in the task container: `python3 scripts/test_instrument_pinning.py` → 'Ran 14 tests in 0.002s ... OK' exit 0 (sha derivation/drift-sensitivity, exact TSV_COLUMNS order, tsv_row positions + fail-soft pinning + post-hoc rank_score last, run_cases header+pins via monkeypatched fakes, drift marker last, malformed line unpinned). `python3 scripts/test_check_pr_policy.py` → 'Ran 18 tests ... OK' (protected judge untouched). `python3 scripts/run_eval.py fixtures` → '5 fixture(s), 0 failure(s)'; `run_eval.py env` → 'env: 0 failure(s)' (both identical to pre-change). `run_eval.py cases --base-url http://127.0.0.1:1/v1` → 'cases: FAIL — OpenJev endpoint unreachable ...' exit 2 (fail-soft gate unchanged, no header before gate). `judge_openjev.py --help` exit 0. Judge main() smoke through fakes: exit 0, header 'task_id repo tier state model instructions_sha rubric_version quality plan_accuracy regression_risk verdict rationale rank_score', row 't-1 discordmod 3 Merged TestModel 26f4d07b32facac1a5606b55e405b66e8972b9393f679e538b5668a569b52c94 v1-2026-12-16 10 8.75 10 good ... 9.583', stderr 'judge: decision model TestModel up at http://fake/v1 (rubric v1-2026-12-16, instructions_sha 26f4d07b...94)' + 'judge: 1 task(s) rubric v1-2026-12-16 -> eval/judge-report-<stamp>.tsv'; report file identical (temp deleted). Blocker: `git add` → 'error: insufficient permission for adding an object to repository database /home/factory/factory/.git/objects'; eval commit bridge (6 paths, 452 lines selected) → 'git apply write blob: Could not create named temp file in .../objects'; `git hash-object -w` → same; uid_map '0 100000 65536', CapEff 0. Final state: git status --porcelain = exactly 4 M + 2 ?? paths, git diff --cached empty, no *.lock. Would NOT catch: live-endpoint behavior (192.168.0.126:8088 unreachable from sandbox — fakes prove wiring/line shape, not the endpoint reply contract, which this task does not change); no mechanical judge-TSV consumer exists to verify against (grep-verified repo-wide per plan).
+python3 scripts/test_instrument_pinning.py -> 'Ran 14 tests in 0.002s / OK', exit 0. python3 scripts/test_check_pr_policy.py -> 'Ran 18 tests in 0.433s / OK', exit 0. python3 scripts/run_eval.py fixtures -> 'fixtures: 5 fixture(s), 0 failure(s)' exit 0; python3 scripts/run_eval.py env -> 'env: 0 failure(s)' exit 0 (fixtures/env modes untouched by the diff). python3 scripts/judge_openjev.py --help -> usage printed, exit 0. Live endpoint 192.168.0.126:8088 unreachable from sandbox (/dev/tcp probe fails), so no live 'make judge'/cases run; offline evidence is the unit tests plus synthesized row sample (header task_id/repo/tier/state/model/instructions_sha/rubric_version/quality/plan_accuracy/regression_risk/verdict/rationale; row pins OpenJev-Flash-9B-MLX / 26f4d07b…c94 / v1-2026-12-16). Trilium mirror: edit_note_content on QXMIOZ0QhXxh (usage-examples.md) and 6RrqjTr7NH69 (onboarding/discordmod.md), both returned content containing the new pin text. Would NOT catch: whether the live endpoint returns typed scores that the pinned columns actually carry (endpoint unreachable here); anything about the PR-body 'Protected paths: scripts/**' marker (factory-owned step, not yet made).
 
 ## Risk
 
-Output-format-only change to two operator-side informational scripts; scores, fail-soft ladder, and exit codes unchanged. Worst case: external position-based parsers of judge-report-*.tsv misread the 12-column layout (3 columns inserted after state; no mechanical consumer exists in-repo — grep-verified), or log greps keyed on the old cases-line suffix miss the appended pins (line prefixes unchanged). A future silent instrument edit without a version bump would split trend data — mitigated by the contract tests (regex + derivation + drift-sensitivity) and the dated bump register.
+Informational-only surface: judge scores never gate a factory run, so worst case is operator-facing. Two real vectors: (1) TSV column shift breaks any positional consumer — grep-verified none exists in-repo, but an out-of-repo script reading judge reports by column index would misread; (2) eval log line format changed (pins appended), so log greps expecting the old line ending need updating. A wrong-but-stable sha would make cross-run pin comparisons silently wrong; mitigated by the derivation tests.
 
 ## How to revert
 
-No commit exists yet (blocked): factory discards the worktree diff or resets branch factory/task-54 to f5869e2. After the drive's host-side commit: `git revert <factory(task-54) commit>` on the branch (factory owns branch/PR/merge; never revert via the task container). No feature flag or config flip exists for this change.
+git revert c085d89 on factory/task-54 (single self-contained commit: both scripts, the new test, two docs, one pr-assets SVG). No config flip or feature flag exists.
 
 ## Visual evidence
 
 ```mermaid
 flowchart LR
-  A["FIXED instrument text<br/>judge: RUBRIC_INSTRUCTIONS + QUESTIONS<br/>eval: SERVER_INSTRUCTIONS + PROBE_INSTRUCTIONS"] -->|sha256 at import, never stored| B["INSTRUCTIONS_SHA"]
-  A -->|deliberate edit + dated line| C["RUBRIC_VERSION<br/>v1-2026-12-16"]
-  M["model id"] --> D
-  B --> D["judge TSV report<br/>...state model instructions_sha rubric_version quality...<br/>fail-soft rows pinned too; rank_score last"]
+  A[instrument text<br/>RUBRIC_INSTRUCTIONS + QUESTIONS<br/>SERVER_INSTRUCTIONS + PROBE_INSTRUCTIONS] -->|sha256 at import| B[INSTRUCTIONS_SHA]
+  A -->|deliberate edit + dated line| C[RUBRIC_VERSION bump]
+  B --> D[judge TSV columns]
   C --> D
-  B --> E["cases log lines<br/>instrument header per run + pins on every<br/>PASS/FAIL/SKIP line; JUDGE DRIFT marker last"]
+  M[model id] --> D
+  B --> E[cases log lines + header]
   C --> E
   M --> E
 ```
