@@ -178,11 +178,26 @@ provisioning and day-2 ops: `docs/deploy-host.md`.
 make eval                                            # one-shot: fixtures · env · cases
 make judge                                           # newest eval/laya-*.jsonl through the OpenJev judge
 make cli ARGS='export laya --out eval/laya-manual.jsonl'
+make replay ARGS='--role security'                   # C-M11 pre-merge gate for a prompts/*.md change
+make replay-harvest ARGS='--export eval/laya-manual.jsonl --dry'  # freeze past tasks into replay cases
 ```
 
 The compose `factory-eval` service reruns the scan weekly; dormant-control
 drills follow `docs/drills.md`; the quarterly regulator review is
 `docs/ops-quarterly.md`. Judge scoring is informational, never gating.
+
+**C-M11 reviewer replay (the one gating eval).** Before keeping ANY
+`prompts/<role>.md` change, run the replay gate for the role whose prompt
+you touched: `make replay ARGS='--role security'` (or `--role correctness` /
+`--role maintainability`; omit `--role` to auto-detect the single changed
+reviewer prompt vs `master`). It replays the old and new prompt over the
+frozen cases in `eval/replay-cases.jsonl` and prints `gate: KEEP` (exit 0)
+or `gate: REJECT` (exit 1) — KEEP iff the new score did not drop AND the
+capability (blocking-finding) pass count did not fall. Pass
+`--min-score 0.9` for an absolute bar instead of the `baseline` default.
+Reviewer roles only — planner/implementer/qa edits exit 2. The gate is a
+pre-merge operator act, never a CI job. See `prompts/README.md` §Scoring
+hook and `scripts/replay_reviewers.py`.
 
 ## 10. Reading `factory status`
 
