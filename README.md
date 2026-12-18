@@ -37,6 +37,7 @@ and deterministic verification — humans approve plans and merge PRs.
 | `crates/factory-discord` | Discord bridge sidecar: outbox drain, gateway, REST (14A) |
 | `review-guide/` | Per-area review ground truth (carried; feeds reviewers + the Laya dataset) |
 | `eval/cases.jsonl` | Golden tasks (carried) |
+| `eval/readiness.json` | The pinned agent-readiness baseline (gap P2.8): the 4-axis score per registered repo; `factory readiness` writes it, `readiness --check` (run by `make eval`) gates against it |
 | `prompts/` | Stage prompt seeds (being rewritten for the terminal/GitHub contract) |
 
 ## Dev loop
@@ -57,13 +58,13 @@ make cli ARGS='status'    # one-shot CLI against the daemon's shared SQLite volu
 # ARGS also takes `run "..." --repo discordmod` (plan Q&A + approval are interactive;
 # after approval the run exits and the daemon implements), `approve <task>`,
 # `escalate <task> [--abandon]`, `ack <task>` (ack pending security
-# escalations per 8A §5; resumes a task parked Escalated by them), `stop [--force]`. GITHUB_TOKEN (or
+# escalations per 8A §5; resumes a task parked Escalated by them), `stop [--force]`, `readiness [--check]` (gap P2.8 agent-readiness score: pin eval/readiness.json, or gate against it). GITHUB_TOKEN (or
 # /run/secrets/github_token) is needed for PR creation. Mounts: docker.sock,
 # DiscordMod checkout, worktrees root, factory-home volume (the event DB),
 # deploy key + known_hosts, omp config.
 make eval      # M5 S4 standing capacity (cybernetic plan A5): the scheduled eval
                # scan — eval/cases.jsonl through the OpenJev decision-model judge (detects JUDGE
-               # drift), environment drift (runner image, policy script, repos.toml),
+               # drift), environment drift (runner image, policy script, repos.toml, agent-readiness baseline),
                # and GitHub API-shape canaries (eval/fixtures/). The compose
                # `factory-eval` service reruns it weekly; dormant-control drills
                # (C3) follow the schedule in docs/drills.md; the quarterly
