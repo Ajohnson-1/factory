@@ -178,11 +178,17 @@ provisioning and day-2 ops: `docs/deploy-host.md`.
 make eval                                            # one-shot: fixtures · env · cases
 make judge                                           # newest eval/laya-*.jsonl through the OpenJev judge
 make cli ARGS='export laya --out eval/laya-manual.jsonl'
+python3 scripts/error_analysis.py sample --n 100 --out eval/coding-sample.txt   # quarterly error analysis
+python3 scripts/error_analysis.py code --sample eval/coding-sample.txt --out eval/coding-2027Q1-tranche-01.jsonl
+python3 scripts/error_analysis.py report --tranche eval/coding-2026Q4-tranche-01.jsonl
 ```
 
 The compose `factory-eval` service reruns the scan weekly; dormant-control
 drills follow `docs/drills.md`; the quarterly regulator review is
-`docs/ops-quarterly.md`. Judge scoring is informational, never gating.
+`docs/ops-quarterly.md`. Judge scoring is informational, never gating. The
+quarterly error-analysis routine (`docs/error-analysis.md`) samples and
+codes exports with `scripts/error_analysis.py` and makes fixed failures
+addable to `eval/cases.jsonl`, where the weekly scan scores them.
 
 ## 10. Reading `factory status`
 
