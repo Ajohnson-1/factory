@@ -515,6 +515,7 @@ dependencies = [
  "factory-deploy",
  "factory-discord",
  "factory-exec",
+ "factory-foreman",
  "factory-git",
  "factory-github",
  "factory-orchestrator",
@@ -570,6 +571,18 @@ name = "factory-exec"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "factory-foreman"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "factory-core",
+ "factory-store",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 

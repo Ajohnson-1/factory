@@ -48,6 +48,11 @@ services:
       # docker-ssh driver still fails closed (exit 2, zero remote calls)
       # with the forwarding hint in its error text.
       DEPLOY_HOST: ${DEPLOY_HOST:-}
+      # Foreman liveness (15A §9): the daemon's tick reads foreman_heartbeat;
+      # when the foreman is declared expected here and goes quiet (older than
+      # 3× its tick), the daemon enqueues one foreman_silent Discord alert per
+      # staleness episode, cleared when the heartbeat returns.
+      FACTORY_FOREMAN_EXPECTED: "1"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - factory-home:/var/lib/factory
@@ -130,6 +135,24 @@ services:
       - factory-home:/var/lib/factory
       - ${HOME}/factory-secrets/discord_bot_token:/run/secrets/discord_bot_token:ro
       - ${HOME}/factory-secrets/discord-bridge.toml:/run/secrets/discord-bridge.toml:ro
+
+  # Foreman (15A): proactive fleet watch — parks, stalls, regressions,
+  # storms, infra health; clusters root causes; acts within codified bounds;
+  # answers questions (Discord /ask, CLI factory ask). Separate process so a
+  # foreman outage never stalls daemon ticks (the same isolation reason as
+  # factory-discord). Shares the SQLite volume — WAL multi-process access is
+  # proven by CLI-vs-daemon since M2; the foreman holds no task leases and
+  # only appends events. P0 is watch-only: no docker.sock — the P1 diagnosis
+  # launches add the socket mount here.
+  factory-foreman:
+    image: factory:local
+    restart: unless-stopped
+    command: ["foreman"]
+    environment:
+      FACTORY_DB: /var/lib/factory/factory.sqlite3
+      FACTORY_FOREMAN_POLL_SECS: "60"
+    volumes:
+      - factory-home:/var/lib/factory
 
   # M5 S4 standing capacity (cybernetic plan A5): the scheduled eval + drift
   # scan, on the same host-docker pattern as the daemon — a container that

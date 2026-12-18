@@ -14,7 +14,7 @@ CARGO := $(DOCKER) run --rm \
 	-v $(REGISTRY_VOL):/usr/local/cargo/registry \
 	--entrypoint cargo $(RUST_IMAGE)
 
-.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs egress-smoke judge eval sync-trilium
+.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs foreman foreman-logs egress-smoke judge eval sync-trilium
 
 # M5 operator-side LLM judge: score an exported laya dataset through the live
 # OpenJev decision model (omlx /v1/systemone on 192.168.0.7:8088 — a host
@@ -110,6 +110,15 @@ daemon: image
 
 daemon-logs:
 	docker compose logs -f factory
+
+# The foreman (15A): watch-only supervisor beside the daemon — shares the
+# DB volume, holds no task leases. P0 needs no docker.sock; P1 diagnosis
+# launches add the socket mount in compose.yaml.
+foreman: image
+	docker compose up -d factory-foreman
+
+foreman-logs:
+	docker compose logs -f factory-foreman
 
 # M4 exit-run helper: launch a container on factory-task-net behind the
 # FACTORY-Egress chain and print what a task agent can see — forbidden host

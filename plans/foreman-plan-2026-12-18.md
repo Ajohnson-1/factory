@@ -162,6 +162,7 @@ are the contract between foreman and bridge. P4 items parallel after P3.
 | Two writers on one SQLite DB (daemon + foreman + CLI) | WAL + append-only funnel already proven multi-process (CLI-vs-daemon since M2); foreman holds no leases, never writes projections |
 | Bridge becomes a single point for Q&A | Q&A is best-effort by design; CLI `factory ask` is the fallback path; daemon/worker untouched by any foreman outage |
 | The live git-provisioning blocker is itself a factory-repo bug the foreman can't heal env-level | P3 exit accepts "proposes the exact repair" as success for that cluster; the repair itself ships as a normal task |
+| Liveness check defers while a daemon tick blocks on a long synchronous agent run (P0 live run: task51's reviewer blocked the tick >10 min; a `foreman_silent` alert fires on the next unblocked tick, late but never lost — the dedup flag persists) | Dedicated monitor thread is a P4 hardening item; until then the check inherits the daemon's tick cadence, same as every other supervisory act |
 
 ## Out of scope (spec §12)
 

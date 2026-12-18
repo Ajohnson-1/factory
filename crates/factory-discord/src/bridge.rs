@@ -133,14 +133,37 @@ impl<C: DiscordClient> Bridge<C> {
     pub async fn sweep_resolved(&self) -> Result<usize, BridgeError> {
         let mut resolved = 0usize;
         for row in self.store.sent_notifications()? {
-            if !self.episode_open(&row)? {
-                self.resolve_notification(&row, "Resolved").await?;
-                resolved += 1;
+            // Per-row isolation: one row whose episode cannot be
+            // evaluated (a store error on that row alone) must never
+            // abort the sweep for the rest of the outbox — log and move
+            // on; the row retries next sweep. (15A P0: the foreman's
+            // task-less rows used to kill the whole sweep via
+            // `no such task: 0`, before the sentinel guard below.)
+            match self.episode_open(&row) {
+                Ok(true) => continue,
+                Ok(false) => {
+                    self.resolve_notification(&row, "Resolved").await?;
+                    resolved += 1;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "factory-discord: sweep: episode check failed for notification {} — skipping, retries next sweep: {e}",
+                        row.id
+                    );
+                }
             }
         }
         Ok(resolved)
     }
     fn episode_open(&self, row: &NotificationRow) -> Result<bool, BridgeError> {
+        // Task-less foreman notifications carry the 0 sentinel (the
+        // notifications table's task_id is NOT NULL): no task row exists
+        // whose state could keep the episode open. P0 foreman kinds are
+        // one-shot — closed, so they resolve after posting like the `_`
+        // arm below; P1's kinds grow kind-scoped lifecycles first.
+        if row.task_id == 0 {
+            return Ok(false);
+        }
         let state = self.store.project(row.task_id)?.state;
         Ok(match row.kind.as_str() {
             NOTIFY_ANSWER => state == TaskState::AwaitingAnswer,
@@ -716,6 +739,7 @@ mod tests {
     use super::*;
     use factory_core::event::EscalationReason;
     use factory_core::tier::RiskTier;
+    use factory_store::NOTIFY_FOREMAN_SILENT;
     use serde_json::Value;
     use std::collections::BTreeMap;
     use std::sync::Mutex as StdMutex;
@@ -1043,6 +1067,65 @@ mod tests {
             "answer kind has no buttons to strip"
         );
         let _ = EscalationReason::LoopCap; // silence unused in some cfgs
+    }
+
+    /// 15A P0: a task-less foreman notification carries the 0 sentinel
+    /// (notifications.task_id is NOT NULL) — the sweep resolves it like
+    /// any closed episode instead of dying on `no such task: 0`.
+    #[tokio::test]
+    async fn foreman_sentinel_row_sweeps_without_crashing() {
+        let (store, _p) = temp_store("foreman_sentinel");
+        store
+            .foreman_enqueue_notification(NOTIFY_FOREMAN_SILENT, None, "alert body", "factory")
+            .unwrap();
+        let pending = store.pending_notifications(10).unwrap();
+        assert_eq!(pending.len(), 1);
+        store
+            .mark_notification_sent(pending[0].id, "m1", "t1")
+            .unwrap();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        assert_eq!(bridge.sweep_resolved().await.unwrap(), 1);
+        assert!(store.sent_notifications().unwrap().is_empty());
+    }
+
+    /// A sent row whose task row does not exist errors inside
+    /// episode_open; the sweep skips that row and keeps sweeping the
+    /// rest (pre-fix, the whole sweep died on the first error).
+    #[tokio::test]
+    async fn sweep_isolates_a_row_whose_task_is_gone() {
+        let (store, _p) = temp_store("sweep_gone");
+        let id = park_answer(&store);
+        store
+            .foreman_enqueue_notification(
+                NOTIFY_FOREMAN_SILENT,
+                Some(999_999),
+                "alert",
+                "discordmod",
+            )
+            .unwrap();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge.drain_once().await.unwrap();
+        // The answer packet's episode is open (the task awaits an
+        // answer): it stays sent; the bogus-task row is skipped. The
+        // sweep itself succeeds with nothing resolved.
+        assert_eq!(bridge.sweep_resolved().await.unwrap(), 0);
+        assert_eq!(store.sent_notifications().unwrap().len(), 2);
+        // Closing the answer episode resolves THAT row; the bogus-task
+        // row is the one left behind — skipped (logged) on every sweep,
+        // never resolved while its task row stays missing.
+        store
+            .record(
+                id,
+                &TaskEvent::Answered {
+                    actor: "cli".into(),
+                },
+                "answer:gone:1",
+            )
+            .unwrap();
+        assert_eq!(bridge.sweep_resolved().await.unwrap(), 1);
+        let sent = store.sent_notifications().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].task_id, 999_999);
     }
 
     fn cmd(name: &str, options: Vec<(&str, &str)>) -> Inbound {

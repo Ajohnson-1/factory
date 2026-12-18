@@ -136,6 +136,14 @@ enum Command {
     Cancel { task: u64 },
     /// Run the orchestrator worker loop (what the daemon container runs).
     Daemon,
+    /// Foreman service (docs/specs/15A): the watch-only supervisor loop
+    /// (P0) — heartbeat + parked/stalled sweeps into observations. No
+    /// subcommand runs the loop forever (what the foreman container
+    /// runs); `status`, `pause`, `resume` are the operator verbs.
+    Foreman {
+        #[command(subcommand)]
+        action: Option<ForemanAction>,
+    },
     /// Run the Discord bridge (docs/specs/14A): the sidecar service that
     /// posts park packets to per-repo channels and turns allowlisted
     /// thread replies/buttons back into store events. Config defaults to
@@ -241,6 +249,19 @@ enum ExportDataset {
         #[arg(long)]
         out: PathBuf,
     },
+}
+
+/// The operator verbs on `factory foreman` (15A §3.4); no subcommand
+/// runs the watcher loop itself.
+#[derive(Subcommand)]
+enum ForemanAction {
+    /// Heartbeat age, pause flag, 24h observations, open episodes, and
+    /// today's diagnosis budget usage.
+    Status,
+    /// Suspend autonomous acts immediately (watching continues).
+    Pause,
+    /// Lift the pause.
+    Resume,
 }
 
 /// Resolve a path knob: explicit flag, then env var, then each candidate in
@@ -1384,6 +1405,47 @@ fn cmd_daemon(db: Option<PathBuf>) {
     }
 }
 
+/// `factory foreman` (15A §3.2): no subcommand runs the watcher loop —
+/// the same forever shape as `daemon` (compose `restart: unless-stopped`
+/// owns restarts). The store path ladder is the CLI's (`open_store`);
+/// the loop and every sweep live in factory-foreman.
+fn cmd_foreman(db: Option<PathBuf>, action: Option<ForemanAction>) {
+    match action {
+        None => cmd_foreman_run(db),
+        Some(ForemanAction::Status) => cmd_foreman_status(db, &mut io::stdout()),
+        Some(ForemanAction::Pause) => cmd_foreman_pause(db, true),
+        Some(ForemanAction::Resume) => cmd_foreman_pause(db, false),
+    }
+}
+
+fn cmd_foreman_run(db: Option<PathBuf>) {
+    let store = open_store(db);
+    if let Err(e) = factory_foreman::watcher::run(&store, &mut io::stdout()) {
+        die(format!("foreman: {e}"));
+    }
+}
+
+fn cmd_foreman_status(db: Option<PathBuf>, out: &mut impl Write) {
+    let store = open_store(db);
+    if let Err(e) = factory_foreman::watcher::status(&store, Utc::now(), out) {
+        die(format!("foreman status: {e}"));
+    }
+}
+
+/// The pause kill-switch (15A §3.4): pause/resume flip the persisted
+/// `paused` control flag the watcher reads every tick; P0 has no acts to
+/// suspend yet — the flag is the contract P3's act engine gates on.
+fn cmd_foreman_pause(db: Option<PathBuf>, paused: bool) {
+    let store = open_store(db);
+    match factory_foreman::watcher::set_pause(&store, paused) {
+        Ok(()) => println!(
+            "foreman {} (act gate; watching continues)",
+            if paused { "paused" } else { "resumed" }
+        ),
+        Err(e) => die(format!("foreman: {e}")),
+    }
+}
+
 /// `factory discord-bridge` (14A): config ladder mirrors the registry's
 /// (explicit flag, then env, then the mounted secret path). A missing or
 /// unparseable config is a loud exit — the sidecar must never run mute
@@ -1757,6 +1819,7 @@ fn main() {
         Command::Resume { task } => cmd_resume(cli.db, task),
         Command::Cancel { task } => cmd_cancel(cli.db, task),
         Command::Daemon => cmd_daemon(cli.db),
+        Command::Foreman { action } => cmd_foreman(cli.db, action),
         Command::DiscordBridge { config } => cmd_discord_bridge(cli.db, config),
         Command::Deploy {
             repo,
@@ -1874,6 +1937,131 @@ mod tests {
         // Default: no flag means the knob ladder (env/candidates) decides.
         let none = <Cli as clap::Parser>::try_parse_from(["factory", "stop"]).expect("parses");
         assert_eq!(none.db, None);
+    }
+
+    /// The `foreman` grammar (15A §3.4): bare runs the loop, the three
+    /// operator verbs parse under it.
+    #[test]
+    fn cli_grammar_accepts_foreman_and_verbs() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+        let bare = <Cli as clap::Parser>::try_parse_from(["factory", "foreman"]).expect("parses");
+        assert!(matches!(bare.cmd, Command::Foreman { action: None }));
+        let status = <Cli as clap::Parser>::try_parse_from(["factory", "foreman", "status"])
+            .expect("status parses");
+        assert!(matches!(
+            status.cmd,
+            Command::Foreman {
+                action: Some(ForemanAction::Status)
+            }
+        ));
+        let pause = <Cli as clap::Parser>::try_parse_from(["factory", "foreman", "pause"])
+            .expect("pause parses");
+        assert!(matches!(
+            pause.cmd,
+            Command::Foreman {
+                action: Some(ForemanAction::Pause)
+            }
+        ));
+        let resume = <Cli as clap::Parser>::try_parse_from(["factory", "foreman", "resume"])
+            .expect("resume parses");
+        assert!(matches!(
+            resume.cmd,
+            Command::Foreman {
+                action: Some(ForemanAction::Resume)
+            }
+        ));
+    }
+
+    /// The pause/resume verbs flip the persisted control flag (15A §3.4)
+    /// and `status` renders the full block against a seeded store.
+    #[test]
+    fn foreman_verbs_flip_control_and_status_renders() {
+        use factory_core::event::TaskEvent;
+        use factory_core::tier::RiskTier;
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "factory-cli-foreman-test-{}-{n}.sqlite3",
+            std::process::id(),
+        ));
+        let _ = std::fs::remove_file(&path);
+        let db = Some(path.clone());
+        {
+            let store = Store::open(&path).expect("open temp store");
+            // Seed: one Escalated task with its escalation row + one open episode.
+            let id = store.create_task("ship it", "discordmod").expect("create");
+            let steps: Vec<TaskEvent> = vec![
+                TaskEvent::PlanningStarted {
+                    run_id: "p1".into(),
+                },
+                TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h1".into(),
+                    tier: RiskTier::Tier2,
+                },
+                TaskEvent::PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+                TaskEvent::Escalated {
+                    reason: factory_core::event::EscalationReason::ResultsGate,
+                },
+            ];
+            for (i, ev) in steps.iter().enumerate() {
+                assert!(store.record(id, ev, &format!("seed-{i}")).expect("record"));
+            }
+            store
+                .write_escalation(id, "results_gate", "spend cap")
+                .expect("escalation row");
+            assert_eq!(
+                factory_foreman::watcher::sweep_parked(&store).expect("sweep"),
+                1
+            );
+            store
+                .foreman_open_episode("cluster-x", "git provisioning cluster", &[id])
+                .expect("episode");
+        }
+        cmd_foreman_pause(db.clone(), true);
+        {
+            let store = Store::open(&path).expect("reopen");
+            assert_eq!(
+                store
+                    .foreman_get_control("paused")
+                    .expect("control")
+                    .as_deref(),
+                Some("1")
+            );
+            assert!(factory_foreman::watcher::is_paused(&store).expect("paused"));
+        }
+        cmd_foreman_pause(db.clone(), false);
+        {
+            let store = Store::open(&path).expect("reopen");
+            assert_eq!(
+                store
+                    .foreman_get_control("paused")
+                    .expect("control")
+                    .as_deref(),
+                Some("0")
+            );
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        cmd_foreman_status(db, &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        for needle in [
+            "heartbeat:",
+            "paused: no",
+            "observations (24h): 1",
+            "escalated:results_gate",
+            "episodes (open): 1",
+            "cluster-x",
+            "diagnosis budget",
+        ] {
+            assert!(text.contains(needle), "status lacks {needle:?}: {text}");
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 
     /// M3 gate-renderer regression: the required-reviewer set is tier-aware
@@ -3028,6 +3216,12 @@ secrets = ["SPEC_REPO_TOKEN"]
     /// as `Recorded` JSON, and every collection present as an array.
     #[test]
     fn cmd_export_writes_one_parseable_line_per_task() {
+        // FACTORY_CONFIG is process-global and laya_inventory reads it: a
+        // sibling env-knob test may be mid-mutation (including the
+        // deliberately-broken-registry window), and a named-but-unparseable
+        // registry makes export `die` — which kills the whole test process.
+        // Hold the shared guard for the body (M4-review nit 22 pattern).
+        let _env = env_guard();
         static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let pid = std::process::id();
