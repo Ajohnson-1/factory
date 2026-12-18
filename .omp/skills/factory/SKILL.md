@@ -35,7 +35,7 @@ All gates run in `factory-runner-rust:local` with named volumes
 | `make runner` | rebuild the agent runner image (stages host `~/.local/bin/omp` into it) |
 | `make image` | build the factory daemon/cli runtime image (depends on `release-bin`) |
 | `make release-bin` | release build + copy the binary out of the target volume to `.docker-bin/factory` |
-| `make daemon` | `docker compose up -d factory` (creates `~/factory-worktrees`, `~/factory-traces`) |
+| `make daemon` | `docker compose up -d factory` (creates `~/factory-worktrees`, `/mnt/coldStorage/factory-traces`) |
 | `make daemon-logs` | `docker compose logs -f factory` |
 | `make cli ARGS='...'` | one-shot CLI against the daemon's shared SQLite volume (below) |
 | `make eval` | standing eval scan: fixtures (offline canaries), env (toolchain drift), cases (live OpenJev judge) |
