@@ -1,4 +1,4 @@
-//! Foreman service (docs/specs/15A) — P0 watch + P1 diagnosis.
+//! Foreman service (docs/specs/15A) — P0 watch + P1 diagnosis + P2 Q&A.
 //!
 //! The watcher loop (15A §3.2) ticks every poll period: the `parked` +
 //! `stalled` trigger sweeps (15A §4) into deduped `foreman_observations`,
@@ -9,6 +9,9 @@
 //! `foreman_cluster` outbox kind (15A §6). No acts — those are P3
 //! (plans/foreman-plan-2026-12-18.md).
 //!
+//! P2 (15A §7) runs in the same tick: the Q&A answer path — pending
+//! `foreman_questions` rows answered cheap-first (deterministic store
+//! reads) or by one bounded agent run, sharing the §10 budget.
 //! The foreman is beside the daemon, not inside it (15A §12): it holds no
 //! task leases, never writes task projections, and mutates only its own
 //! tables — the task event log stays the single history of what happened
@@ -19,6 +22,7 @@
 pub mod clustering;
 pub mod diagnosis;
 pub mod packet;
+pub mod qa;
 pub mod verdict;
 pub mod watcher;
 
@@ -34,6 +38,12 @@ pub use diagnosis::{
     build_diagnosis_context, diagnosis_spec, DiagnosisContext, DiagnosisFailure, DiagnosisOutcome,
     DiagnosisRunner, OmpDiagnosisRunner, CONTEXT_CHAR_CAP, DEFAULT_DIAG_TIMEOUT_SECS,
     DEFAULT_RUNNER_IMAGE, EVENT_LOG_BOUND,
+};
+pub use qa::{
+    build_qa_context, is_state_question, mentioned_task_id, run_qa_stage, store_first_answer,
+    store_first_candidate, OmpQaRunner, QaContext, QaFailure, QaOutcome, QaRecord, QaRunner,
+    QaStageReport, ANSWER_SOURCE_AGENT, ANSWER_SOURCE_STORE, DIAGNOSIS_KIND_QA,
+    QA_ESCALATION_EXCERPT, QA_QUESTIONS_PER_TICK, STATE_QUESTION_TRIGGERS,
 };
 pub use verdict::{
     parse_foreman, usage_row_json, DiagnosisRecord, ForemanConfidence, ForemanOption, ForemanVerb,

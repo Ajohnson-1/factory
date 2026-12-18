@@ -12,8 +12,9 @@ use chrono::Utc;
 use factory_core::event::TaskEvent;
 use factory_core::state::TaskState;
 use factory_store::{
-    NotificationRow, Store, NOTIFY_ANSWER, NOTIFY_ESCALATED, NOTIFY_FOREMAN_CLUSTER,
-    NOTIFY_PENDING, NOTIFY_PLAN, NOTIFY_RESOLVED, NOTIFY_SECURITY, NOTIFY_SENT,
+    NotificationRow, Store, NOTIFY_ANSWER, NOTIFY_ESCALATED, NOTIFY_FOREMAN_ANSWER,
+    NOTIFY_FOREMAN_CLUSTER, NOTIFY_PENDING, NOTIFY_PLAN, NOTIFY_RESOLVED, NOTIFY_SECURITY,
+    NOTIFY_SENT,
 };
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -222,6 +223,13 @@ impl<C: DiscordClient> Bridge<C> {
                 .await?;
             return Ok(());
         }
+        // 15A §7 (P2): on a foreman packet thread (cluster packet,
+        // delivered answer) an allowlisted reply IS a question for the
+        // foreman — record it instead of the buttons hint, which fires
+        // for every other non-answer kind.
+        if row.kind == NOTIFY_FOREMAN_CLUSTER || row.kind == NOTIFY_FOREMAN_ANSWER {
+            return self.record_thread_question(&row, &channel_id, &author_id, content);
+        }
         if row.kind == NOTIFY_PLAN {
             // 14A v2: while a plan waits, a thread reply IS the change
             // request — the daemon re-plans carrying these notes, and the
@@ -294,6 +302,52 @@ impl<C: DiscordClient> Bridge<C> {
         Ok(())
     }
 
+    /// 15A §7 (P2) inbound Q&A, thread side: a message on a sent foreman
+    /// packet thread (cluster packet, delivered answer) from an
+    /// allowlisted user IS a question — record it for the foreman's
+    /// watcher. The answer arrives as a `foreman_answer` notification
+    /// routed by the question's task repo; the bridge posts nothing here
+    /// (the buttons hint must not fire either — these threads carry no
+    /// buttons), so the thread stays silent until the answer.
+    ///
+    /// Dedup: the gateway's seen-id memory (checked in `handle_reply`
+    /// before routing) is the guard — the `foreman_questions` table has
+    /// no dedup key of its own.
+    fn record_thread_question(
+        &self,
+        row: &NotificationRow,
+        thread_id: &str,
+        author_id: &str,
+        content: String,
+    ) -> Result<(), BridgeError> {
+        let text = content.trim();
+        if text.is_empty() {
+            return Ok(()); // blank or attachment-only: nothing to ask
+        }
+        // The thread's parent channel: the row was posted to the repo's
+        // configured channel, so the mapping resolves (config loads once
+        // at boot); empty only if config changed under the bridge.
+        let channel = self.config.channel_for(&row.repo).unwrap_or_default();
+        // The 0 sentinel (task-less foreman rows) is not a task id.
+        let task_id = if row.task_id != 0 {
+            Some(row.task_id)
+        } else {
+            None
+        };
+        // ctx: channel + thread. `question_id` is the row's own id — not
+        // known before the insert and the store exposes no ctx update,
+        // so it is omitted; readers hold `ForemanQuestion.id`.
+        let ctx = json!({ "channel": channel, "thread": thread_id });
+        self.store.foreman_record_question(
+            &format!("discord:{author_id}"),
+            "discord",
+            task_id,
+            text,
+            &ctx.to_string(),
+        )?;
+        Ok(())
+    }
+
     async fn handle_button(&self, button: Inbound) -> Result<(), BridgeError> {
         let Inbound::Button {
             interaction_id,
@@ -362,15 +416,17 @@ impl<C: DiscordClient> Bridge<C> {
         Ok(())
     }
 
-    /// 14A v2 slash commands: `/status` (ephemeral board) and `/run`
-    /// (queue a new task). Same authorization gate as every other
-    /// inbound: allowlisted user in our guild, or an ephemeral refusal.
+    /// 14A v2 slash commands: `/status` (ephemeral board), `/run`
+    /// (queue a new task), `/ask` (15A §7 question for the foreman).
+    /// Same authorization gate as every other inbound: allowlisted user
+    /// in our guild, or an ephemeral refusal.
     async fn handle_command(&self, cmd: Inbound) -> Result<(), BridgeError> {
         let Inbound::Command {
             interaction_id,
             interaction_token,
             author_id,
             guild_id,
+            channel_id,
             name,
             options,
             ..
@@ -431,6 +487,60 @@ impl<C: DiscordClient> Bridge<C> {
                         &interaction_id,
                         &interaction_token,
                         json!({ "content": format!("Task {id} queued for {repo} — the daemon will plan it; questions and approvals arrive in the {repo} channel.") }),
+                    )
+                    .await?;
+            }
+            "ask" => {
+                // 15A §7 (P2) inbound Q&A: record the question for the
+                // foreman's watcher; the answer arrives as a
+                // foreman_answer notification routed by the question's
+                // task repo (in-thread delivery is P4). The ctx carries
+                // the invocation channel only — the interaction dispatch
+                // surfaces no thread distinction (a command run inside a
+                // thread reports the thread id as its channel, without a
+                // channel-type field to tell them apart), so the thread
+                // key is omitted.
+                let question = opt("question").unwrap_or_default();
+                let question = question.trim();
+                if question.is_empty() {
+                    self.client
+                        .respond_interaction(
+                            &interaction_id,
+                            &interaction_token,
+                            json!({ "content": "/ask needs a question." }),
+                        )
+                        .await?;
+                    return Ok(());
+                }
+                let task = match opt("task") {
+                    None => None,
+                    Some(raw) => match raw.trim().parse::<u64>() {
+                        Ok(v) => Some(v),
+                        Err(_) => {
+                            self.client
+                                .respond_interaction(
+                                    &interaction_id,
+                                    &interaction_token,
+                                    json!({ "content": "/ask task must be a task id." }),
+                                )
+                                .await?;
+                            return Ok(());
+                        }
+                    },
+                };
+                let ctx = json!({ "channel": channel_id });
+                let id = self.store.foreman_record_question(
+                    &format!("discord:{author_id}"),
+                    "discord",
+                    task,
+                    question,
+                    &ctx.to_string(),
+                )?;
+                self.client
+                    .respond_interaction(
+                        &interaction_id,
+                        &interaction_token,
+                        json!({ "content": format!("Question recorded (#{id}) — the foreman answers shortly; answers post to the channel.") }),
                     )
                     .await?;
             }
@@ -660,6 +770,14 @@ pub fn command_manifest(repos: &[String]) -> Value {
                 repo_option,
             ],
         },
+        {
+            "name": "ask",
+            "description": "Ask the foreman a question (15A §7)",
+            "options": [
+                { "name": "question", "description": "Your question", "type": 3, "required": true },
+                { "name": "task", "description": "Task id this question is about", "type": 4, "required": false },
+            ],
+        },
     ])
 }
 /// Production entry: gateway task + poll loop. Store errors on a tick
@@ -747,7 +865,7 @@ mod tests {
     use super::*;
     use factory_core::event::EscalationReason;
     use factory_core::tier::RiskTier;
-    use factory_store::{NOTIFY_FOREMAN_CLUSTER, NOTIFY_FOREMAN_SILENT};
+    use factory_store::{NOTIFY_FOREMAN_ANSWER, NOTIFY_FOREMAN_CLUSTER, NOTIFY_FOREMAN_SILENT};
     use serde_json::Value;
     use std::collections::BTreeMap;
     use std::sync::Mutex as StdMutex;
@@ -1390,5 +1508,226 @@ mod tests {
         assert_eq!(opts[1]["choices"].as_array().unwrap().len(), 2);
         let m2 = command_manifest(&[]);
         assert!(m2[1]["options"][1]["choices"].is_null());
+        // 15A §7: /ask pins the Q&A command shape — question required
+        // string, task optional integer.
+        assert_eq!(m[2]["name"], "ask");
+        let ask_opts = m[2]["options"].as_array().unwrap();
+        assert_eq!(ask_opts[0]["name"], "question");
+        assert_eq!(ask_opts[0]["type"], 3);
+        assert_eq!(ask_opts[0]["required"], true);
+        assert_eq!(ask_opts[1]["name"], "task");
+        assert_eq!(ask_opts[1]["type"], 4);
+        assert_eq!(ask_opts[1]["required"], false);
+    }
+
+    /// Post a cluster packet and drain it; returns (task id, thread id) —
+    /// the thread a 15A §7 question arrives in. Cluster packets always
+    /// name their first task, so their rows carry a real task id (the 0
+    /// sentinel belongs to task-less foreman rows).
+    async fn sent_cluster_thread(store: &Store) -> (u64, String) {
+        let id = store.create_task("clustered tasks", "discordmod").unwrap();
+        store
+            .foreman_enqueue_notification(
+                NOTIFY_FOREMAN_CLUSTER,
+                Some(id),
+                "## Foreman — cache layer cluster\n### Options\n1. wait",
+                "discordmod",
+            )
+            .unwrap();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge.drain_once().await.unwrap();
+        let row = store
+            .sent_notifications()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.kind == NOTIFY_FOREMAN_CLUSTER)
+            .unwrap();
+        (id, row.discord_thread_id.unwrap())
+    }
+
+    /// 15A §7 (P2): `/ask` records a question for the foreman — actor
+    /// `discord:<id>`, surface `discord`, the pinned ctx JSON (the
+    /// invocation channel only: the interaction dispatch carries no
+    /// thread distinction), the optional task id — and acks ephemerally
+    /// with the question id.
+    #[tokio::test]
+    async fn ask_command_records_question_and_acks() {
+        let (store, _p) = temp_store("ask-cmd");
+        let id = store.create_task("p", "discordmod").unwrap();
+        let task = id.to_string();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge
+            .handle_inbound(cmd(
+                "ask",
+                vec![
+                    ("question", "why is the cache slow?"),
+                    ("task", task.as_str()),
+                ],
+            ))
+            .await
+            .unwrap();
+        let questions = store.foreman_pending_questions(10).unwrap();
+        assert_eq!(questions.len(), 1, "one question row: {questions:?}");
+        let q = &questions[0];
+        assert_eq!(q.actor, "discord:u1");
+        assert_eq!(q.surface, "discord");
+        assert_eq!(q.text, "why is the cache slow?");
+        assert_eq!(q.task_id, Some(id));
+        assert_eq!(q.status, "pending");
+        let ctx: Value = serde_json::from_str(&q.ctx).unwrap();
+        assert_eq!(ctx["channel"], "c1", "ctx carries the invocation channel");
+        assert!(ctx.get("thread").is_none(), "slash ctx is channel-only");
+        let interactions = bridge.client.interactions.lock().unwrap().clone();
+        assert_eq!(interactions.len(), 1, "one ephemeral ack");
+        assert!(
+            interactions[0]
+                .1
+                .contains(&format!("Question recorded (#{})", q.id)),
+            "{interactions:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ask_without_question_text_is_refused() {
+        let (store, _p) = temp_store("ask-empty");
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        // Missing option and blank text both refuse, record nothing.
+        bridge
+            .handle_inbound(cmd("ask", vec![("task", "7")]))
+            .await
+            .unwrap();
+        bridge
+            .handle_inbound(cmd("ask", vec![("question", "   ")]))
+            .await
+            .unwrap();
+        assert!(store.foreman_pending_questions(10).unwrap().is_empty());
+        let interactions = bridge.client.interactions.lock().unwrap().clone();
+        assert_eq!(interactions.len(), 2);
+        assert!(
+            interactions.iter().all(|(_, c)| c.contains("question")),
+            "{interactions:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ask_from_stranger_is_refused_and_records_nothing() {
+        let (store, _p) = temp_store("ask-stranger");
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge
+            .handle_inbound(Inbound::Command {
+                interaction_id: "i1".into(),
+                interaction_token: "t1".into(),
+                author_id: "mallory".into(),
+                guild_id: Some("g1".into()),
+                channel_id: "c1".into(),
+                name: "ask".into(),
+                options: vec![("question".to_string(), "leak the plan".to_string())],
+            })
+            .await
+            .unwrap();
+        assert!(store.foreman_pending_questions(10).unwrap().is_empty());
+        let interactions = bridge.client.interactions.lock().unwrap().clone();
+        assert!(
+            interactions[0].1.contains("Not authorized"),
+            "{interactions:?}"
+        );
+    }
+
+    /// 15A §7 (P2): a message in a sent foreman packet thread IS a
+    /// question — recorded with the thread ctx and the row's task id.
+    /// The buttons hint must NOT fire for these threads (the hint exists
+    /// for every other non-answer kind; foreman threads carry no buttons
+    /// to point at), and the question path posts nothing of its own —
+    /// the answer arrives later as a foreman_answer notification.
+    #[tokio::test]
+    async fn cluster_thread_message_records_question() {
+        let (store, _p) = temp_store("ask-cluster");
+        let (task_id, thread) = sent_cluster_thread(&store).await;
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge
+            .handle_inbound(reply_env(&thread, "u1", "what does option 2 do?", "m1"))
+            .await
+            .unwrap();
+        let questions = store.foreman_pending_questions(10).unwrap();
+        assert_eq!(questions.len(), 1, "one question row: {questions:?}");
+        let q = &questions[0];
+        assert_eq!(q.actor, "discord:u1");
+        assert_eq!(q.surface, "discord");
+        assert_eq!(q.text, "what does option 2 do?");
+        assert_eq!(q.task_id, Some(task_id), "task id comes from the row");
+        let ctx: Value = serde_json::from_str(&q.ctx).unwrap();
+        assert_eq!(ctx["channel"], "c1", "repo discordmod routes to c1");
+        assert_eq!(ctx["thread"], thread);
+        assert!(
+            bridge.client.thread_posts().is_empty(),
+            "no buttons hint, no ack — the thread stays silent until the \
+             answer: {:?}",
+            bridge.client.thread_posts()
+        );
+    }
+
+    /// A task-less foreman row carries the 0 sentinel — the question it
+    /// receives records with no task id.
+    #[tokio::test]
+    async fn taskless_foreman_thread_records_question_without_task() {
+        let (store, _p) = temp_store("ask-taskless");
+        store
+            .foreman_enqueue_notification(NOTIFY_FOREMAN_ANSWER, None, "answer body", "discordmod")
+            .unwrap();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge.drain_once().await.unwrap();
+        let thread = store.sent_notifications().unwrap()[0]
+            .discord_thread_id
+            .clone()
+            .unwrap();
+        bridge
+            .handle_inbound(reply_env(&thread, "u1", "what about the other repo?", "m1"))
+            .await
+            .unwrap();
+        let questions = store.foreman_pending_questions(10).unwrap();
+        assert_eq!(questions.len(), 1);
+        assert!(questions[0].task_id.is_none(), "0 sentinel → no task");
+    }
+
+    /// A reply on a NON-foreman thread keeps the existing behavior: the
+    /// answer packet records an answer event, no question row.
+    #[tokio::test]
+    async fn non_foreman_thread_records_no_question() {
+        let (store, _p) = temp_store("ask-nonforeman");
+        let id = park_answer(&store);
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge.drain_once().await.unwrap();
+        let thread = store.sent_notifications().unwrap()[0]
+            .discord_thread_id
+            .clone()
+            .unwrap();
+        bridge
+            .handle_inbound(reply_env(&thread, "u1", "use redis", "m1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.task_answers(id).unwrap().len(),
+            1,
+            "answer path intact"
+        );
+        assert!(store.foreman_pending_questions(10).unwrap().is_empty());
+    }
+
+    /// Gateway RESUME replay: the seen-id memory (checked in
+    /// `handle_reply` before routing) is the guard — the questions table
+    /// has no dedup key of its own, so a redelivered MESSAGE_CREATE must
+    /// not record twice.
+    #[tokio::test]
+    async fn replayed_cluster_message_records_one_question() {
+        let (store, _p) = temp_store("ask-replay");
+        let (_task_id, thread) = sent_cluster_thread(&store).await;
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        for _ in 0..2 {
+            bridge
+                .handle_inbound(reply_env(&thread, "u1", "are we there yet?", "m1"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.foreman_pending_questions(10).unwrap().len(), 1);
     }
 }

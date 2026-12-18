@@ -32,7 +32,7 @@ use factory_github::GitHub;
 use factory_orchestrator::effective_spec;
 use factory_orchestrator::flow::{run_task, Deps};
 use factory_orchestrator::worker::{DaemonExit, Worker, DAEMON_RESTART_EXIT};
-use factory_store::{actor_id, Store, StoreError, TaskRow};
+use factory_store::{actor_id, ForemanAnswer, Store, StoreError, TaskRow};
 use factory_verify::readiness;
 
 #[derive(Parser)]
@@ -153,6 +153,19 @@ enum Command {
     Foreman {
         #[command(subcommand)]
         action: Option<ForemanAction>,
+    },
+    /// Ask the foreman a question (15A §7): writes a `cli`-surface row
+    /// into `foreman_questions`, blocks on the answer (the watcher
+    /// answers on its next tick; up to 120 s), and prints it. On timeout
+    /// the question stays pending — the foreman posts it to Discord when
+    /// it answers.
+    Ask {
+        /// The question text.
+        question: String,
+        /// Scope the question to one task (the Q&A grounding reads that
+        /// task's history first, 15A §7).
+        #[arg(long)]
+        task: Option<u64>,
     },
     /// Run the Discord bridge (docs/specs/14A): the sidecar service that
     /// posts park packets to per-repo channels and turns allowlisted
@@ -1478,6 +1491,100 @@ fn cmd_foreman_pause(db: Option<PathBuf>, paused: bool) {
     }
 }
 
+/// `factory ask` polling knobs (15A §7): the watcher answers on its next
+/// tick, so the terminal blocks on a short poll — 2 s between answer-table
+/// reads, 120 s total. Past that the question simply stays pending (the
+/// foreman posts it to Discord when it answers).
+const ASK_POLL_SECS: u64 = 2;
+const ASK_TIMEOUT_SECS: u64 = 120;
+
+/// The CLI actor identity (15A §7): `cli:<$USER>` — the audit distinguishes
+/// a terminal ask from a Discord `/ask` (which carries the bridge actor).
+/// An unset `$USER` degrades to `cli:cli`; the surface still names where
+/// the question came from.
+fn cli_actor() -> String {
+    format!(
+        "cli:{}",
+        std::env::var("USER").unwrap_or_else(|_| "cli".into())
+    )
+}
+
+/// The record half of `cmd_ask` (15A §7): one `foreman_questions` row —
+/// actor `cli:<$USER>`, surface `cli`, ctx empty (Discord questions carry
+/// the channel/thread ctx; the terminal has none), status `pending`.
+fn record_ask(store: &Store, question: &str, task: Option<u64>) -> Result<u64, StoreError> {
+    store.foreman_record_question(&cli_actor(), "cli", task, question, "")
+}
+
+/// Block on the answer to question `qid`: read the answer table every
+/// `poll_secs` until a row exists or `timeout_secs` elapse. `Ok(Some)` =
+/// the first answer; `Ok(None)` = timed out, still pending. The first read
+/// happens before any sleep, so an already-answered question returns at
+/// once; the loop is extracted from `cmd_ask` so tests drive it with
+/// 0/1-second knobs instead of sleeping the real 120 s.
+fn poll_answer(
+    store: &Store,
+    question_id: u64,
+    timeout_secs: u64,
+    poll_secs: u64,
+) -> Result<Option<ForemanAnswer>, StoreError> {
+    let start = std::time::Instant::now();
+    loop {
+        let answers = store.foreman_answers_for(question_id)?;
+        if let Some(answer) = answers.into_iter().next() {
+            return Ok(Some(answer));
+        }
+        if start.elapsed().as_secs() >= timeout_secs {
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(poll_secs));
+    }
+}
+
+/// The answer block `cmd_ask` prints: the answer text (control characters
+/// stripped — it is model output reaching the terminal, the same rule as
+/// escalation/finding text), then the attribution tail: source, question
+/// id, elapsed seconds. Extracted from the handler so the behavior test
+/// asserts the printed shape without the 120 s wait.
+fn print_answer(answer: &ForemanAnswer, elapsed_secs: u64, out: &mut impl Write) {
+    let _ = writeln!(out, "{}", stripped(&answer.text));
+    let _ = writeln!(
+        out,
+        "— answered by {}, question #{} ({}s)",
+        answer.source, answer.question_id, elapsed_secs
+    );
+}
+
+/// `factory ask` (15A §7): the terminal-surface equivalent of the Discord
+/// Q&A — write the question, wait for the foreman, print the answer. The
+/// question row is the audit (actor `cli:<$USER>`, surface `cli`); the
+/// wait is a bounded poll because the watcher answers on its own tick.
+/// Exit codes: 0 answered; 1 timed out (the question stays pending);
+/// store failure dies (exit 2, the `die` convention).
+fn cmd_ask(db: Option<PathBuf>, question: String, task: Option<u64>) {
+    let store = open_store(db);
+    let qid = match record_ask(&store, &question, task) {
+        Ok(qid) => qid,
+        Err(e) => die(format!("ask: {e}")),
+    };
+    println!("question #{qid} recorded — waiting for the foreman…");
+    let _ = io::stdout().flush();
+    let start = std::time::Instant::now();
+    match poll_answer(&store, qid, ASK_TIMEOUT_SECS, ASK_POLL_SECS) {
+        Ok(Some(answer)) => {
+            print_answer(&answer, start.elapsed().as_secs(), &mut io::stdout());
+        }
+        Ok(None) => {
+            eprintln!(
+                "no answer within {ASK_TIMEOUT_SECS} s — question #{qid} stays pending; \
+                 the foreman will post it to Discord when it answers"
+            );
+            std::process::exit(1);
+        }
+        Err(e) => die(format!("ask: {e}")),
+    }
+}
+
 /// `factory discord-bridge` (14A): config ladder mirrors the registry's
 /// (explicit flag, then env, then the mounted secret path). A missing or
 /// unparseable config is a loud exit — the sidecar must never run mute
@@ -1853,6 +1960,7 @@ fn main() {
         Command::Cleanup { build_cache } => cmd_cleanup(cli.db, build_cache),
         Command::Daemon => cmd_daemon(cli.db),
         Command::Foreman { action } => cmd_foreman(cli.db, action),
+        Command::Ask { question, task } => cmd_ask(cli.db, question, task),
         Command::DiscordBridge { config } => cmd_discord_bridge(cli.db, config),
         Command::Deploy {
             repo,
@@ -2004,6 +2112,113 @@ mod tests {
                 action: Some(ForemanAction::Resume)
             }
         ));
+    }
+
+    /// The `ask` grammar (15A §7): the question is a required positional;
+    /// `--task` scopes it to one task.
+    #[test]
+    fn cli_grammar_accepts_ask_with_optional_task() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+        let bare =
+            <Cli as clap::Parser>::try_parse_from(["factory", "ask", "why is task 65 parked?"])
+                .expect("parses");
+        match bare.cmd {
+            Command::Ask { question, task } => {
+                assert_eq!(question, "why is task 65 parked?");
+                assert_eq!(task, None);
+            }
+            other => {
+                let _ = other;
+                panic!("wrong subcommand")
+            }
+        }
+        let scoped = <Cli as clap::Parser>::try_parse_from(["factory", "ask", "q", "--task", "65"])
+            .expect("parses");
+        match scoped.cmd {
+            Command::Ask { question, task } => {
+                assert_eq!(question, "q");
+                assert_eq!(task, Some(65));
+            }
+            other => {
+                let _ = other;
+                panic!("wrong subcommand")
+            }
+        }
+        // The question is required.
+        assert!(<Cli as clap::Parser>::try_parse_from(["factory", "ask"]).is_err());
+    }
+
+    /// `factory ask` (15A §7): the record step writes the pinned CLI row
+    /// (actor `cli:<$USER>`, surface `cli`, empty ctx, pending); the poll
+    /// loop returns a seeded answer immediately and an unanswered question
+    /// id times out at once with `None`; the printed block carries the
+    /// answer text + the attribution tail. Seeding the answer uses the
+    /// store's own `foreman_answer_question` (answer row + status flip in
+    /// one call — exactly the foreman's write).
+    #[test]
+    fn ask_records_cli_row_and_poll_returns_answer_or_timeout() {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "factory-cli-ask-test-{}-{n}.sqlite3",
+            std::process::id(),
+        ));
+        let _ = std::fs::remove_file(&path);
+        let _env = env_guard();
+        let old_user = std::env::var("USER").ok();
+        std::env::set_var("USER", "asktest");
+        let qid;
+        {
+            let store = Store::open(&path).expect("open temp store");
+            // Record half: the CLI question row (task-scoped).
+            qid = record_ask(&store, "why is task 65 parked?", Some(65)).expect("record");
+            let pending = store.foreman_pending_questions(10).expect("pending");
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].id, qid);
+            assert_eq!(pending[0].actor, "cli:asktest");
+            assert_eq!(pending[0].surface, "cli");
+            assert_eq!(pending[0].task_id, Some(65));
+            assert_eq!(pending[0].text, "why is task 65 parked?");
+            assert_eq!(pending[0].ctx, "");
+            assert_eq!(pending[0].status, "pending");
+            // The foreman's write: answer row + status flip in one call.
+            store
+                .foreman_answer_question(qid, "task 65 is parked on the results gate", "foreman")
+                .expect("answer");
+        }
+        let answer;
+        {
+            let store = Store::open(&path).expect("reopen");
+            // Seeded answer: immediate (1 s budget, 0 s poll).
+            answer = poll_answer(&store, qid, 1, 0)
+                .expect("poll")
+                .expect("answer present");
+            assert_eq!(answer.question_id, qid);
+            assert_eq!(answer.text, "task 65 is parked on the results gate");
+            assert_eq!(answer.source, "foreman");
+            // An unanswered question id: (0, 0) times out at once.
+            assert!(poll_answer(&store, qid + 9999, 0, 0)
+                .expect("poll")
+                .is_none());
+        }
+        // The printed shape: answer text + the attribution tail.
+        let mut buf: Vec<u8> = Vec::new();
+        print_answer(&answer, 3, &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(
+            text.contains("task 65 is parked on the results gate"),
+            "{text}"
+        );
+        assert!(text.contains("— answered by foreman, question #"), "{text}");
+        assert!(text.contains("(3s)"), "{text}");
+        match old_user {
+            Some(u) => std::env::set_var("USER", u),
+            None => std::env::remove_var("USER"),
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 
     /// The pause/resume verbs flip the persisted control flag (15A §3.4)

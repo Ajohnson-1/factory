@@ -554,7 +554,7 @@ fn verdict_title(v: &ForemanVerdict) -> String {
 /// The packet's routing key: the task's `repo` from the tasks table
 /// (`all_tasks` is the store accessor that exists; a missing row —
 /// tamper-only — falls back to the registry default).
-fn repo_of_task(store: &Store, task_id: Option<u64>) -> Result<String, StoreError> {
+pub(crate) fn repo_of_task(store: &Store, task_id: Option<u64>) -> Result<String, StoreError> {
     let fallback = "factory".to_string();
     let Some(id) = task_id else {
         return Ok(fallback);

@@ -5,6 +5,10 @@
 //! within the §10 budget, record it, and packet diagnosed clusters
 //! (15A §6). No acts — those are P3.
 //!
+//! P2 (15A §7): the Q&A answer path — pending `foreman_questions` rows
+//! answered cheap-first (deterministic store reads) or by one bounded
+//! agent run, sharing the §10 budget.
+//!
 //! Truth is the event log: every sweep re-derives from the store on every
 //! tick (15A §9 recovery — the foreman is stateless by construction), and
 //! dedup is the store's `(trigger, task_id, signature)` index, so a
@@ -32,6 +36,7 @@ use crate::clustering::{
     packets_today, run_diagnosis_stage, CLUSTER_PACKETS_PER_DAY, DIAGNOSIS_RUNS_PER_DAY,
 };
 use crate::diagnosis::{DiagnosisRunner, OmpDiagnosisRunner};
+use crate::qa::{run_qa_stage, OmpQaRunner, QaRunner};
 
 /// Poll period default (15A §3.2); the poll knob is `FACTORY_FOREMAN_POLL_SECS`
 /// (the diagnosis layer adds its own knobs — see `diagnosis::from_env`).
@@ -234,19 +239,28 @@ pub struct TickReport {
     /// A cap (or a missing runner) deferred a candidate: the foreman
     /// degraded to observe-and-report this tick (one voice line, §10).
     pub degraded: bool,
+    /// Questions the P2 Q&A stage considered this tick (the pending
+    /// worklist, capped — 15A §7).
+    pub qa_asked: usize,
+    /// Questions answered this tick (store-first + agent combined).
+    pub qa_answered: usize,
 }
 
 /// One tick (15A §3.2): pause flag read, `parked` + `stalled` sweeps,
 /// then the P1 diagnosis stage (cluster → dispatch within budget →
-/// record → packet, [`crate::clustering::run_diagnosis_stage`]), then the
-/// one-line summary — the stdout voice of the daemon loop. The heartbeat
-/// is NOT written here: it lives on its dedicated thread ([`run`], 15A
-/// §9), so a long diagnosis run cannot gap it. `runner: None` degrades
-/// the stage to defer-with-announcement (watch-only). Callable against
-/// any store for tests; [`run`] calls it in a loop.
+/// record → packet, [`crate::clustering::run_diagnosis_stage`]), then
+/// the P2 Q&A stage (pending questions → cheap-first answers,
+/// [`crate::qa::run_qa_stage`]), then the one-line summary — the stdout
+/// voice of the daemon loop. The heartbeat is NOT written here: it lives
+/// on its dedicated thread ([`run`], 15A §9), so a long diagnosis run
+/// cannot gap it. `runner: None` degrades the stage to
+/// defer-with-announcement (watch-only); `qa_runner: None` degrades Q&A
+/// to store-first-only. Callable against any store for tests; [`run`]
+/// calls it in a loop.
 pub fn tick_once(
     store: &Store,
     runner: Option<&dyn DiagnosisRunner>,
+    qa_runner: Option<&dyn QaRunner>,
     out: &mut impl Write,
 ) -> Result<TickReport, ForemanError> {
     let now = Utc::now();
@@ -255,6 +269,10 @@ pub fn tick_once(
     let stalled = sweep_stalled(store)?;
     let open_tasks = store.open_tasks()?.len();
     let stage = run_diagnosis_stage(store, runner, now, out)?;
+    // The P2 Q&A stage (15A §7): after the diagnosis stage, sharing the
+    // §10 budget (the stage re-reads the budget from the store, so this
+    // tick's diagnosis runs already count).
+    let qa = run_qa_stage(store, qa_runner, now, out)?;
     let report = TickReport {
         paused,
         new_observations: parked + stalled,
@@ -262,15 +280,19 @@ pub fn tick_once(
         diagnoses: stage.diagnosed + stage.failed,
         packets: stage.packets,
         degraded: stage.degraded(),
+        qa_asked: qa.asked,
+        qa_answered: qa.answered_store + qa.answered_agent,
     };
     writeln!(
         out,
-        "foreman tick: {} new observation(s), {} open task(s), paused: {}, diagnoses: {}, packets: {}",
+        "foreman tick: {} new observation(s), {} open task(s), paused: {}, diagnoses: {}, packets: {}, questions: {} asked, {} answered",
         report.new_observations,
         report.open_tasks,
         if report.paused { "yes" } else { "no" },
         report.diagnoses,
         report.packets,
+        report.qa_asked,
+        report.qa_answered,
     )?;
     let _ = out.flush();
     Ok(report)
@@ -287,13 +309,15 @@ pub fn tick_once(
 /// P1 wiring (15A §3.3): the diagnosis runner is built from the env
 /// ladder; a missing `FACTORY_LLM_API_BASE` degrades the service to
 /// watch-only, announced ONCE here (a half-wired layer that fails every
-/// dispatch is worse than a loud start — the pr-agent rule). The
-/// heartbeat runs on its own thread and is joined on exit.
+/// dispatch is worse than a loud start — the pr-agent rule). P2 wiring
+/// (15A §7): the Q&A runner uses the SAME env ladder; a missing endpoint
+/// degrades Q&A to store-first-only, announced ONCE. The heartbeat runs
+/// on its own thread and is joined on exit.
 pub fn run(store: &Store, out: &mut impl Write) -> Result<(), ForemanError> {
     let poll_secs = env_num("FACTORY_FOREMAN_POLL_SECS", DEFAULT_POLL_SECS);
     writeln!(
         out,
-        "foreman: watch + diagnose, poll {poll_secs} s, stall threshold {STALL_THRESHOLD_HOURS} h"
+        "foreman: watch + diagnose + answer, poll {poll_secs} s, stall threshold {STALL_THRESHOLD_HOURS} h"
     )?;
     let runner = match OmpDiagnosisRunner::from_env() {
         Ok(r) => Some(r),
@@ -302,11 +326,26 @@ pub fn run(store: &Store, out: &mut impl Write) -> Result<(), ForemanError> {
             None
         }
     };
+    // The P2 Q&A runner: the SAME env ladder; a missing endpoint
+    // degrades Q&A to store-first-only, announced ONCE (the diagnosis
+    // runner's NoRunner discipline).
+    let qa_runner = match OmpQaRunner::from_env() {
+        Ok(r) => Some(r),
+        Err(e) => {
+            writeln!(out, "foreman: Q&A degraded to store-first ({e})")?;
+            None
+        }
+    };
     let _ = out.flush();
     let stop = Arc::new(AtomicBool::new(false));
     let heartbeat = spawn_heartbeat_thread(store.clone(), Arc::clone(&stop));
     let outcome = loop {
-        match tick_once(store, runner_arg(runner.as_ref()), out) {
+        match tick_once(
+            store,
+            runner_arg(runner.as_ref()),
+            qa_runner_arg(qa_runner.as_ref()),
+            out,
+        ) {
             Ok(_) => {}
             Err(e) => break Err(e),
         }
@@ -320,6 +359,11 @@ pub fn run(store: &Store, out: &mut impl Write) -> Result<(), ForemanError> {
 /// Widen a concrete runner reference to the trait object the tick takes.
 fn runner_arg(runner: Option<&OmpDiagnosisRunner>) -> Option<&dyn DiagnosisRunner> {
     runner.map(|r| r as &dyn DiagnosisRunner)
+}
+
+/// Widen a concrete Q&A runner reference to the trait object the tick takes.
+fn qa_runner_arg(runner: Option<&OmpQaRunner>) -> Option<&dyn QaRunner> {
+    runner.map(|r| r as &dyn QaRunner)
 }
 
 /// The heartbeat thread (15A §9, the factory-cli cmd_run interactive-run
@@ -347,8 +391,9 @@ pub fn spawn_heartbeat_thread(store: Store, stop: Arc<AtomicBool>) -> thread::Jo
 /// `factory foreman status` (15A §3.4): heartbeat + age, pause flag,
 /// observations in the last 24 h (count + newest 10 one-liners), open
 /// episodes, today's diagnosis budget usage (count + tokens since UTC
-/// midnight), and the P1 counters: diagnoses today + packets today
-/// against the §10 caps (the open-episode line is the third). `now` is
+/// midnight), the P1 counters: diagnoses today + packets today
+/// against the §10 caps (the open-episode line is the third), and the
+/// P2 Q&A line: questions pending + answered today. `now` is
 /// injected for tests.
 pub fn status(store: &Store, now: DateTime<Utc>, out: &mut impl Write) -> Result<(), ForemanError> {
     match store.foreman_heartbeat_latest()? {
@@ -415,6 +460,17 @@ pub fn status(store: &Store, now: DateTime<Utc>, out: &mut impl Write) -> Result
         out,
         "packets today: {packets} (cap {CLUSTER_PACKETS_PER_DAY})"
     )?;
+    // The P2 Q&A line (15A §7): pending questions + answers since UTC
+    // midnight. The pending count reads the worklist with a bound far
+    // beyond any realistic backlog (the accessor is list-shaped, not
+    // count-shaped).
+    let pending = store.foreman_pending_questions(i64::MAX)?;
+    let answered_today = store.foreman_answers_count_since(&midnight.to_rfc3339())?;
+    writeln!(
+        out,
+        "questions: {} pending, {answered_today} answered today",
+        pending.len()
+    )?;
     let _ = out.flush();
     Ok(())
 }
@@ -456,9 +512,10 @@ pub(crate) fn trunc_chars(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use crate::clustering::testkit::FakeRunner;
+    use crate::qa::testkit::FakeQaRunner;
     use factory_core::event::EscalationReason;
     use factory_core::tier::RiskTier;
-    use factory_store::NOTIFY_FOREMAN_CLUSTER;
+    use factory_store::{NOTIFY_FOREMAN_ANSWER, NOTIFY_FOREMAN_CLUSTER};
     use std::path::PathBuf;
 
     /// Throwaway db with a unique name; no state shared between tests
@@ -710,7 +767,7 @@ mod tests {
         // NoRunner. The P0 sweep behavior is unchanged; the heartbeat is
         // the dedicated thread's job now (15A §9), not the tick's.
         let mut buf: Vec<u8> = Vec::new();
-        let report = tick_once(&store, None, &mut buf).expect("tick");
+        let report = tick_once(&store, None, None, &mut buf).expect("tick");
         assert!(!report.paused);
         assert_eq!(report.new_observations, 1);
         assert_eq!(report.open_tasks, 1);
@@ -723,7 +780,7 @@ mod tests {
         // A second tick sees the same fleet: the observation
         // dedup-refreshes, the episode stays open.
         let mut buf2: Vec<u8> = Vec::new();
-        let report2 = tick_once(&store, None, &mut buf2).expect("tick 2");
+        let report2 = tick_once(&store, None, None, &mut buf2).expect("tick 2");
         assert_eq!(report2.new_observations, 0);
         assert!(
             store
@@ -746,7 +803,7 @@ mod tests {
             .write_escalation(a, "results_gate", "spend cap")
             .expect("escalation row");
         let mut buf: Vec<u8> = Vec::new();
-        let report = tick_once(&store, None, &mut buf).expect("tick");
+        let report = tick_once(&store, None, None, &mut buf).expect("tick");
         assert!(report.degraded);
         assert_eq!(report.diagnoses, 0);
         assert_eq!(report.packets, 0);
@@ -776,7 +833,7 @@ mod tests {
         // must survive (per-candidate isolation, the worker's discipline).
         let runner = FakeRunner::new("git-provisioning").fail_on("escalated:flaky_checks");
         let mut buf: Vec<u8> = Vec::new();
-        let report = tick_once(&store, Some(&runner), &mut buf).expect("tick");
+        let report = tick_once(&store, Some(&runner), None, &mut buf).expect("tick");
         assert_eq!(report.new_observations, 2);
         assert_eq!(report.diagnoses, 2, "one success + one failure recorded");
         assert_eq!(report.packets, 1);
@@ -949,5 +1006,81 @@ mod tests {
             5
         );
         std::env::remove_var("FACTORY_FOREMAN_POLL_SECS_TEST");
+    }
+
+    #[test]
+    fn tick_answers_pending_questions_end_to_end() {
+        // 15A §7 integration: a pending question survives a full tick —
+        // the store-first question needs no runner; the agent question
+        // goes through the wired fake runner; both land in the outbox.
+        let db = TempDb::new("tick-qa");
+        let store = db.open();
+        let id = seed_escalated(&store, "parked work");
+        store
+            .write_escalation(id, "results_gate", "spend cap")
+            .expect("escalation row");
+        let q_store = store
+            .foreman_record_question(
+                "cli:ops",
+                "cli",
+                Some(id),
+                &format!("what state is task {id} in?"),
+                r#"{"channel":"9","thread":"8"}"#,
+            )
+            .expect("question");
+        let q_agent = store
+            .foreman_record_question("cli:ops", "cli", None, "why did this park?", "")
+            .expect("question 2");
+        let fake = FakeQaRunner::new("The logs say: see event #1.");
+        let mut buf: Vec<u8> = Vec::new();
+        let report = tick_once(&store, None, Some(&fake), &mut buf).expect("tick");
+        assert_eq!(report.qa_asked, 2);
+        assert_eq!(report.qa_answered, 2);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(text.contains("questions: 2 asked, 2 answered"), "{text}");
+        // Both answers stored + delivered to the outbox.
+        assert_eq!(
+            store.foreman_answers_for(q_store).expect("answers")[0].source,
+            "store"
+        );
+        assert_eq!(
+            store.foreman_answers_for(q_agent).expect("answers")[0].source,
+            "agent"
+        );
+        let notes = store.pending_notifications(10).expect("notes");
+        let answer_notes = notes
+            .iter()
+            .filter(|n| n.kind == NOTIFY_FOREMAN_ANSWER)
+            .count();
+        assert_eq!(answer_notes, 2);
+        assert!(store
+            .foreman_pending_questions(10)
+            .expect("pending")
+            .is_empty());
+    }
+
+    #[test]
+    fn status_renders_the_questions_line() {
+        let db = TempDb::new("status-qa");
+        let store = db.open();
+        let id = seed_escalated(&store, "parked work");
+        // One pending + one answered (answer row + status flip).
+        store
+            .foreman_record_question("cli:ops", "cli", Some(id), "what state is it in?", "")
+            .expect("pending question");
+        let q2 = store
+            .foreman_record_question("cli:ops", "cli", None, "done question", "")
+            .expect("answered question");
+        store
+            .foreman_answer_question(q2, "It is Planning.", "foreman")
+            .expect("answer");
+        let now = Utc::now();
+        let mut buf: Vec<u8> = Vec::new();
+        status(&store, now, &mut buf).expect("status");
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(
+            text.contains("questions: 1 pending, 1 answered today"),
+            "{text}"
+        );
     }
 }

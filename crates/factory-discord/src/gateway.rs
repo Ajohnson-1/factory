@@ -49,7 +49,8 @@ pub enum Inbound {
         /// Channel the command was invoked in.
         channel_id: String,
         name: String,
-        /// String options as (name, value) pairs.
+        /// Options as (name, value) pairs; integer options (type 4) are
+        /// stringified at parse time.
         options: Vec<(String, String)>,
     },
 }
@@ -96,17 +97,20 @@ pub fn parse_dispatch(payload: &Value) -> Option<Inbound> {
                 }),
                 // type 2 = APPLICATION_COMMAND (slash): guild-level
                 // commands carry channel_id at the dispatch level; string
-                // options (type 3) become name/value pairs.
+                // (type 3) and integer (type 4) options become name/value
+                // pairs — integers stringified here, the bridge re-parses
+                // the numeric ones (e.g. /ask's task id).
                 Some(2) => {
                     let mut options = Vec::new();
                     if let Some(arr) = d["data"]["options"].as_array() {
                         for o in arr {
-                            if o["type"].as_i64() == Some(3) {
-                                if let (Some(n), Some(v)) =
-                                    (o["name"].as_str(), o["value"].as_str())
-                                {
-                                    options.push((n.to_string(), v.to_string()));
-                                }
+                            let value = match o["type"].as_i64() {
+                                Some(3) => o["value"].as_str().map(str::to_string),
+                                Some(4) => o["value"].as_i64().map(|n| n.to_string()),
+                                _ => None,
+                            };
+                            if let (Some(n), Some(value)) = (o["name"].as_str(), value) {
+                                options.push((n.to_string(), value));
                             }
                         }
                     }
@@ -382,6 +386,33 @@ mod tests {
                 options: vec![
                     ("prompt".to_string(), "fix X".to_string()),
                     ("repo".to_string(), "factory".to_string())
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn parses_application_command_integer_option() {
+        let v = json!({
+            "t": "INTERACTION_CREATE",
+            "d": { "id": "i10", "token": "tk", "type": 2, "guild_id": "g1", "channel_id": "c9",
+                   "member": { "user": { "id": "u9" } },
+                   "data": { "name": "ask",
+                             "options": [ {"name": "question", "type": 3, "value": "why slow?"},
+                                          {"name": "task", "type": 4, "value": 42} ] } }
+        });
+        assert_eq!(
+            parse_dispatch(&v),
+            Some(Inbound::Command {
+                interaction_id: "i10".into(),
+                interaction_token: "tk".into(),
+                author_id: "u9".into(),
+                guild_id: Some("g1".into()),
+                channel_id: "c9".into(),
+                name: "ask".into(),
+                options: vec![
+                    ("question".to_string(), "why slow?".to_string()),
+                    ("task".to_string(), "42".to_string())
                 ],
             })
         );

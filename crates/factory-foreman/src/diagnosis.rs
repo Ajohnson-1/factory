@@ -216,15 +216,8 @@ impl OmpDiagnosisRunner {
         // Per-run omp staging (issue #38 discipline): a scratch dir mounted
         // rw at /agent with owner-mode copies of the omp config — never a
         // bind of the 600 host originals a cap-dropped root cannot read.
-        let base = match std::env::var("FACTORY_OMP_STATE_DIR") {
-            Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
-            _ => self
-                .traces_dir
-                .parent()
-                .unwrap_or(self.traces_dir.as_path())
-                .join("omp-state"),
-        };
-        let scratch = self.stage_scratch(&run_id, &base)?;
+        let base = omp_state_base(&self.traces_dir);
+        let scratch = stage_omp_scratch(&run_id, &base)?;
 
         let spec = diagnosis_spec(
             &self.runner_image,
@@ -249,9 +242,9 @@ impl OmpDiagnosisRunner {
         // Redact→write BEFORE interpretation (11A §6): raw bytes never
         // reach disk. A trace that cannot be written fails the run — the
         // trace is a mandated artifact (the OmpAdapter discipline).
-        let trace_path = self
-            .write_trace(&run_id, &exec.stdout, &exec.stderr)
-            .map_err(|e| DiagnosisFailure::new(format!("trace: {e}")))?;
+        let trace_path =
+            write_redacted_trace(&self.traces_dir, &run_id, &exec.stdout, &exec.stderr)
+                .map_err(|e| DiagnosisFailure::new(format!("trace: {e}")))?;
         let usage = to_budget_usage(
             &factory_agent::extract_run_usage(&exec.stdout),
             started.elapsed(),
@@ -279,75 +272,88 @@ impl OmpDiagnosisRunner {
             trace_path: Some(trace_path),
         })
     }
-
-    /// Stage one run's scratch: the omp config files as owner-mode 0600
-    /// copies (config/models missing = failed launch, loud — the flow's
-    /// staging rule), the Trilium-only mcp.json slice best-effort (the
-    /// daemon's rule: missing = no Trilium tools, the launch proceeds),
-    /// and the empty read-only `/work` dir (the spec's worktree stand-in:
-    /// docker always binds /work; a diagnosis container gets NO repo).
-    fn stage_scratch(&self, run_id: &str, base: &Path) -> Result<PathBuf, DiagnosisFailure> {
-        let scratch = base.join(run_id);
-        std::fs::create_dir_all(&scratch)
-            .map_err(|e| DiagnosisFailure::new(format!("scratch {}: {e}", scratch.display())))?;
-        let config_src = nonempty_env("FACTORY_OMP_CONFIG")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/home/factory/.omp/agent/config.yml"));
-        let models_src = nonempty_env("FACTORY_OMP_MODELS")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/home/factory/.omp/agent/models.yml"));
-        stage_owner_file(&config_src, &scratch, "config.yml")?;
-        stage_owner_file(&models_src, &scratch, "models.yml")?;
-        write_trilium_mcp_config(&scratch);
-        let work = scratch.join("work");
-        std::fs::create_dir_all(&work)
-            .map_err(|e| DiagnosisFailure::new(format!("work dir {}: {e}", work.display())))?;
-        Ok(scratch)
-    }
-
-    /// Write `traces_dir/<run_id>.trace.txt` (creating the directory):
-    /// the omp session header (when the stream carried one) + stdout +
-    /// stderr under a separator, the WHOLE body through
-    /// [`factory_store::redact`] before the bytes hit disk.
-    ///
-    /// Redaction inventory (documented): the Trilium MCP token — the ONE
-    /// credential that can ride a diagnosis container (the staged
-    /// mcp.json slice; the host file per `FACTORY_MCP_JSON`, the same
-    /// convention factory-agent's loader reads). The container's env is
-    /// [`factory_agent::DEFAULT_ENV`] only (no credential-shaped name
-    /// passes `spec_violations`), and the process env never crosses
-    /// into the container, so no other secret source exists to scrub.
-    fn write_trace(
-        &self,
-        run_id: &str,
-        stdout: &str,
-        stderr: &str,
-    ) -> Result<String, std::io::Error> {
-        std::fs::create_dir_all(&self.traces_dir)?;
-        let path = self.traces_dir.join(format!("{run_id}.trace.txt"));
-        let header = omp_session_id(stdout)
-            .map(|id| format!("# omp session {id}\n"))
-            .unwrap_or_default();
-        let redactions: Vec<(String, String)> = load_trilium_token()
-            .map(|token| vec![("trilium_token".to_string(), token)])
-            .unwrap_or_default();
-        let pairs: Vec<(&str, &str)> = redactions
-            .iter()
-            .map(|(n, v)| (n.as_str(), v.as_str()))
-            .collect();
-        let body = factory_store::redact(
-            &format!("{header}{stdout}\n--- stderr ---\n{stderr}"),
-            &pairs,
-        );
-        std::fs::write(&path, body)?;
-        Ok(path.to_string_lossy().into_owned())
-    }
 }
 
 impl DiagnosisRunner for OmpDiagnosisRunner {
     fn diagnose(&self, ctx: &DiagnosisContext) -> Result<DiagnosisOutcome, DiagnosisFailure> {
         self.launch(ctx)
     }
+}
+
+/// The `omp-state` scratch base: `FACTORY_OMP_STATE_DIR` when set and
+/// non-empty, else the traces dir's parent + `omp-state` (the CLI's
+/// derivation). Shared by the diagnosis and Q&A runners — both stage
+/// per-run scratch the same way (issue #38 discipline).
+pub(crate) fn omp_state_base(traces_dir: &Path) -> PathBuf {
+    match std::env::var("FACTORY_OMP_STATE_DIR") {
+        Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
+        _ => traces_dir.parent().unwrap_or(traces_dir).join("omp-state"),
+    }
+}
+
+/// Stage one run's scratch: the omp config files as owner-mode 0600
+/// copies (config/models missing = failed launch, loud — the flow's
+/// staging rule), the Trilium-only mcp.json slice best-effort (the
+/// daemon's rule: missing = no Trilium tools, the launch proceeds),
+/// and the empty read-only `/work` dir (the spec's worktree stand-in:
+/// docker always binds /work; a foreman container gets NO repo).
+/// Shared by the diagnosis and Q&A runners.
+pub(crate) fn stage_omp_scratch(run_id: &str, base: &Path) -> Result<PathBuf, DiagnosisFailure> {
+    let scratch = base.join(run_id);
+    std::fs::create_dir_all(&scratch)
+        .map_err(|e| DiagnosisFailure::new(format!("scratch {}: {e}", scratch.display())))?;
+    let config_src = nonempty_env("FACTORY_OMP_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/home/factory/.omp/agent/config.yml"));
+    let models_src = nonempty_env("FACTORY_OMP_MODELS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/home/factory/.omp/agent/models.yml"));
+    stage_owner_file(&config_src, &scratch, "config.yml")?;
+    stage_owner_file(&models_src, &scratch, "models.yml")?;
+    write_trilium_mcp_config(&scratch);
+    let work = scratch.join("work");
+    std::fs::create_dir_all(&work)
+        .map_err(|e| DiagnosisFailure::new(format!("work dir {}: {e}", work.display())))?;
+    Ok(scratch)
+}
+
+/// Write `traces_dir/<run_id>.trace.txt` (creating the directory):
+/// the omp session header (when the stream carried one) + stdout +
+/// stderr under a separator, the WHOLE body through
+/// [`factory_store::redact`] before the bytes hit disk. Shared by the
+/// diagnosis and Q&A runners.
+///
+/// Redaction inventory (documented): the Trilium MCP token — the ONE
+/// credential that can ride a foreman container (the staged mcp.json
+/// slice; the host file per `FACTORY_MCP_JSON`, the same convention
+/// factory-agent's loader reads). The container's env is
+/// [`factory_agent::DEFAULT_ENV`] only (no credential-shaped name
+/// passes `spec_violations`), and the process env never crosses into
+/// the container, so no other secret source exists to scrub.
+pub(crate) fn write_redacted_trace(
+    traces_dir: &Path,
+    run_id: &str,
+    stdout: &str,
+    stderr: &str,
+) -> Result<String, std::io::Error> {
+    std::fs::create_dir_all(traces_dir)?;
+    let path = traces_dir.join(format!("{run_id}.trace.txt"));
+    let header = omp_session_id(stdout)
+        .map(|id| format!("# omp session {id}\n"))
+        .unwrap_or_default();
+    let redactions: Vec<(String, String)> = load_trilium_token()
+        .map(|token| vec![("trilium_token".to_string(), token)])
+        .unwrap_or_default();
+    let pairs: Vec<(&str, &str)> = redactions
+        .iter()
+        .map(|(n, v)| (n.as_str(), v.as_str()))
+        .collect();
+    let body = factory_store::redact(
+        &format!("{header}{stdout}\n--- stderr ---\n{stderr}"),
+        &pairs,
+    );
+    std::fs::write(&path, body)?;
+    Ok(path.to_string_lossy().into_owned())
 }
 
 /// The foreman-pinned diagnosis [`TaskSpec`] (15A §8) — pure assembly,
@@ -480,7 +486,7 @@ pub fn build_diagnosis_context(
 
 /// One task's section: state, event log (oldest-first, bounded, each
 /// line char-capped), the latest escalation pair, and the run/usage rows.
-fn task_section(
+pub(crate) fn task_section(
     store: &Store,
     id: u64,
     row: Option<&factory_store::TaskRow>,
@@ -555,7 +561,7 @@ fn task_section(
 /// `http://192.168.0.7:8088/v1` declares exactly `192.168.0.7:8088`.
 /// Empty/unusable stays `None` (the caller fails loud, never opens a
 /// hole — the pr-agent `llm_host_port` rule).
-fn llm_host_port(api_base: &str) -> Option<String> {
+pub(crate) fn llm_host_port(api_base: &str) -> Option<String> {
     let base = api_base.trim();
     if base.is_empty() {
         return None;
@@ -575,7 +581,7 @@ fn llm_host_port(api_base: &str) -> Option<String> {
 
 /// The env knob → path ladder (the CLI's `pick` shape): env var, else the
 /// first EXISTING candidate, else the default.
-fn env_path(var: &str, candidates: &[&str], default: &str) -> PathBuf {
+pub(crate) fn env_path(var: &str, candidates: &[&str], default: &str) -> PathBuf {
     if let Ok(v) = std::env::var(var) {
         if !v.trim().is_empty() {
             return PathBuf::from(v);
@@ -590,7 +596,7 @@ fn env_path(var: &str, candidates: &[&str], default: &str) -> PathBuf {
     PathBuf::from(default)
 }
 
-fn nonempty_env(var: &str) -> Option<String> {
+pub(crate) fn nonempty_env(var: &str) -> Option<String> {
     std::env::var(var)
         .ok()
         .map(|v| v.trim().to_string())
@@ -686,7 +692,7 @@ fn omp_session_id(stdout: &str) -> Option<String> {
 
 /// Last non-empty lines of a finished run, stderr first, for error
 /// triage (the pr_agent `failure_tail` shape).
-fn failure_tail(exec: &factory_exec::ExecResult) -> String {
+pub(crate) fn failure_tail(exec: &factory_exec::ExecResult) -> String {
     let lines: Vec<&str> = exec
         .stderr
         .lines()
@@ -706,7 +712,7 @@ fn failure_tail(exec: &factory_exec::ExecResult) -> String {
 /// measured, one invocation; the task-budget dimensions (ci reruns, PR
 /// updates, review rounds, dollars) stay zero — a diagnosis spends no
 /// task budget.
-fn to_budget_usage(run: &factory_agent::RunUsage, wall: std::time::Duration) -> Usage {
+pub(crate) fn to_budget_usage(run: &factory_agent::RunUsage, wall: std::time::Duration) -> Usage {
     Usage {
         tokens: run.tokens,
         wall_clock_secs: wall.as_secs(),

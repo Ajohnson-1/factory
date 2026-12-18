@@ -427,6 +427,19 @@ pub struct ForemanQuestion {
     pub at: String,
 }
 
+/// One `foreman_answers` row (15A §7): a delivered answer. `source`
+/// names the answer path (`store` = the deterministic store read,
+/// `agent` = an omp Q&A run). The pinned cross-unit read is
+/// [`Store::foreman_answers_for`] (the CLI's `factory ask` poll).
+#[derive(Debug, Clone)]
+pub struct ForemanAnswer {
+    pub id: u64,
+    pub question_id: u64,
+    pub text: String,
+    pub source: String,
+    pub at: String,
+}
+
 /// One `foreman_episodes` row (15A §6/§9): a task cluster the foreman
 /// watches as one episode. `task_ids` is the stored JSON array; `status`
 /// is the lifecycle stage (`open` at creation); `packet_msg_id` is the
@@ -2549,6 +2562,34 @@ impl Store {
         Ok(())
     }
 
+    /// The answers for one question, insertion order (`id` asc) — the
+    /// CLI's `factory ask` poll read (15A §7): the pinned cross-unit
+    /// shape the answer path and its consumers code against.
+    pub fn foreman_answers_for(&self, question_id: u64) -> Result<Vec<ForemanAnswer>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, question_id, text, source, at FROM foreman_answers \
+             WHERE question_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map(params![question_id as i64], map_foreman_answer)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Answers recorded at or after the raw rfc3339 cutoff `since` —
+    /// the status line's "answered today" counter (the same
+    /// UTC-midnight window boundary the §10 diagnosis budget reads).
+    pub fn foreman_answers_count_since(&self, since: &str) -> Result<u64, StoreError> {
+        let conn = self.conn()?;
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM foreman_answers WHERE at >= ?1",
+            params![since],
+            |row| row.get(0),
+        )?;
+        Ok(n.max(0) as u64)
+    }
+
     /// The §5 audit trail: one row per act, with the verdict excerpt that
     /// justified it and the `task_events` dedup key the act was appended
     /// under (`foreman:`-prefixed, idempotent under replay).
@@ -2683,6 +2724,16 @@ fn map_foreman_question(row: &rusqlite::Row<'_>) -> rusqlite::Result<ForemanQues
         ctx: row.get(5)?,
         status: row.get(6)?,
         at: row.get(7)?,
+    })
+}
+
+fn map_foreman_answer(row: &rusqlite::Row<'_>) -> rusqlite::Result<ForemanAnswer> {
+    Ok(ForemanAnswer {
+        id: row.get::<_, i64>(0)?.max(0) as u64,
+        question_id: row.get::<_, i64>(1)?.max(0) as u64,
+        text: row.get(2)?,
+        source: row.get(3)?,
+        at: row.get(4)?,
     })
 }
 
@@ -5775,6 +5826,71 @@ CREATE TABLE IF NOT EXISTS plan_versions (
         let limited = store.foreman_pending_questions(1).unwrap();
         assert_eq!(limited.len(), 1);
         assert_eq!(limited[0].text, "q1", "oldest first");
+    }
+
+    #[test]
+    fn foreman_answers_for_reads_by_question_in_order() {
+        let db = TempDb::new("foreman-answers");
+        let store = db.open();
+        // Empty: a question with no answers, and an unknown id.
+        let q0 = store
+            .foreman_record_question("cli:ops", "cli", None, "q0", "")
+            .unwrap();
+        assert!(store.foreman_answers_for(q0).unwrap().is_empty());
+        assert!(store.foreman_answers_for(q0 + 999).unwrap().is_empty());
+        // Two answers on one question + one on another: insertion
+        // order, every row's shape, no cross-question leak.
+        let q1 = store
+            .foreman_record_question("cli:ops", "cli", None, "q1", "")
+            .unwrap();
+        store.foreman_answer_question(q1, "first", "store").unwrap();
+        store
+            .foreman_answer_question(q1, "second", "agent")
+            .unwrap();
+        store
+            .foreman_answer_question(q0, "other question", "store")
+            .unwrap();
+        let answers = store.foreman_answers_for(q1).unwrap();
+        assert_eq!(answers.len(), 2);
+        assert_eq!(answers[0].text, "first");
+        assert_eq!(answers[0].source, "store");
+        assert_eq!(answers[1].text, "second");
+        assert_eq!(answers[1].source, "agent");
+        assert!(answers[1].id > answers[0].id, "ordered by id");
+        for a in &answers {
+            assert_eq!(a.question_id, q1);
+            assert!(a.id > 0);
+            assert!(!a.at.is_empty());
+        }
+        let other = store.foreman_answers_for(q0).unwrap();
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].text, "other question");
+    }
+
+    #[test]
+    fn foreman_answers_count_since_windows() {
+        let db = TempDb::new("foreman-answers-count");
+        let store = db.open();
+        let q = store
+            .foreman_record_question("cli:ops", "cli", None, "q", "")
+            .unwrap();
+        store.foreman_answer_question(q, "a1", "store").unwrap();
+        store.foreman_answer_question(q, "a2", "agent").unwrap();
+        // The epoch cutoff counts everything; a future cutoff nothing
+        // (rfc3339 stamps compare chronologically as strings — the
+        // file's window convention).
+        assert_eq!(
+            store
+                .foreman_answers_count_since("1970-01-01T00:00:00Z")
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .foreman_answers_count_since("2999-01-01T00:00:00Z")
+                .unwrap(),
+            0
+        );
     }
 
     #[test]
