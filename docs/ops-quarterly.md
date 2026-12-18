@@ -96,12 +96,18 @@ overlay snapshot). Check quarterly, and after any image rebuild streak:
 
 - [ ] `df -h /` — below 90% with headroom for one full
       `cargo test --workspace` in a task container (a few GB).
-- [ ] `docker system df` — prune builder cache (`docker builder prune`);
-      images: the retired laya sidecar image was ~9 GB (removed 2026-12-08);
-      old `ghcr.io/.../discord-bot:sha-*` layers from superseded deploys are the
-      next to go (the append-only
-      `.deploy-history` keeps the audit even when the local image is pruned —
-      rollback to a pruned sha re-pulls or fails loudly, never silently).
+- [ ] `docker system df` — the daemon's hourly housekeeping sweep (12A
+      §11) already removes stopped/orphan `factory-task*` containers and
+      dangling images, and `factory cleanup [--build-cache]` is the
+      on-demand handle (post-crash, drills, disk pressure); what is left
+      for the quarterly pass is judgment, not debris: tagged images no
+      container references — the retired laya sidecar image was ~9 GB
+      (removed 2026-12-08); old `ghcr.io/.../discord-bot:sha-*` layers
+      from superseded deploys are the next to go (the append-only
+      `.deploy-history` keeps the audit even when the local image is
+      pruned — rollback to a pruned sha re-pulls or fails loudly, never
+      silently) — and the builder cache (`factory cleanup --build-cache`;
+      opt-in because it costs the next build its cache).
 - [ ] Per-repo `*-target` cargo volumes are the growable ones:
       `*/debug/incremental` is safe to delete at any time (rebuild cost
       only). `factory-discordmod-target` reached 12 GB on this host.

@@ -272,3 +272,48 @@ recorded head, a legal edge from both `Approved` and `Implementing` — so an op
 result: the gate reads it on the next drive and the watch owns the row. Without it the gate is a one-way
 ratchet (it fires exactly when no head is recorded, and only the blocked drive records heads) — observed
 2026-12-17 on tasks 45/47, re-parked eight hours after resume with their PRs invisible to the store.
+
+## 11. Housekeeping: the docker-hygiene sweep
+
+The daemon owns the host's docker state as much as it owns the event log:
+task containers are siblings it launches, and debris outlives the drive that
+made it — a daemon killed mid-run leaves its task containers running (the
+launch path's `docker rm -f` handles never ran), and every
+`make runner`/`make image` rebuild strands the previous image dangling. A
+throttled housekeeping pass — first at boot (boot is where the previous daemon
+life's orphans concentrate), then at most hourly (`FACTORY_CLEANUP_SECS`,
+default 3600) — sweeps mechanically. `factory cleanup [--build-cache]` runs
+the same sweep on demand; the two surfaces can never drift, because both call
+`factory-orchestrator::cleanup::sweep`.
+
+The rules, in the order the sweep applies them:
+
+- **Namespace.** Only `factory-task*` containers are the factory's to clean.
+  The host runs other stacks; their containers and images are never touched.
+- **Containers.** A non-running container in the namespace is debris — `--rm`
+  reaps a finished run — and is removed. A RUNNING container is removed only
+  on mechanical proof of orphanhood, read from the store: (a) its task row is
+  terminal (`Merged`/`Cancelled`/`Rejected`) — the task is over, the container
+  outlived it; or (b) the task is active but holds no live lease (§5
+  liveness: an unreadable expiry is LIVE, never dead — the sweep takes the
+  side that cannot destroy work). A container under a live lease, one whose
+  name carries no task id, or one with no task row in this store is KEPT: the
+  sweep's authority is this store, and it never cuts work it cannot trace.
+  Egress rules need no cleanup — the next launch's firewall sync carries rules
+  only for live containers (11A §2), so a removed container's rules retire on
+  their own.
+- **Images.** Dangling only (`docker image prune -f`): the untagged strays of
+  rebuilds. Tagged images — the runner image, the daemon image, deploy `sha-*`
+  tags — are referenced or deliberately retained (`.deploy-history` rollback
+  re-pulls or fails loudly); their pruning stays a quarterly human judgment
+  (`docs/ops-quarterly.md`), never automatic. `--build-cache` adds
+  `docker builder prune -f`, the quarterly item, opt-in because it costs the
+  next build its cache.
+- **Volumes and networks.** Never touched: the `*-target` cargo volumes are
+  cache the gates are designed around; `factory-task-net` carries the egress
+  chain's reconciliation.
+
+The sweep never fails a tick — a docker hiccup prints one line and the next
+pass retries — and appends no events: it is host hygiene, like the trace
+purge (11A §6); task truth is untouched. A quiet pass (nothing removed,
+nothing reclaimed) prints nothing, the same discipline as the checkout sync.
