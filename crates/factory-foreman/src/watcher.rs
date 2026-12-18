@@ -9,6 +9,14 @@
 //! answered cheap-first (deterministic store reads) or by one bounded
 //! agent run, sharing the §10 budget.
 //!
+//! §5.2 (15A §5.2, unit J) runs in the same tick, after the P3 act
+//! stage: the PR-confirm packet — a ResultsGate-parked task in a
+//! packeted episode whose verdict recommends `open_pr` gets one
+//! `foreman_pr_confirm` outbox row (the bridge renders the Open PR
+//! button; the CLI records the confirm). The foreman never pushes: it
+//! posts the packet after a read-only, foreman-side branch-completeness
+//! pre-check ([`crate::pr_confirm`]).
+//!
 //! Truth is the event log: every sweep re-derives from the store on every
 //! tick (15A §9 recovery — the foreman is stateless by construction), and
 //! dedup is the store's `(trigger, task_id, signature)` index, so a
@@ -32,10 +40,14 @@ use factory_core::event::TaskEvent;
 use factory_core::state::TaskState;
 use factory_store::{Store, StoreError, TaskRow};
 
+use crate::acts::{run_act_stage, DockerHealer, HealRunner};
 use crate::clustering::{
     packets_today, run_diagnosis_stage, CLUSTER_PACKETS_PER_DAY, DIAGNOSIS_RUNS_PER_DAY,
 };
 use crate::diagnosis::{DiagnosisRunner, OmpDiagnosisRunner};
+use crate::pr_confirm::{
+    run_pr_confirm_stage, BranchChecker, GitBranchChecker, PrConfirmStageReport,
+};
 use crate::qa::{run_qa_stage, OmpQaRunner, QaRunner};
 
 /// Poll period default (15A §3.2); the poll knob is `FACTORY_FOREMAN_POLL_SECS`
@@ -71,6 +83,12 @@ pub enum ForemanError {
     /// construction failure once and degrades to watch-only.
     #[error("diagnosis: {0}")]
     Diagnosis(String),
+    /// Act-layer failure (15A §5 P3, infra healing: docker unreachable,
+    /// restart refused). The act stage isolates the episode (voice line,
+    /// NO audit row) and retries next tick — a transient docker outage
+    /// must not park an act forever.
+    #[error("heal: {0}")]
+    Heal(String),
 }
 
 /// Moving states (15A §4): the states the factory is driving.
@@ -244,23 +262,48 @@ pub struct TickReport {
     pub qa_asked: usize,
     /// Questions answered this tick (store-first + agent combined).
     pub qa_answered: usize,
+    /// Acts executed this tick (P3 act engine, 15A §5): event appended
+    /// or containers restarted.
+    pub acts_executed: usize,
+    /// Acts deferred this tick (a §5.1 precondition refused; an audit
+    /// row was written with the reason).
+    pub acts_deferred: usize,
+    /// PR-confirm packets enqueued this tick (15A §5.2, unit J):
+    /// complete packets for ResultsGate-parked tasks whose episode
+    /// verdict recommends `open_pr` and whose branch pre-check passed.
+    pub pr_confirm_packets: usize,
+    /// Degraded PR-confirm packets this tick (the branch pre-check
+    /// failed completeness; the body states the deficiency + the manual
+    /// path, and the Open PR button refuses).
+    pub pr_confirm_degraded: usize,
 }
 
 /// One tick (15A §3.2): pause flag read, `parked` + `stalled` sweeps,
 /// then the P1 diagnosis stage (cluster → dispatch within budget →
 /// record → packet, [`crate::clustering::run_diagnosis_stage`]), then
 /// the P2 Q&A stage (pending questions → cheap-first answers,
-/// [`crate::qa::run_qa_stage`]), then the one-line summary — the stdout
-/// voice of the daemon loop. The heartbeat is NOT written here: it lives
-/// on its dedicated thread ([`run`], 15A §9), so a long diagnosis run
-/// cannot gap it. `runner: None` degrades the stage to
-/// defer-with-announcement (watch-only); `qa_runner: None` degrades Q&A
-/// to store-first-only. Callable against any store for tests; [`run`]
+/// [`crate::qa::run_qa_stage`]), then the P3 act stage (packeted
+/// episodes → bounded autonomous acts, [`crate::acts::run_act_stage`]),
+/// then the §5.2 PR-confirm stage (packeted episodes with a recommended
+/// `open_pr` verdict → ResultsGate-parked tasks → one
+/// `foreman_pr_confirm` packet each,
+/// [`crate::pr_confirm::run_pr_confirm_stage`]), then the one-line
+/// summary — the stdout voice of the daemon loop. The heartbeat is NOT
+/// written here: it lives on its dedicated thread ([`run`], 15A §9), so
+/// a long diagnosis run cannot gap it. `runner: None` degrades the
+/// stage to defer-with-announcement (watch-only); `qa_runner: None`
+/// degrades Q&A to store-first-only; `healer: None` degrades `heal_env`
+/// acts to defer; `checker: None` skips the PR-confirm stage with one
+/// voice line (the registry-unreadable degradation `run` announces).
+/// Pause suspends the act + PR-confirm stages (the other stages
+/// continue, 15A §3.4). Callable against any store for tests; [`run`]
 /// calls it in a loop.
 pub fn tick_once(
     store: &Store,
     runner: Option<&dyn DiagnosisRunner>,
     qa_runner: Option<&dyn QaRunner>,
+    healer: Option<&dyn HealRunner>,
+    checker: Option<&dyn BranchChecker>,
     out: &mut impl Write,
 ) -> Result<TickReport, ForemanError> {
     let now = Utc::now();
@@ -273,6 +316,20 @@ pub fn tick_once(
     // §10 budget (the stage re-reads the budget from the store, so this
     // tick's diagnosis runs already count).
     let qa = run_qa_stage(store, qa_runner, now, out)?;
+    // The P3 act stage (15A §5): after Q&A, over the packeted episodes.
+    // The stage re-reads the pause flag itself (§3.4); `healer: None`
+    // degrades `heal_env` to defer.
+    let acts = run_act_stage(store, healer, &now, out)?;
+    // The §5.2 PR-confirm stage (unit J): after the act stage — the act
+    // engine defers `open_pr` as human-confirm; this stage delivers the
+    // packet. The stage re-reads the pause flag itself (§3.4).
+    let pr_confirm = match checker {
+        Some(c) => run_pr_confirm_stage(store, c, &now, out)?,
+        None => {
+            writeln!(out, "foreman pr-confirm: no branch checker wired — skipped")?;
+            PrConfirmStageReport::default()
+        }
+    };
     let report = TickReport {
         paused,
         new_observations: parked + stalled,
@@ -282,10 +339,14 @@ pub fn tick_once(
         degraded: stage.degraded(),
         qa_asked: qa.asked,
         qa_answered: qa.answered_store + qa.answered_agent,
+        acts_executed: acts.executed,
+        acts_deferred: acts.deferred,
+        pr_confirm_packets: pr_confirm.packets,
+        pr_confirm_degraded: pr_confirm.degraded,
     };
     writeln!(
         out,
-        "foreman tick: {} new observation(s), {} open task(s), paused: {}, diagnoses: {}, packets: {}, questions: {} asked, {} answered",
+        "foreman tick: {} new observation(s), {} open task(s), paused: {}, diagnoses: {}, packets: {}, questions: {} asked, {} answered, acts: {} executed, {} deferred, pr-confirm: {} packet(s), {} degraded",
         report.new_observations,
         report.open_tasks,
         if report.paused { "yes" } else { "no" },
@@ -293,6 +354,10 @@ pub fn tick_once(
         report.packets,
         report.qa_asked,
         report.qa_answered,
+        report.acts_executed,
+        report.acts_deferred,
+        report.pr_confirm_packets,
+        report.pr_confirm_degraded,
     )?;
     let _ = out.flush();
     Ok(report)
@@ -311,13 +376,18 @@ pub fn tick_once(
 /// watch-only, announced ONCE here (a half-wired layer that fails every
 /// dispatch is worse than a loud start — the pr-agent rule). P2 wiring
 /// (15A §7): the Q&A runner uses the SAME env ladder; a missing endpoint
-/// degrades Q&A to store-first-only, announced ONCE. The heartbeat runs
-/// on its own thread and is joined on exit.
+/// degrades Q&A to store-first-only, announced ONCE. P3 wiring (15A §5):
+/// the act stage's healer is the docker-CLI [`DockerHealer`], always
+/// wired (a docker outage degrades `heal_env` acts, never startup). §5.2
+/// wiring (unit J): the PR-confirm checker is [`GitBranchChecker`] over
+/// the registry ladder; an unreadable registry degrades the stage to
+/// skipped, announced ONCE here. The heartbeat runs on its own thread and
+/// is joined on exit.
 pub fn run(store: &Store, out: &mut impl Write) -> Result<(), ForemanError> {
     let poll_secs = env_num("FACTORY_FOREMAN_POLL_SECS", DEFAULT_POLL_SECS);
     writeln!(
         out,
-        "foreman: watch + diagnose + answer, poll {poll_secs} s, stall threshold {STALL_THRESHOLD_HOURS} h"
+        "foreman: watch + diagnose + answer + act + pr-confirm, poll {poll_secs} s, stall threshold {STALL_THRESHOLD_HOURS} h"
     )?;
     let runner = match OmpDiagnosisRunner::from_env() {
         Ok(r) => Some(r),
@@ -336,6 +406,26 @@ pub fn run(store: &Store, out: &mut impl Write) -> Result<(), ForemanError> {
             None
         }
     };
+    // The P3 healer (15A §5): the docker-CLI healer, always wired — a
+    // docker outage degrades `heal_env` acts to an isolated error +
+    // retry next tick, never a startup failure (the diagnosis/Q&A
+    // runners' NoRunner discipline does not apply: docker.sock is a
+    // compose mount, not an env ladder).
+    let healer = DockerHealer;
+    // The §5.2 PR-confirm checker (15A §5.2, unit J): read-only git
+    // over the registry paths (the compose mounts are path-identical +
+    // read-only). The registry ladder (env → image-baked →
+    // worktree-relative); an unreadable registry degrades the stage to
+    // skipped, announced ONCE here (the runners' NoRunner discipline —
+    // a half-wired layer that fails every packet is worse than a loud
+    // start).
+    let checker = match GitBranchChecker::from_env(store.clone()) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            writeln!(out, "foreman: PR-confirm packets disabled ({e})")?;
+            None
+        }
+    };
     let _ = out.flush();
     let stop = Arc::new(AtomicBool::new(false));
     let heartbeat = spawn_heartbeat_thread(store.clone(), Arc::clone(&stop));
@@ -344,6 +434,8 @@ pub fn run(store: &Store, out: &mut impl Write) -> Result<(), ForemanError> {
             store,
             runner_arg(runner.as_ref()),
             qa_runner_arg(qa_runner.as_ref()),
+            Some(&healer as &dyn HealRunner),
+            checker.as_ref().map(|c| c as &dyn BranchChecker),
             out,
         ) {
             Ok(_) => {}
@@ -393,8 +485,8 @@ pub fn spawn_heartbeat_thread(store: Store, stop: Arc<AtomicBool>) -> thread::Jo
 /// episodes, today's diagnosis budget usage (count + tokens since UTC
 /// midnight), the P1 counters: diagnoses today + packets today
 /// against the §10 caps (the open-episode line is the third), and the
-/// P2 Q&A line: questions pending + answered today. `now` is
-/// injected for tests.
+/// P2 Q&A line: questions pending + answered today, and the P3 act line:
+/// acts executed + deferred (all-time). `now` is injected for tests.
 pub fn status(store: &Store, now: DateTime<Utc>, out: &mut impl Write) -> Result<(), ForemanError> {
     match store.foreman_heartbeat_latest()? {
         Some(ts) => {
@@ -470,6 +562,14 @@ pub fn status(store: &Store, now: DateTime<Utc>, out: &mut impl Write) -> Result
         out,
         "questions: {} pending, {answered_today} answered today",
         pending.len()
+    )?;
+    // The P3 act line (15A §5): the audit totals, ALL-TIME — the §5.4
+    // caps and the audit trail are all-time by design, so the status
+    // line is too (a daily window would hide the cap the engine enforces).
+    let (acts_executed, acts_deferred) = store.foreman_acts_counts()?;
+    writeln!(
+        out,
+        "acts: {acts_executed} executed, {acts_deferred} deferred (all-time)"
     )?;
     let _ = out.flush();
     Ok(())
@@ -767,7 +867,7 @@ mod tests {
         // NoRunner. The P0 sweep behavior is unchanged; the heartbeat is
         // the dedicated thread's job now (15A §9), not the tick's.
         let mut buf: Vec<u8> = Vec::new();
-        let report = tick_once(&store, None, None, &mut buf).expect("tick");
+        let report = tick_once(&store, None, None, None, None, &mut buf).expect("tick");
         assert!(!report.paused);
         assert_eq!(report.new_observations, 1);
         assert_eq!(report.open_tasks, 1);
@@ -780,7 +880,7 @@ mod tests {
         // A second tick sees the same fleet: the observation
         // dedup-refreshes, the episode stays open.
         let mut buf2: Vec<u8> = Vec::new();
-        let report2 = tick_once(&store, None, None, &mut buf2).expect("tick 2");
+        let report2 = tick_once(&store, None, None, None, None, &mut buf2).expect("tick 2");
         assert_eq!(report2.new_observations, 0);
         assert!(
             store
@@ -803,7 +903,7 @@ mod tests {
             .write_escalation(a, "results_gate", "spend cap")
             .expect("escalation row");
         let mut buf: Vec<u8> = Vec::new();
-        let report = tick_once(&store, None, None, &mut buf).expect("tick");
+        let report = tick_once(&store, None, None, None, None, &mut buf).expect("tick");
         assert!(report.degraded);
         assert_eq!(report.diagnoses, 0);
         assert_eq!(report.packets, 0);
@@ -833,7 +933,7 @@ mod tests {
         // must survive (per-candidate isolation, the worker's discipline).
         let runner = FakeRunner::new("git-provisioning").fail_on("escalated:flaky_checks");
         let mut buf: Vec<u8> = Vec::new();
-        let report = tick_once(&store, Some(&runner), None, &mut buf).expect("tick");
+        let report = tick_once(&store, Some(&runner), None, None, None, &mut buf).expect("tick");
         assert_eq!(report.new_observations, 2);
         assert_eq!(report.diagnoses, 2, "one success + one failure recorded");
         assert_eq!(report.packets, 1);
@@ -1033,7 +1133,7 @@ mod tests {
             .expect("question 2");
         let fake = FakeQaRunner::new("The logs say: see event #1.");
         let mut buf: Vec<u8> = Vec::new();
-        let report = tick_once(&store, None, Some(&fake), &mut buf).expect("tick");
+        let report = tick_once(&store, None, Some(&fake), None, None, &mut buf).expect("tick");
         assert_eq!(report.qa_asked, 2);
         assert_eq!(report.qa_answered, 2);
         let text = String::from_utf8(buf).expect("utf8");

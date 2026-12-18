@@ -97,6 +97,12 @@ enum Command {
     /// Ack all pending security escalations on a task; an Escalated task
     /// resumes from the state it parked in.
     Ack { task: u64 },
+    /// Open the missing PR for a ResultsGate-parked task (15A §5.2): the
+    /// human confirm act. Records `PrOpenConfirmed` on the Escalated row —
+    /// the daemon's confirm path then pushes the branch's committed work
+    /// and opens the PR through the unchanged gate tail (no agent
+    /// re-dispatch, no gate bypass). A non-Escalated row is refused.
+    OpenPr { task: u64 },
     /// Human override on a review finding (8A §2 false-positive call).
     Finding {
         /// Findings row id (the number the review digest prints).
@@ -770,6 +776,37 @@ fn cmd_ack(db: Option<PathBuf>, task: u64) {
         Err(StoreError::Transition(e)) => {
             println!("task {task}: ANOMALY(resume rejected: {e})")
         }
+        Err(e) => die(format!("task {task}: {e}")),
+    }
+}
+
+fn cmd_open_pr(db: Option<PathBuf>, task: u64) {
+    let store = open_store(db);
+    let dedup = format!("open_pr:{task}:{}", Utc::now().to_rfc3339());
+    match store.record(
+        task,
+        &TaskEvent::PrOpenConfirmed { actor: cli_actor() },
+        &dedup,
+    ) {
+        Ok(true) => {
+            // The state after the transition: the confirm returns the row
+            // to the state the escalation froze — the daemon's confirm
+            // path drives it from there.
+            let state = match store.project(task) {
+                Ok(t) => t.state,
+                Err(e) => die(format!("task {task}: {e}")),
+            };
+            println!(
+                "task {task}: PR open confirmed — daemon pushes the committed work and opens the PR (row now {state:?})"
+            );
+        }
+        Ok(false) => println!("task {task}: this PR confirmation is already recorded"),
+        // A rejected transition is the projection refusing a confirm on a
+        // row that is not `Escalated` (or a terminal row): the anomaly
+        // shape, nothing written (cmd_ack's Invalid discipline).
+        Err(StoreError::Transition(e)) => die(format!(
+            "task {task}: ANOMALY(pr-open confirm rejected: {e})"
+        )),
         Err(e) => die(format!("task {task}: {e}")),
     }
 }
@@ -1944,6 +1981,7 @@ fn main() {
         Command::Answer { task, text } => cmd_answer(cli.db, task, text),
         Command::Escalate { task, abandon } => cmd_escalate(cli.db, task, abandon),
         Command::Ack { task } => cmd_ack(cli.db, task),
+        Command::OpenPr { task } => cmd_open_pr(cli.db, task),
         Command::Finding { id, verdict } => {
             let FindingVerdict::FalsePositive = verdict;
             cmd_finding(cli.db, id)
@@ -2567,6 +2605,119 @@ is_factory = true
             .record(id2, &TaskEvent::AgentResume, &format!("resume:{id2}"))
             .unwrap_err();
         assert!(matches!(err2, StoreError::Transition(_)), "{err2}");
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// The `factory open-pr` surface's store semantics (15A §5.2): the
+    /// pinned confirm append on an Escalated row (double-confirm dedup,
+    /// return to the frozen origin), and the refusal from a non-Escalated
+    /// row. `die` exits the process, so the illegal case is asserted at
+    /// the `record` call the commands make (the takeover test's
+    /// discipline).
+    #[test]
+    fn open_pr_parses_and_confirms_an_escalated_row_only() {
+        // Parse: `factory open-pr 65` — one required task number.
+        let p =
+            <Cli as clap::Parser>::try_parse_from(["factory", "open-pr", "65"]).expect("parses");
+        assert!(matches!(p.cmd, Command::OpenPr { task: 65 }));
+        assert!(<Cli as clap::Parser>::try_parse_from(["factory", "open-pr"]).is_err());
+
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "factory-cli-openpr-test-{}-{n}.sqlite3",
+            std::process::id(),
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).expect("open temp store");
+        // Walk to the ResultsGate park: plan → approve → implement → park.
+        let id = store.create_task("confirmed push", "r").unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::PlanningStarted {
+                    run_id: "r1".into(),
+                },
+                &format!("planning:{id}"),
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h1".into(),
+                    tier: factory_core::tier::RiskTier::Tier2,
+                },
+                &format!("plan_generated:{id}:1"),
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+                &format!("plan_approved:{id}:1"),
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::ImplementationStarted {
+                    run_id: "r2".into(),
+                },
+                &format!("impl:r2:{id}"),
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::Escalated {
+                    reason: factory_core::event::EscalationReason::ResultsGate,
+                },
+                &format!("results_gate:{id}:1"),
+            )
+            .unwrap();
+        assert_eq!(store.project(id).unwrap().state, TaskState::Escalated);
+        // The command's exact append: recorded, returns to the frozen
+        // origin (the daemon's confirm path drives it from there).
+        let dedup = format!("open_pr:{id}:2026-12-18T00:00:00Z");
+        assert!(store
+            .record(
+                id,
+                &TaskEvent::PrOpenConfirmed {
+                    actor: "cli:tester".into()
+                },
+                &dedup
+            )
+            .unwrap());
+        assert_eq!(store.project(id).unwrap().state, TaskState::Implementing);
+        // The pinned key dedups a double confirm.
+        assert!(!store
+            .record(
+                id,
+                &TaskEvent::PrOpenConfirmed {
+                    actor: "cli:tester".into()
+                },
+                &dedup
+            )
+            .unwrap());
+        // A non-Escalated row refuses — the command's ANOMALY-die shape.
+        let id2 = store.create_task("not parked", "r").unwrap();
+        let err = store
+            .record(
+                id2,
+                &TaskEvent::PrOpenConfirmed {
+                    actor: "cli:tester".into(),
+                },
+                &format!("open_pr:{id2}:x"),
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Transition(_)), "{err}");
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }

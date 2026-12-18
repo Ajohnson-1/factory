@@ -6,7 +6,8 @@
 //! row must never produce an API-rejected payload).
 
 use factory_store::{
-    NotificationRow, NOTIFY_ESCALATED, NOTIFY_FOREMAN_CLUSTER, NOTIFY_PLAN, NOTIFY_SECURITY,
+    NotificationRow, NOTIFY_ESCALATED, NOTIFY_FOREMAN_CLUSTER, NOTIFY_FOREMAN_PR_CONFIRM,
+    NOTIFY_PLAN, NOTIFY_SECURITY,
 };
 use serde_json::{json, Value};
 
@@ -17,6 +18,9 @@ pub const VERB_REJECT: &str = "reject";
 pub const VERB_RESUME: &str = "resume";
 pub const VERB_ABANDON: &str = "abandon";
 pub const VERB_ACK: &str = "ack";
+/// 15A §5.2: the human "open the missing PR" confirm on a
+/// `foreman_pr_confirm` packet.
+pub const VERB_OPEN_PR: &str = "open_pr";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedButton {
@@ -43,7 +47,7 @@ pub fn parse_custom_id(raw: &str) -> Option<ParsedButton> {
     let verb = parts.next()?.to_string();
     if !matches!(
         verb.as_str(),
-        VERB_APPROVE | VERB_REJECT | VERB_RESUME | VERB_ABANDON | VERB_ACK
+        VERB_APPROVE | VERB_REJECT | VERB_RESUME | VERB_ABANDON | VERB_ACK | VERB_OPEN_PR
     ) {
         return None;
     }
@@ -100,6 +104,7 @@ pub fn buttons_for(row: &NotificationRow) -> Vec<Value> {
             btn(VERB_ABANDON, "Abandon task", 4),
         ],
         NOTIFY_SECURITY => vec![btn(VERB_ACK, "Ack security escalation", 3)],
+        NOTIFY_FOREMAN_PR_CONFIRM => vec![btn(VERB_OPEN_PR, "Open PR", 3)],
         _ => Vec::new(),
     }
 }
@@ -126,8 +131,8 @@ pub fn embed_for(row: &NotificationRow) -> Value {
 /// share one shape (title, markdown body as description, Task/Repo/State
 /// fields, footer; per-kind color via `color_for`, buttons via
 /// `buttons_for`). The foreman cluster kind (15A P1) rides this shared
-/// arm: no buttons — its options are read in-thread, and P3 adds the
-/// PR-confirm kind separately.
+/// arm: no buttons — its options are read in-thread. The PR-confirm kind
+/// (15A §5.2) rides it with its single Open PR button (`buttons_for`).
 pub fn post_payload(row: &NotificationRow) -> Value {
     let buttons = buttons_for(row);
     let mut payload = json!({ "embeds": [embed_for(row)] });
@@ -208,6 +213,19 @@ mod tests {
             ids(&row(NOTIFY_ANSWER)).is_empty(),
             "answer rides thread text"
         );
+        // 15A §5.2: the PR-confirm packet's single button; the pr-confirm
+        // rows carry no plan version (the 0 sentinel keeps the
+        // `fct:open_pr:<task>:<row>:0` shape under Discord's 100-char cap).
+        assert_eq!(
+            ids(&row(NOTIFY_FOREMAN_PR_CONFIRM)),
+            vec!["fct:open_pr:42:7:3"]
+        );
+        let mut confirm = row(NOTIFY_FOREMAN_PR_CONFIRM);
+        confirm.plan_version_id = None;
+        assert_eq!(custom_id(VERB_OPEN_PR, &confirm), "fct:open_pr:42:7:0");
+        assert!(custom_id(VERB_OPEN_PR, &confirm).chars().count() <= 100);
+        // The cluster packet keeps its buttons-off contract.
+        assert!(ids(&row(NOTIFY_FOREMAN_CLUSTER)).is_empty());
     }
 
     #[test]
@@ -223,6 +241,13 @@ mod tests {
         assert!(parse_custom_id("fct:explode:42:7:3").is_none());
         assert!(parse_custom_id("other:approve:42:7:3").is_none());
         assert!(parse_custom_id("fct:approve:42:7:3:extra").is_none());
+        // The 15A §5.2 verb round-trips.
+        let open = custom_id(VERB_OPEN_PR, &r);
+        let p = parse_custom_id(&open).expect("open_pr parses");
+        assert_eq!(p.verb, VERB_OPEN_PR);
+        assert_eq!(p.task_id, 42);
+        assert_eq!(p.notification_id, 7);
+        assert_eq!(p.plan_version_id, 3);
     }
 
     #[test]

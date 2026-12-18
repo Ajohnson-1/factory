@@ -12,9 +12,9 @@ use chrono::Utc;
 use factory_core::event::TaskEvent;
 use factory_core::state::TaskState;
 use factory_store::{
-    NotificationRow, Store, NOTIFY_ANSWER, NOTIFY_ESCALATED, NOTIFY_FOREMAN_ANSWER,
-    NOTIFY_FOREMAN_CLUSTER, NOTIFY_PENDING, NOTIFY_PLAN, NOTIFY_RESOLVED, NOTIFY_SECURITY,
-    NOTIFY_SENT,
+    NotificationRow, Store, StoreError, NOTIFY_ANSWER, NOTIFY_ESCALATED, NOTIFY_FOREMAN_ANSWER,
+    NOTIFY_FOREMAN_CLUSTER, NOTIFY_FOREMAN_PR_CONFIRM, NOTIFY_PENDING, NOTIFY_PLAN,
+    NOTIFY_RESOLVED, NOTIFY_SECURITY, NOTIFY_SENT,
 };
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -23,7 +23,7 @@ use crate::client::{DiscordClient, RestClient};
 use crate::config::BridgeConfig;
 use crate::embed::{
     buttons_for, parse_custom_id, post_payload, thread_name, VERB_ABANDON, VERB_ACK, VERB_APPROVE,
-    VERB_REJECT, VERB_RESUME,
+    VERB_OPEN_PR, VERB_REJECT, VERB_RESUME,
 };
 use crate::gateway::{run_gateway, Inbound};
 use crate::BridgeError;
@@ -174,6 +174,12 @@ impl<C: DiscordClient> Bridge<C> {
                         == row.plan_version_id
             }
             NOTIFY_ESCALATED => state == TaskState::Escalated,
+            // 15A §5.2: the PR-confirm packet's episode is the park it
+            // announces — open while the row sits `Escalated` (the
+            // sweep must never strip the button before a human clicks),
+            // closed once the confirm (or anything else) moves the row
+            // out of the park.
+            NOTIFY_FOREMAN_PR_CONFIRM => state == TaskState::Escalated,
             NOTIFY_SECURITY => self.store.pending_security_escalations(row.task_id)? > 0,
             // 15A P1: the foreman owns the cluster packet's lifecycle —
             // it resolves the notification when the episode closes (P3).
@@ -664,6 +670,35 @@ impl<C: DiscordClient> Bridge<C> {
                     format!("Task {task_id}: acked {acked} security escalation(s)"),
                     acked > 0,
                 ))
+            }
+            VERB_OPEN_PR => {
+                // 15A §5.2 "Open the missing PR": the human confirm
+                // resolving a ResultsGate park. The daemon's confirm
+                // path (flow.rs) pushes the committed work on the next
+                // drive — this append only records the human act. Row-
+                // scoped dedup mirrors `escalate:{task}:resume:{row.id}`
+                // (the resolved-row guard blocks a double click; the key
+                // blocks a gateway replay). A non-Escalated row refuses
+                // the transition: the anomaly note, never a crash.
+                match self.store.record(
+                    task_id,
+                    &TaskEvent::PrOpenConfirmed {
+                        actor: actor.to_string(),
+                    },
+                    &format!("open_pr:{task_id}:{}", row.id),
+                ) {
+                    Ok(recorded) => Ok((
+                        format!(
+                            "Task {task_id}: PR open confirmed — the daemon pushes the committed work and opens the PR"
+                        ),
+                        recorded,
+                    )),
+                    Err(StoreError::Transition(e)) => Ok((
+                        format!("Task {task_id}: ANOMALY(pr-open confirm rejected: {e})"),
+                        false,
+                    )),
+                    Err(e) => Err(e.into()),
+                }
             }
             _ => Ok((format!("Task {task_id}: unknown verb"), false)),
         }
@@ -1729,5 +1764,286 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(store.foreman_pending_questions(10).unwrap().len(), 1);
+    }
+
+    /// Walk a task to `Escalated { ResultsGate }` — the ResultsGate-park
+    /// shape the PR-confirm packet announces.
+    fn park_results_gate(store: &Store, prompt: &str) -> u64 {
+        let id = store.create_task(prompt, "discordmod").unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::PlanningStarted {
+                    run_id: "r1".into(),
+                },
+                &format!("planning:{id}"),
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h1".into(),
+                    tier: RiskTier::Tier2,
+                },
+                &format!("plan_generated:{id}:1"),
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+                &format!("plan_approved:{id}:1"),
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::ImplementationStarted {
+                    run_id: "r2".into(),
+                },
+                &format!("impl:r2:{id}"),
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::Escalated {
+                    reason: EscalationReason::ResultsGate,
+                },
+                &format!("results_gate:{id}:1"),
+            )
+            .unwrap();
+        assert_eq!(store.project(id).unwrap().state, TaskState::Escalated);
+        id
+    }
+
+    #[tokio::test]
+    async fn open_pr_button_confirms_the_parked_row() {
+        let (store, _p) = temp_store("open_pr");
+        let id = park_results_gate(&store, "confirmed push");
+        // The foreman's packet (the enqueue path the foreman uses).
+        store
+            .foreman_enqueue_notification(
+                NOTIFY_FOREMAN_PR_CONFIRM,
+                Some(id),
+                "PR confirm needed",
+                "",
+            )
+            .unwrap();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge.drain_once().await.unwrap();
+        // Kind-filtered: the setup's PlanGenerated auto-enqueues a plan
+        // packet too (the record_in packet discipline) — the pr_confirm
+        // row is the one under test.
+        let row = store
+            .sent_notifications()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.kind == NOTIFY_FOREMAN_PR_CONFIRM)
+            .expect("pr_confirm packet sent");
+        let click = |custom: String, author: &str| Inbound::Button {
+            interaction_id: "i1".into(),
+            interaction_token: "t".into(),
+            author_id: author.into(),
+            guild_id: Some("g1".into()),
+            channel_id: "c1".into(),
+            message_id: row.discord_message_id.clone().unwrap(),
+            custom_id: custom,
+        };
+        // Stranger: refused, nothing recorded.
+        bridge
+            .handle_inbound(click(format!("fct:open_pr:{id}:{}:0", row.id), "mallory"))
+            .await
+            .unwrap();
+        assert_eq!(store.project(id).unwrap().state, TaskState::Escalated);
+        // Stale: a button bound to another row is ignored.
+        bridge
+            .handle_inbound(click(format!("fct:open_pr:{id}:999:0"), "u1"))
+            .await
+            .unwrap();
+        assert_eq!(store.project(id).unwrap().state, TaskState::Escalated);
+        // The confirm: records PrOpenConfirmed under the row-scoped key.
+        bridge
+            .handle_inbound(click(format!("fct:open_pr:{id}:{}:0", row.id), "u1"))
+            .await
+            .unwrap();
+        assert_eq!(store.project(id).unwrap().state, TaskState::Implementing);
+        let log = store.replay(id).unwrap();
+        let confirm = log
+            .iter()
+            .find(|r| matches!(r.event, TaskEvent::PrOpenConfirmed { .. }))
+            .expect("confirm recorded");
+        assert_eq!(confirm.dedup_key, format!("open_pr:{id}:{}", row.id));
+        assert_eq!(
+            confirm.event,
+            TaskEvent::PrOpenConfirmed {
+                actor: "discord:u1".into()
+            }
+        );
+        // The packet resolved with the click (button stripped).
+        assert!(
+            store
+                .sent_notifications()
+                .unwrap()
+                .iter()
+                .all(|r| r.kind != NOTIFY_FOREMAN_PR_CONFIRM),
+            "the pr_confirm packet resolves with the click"
+        );
+        // A second click on the resolved row: refused, nothing re-recorded.
+        bridge
+            .handle_inbound(click(format!("fct:open_pr:{id}:{}:0", row.id), "u1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .replay(id)
+                .unwrap()
+                .iter()
+                .filter(|r| matches!(r.event, TaskEvent::PrOpenConfirmed { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn open_pr_button_on_a_non_escalated_row_prints_the_anomaly() {
+        let (store, _p) = temp_store("open_pr_anomaly");
+        // An `Approved` row (never parked): the transition is refused —
+        // the anomaly note, no crash, the row untouched.
+        let id = store.create_task("not parked", "discordmod").unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::PlanningStarted {
+                    run_id: "r1".into(),
+                },
+                "planning:r1",
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h1".into(),
+                    tier: RiskTier::Tier2,
+                },
+                &format!("plan_generated:{id}:1"),
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+                &format!("plan_approved:{id}:1"),
+            )
+            .unwrap();
+        assert_eq!(store.project(id).unwrap().state, TaskState::Approved);
+        store
+            .foreman_enqueue_notification(
+                NOTIFY_FOREMAN_PR_CONFIRM,
+                Some(id),
+                "PR confirm needed",
+                "",
+            )
+            .unwrap();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge.drain_once().await.unwrap();
+        let row = store
+            .sent_notifications()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.kind == NOTIFY_FOREMAN_PR_CONFIRM)
+            .expect("pr_confirm packet sent");
+        bridge
+            .handle_inbound(Inbound::Button {
+                interaction_id: "i1".into(),
+                interaction_token: "t".into(),
+                author_id: "u1".into(),
+                guild_id: Some("g1".into()),
+                channel_id: "c1".into(),
+                message_id: row.discord_message_id.clone().unwrap(),
+                custom_id: format!("fct:open_pr:{id}:{}:0", row.id),
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.project(id).unwrap().state, TaskState::Approved);
+        // The anomaly path leaves the packet posted (not resolved); the
+        // setup's plan packet is filtered out (kind discipline).
+        assert_eq!(
+            store
+                .sent_notifications()
+                .unwrap()
+                .iter()
+                .filter(|r| r.kind == NOTIFY_FOREMAN_PR_CONFIRM)
+                .count(),
+            1
+        );
+        let interactions = bridge.client.interactions.lock().unwrap();
+        assert!(
+            interactions
+                .iter()
+                .any(|(_, content)| content.contains("ANOMALY")),
+            "{interactions:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_pr_packet_stays_open_while_the_row_parks() {
+        let (store, _p) = temp_store("open_pr_sweep");
+        let id = park_results_gate(&store, "sweep probe");
+        store
+            .foreman_enqueue_notification(
+                NOTIFY_FOREMAN_PR_CONFIRM,
+                Some(id),
+                "PR confirm needed",
+                "",
+            )
+            .unwrap();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge.drain_once().await.unwrap();
+        // While the row parks, the packet stays open: the sweep must
+        // never strip the button before a human clicks. (The setup's
+        // plan packet legitimately closes — the task left
+        // AwaitingPlanApproval — so the assertion is kind-filtered.)
+        bridge.sweep_resolved().await.unwrap();
+        assert_eq!(
+            store
+                .sent_notifications()
+                .unwrap()
+                .iter()
+                .filter(|r| r.kind == NOTIFY_FOREMAN_PR_CONFIRM)
+                .count(),
+            1
+        );
+        // The confirm (CLI shape) moves the row out of the park: the
+        // sweep then closes the packet.
+        store
+            .record(
+                id,
+                &TaskEvent::PrOpenConfirmed {
+                    actor: "cli:tester".into(),
+                },
+                &format!("open_pr:{id}:cli"),
+            )
+            .unwrap();
+        bridge.sweep_resolved().await.unwrap();
+        assert_eq!(
+            store
+                .sent_notifications()
+                .unwrap()
+                .iter()
+                .filter(|r| r.kind == NOTIFY_FOREMAN_PR_CONFIRM)
+                .count(),
+            0
+        );
     }
 }

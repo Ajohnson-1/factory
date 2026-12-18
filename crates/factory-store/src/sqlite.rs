@@ -370,6 +370,12 @@ pub const NOTIFY_FOREMAN_PR_CONFIRM: &str = "foreman_pr_confirm";
 pub const NOTIFY_FOREMAN_SILENT: &str = "foreman_silent";
 pub const NOTIFY_FOREMAN_ANSWER: &str = "foreman_answer";
 
+/// The foreman close-out note (15A §5, P3 act engine): the cancel act's
+/// "what was concluded, why" post. One-shot like the P0 foreman kinds —
+/// the bridge's `_` episode arm resolves it after posting (no bridge
+/// change needed); in-thread posting beside the cluster packet is P4.
+pub const NOTIFY_FOREMAN_CLOSEOUT: &str = "foreman_closeout";
+
 /// Notification lifecycle: `pending` (in outbox, bridge drains) → `sent`
 /// (posted to Discord, thread mapped) → `resolved` (resolved message
 /// posted, buttons stripped — terminal).
@@ -454,6 +460,43 @@ pub struct ForemanEpisode {
     pub packet_msg_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// One `foreman_diagnoses` row for the act engine's verdict lookup
+/// (15A §5, P3): the diagnosis rows live under the PROVISIONAL episode
+/// (`obs:<signature>`), the packeted episode is keyed by the verdict
+/// `cluster_key`, so the act engine joins on the key itself (see
+/// [`Store::foreman_diagnoses_for_cluster_key`]). `verdict` is the raw
+/// stored envelope — the caller parses it (the act engine picks the
+/// first `{"ok":true,...}` whose `verdict.cluster_key` matches).
+#[derive(Debug, Clone)]
+pub struct ForemanDiagnosisRow {
+    pub id: u64,
+    pub episode_id: Option<u64>,
+    pub question_id: Option<u64>,
+    pub kind: String,
+    pub verdict: String,
+    pub usage: String,
+    pub trace_path: Option<String>,
+    pub at: String,
+}
+
+/// One `foreman_acts` audit row (15A §5, P3 act engine): `act` is the
+/// engine's JSON shape (`{"verb":"<wire>","outcome":"executed|deferred",
+/// "reason":"…","detail":"…"}`, plus `"restarted":N` for executed
+/// `heal_env` acts); rows seeded by other paths (human/CLI) may carry a
+/// bare verb instead. `verdict_excerpt` is the root-cause head;
+/// `event_dedup` is the task-event dedup key when the act appended an
+/// event, else "".
+#[derive(Debug, Clone)]
+pub struct ForemanActRow {
+    pub id: u64,
+    pub episode_id: Option<u64>,
+    pub task_id: u64,
+    pub act: String,
+    pub verdict_excerpt: String,
+    pub event_dedup: String,
+    pub at: String,
 }
 
 /// One `agent_runs` row (`status` is the raw stored name). `Serialize` so
@@ -1942,6 +1985,27 @@ impl Store {
         Ok(rows)
     }
 
+    /// Notifications of one kind for one task, ANY status, oldest first —
+    /// the PR-confirm stage's one-shot marker (15A §5.2): a
+    /// `foreman_pr_confirm` row (pending, sent, or resolved) means the
+    /// task already carries its packet; the stage never re-packets. No
+    /// status filter: a resolved packet still marks the task.
+    pub fn foreman_notifications_for(
+        &self,
+        kind: &str,
+        task_id: u64,
+    ) -> Result<Vec<NotificationRow>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {NOTIFICATION_COLS} FROM notifications \
+             WHERE kind = ?1 AND task_id = ?2 ORDER BY id"
+        ))?;
+        let rows = stmt
+            .query_map(params![kind, task_id as i64], map_notification_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Reply routing: the `sent` notification a Discord thread belongs to.
     pub fn notification_by_thread(
         &self,
@@ -2495,6 +2559,131 @@ impl Store {
         Ok(total)
     }
 
+    /// Diagnosis rows whose stored `verdict` JSON CONTAINS `key`,
+    /// newest-first — the act engine's (15A §5) verdict lookup. The
+    /// `foreman_diagnoses` table has no verdict-key column (the envelope
+    /// IS the row's payload), so the lookup is a LIKE against the row's
+    /// OWN serialization: `verdict LIKE '%' || ?1 || '%'`. That is a
+    /// coarse prefilter with a pinned caveat: a key that is a substring
+    /// of another row's JSON over-matches, and a key containing LIKE
+    /// wildcards (`%`/`_`) over-matches too — the caller re-parses the
+    /// envelope and matches `verdict.cluster_key` EXACTLY (mismatch =
+    /// skip), so over-matches are filtered in Rust, never acted on.
+    /// Verdict keys are kebab-case by contract (`prompts/foreman.md`),
+    /// so the wildcard case is tamper-only. Only `kind = 'cluster'` rows
+    /// are candidates (Q&A rows never carry a cluster verdict).
+    pub fn foreman_diagnoses_for_cluster_key(
+        &self,
+        key: &str,
+        limit: i64,
+    ) -> Result<Vec<ForemanDiagnosisRow>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, episode_id, question_id, kind, verdict, usage, trace_path, at \
+             FROM foreman_diagnoses \
+             WHERE kind = 'cluster' AND verdict LIKE '%' || ?1 || '%' \
+             ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![key, limit], |row| {
+                Ok(ForemanDiagnosisRow {
+                    id: row.get::<_, i64>(0)?.max(0) as u64,
+                    episode_id: row.get::<_, Option<i64>>(1)?.map(|v| v.max(0) as u64),
+                    question_id: row.get::<_, Option<i64>>(2)?.map(|v| v.max(0) as u64),
+                    kind: row.get(3)?,
+                    verdict: row.get(4)?,
+                    usage: row.get(5)?,
+                    trace_path: row.get(6)?,
+                    at: row.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Audit rows for one episode — the act stage's replay-idempotency
+    /// marker (15A §5): count > 0 = the episode has been through the act
+    /// stage, skip. No new episode status is written; the audit trail
+    /// IS the marker.
+    pub fn foreman_acts_count_for_episode(&self, episode_id: u64) -> Result<i64, StoreError> {
+        let conn = self.conn()?;
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM foreman_acts WHERE episode_id = ?1",
+            params![episode_id as i64],
+            |row| row.get(0),
+        )?;
+        Ok(n.max(0))
+    }
+
+    /// Audit rows of this verb on this task, all-time, in the act
+    /// engine's JSON form: `act LIKE '%"verb":"<verb>"%'`. The §5.4 caps
+    /// must count the engine's OWN executed acts, whose `act` column is
+    /// the pinned JSON (`{"verb":"resume",…}`) — the exact-match
+    /// [`Store::foreman_acts_count`] cannot see them (it answers bare
+    /// verb rows, the human/CLI form). The two forms are disjoint, so a
+    /// cap sums both. Verbs are the fixed `ForemanVerb` wire names
+    /// (never user input), so the LIKE pattern is injection-free; the
+    /// closing quote keeps `resume` from matching a longer verb name.
+    pub fn foreman_acts_count_for_verb(&self, task_id: u64, verb: &str) -> Result<u64, StoreError> {
+        let conn = self.conn()?;
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM foreman_acts \
+             WHERE task_id = ?1 AND act LIKE '%\"verb\":\"' || ?2 || '\"%'",
+            params![task_id as i64, verb],
+            |row| row.get(0),
+        )?;
+        Ok(n.max(0) as u64)
+    }
+
+    /// Every audit row for one episode, oldest-first — the audit read
+    /// (tests, status tooling): engine rows carry the JSON `act` shape,
+    /// `verdict_excerpt` the root-cause head, `event_dedup` "" when the
+    /// act appended no task event (infra healing).
+    pub fn foreman_acts_for_episode(
+        &self,
+        episode_id: u64,
+    ) -> Result<Vec<ForemanActRow>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, episode_id, task_id, act, verdict_excerpt, event_dedup, at \
+             FROM foreman_acts WHERE episode_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map(params![episode_id as i64], |row| {
+                Ok(ForemanActRow {
+                    id: row.get::<_, i64>(0)?.max(0) as u64,
+                    episode_id: row.get::<_, Option<i64>>(1)?.map(|v| v.max(0) as u64),
+                    task_id: row.get::<_, i64>(2)?.max(0) as u64,
+                    act: row.get(3)?,
+                    verdict_excerpt: row.get(4)?,
+                    event_dedup: row.get(5)?,
+                    at: row.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Act audit totals for `factory foreman status` (15A §5):
+    /// `(executed, deferred)` rows in `foreman_acts`, ALL-TIME — the
+    /// §5.4 caps and the audit trail are all-time by design, so the
+    /// status line is too. The outcome is read from the engine's JSON
+    /// `act` column (LIKE against the row's own serialization — the same
+    /// discipline as [`Store::foreman_diagnoses_for_cluster_key`]);
+    /// bare-verb rows carry no outcome marker and count in neither arm.
+    pub fn foreman_acts_counts(&self) -> Result<(u64, u64), StoreError> {
+        let conn = self.conn()?;
+        let (executed, deferred): (i64, i64) = conn.query_row(
+            "SELECT \
+               COALESCE(SUM(CASE WHEN act LIKE '%\"outcome\":\"executed\"%' THEN 1 ELSE 0 END), 0), \
+               COALESCE(SUM(CASE WHEN act LIKE '%\"outcome\":\"deferred\"%' THEN 1 ELSE 0 END), 0) \
+             FROM foreman_acts",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((executed.max(0) as u64, deferred.max(0) as u64))
+    }
+
     /// A Q&A request (15A §7): Discord Q&A writes `surface` = the bridge
     /// surface with the channel/thread `ctx`; `factory ask` writes actor
     /// `cli:<actor>`. Starts `pending` for the watcher's next tick.
@@ -2665,6 +2854,7 @@ impl Store {
             NOTIFY_FOREMAN_PR_CONFIRM => "Foreman: PR confirmation needed",
             NOTIFY_FOREMAN_SILENT => "Foreman liveness alert",
             NOTIFY_FOREMAN_ANSWER => "Foreman answer",
+            NOTIFY_FOREMAN_CLOSEOUT => "Foreman close-out",
             _ => "Foreman notification",
         };
         static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -5922,6 +6112,233 @@ CREATE TABLE IF NOT EXISTS plan_versions (
             0,
             "scoped per task"
         );
+    }
+
+    #[test]
+    fn foreman_diagnoses_for_cluster_key_prefilters_by_kind_and_key() {
+        let db = TempDb::new("foreman-diag-key");
+        let store = db.open();
+        let usage = "{\"tokens\":5,\"wall_clock_secs\":1,\"agent_invocations\":1,\"tool_calls\":0,\"ci_reruns\":0,\"pr_updates\":0,\"review_rounds\":0,\"dollars_cents\":0}";
+        // A clean cluster row carrying the key.
+        store
+            .foreman_record_diagnosis(
+                Some(1),
+                None,
+                "cluster",
+                "{\"ok\":true,\"over_cap\":false,\"verdict\":{\"cluster_key\":\"git-provisioning\",\"root_cause\":\"provisioning\",\"confidence\":\"medium\",\"evidence\":[],\"options\":[],\"autonomous_ok\":true}}",
+                usage,
+                None,
+            )
+            .unwrap();
+        // A cluster row NOT carrying the key: the LIKE must exclude it.
+        store
+            .foreman_record_diagnosis(
+                Some(1),
+                None,
+                "cluster",
+                "{\"ok\":true,\"over_cap\":false,\"verdict\":{\"cluster_key\":\"reviewer-loop\",\"root_cause\":\"loop\",\"confidence\":\"low\",\"evidence\":[],\"options\":[],\"autonomous_ok\":false}}",
+                usage,
+                None,
+            )
+            .unwrap();
+        // A Q&A row carrying the key: the kind filter excludes it.
+        store
+            .foreman_record_diagnosis(
+                None,
+                Some(2),
+                "qa",
+                "{\"answer\":\"git-provisioning is a known blocker\"}",
+                usage,
+                None,
+            )
+            .unwrap();
+        let rows = store
+            .foreman_diagnoses_for_cluster_key("git-provisioning", 20)
+            .unwrap();
+        assert_eq!(rows.len(), 1, "kind + key filter: {rows:?}");
+        assert_eq!(rows[0].kind, "cluster");
+        assert_eq!(rows[0].episode_id, Some(1));
+        assert!(rows[0].verdict.contains("git-provisioning"));
+        // Newest-first + the limit: a second row whose key CONTAINS the
+        // first (the LIKE over-match caveat — the caller's exact
+        // cluster_key check filters it, the accessor only pre-filters).
+        store
+            .foreman_record_diagnosis(
+                Some(1),
+                None,
+                "cluster",
+                "{\"ok\":true,\"over_cap\":false,\"verdict\":{\"cluster_key\":\"git-provisioning-2\",\"root_cause\":\"provisioning\",\"confidence\":\"medium\",\"evidence\":[],\"options\":[],\"autonomous_ok\":true}}",
+                usage,
+                None,
+            )
+            .unwrap();
+        let rows = store
+            .foreman_diagnoses_for_cluster_key("git-provisioning", 20)
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].id > rows[1].id, "newest-first");
+        let limited = store
+            .foreman_diagnoses_for_cluster_key("git-provisioning", 1)
+            .unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].id, rows[0].id);
+    }
+
+    #[test]
+    fn foreman_acts_episode_marker_and_row_reader() {
+        let db = TempDb::new("foreman-acts-ep");
+        let store = db.open();
+        let ep = store.foreman_open_episode("c-ep", "T", &[7]).unwrap();
+        assert_eq!(store.foreman_acts_count_for_episode(ep).unwrap(), 0);
+        store
+            .foreman_record_act(
+                Some(ep),
+                7,
+                "{\"verb\":\"resume\",\"outcome\":\"executed\"}",
+                "excerpt",
+                "foreman:resume:7:1",
+            )
+            .unwrap();
+        // An episode-less row (human/CLI form): not the marker.
+        store
+            .foreman_record_act(None, 7, "resume", "excerpt2", "")
+            .unwrap();
+        assert_eq!(store.foreman_acts_count_for_episode(ep).unwrap(), 1);
+        let rows = store.foreman_acts_for_episode(ep).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].episode_id, Some(ep));
+        assert_eq!(rows[0].task_id, 7);
+        assert_eq!(
+            rows[0].act,
+            "{\"verb\":\"resume\",\"outcome\":\"executed\"}"
+        );
+        assert_eq!(rows[0].event_dedup, "foreman:resume:7:1");
+        assert!(!rows[0].at.is_empty());
+    }
+
+    #[test]
+    fn foreman_acts_verb_counts_and_status_totals() {
+        let db = TempDb::new("foreman-acts-verb");
+        let store = db.open();
+        let json = |verb: &str, outcome: &str| {
+            format!("{{\"verb\":\"{verb}\",\"outcome\":\"{outcome}\",\"reason\":\"\",\"detail\":\"d\"}}")
+        };
+        store
+            .foreman_record_act(None, 7, &json("resume", "executed"), "e", "k1")
+            .unwrap();
+        store
+            .foreman_record_act(None, 7, &json("resume", "executed"), "e", "k2")
+            .unwrap();
+        store
+            .foreman_record_act(None, 7, &json("split", "deferred"), "e", "")
+            .unwrap();
+        // The bare form (human/CLI): disjoint from the JSON rows.
+        store
+            .foreman_record_act(None, 7, "resume", "e", "")
+            .unwrap();
+        assert_eq!(
+            store.foreman_acts_count_for_verb(7, "resume").unwrap(),
+            2,
+            "JSON rows only"
+        );
+        assert_eq!(store.foreman_acts_count_for_verb(7, "split").unwrap(), 1);
+        assert_eq!(store.foreman_acts_count_for_verb(7, "cancel").unwrap(), 0);
+        assert_eq!(
+            store.foreman_acts_count(7, "resume").unwrap(),
+            1,
+            "bare form: disjoint from the JSON count"
+        );
+        assert_eq!(
+            store.foreman_acts_counts().unwrap(),
+            (2, 1),
+            "(executed, deferred)"
+        );
+    }
+
+    #[test]
+    fn foreman_closeout_kind_and_synthesized_title() {
+        let db = TempDb::new("foreman-closeout");
+        let store = db.open();
+        assert_eq!(NOTIFY_FOREMAN_CLOSEOUT, "foreman_closeout");
+        let task = store.create_task("parked work", "factory").unwrap();
+        let id = store
+            .foreman_enqueue_notification(
+                NOTIFY_FOREMAN_CLOSEOUT,
+                Some(task),
+                "Close-out — episode k, task 7\n\ncause\n\ndetail",
+                "factory",
+            )
+            .unwrap();
+        let notes = store.pending_notifications(10).unwrap();
+        let row = notes.iter().find(|n| n.id == id).expect("closeout row");
+        assert_eq!(row.kind, NOTIFY_FOREMAN_CLOSEOUT);
+        assert_eq!(row.title, "Foreman close-out");
+        assert_eq!(row.repo, "factory");
+    }
+
+    #[test]
+    fn foreman_notifications_for_filters_kind_and_task_any_status() {
+        let db = TempDb::new("foreman-notify-for");
+        let store = db.open();
+        let task = store.create_task("parked work", "factory").unwrap();
+        let other = store.create_task("other work", "discordmod").unwrap();
+        // Two pr_confirm rows on one task (one resolved), one of another
+        // kind on the same task, one pr_confirm row on another task.
+        let a = store
+            .foreman_enqueue_notification(
+                NOTIFY_FOREMAN_PR_CONFIRM,
+                Some(task),
+                "PR confirm — task a",
+                "factory",
+            )
+            .unwrap();
+        let b = store
+            .foreman_enqueue_notification(
+                NOTIFY_FOREMAN_PR_CONFIRM,
+                Some(task),
+                "PR confirm — task a again",
+                "factory",
+            )
+            .unwrap();
+        store.mark_notification_resolved(b).unwrap();
+        store
+            .foreman_enqueue_notification(
+                NOTIFY_FOREMAN_CLUSTER,
+                Some(task),
+                "cluster packet",
+                "factory",
+            )
+            .unwrap();
+        store
+            .foreman_enqueue_notification(
+                NOTIFY_FOREMAN_PR_CONFIRM,
+                Some(other),
+                "PR confirm — task b",
+                "discordmod",
+            )
+            .unwrap();
+        let rows = store
+            .foreman_notifications_for(NOTIFY_FOREMAN_PR_CONFIRM, task)
+            .unwrap();
+        assert_eq!(rows.len(), 2, "kind + task filter, ANY status");
+        assert_eq!(rows[0].id, a);
+        assert_eq!(rows[1].id, b);
+        assert_eq!(rows[1].status, NOTIFY_RESOLVED);
+        assert!(rows
+            .iter()
+            .all(|r| r.kind == NOTIFY_FOREMAN_PR_CONFIRM && r.task_id == task));
+        // The other task's row is its own; an unknown task has none.
+        assert_eq!(
+            store
+                .foreman_notifications_for(NOTIFY_FOREMAN_PR_CONFIRM, other)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(store
+            .foreman_notifications_for(NOTIFY_FOREMAN_PR_CONFIRM, 999)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

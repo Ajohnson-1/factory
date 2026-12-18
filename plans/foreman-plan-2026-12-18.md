@@ -129,6 +129,10 @@ Exit (spec §11, live fleet):
 4. pause halts acts mid-flight (test + live demo);
 5. Trilium journal note exists for each closed episode.
 
+Ops: `make foreman-journal` mirrors foreman episodes to Trilium
+`notes/factory/foreman/` (DB canonical; run after episode closes or on
+schedule).
+
 ### P4 — Regressions, storms, hardening
 
 - ∥ **regression loop**: `OutcomeRegression` → diagnose-first run →

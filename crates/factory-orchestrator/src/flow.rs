@@ -16,7 +16,7 @@ use factory_agent::{
     parse_implementer, parse_planner, ImplementerVerdict, OmpAdapter, OmpLaunch, RunStatus,
     RuntimeError, VisualEvidence,
 };
-use factory_core::event::{EscalationReason, FailureKind, InterruptReason, TaskEvent};
+use factory_core::event::{EscalationReason, FailureKind, InterruptReason, Recorded, TaskEvent};
 use factory_core::finding::{Finding, FindingClass};
 use factory_core::plan::{hash_body, scope_drift};
 use factory_core::repo::RepoConfig;
@@ -1297,6 +1297,166 @@ fn prepush_secret_findings(
     Ok(labels)
 }
 
+/// 15A §5.2 — the PR-confirm fire condition, read off the replay: a
+/// `PrOpenConfirmed` whose seq is NEWER than the last `PrCreated`/
+/// `PrUpdated`. A confirm consumed by the PR it produced (PrCreated
+/// appended after it) makes the condition false forever — the drive
+/// never re-fires on an old confirm (idempotent by seq, not by a
+/// consumed flag). No confirm at all: false.
+fn pr_confirm_pending(events: &[Recorded]) -> bool {
+    let newest_pr = events
+        .iter()
+        .rev()
+        .find(|r| {
+            matches!(
+                r.event,
+                TaskEvent::PrCreated { .. } | TaskEvent::PrUpdated { .. }
+            )
+        })
+        .map(|r| r.seq);
+    let newest_confirm = events
+        .iter()
+        .rev()
+        .find(|r| matches!(r.event, TaskEvent::PrOpenConfirmed { .. }))
+        .map(|r| r.seq);
+    match (newest_confirm, newest_pr) {
+        (Some(confirm), Some(pr)) => confirm > pr,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
+/// Why the completeness re-check refused a PR-confirm fire (15A §5.2).
+/// Every refusal is retry-eligible: nothing is consumed, nothing pushed,
+/// a later drive runs the re-check again.
+#[derive(Debug)]
+enum ConfirmRefusal {
+    /// The branch has no commit head at all.
+    NoHead,
+    /// The worktree carries uncommitted work — the git-provisioning
+    /// shape (infra healing), never PR-confirm.
+    DirtyTree,
+    /// The branch carries no commits ahead of `origin/<base>`.
+    NoCommits,
+    /// No `.png`/`.svg` asset is committed under `pr-assets/` — the §9
+    /// visual the create_pr gate hard-fails without.
+    NoVisual,
+}
+
+impl ConfirmRefusal {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::NoHead => "the branch has no commit head",
+            Self::DirtyTree => {
+                "the worktree is dirty (uncommitted work is infra healing, not PR-confirm)"
+            }
+            Self::NoCommits => "the branch has no commits ahead of the base branch",
+            Self::NoVisual => "no .png/.svg asset is committed under pr-assets/ (§9)",
+        }
+    }
+}
+
+/// The completeness re-check outcome.
+#[derive(Debug)]
+enum ConfirmCheck {
+    /// Complete: head, clean tree, commits ahead of the base, §9 visual.
+    Complete {
+        head: String,
+    },
+    Refused(ConfirmRefusal),
+}
+
+/// The completeness re-check a PR-confirm must pass before the daemon
+/// pushes (15A §5.2) — four READ-ONLY invocations, daemon-side, over the
+/// registry paths (never agent-influenced): the branch head exists, the
+/// tree is clean, the branch is ahead of `origin/<base>`, and a §9
+/// visual is committed. A git FAULT propagates (fail-closed, the same
+/// discipline as the pre-push secret scan); a failed CHECK is a named
+/// refusal, never an error.
+fn confirm_recheck(
+    wt: &Path,
+    co: &Path,
+    base_branch: &str,
+    task_id: u64,
+) -> Result<ConfirmCheck, FlowError> {
+    // 1. branch head exists (an unborn HEAD fails the verify — refusal).
+    let head = match factory_git::git_workdir(
+        wt,
+        &["--no-optional-locks", "rev-parse", "--verify", "HEAD"],
+    ) {
+        Ok(s) => s.trim().to_string(),
+        Err(_) => return Ok(ConfirmCheck::Refused(ConfirmRefusal::NoHead)),
+    };
+    // 2. clean tree: uncommitted work is the git-provisioning shape —
+    //    infra healing, never PR-confirm.
+    let status = factory_git::git_workdir(wt, &["--no-optional-locks", "status", "--porcelain"])?;
+    if !status.trim().is_empty() {
+        return Ok(ConfirmCheck::Refused(ConfirmRefusal::DirtyTree));
+    }
+    // 3. the branch carries commits ahead of the base (run from the
+    //    registry checkout: the task branch lives in the shared common
+    //    dir, `origin/<base>` in the checkout's remotes).
+    let branch = factory_git::branch_name(task_id);
+    let ahead = match factory_git::git_workdir(
+        co,
+        &[
+            "--no-optional-locks",
+            "rev-list",
+            "--count",
+            &format!("origin/{base_branch}..{branch}"),
+        ],
+    ) {
+        Ok(s) => s.trim().parse::<i64>().unwrap_or(0),
+        Err(_) => return Ok(ConfirmCheck::Refused(ConfirmRefusal::NoCommits)),
+    };
+    if ahead < 1 {
+        return Ok(ConfirmCheck::Refused(ConfirmRefusal::NoCommits));
+    }
+    // 4. the §9 visual: a committed .png/.svg under pr-assets/ (the
+    //    create_pr gate hard-fails the drive without one — refuse here
+    //    instead, retry-eligible).
+    let files = factory_git::git_workdir(wt, &["--no-optional-locks", "ls-files", "pr-assets/*"])?;
+    let visual = files.lines().any(|line| {
+        Path::new(line.trim())
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png") || ext.eq_ignore_ascii_case("svg"))
+    });
+    if !visual {
+        return Ok(ConfirmCheck::Refused(ConfirmRefusal::NoVisual));
+    }
+    Ok(ConfirmCheck::Complete { head })
+}
+
+/// The synthesized verdict the confirm path pushes in place of the
+/// implementer's (15A §5.2): the confirm acts on the branch AS COMMITTED,
+/// and the implementer's verdict was never durably stored (the park
+/// precedes any run; a crashed drive's verdict died with it), so the PR
+/// body's one-line summary and the evidence doc carry the confirmation
+/// fact itself — the human act, the task, the head — plus the plan's own
+/// title, through the same bounded shapes `summary_line`/
+/// `write_record_docs` already render.
+fn confirm_verdict(task_id: u64, head: &str, plan: &PlanRow) -> ImplementerVerdict {
+    ImplementerVerdict {
+        status: "done".to_string(),
+        summary: Some(format!(
+            "human-confirmed push of the implementer's committed work — task {task_id}, head {head} ({})",
+            plan_title(&plan.body)
+        )),
+        evidence: Some(format!(
+            "Human-confirmed PR open (15A §5.2): the daemon pushed the branch's committed work \
+             at `{head}` without re-dispatching an agent; the scope, protected-path, secret, and \
+             §9 visual gates ran unchanged."
+        )),
+        risk: Some(
+            "Human-confirmed push: the branch content is the implementer's last committed tree; \
+             the mechanical gates ran on it verbatim."
+                .to_string(),
+        ),
+        how_to_revert: None,
+        visuals: None,
+    }
+}
+
 /// The daemon's resumable post-approval chain — one pass over the whole
 /// 6-step sequence, each step check-exists-before-create so a crash replays
 /// it from the store and lands on the existing artifact (docs/specs/12A
@@ -1381,7 +1541,42 @@ pub fn drive_implementation(
     // round — the existing second-red escalation below stays intact.
     let recorded_head = store.latest_head(task_id)?;
     let mut fix_packet = String::new();
-    if let Some((_, head)) = &recorded_head {
+    // 15A §5.2 "Open the missing PR" — the PR-confirm fire: a human
+    // confirmed (Discord button / `factory open-pr` records
+    // `PrOpenConfirmed`) that this parked row's committed work IS the
+    // result. The fire condition is the replay itself: a `PrOpenConfirmed`
+    // newer than the last `PrCreated`/`PrUpdated` (the PR consumes the
+    // confirm forever — idempotent), the row drivable, and the
+    // completeness re-check passing. On fire the agent dispatch (budget/
+    // results gates, ImplementationStarted, the run, the verdict, the
+    // fixer batch) is SKIPPED and the committed tail below runs
+    // unchanged — every gate, the push, the adopt-or-create PR. Never a
+    // bypass: a secret-gate hit still parks SecurityFinding as usual.
+    let confirm_fire = pr_confirm_pending(&store.replay(task_id)?)
+        && matches!(rec.state()?, TaskState::Approved | TaskState::Implementing);
+    let mut confirmed_verdict: Option<ImplementerVerdict> = None;
+    if confirm_fire {
+        match confirm_recheck(&worktree, &cfg.checkout, &cfg.base_branch, task_id)? {
+            ConfirmCheck::Refused(refusal) => {
+                writeln!(
+                    out,
+                    "task {task_id}: PR-confirm refused — {}: the branch is not complete; \
+                     nothing pushed, nothing consumed, a later drive retries",
+                    refusal.reason()
+                )?;
+                finish_drive(&launched)?;
+                return Ok(StepOutcome::Waiting);
+            }
+            ConfirmCheck::Complete { head } => {
+                writeln!(
+                    out,
+                    "task {task_id}: PR confirmed by a human — head {head}; pushing the \
+                     committed work through the unchanged gate tail (no agent dispatch)",
+                )?;
+                confirmed_verdict = Some(confirm_verdict(task_id, &head, &plan));
+            }
+        }
+    } else if let Some((_, head)) = &recorded_head {
         let rollup = store.ci_rollup(task_id, head, &cfg.required_checks)?;
         let open: Vec<_> = store
             .findings_for(task_id, head)?
@@ -1464,125 +1659,138 @@ pub fn drive_implementation(
         }
     }
 
-    // 2.-4. implementer attempt(s) behind the dispatch budget gate.
-    let base_prompt = read_prompt_file(prompts_dir, "implementer.md")?;
-    // M6 P2 (cybernetic A2): the same repo drift rate the approve voice
-    // printed, arriving beside the declared scope at the moment the delta is
-    // written. Advisory by construction: an aggregate-read failure removes
-    // the sentence, never the drive (the scope gate itself is `plan::scope_drift`
-    // downstream and does not consult this number).
-    let drift_note = repo_drift(store, &cfg.name)
-        .and_then(|(drifted, total)| scope_discipline_note(cfg, drifted, total));
-    let impl_prompt = implementer_prompt(
-        &base_prompt,
-        &plan.hash,
-        &plan.body,
-        &prompt,
-        &fix_packet,
-        drift_note.as_deref(),
-    );
-    let verdict = match run_implementer_attempt(
-        store,
-        &rec,
-        omp,
-        cfg,
-        llm_endpoint.as_deref(),
-        traces_dir,
-        task_id,
-        &worktree,
-        &impl_prompt,
-        tier,
-        &mut launched,
-    )? {
-        AttemptOutcome::Escalated => {
-            finish_drive(&launched)?;
-            return Ok(StepOutcome::Escalated);
-        }
-        AttemptOutcome::Done { verdict } => verdict,
-    };
-    // Visual-evidence claims, validated against the worktree right here
-    // (the claim is never trusted): mermaid passes through as fenced
-    // markdown, images must exist under the task's record-doc images dir.
-    // Invalid claims drop with a warning — visuals never gate the drive.
-    let visuals = collect_visuals(
-        &worktree,
-        task_id,
-        &cfg.github.owner,
-        &cfg.github.repo,
-        verdict.visuals.as_deref().unwrap_or_default(),
-        out,
-    );
+    // 2.-4. implementer attempt(s) behind the dispatch budget gate — or,
+    // on the PR-confirm path (15A §5.2), NOTHING: the agent dispatch,
+    // both spend gates, the verdict, and the fixer batch are skipped and
+    // the confirmed branch's synthesized verdict carries into the
+    // committed tail below. No gate is weakened: the tail (commit →
+    // scope drift → protected paths → secrets → push → adopt-or-create
+    // PR) is the same one every drive runs, over the same committed tree.
+    let (verdict, visuals) = match confirmed_verdict {
+        Some(verdict) => (verdict, Vec::new()),
+        None => {
+            let base_prompt = read_prompt_file(prompts_dir, "implementer.md")?;
+            // M6 P2 (cybernetic A2): the same repo drift rate the approve voice
+            // printed, arriving beside the declared scope at the moment the delta is
+            // written. Advisory by construction: an aggregate-read failure removes
+            // the sentence, never the drive (the scope gate itself is `plan::scope_drift`
+            // downstream and does not consult this number).
+            let drift_note = repo_drift(store, &cfg.name)
+                .and_then(|(drifted, total)| scope_discipline_note(cfg, drifted, total));
+            let impl_prompt = implementer_prompt(
+                &base_prompt,
+                &plan.hash,
+                &plan.body,
+                &prompt,
+                &fix_packet,
+                drift_note.as_deref(),
+            );
+            let verdict = match run_implementer_attempt(
+                store,
+                &rec,
+                omp,
+                cfg,
+                llm_endpoint.as_deref(),
+                traces_dir,
+                task_id,
+                &worktree,
+                &impl_prompt,
+                tier,
+                &mut launched,
+            )? {
+                AttemptOutcome::Escalated => {
+                    finish_drive(&launched)?;
+                    return Ok(StepOutcome::Escalated);
+                }
+                AttemptOutcome::Done { verdict } => verdict,
+            };
+            // Visual-evidence claims, validated against the worktree right here
+            // (the claim is never trusted): mermaid passes through as fenced
+            // markdown, images must exist under the task's record-doc images dir.
+            // Invalid claims drop with a warning — visuals never gate the drive.
+            let visuals = collect_visuals(
+                &worktree,
+                task_id,
+                &cfg.github.owner,
+                &cfg.github.repo,
+                verdict.visuals.as_deref().unwrap_or_default(),
+                out,
+            );
 
-    // Deterministic gate, one fixer batch on red, escalate on second red.
-    let mut fixer_used = false;
-    let mut failed = run_checks(cfg, task_id, &worktree, &mut launched, out)?;
-    loop {
-        match decide_after_check_fail(
-            &failed.iter().map(|(i, ..)| *i).collect::<Vec<_>>(),
-            fixer_used,
-        ) {
-            CheckDecision::Pass => break,
-            CheckDecision::Fix => {
-                fixer_used = true;
-                let report = failed
-                    .iter()
-                    .map(|(i, cmd, tail)| format!("check {i} `{cmd}` failed:\n{tail}"))
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                let fix_prompt =
-                    format!("{impl_prompt}\n\n## Check failures — fix exactly these\n\n{report}\n");
-                match run_implementer_attempt(
-                    store,
-                    &rec,
-                    omp,
-                    cfg,
-                    llm_endpoint.as_deref(),
-                    traces_dir,
-                    task_id,
-                    &worktree,
-                    &fix_prompt,
-                    tier,
-                    &mut launched,
-                )? {
-                    AttemptOutcome::Escalated => {
+            // Deterministic gate, one fixer batch on red, escalate on second red.
+            let mut fixer_used = false;
+            let mut failed = run_checks(cfg, task_id, &worktree, &mut launched, out)?;
+            loop {
+                match decide_after_check_fail(
+                    &failed.iter().map(|(i, ..)| *i).collect::<Vec<_>>(),
+                    fixer_used,
+                ) {
+                    CheckDecision::Pass => break,
+                    CheckDecision::Fix => {
+                        fixer_used = true;
+                        let report = failed
+                            .iter()
+                            .map(|(i, cmd, tail)| format!("check {i} `{cmd}` failed:\n{tail}"))
+                            .collect::<Vec<_>>()
+                            .join("\n\n");
+                        let fix_prompt = format!(
+                            "{impl_prompt}\n\n## Check failures — fix exactly these\n\n{report}\n"
+                        );
+                        match run_implementer_attempt(
+                            store,
+                            &rec,
+                            omp,
+                            cfg,
+                            llm_endpoint.as_deref(),
+                            traces_dir,
+                            task_id,
+                            &worktree,
+                            &fix_prompt,
+                            tier,
+                            &mut launched,
+                        )? {
+                            AttemptOutcome::Escalated => {
+                                finish_drive(&launched)?;
+                                return Ok(StepOutcome::Escalated);
+                            }
+                            AttemptOutcome::Done { .. } => {}
+                        }
+                        failed = run_checks(cfg, task_id, &worktree, &mut launched, out)?;
+                    }
+                    CheckDecision::Escalate => {
+                        let seq = store.usage(task_id)?.agent_invocations;
+                        rec.record_keyed(
+                            &format!("escalated:{task_id}:loop_cap:{seq}"),
+                            TaskEvent::Escalated {
+                                reason: EscalationReason::LoopCap,
+                            },
+                        )?;
+                        for (i, cmd, tail) in &failed {
+                            writeln!(out, "still red — check {i} `{cmd}`:\n{tail}")?;
+                        }
+                        let head = factory_git::head_sha(&worktree).unwrap_or_default();
+                        let failing = failed
+                            .iter()
+                            .map(|(i, cmd, _)| format!("check {i} `{cmd}` red at head `{head}`"))
+                            .collect::<Vec<_>>();
+                        let events = store.replay(task_id)?;
+                        store.write_escalation(
+                            task_id,
+                            "loop_cap",
+                            &crate::worker::escalation_summary(
+                                EscalationReason::LoopCap,
+                                &failing,
+                                &events,
+                            ),
+                        )?;
                         finish_drive(&launched)?;
                         return Ok(StepOutcome::Escalated);
                     }
-                    AttemptOutcome::Done { .. } => {}
                 }
-                failed = run_checks(cfg, task_id, &worktree, &mut launched, out)?;
             }
-            CheckDecision::Escalate => {
-                let seq = store.usage(task_id)?.agent_invocations;
-                rec.record_keyed(
-                    &format!("escalated:{task_id}:loop_cap:{seq}"),
-                    TaskEvent::Escalated {
-                        reason: EscalationReason::LoopCap,
-                    },
-                )?;
-                for (i, cmd, tail) in &failed {
-                    writeln!(out, "still red — check {i} `{cmd}`:\n{tail}")?;
-                }
-                let head = factory_git::head_sha(&worktree).unwrap_or_default();
-                let failing = failed
-                    .iter()
-                    .map(|(i, cmd, _)| format!("check {i} `{cmd}` red at head `{head}`"))
-                    .collect::<Vec<_>>();
-                let events = store.replay(task_id)?;
-                store.write_escalation(
-                    task_id,
-                    "loop_cap",
-                    &crate::worker::escalation_summary(
-                        EscalationReason::LoopCap,
-                        &failing,
-                        &events,
-                    ),
-                )?;
-                finish_drive(&launched)?;
-                return Ok(StepOutcome::Escalated);
-            }
+            (verdict, visuals)
         }
-    }
+    };
 
     // 5. Commit first: scope drift is a committed-tree question
     // (touched_paths diffs `origin/<base>...HEAD`), so the drift gate runs
@@ -4438,5 +4646,338 @@ secrets = []
             trilium_only_mcp_json(r#"{"mcpServers":{"github":{}}}"#),
             None
         );
+    }
+
+    // ---- 15A §5.2 PR-confirm (fire condition + completeness re-check) ----
+
+    fn rec_ev(seq: i64, event: TaskEvent) -> Recorded {
+        Recorded {
+            seq,
+            task_id: 1,
+            dedup_key: format!("test:{seq}"),
+            at: chrono::Utc::now(),
+            event,
+        }
+    }
+
+    #[test]
+    fn pr_confirm_fires_only_when_newer_than_the_last_pr_event() {
+        use TaskEvent::*;
+        let confirm = || PrOpenConfirmed {
+            actor: "discord:1".into(),
+        };
+        let pr_created = || PrCreated {
+            pr_number: 1,
+            head_sha: "abc".into(),
+        };
+        let pr_updated = || PrUpdated {
+            head_sha: "abc".into(),
+        };
+        // No confirm: never fires.
+        assert!(!pr_confirm_pending(&[]));
+        assert!(!pr_confirm_pending(&[rec_ev(1, pr_created())]));
+        // Confirm with no PR event at all (the ResultsGate-park shape):
+        // the result is missing — the confirm is the fire.
+        assert!(pr_confirm_pending(&[rec_ev(1, confirm())]));
+        // Confirm newer than the last PrCreated/PrUpdated: fires.
+        assert!(pr_confirm_pending(&[
+            rec_ev(1, pr_created()),
+            rec_ev(2, confirm()),
+        ]));
+        // Consumed: PrCreated AFTER the confirm makes the condition false
+        // forever — the drive never re-fires on the confirm the PR ate.
+        assert!(!pr_confirm_pending(&[
+            rec_ev(1, confirm()),
+            rec_ev(2, pr_created()),
+        ]));
+        // Same for PrUpdated (a push after the confirm supersedes it).
+        assert!(!pr_confirm_pending(&[
+            rec_ev(1, confirm()),
+            rec_ev(2, pr_updated()),
+        ]));
+        // A SECOND confirm after the PR event fires again (a fresh human
+        // act on a fresh missing result).
+        assert!(pr_confirm_pending(&[
+            rec_ev(1, confirm()),
+            rec_ev(2, pr_created()),
+            rec_ev(3, confirm()),
+        ]));
+    }
+
+    /// The confirm re-check fixture: bare remote + seeded clone + the
+    /// task's linked worktree (the factory-git test discipline — the four
+    /// read-only checks run against real git, through the daemon's own
+    /// hardened invocations).
+    fn confirm_fixture(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("factory-flow-confirm-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            factory_git::git_workdir(dir, args)
+                .unwrap_or_else(|e| panic!("git {} failed: {e}", args.join(" ")))
+        };
+        let remote = root.join("remote");
+        std::fs::create_dir_all(&remote).unwrap();
+        git(&remote, &["init", "--bare", "--initial-branch=master"]);
+        let seed = root.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        git(&seed, &["init", "--initial-branch=master"]);
+        git(&seed, &["config", "user.name", "Factory Test"]);
+        git(&seed, &["config", "user.email", "factory-test@localhost"]);
+        std::fs::write(seed.join("README.md"), "seed\n").unwrap();
+        git(&seed, &["add", "-A"]);
+        git(&seed, &["commit", "-m", "seed"]);
+        git(&seed, &["push", remote.to_str().unwrap(), "master"]);
+        let co = root.join("repo");
+        git(&root, &["clone", remote.to_str().unwrap(), "repo"]);
+        // Clones don't inherit the seed's local identity; worktrees share
+        // the checkout's config, so set it there (the daemon image does
+        // the same).
+        git(&co, &["config", "user.name", "Factory Test"]);
+        git(&co, &["config", "user.email", "factory-test@localhost"]);
+        let wt =
+            factory_git::create_worktree(&co, &root.join("worktrees"), "testrepo", 7, "master")
+                .expect("worktree");
+        (root, co, wt)
+    }
+
+    #[test]
+    fn confirm_recheck_complete_tree_and_dirty_refusal() {
+        // Complete: a commit + a §9 asset on the branch, clean tree.
+        let (root, co, wt) = confirm_fixture("complete");
+        std::fs::create_dir_all(wt.join("pr-assets")).unwrap();
+        std::fs::write(wt.join("pr-assets/result.svg"), "<svg/>").unwrap();
+        std::fs::write(wt.join("feature.rs"), "fn main() {}\n").unwrap();
+        factory_git::commit_all(&wt, "work").unwrap();
+        match confirm_recheck(&wt, &co, "master", 7).expect("recheck") {
+            ConfirmCheck::Complete { head } => {
+                assert_eq!(head, factory_git::head_sha(&wt).expect("head"));
+            }
+            other => panic!("expected complete: {other:?}"),
+        }
+        // Dirty tree: uncommitted work refuses — retry-eligible, nothing
+        // consumed.
+        std::fs::write(wt.join("loose.txt"), "dirty\n").unwrap();
+        assert!(matches!(
+            confirm_recheck(&wt, &co, "master", 7).expect("recheck"),
+            ConfirmCheck::Refused(ConfirmRefusal::DirtyTree)
+        ));
+        // Cleaned up: the same branch passes again (the refusal never
+        // poisoned the confirm).
+        std::fs::remove_file(wt.join("loose.txt")).unwrap();
+        assert!(matches!(
+            confirm_recheck(&wt, &co, "master", 7).expect("recheck"),
+            ConfirmCheck::Complete { .. }
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn confirm_recheck_empty_diff_and_missing_visual_refuse() {
+        // Empty diff: the branch carries no commits ahead of the base.
+        let (root, co, wt) = confirm_fixture("empty");
+        assert!(matches!(
+            confirm_recheck(&wt, &co, "master", 7).expect("recheck"),
+            ConfirmCheck::Refused(ConfirmRefusal::NoCommits)
+        ));
+        // No visual: a committed change without a pr-assets .png/.svg —
+        // the create_pr §9 gate would hard-fail, so refuse here instead.
+        std::fs::write(wt.join("feature.rs"), "fn main() {}\n").unwrap();
+        factory_git::commit_all(&wt, "work").unwrap();
+        assert!(matches!(
+            confirm_recheck(&wt, &co, "master", 7).expect("recheck"),
+            ConfirmCheck::Refused(ConfirmRefusal::NoVisual)
+        ));
+        // A non-image file under pr-assets/ is not the §9 visual.
+        std::fs::create_dir_all(wt.join("pr-assets")).unwrap();
+        std::fs::write(wt.join("pr-assets/notes.txt"), "notes\n").unwrap();
+        factory_git::commit_all(&wt, "work2").unwrap();
+        assert!(matches!(
+            confirm_recheck(&wt, &co, "master", 7).expect("recheck"),
+            ConfirmCheck::Refused(ConfirmRefusal::NoVisual)
+        ));
+        // The committed png: complete.
+        std::fs::write(wt.join("pr-assets/result.png"), "png").unwrap();
+        factory_git::commit_all(&wt, "work3").unwrap();
+        assert!(matches!(
+            confirm_recheck(&wt, &co, "master", 7).expect("recheck"),
+            ConfirmCheck::Complete { .. }
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn confirm_recheck_no_head_refuses() {
+        // An unborn HEAD (a repo with no commits at all): the verify
+        // fails — a named refusal, never an error.
+        let root = std::env::temp_dir().join(format!(
+            "factory-flow-confirm-nohead-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        factory_git::git_workdir(&root, &["init", "--initial-branch=master"]).expect("init");
+        assert!(matches!(
+            confirm_recheck(&root, &root, "master", 7).expect("recheck"),
+            ConfirmCheck::Refused(ConfirmRefusal::NoHead)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn confirm_is_consumed_by_the_pr_it_produced() {
+        // The ResultsGate-park shape end to end at the event level: the
+        // park, the human confirm (returning the row to its frozen
+        // state), and the PR's own append consuming the confirm — after
+        // PrCreated the fire condition is false forever (the drive never
+        // re-fires on an eaten confirm).
+        let (store, db_path) = temp_store("confirm-consumed");
+        let id = store.create_task("confirmed push", "r").expect("create");
+        to_implementing(&store, id);
+        store
+            .record(
+                id,
+                &TaskEvent::Escalated {
+                    reason: EscalationReason::ResultsGate,
+                },
+                &format!("results_gate:{id}:1"),
+            )
+            .expect("park");
+        assert_eq!(
+            store.project(id).expect("proj").state,
+            TaskState::Escalated,
+            "the park lands before any confirm exists"
+        );
+        assert!(
+            !pr_confirm_pending(&store.replay(id).expect("replay")),
+            "no confirm yet: the drive takes the normal path"
+        );
+        store
+            .record(
+                id,
+                &TaskEvent::PrOpenConfirmed {
+                    actor: "cli:tester".into(),
+                },
+                &format!("open_pr:{id}:2026-12-18T00:00:00Z"),
+            )
+            .expect("confirm");
+        let parked = store.project(id).expect("proj");
+        assert_eq!(parked.state, TaskState::Implementing);
+        assert!(pr_confirm_pending(&store.replay(id).expect("replay")));
+        // The PR the confirm produced: consumed.
+        store
+            .record(
+                id,
+                &TaskEvent::PrCreated {
+                    pr_number: 7,
+                    head_sha: "abc".into(),
+                },
+                &format!("pr:{id}:7"),
+            )
+            .expect("pr");
+        assert_eq!(store.project(id).expect("proj").state, TaskState::PrOpen);
+        assert!(
+            !pr_confirm_pending(&store.replay(id).expect("replay")),
+            "PrCreated consumes the confirm: the fire condition is false forever"
+        );
+        clean(&db_path);
+    }
+
+    #[test]
+    fn confirm_bypasses_the_spend_gate_by_construction_not_by_weakening() {
+        // The gate itself is unchanged: over-threshold spend with no PR
+        // still fires (the `spend_gate` pin). The confirm does not touch
+        // the gate — it skips the dispatch the gate guards: the fire
+        // condition is decided BEFORE `run_implementer_attempt`, the
+        // gate's only caller, so the confirm path never reaches it.
+        let (store, db_path) = temp_store("confirm-spend");
+        let id = store
+            .create_task("confirmed despite spend", "r")
+            .expect("create");
+        to_implementing(&store, id);
+        seed_run(&store, id, "implementer", 5_000_000);
+        store
+            .record(
+                id,
+                &TaskEvent::Escalated {
+                    reason: EscalationReason::ResultsGate,
+                },
+                &format!("results_gate:{id}:1"),
+            )
+            .expect("park");
+        // The gate still fires on this row ...
+        assert_eq!(
+            spend_gate(&store, id, RiskTier::Tier1).expect("gate"),
+            Some("spend_without_results")
+        );
+        // ... and the human confirm makes the fire condition true: the
+        // drive takes the confirm path (no dispatch), so the gate never
+        // re-fires on the confirmed push.
+        store
+            .record(
+                id,
+                &TaskEvent::PrOpenConfirmed {
+                    actor: "discord:1".into(),
+                },
+                &format!("open_pr:{id}:r"),
+            )
+            .expect("confirm");
+        assert!(pr_confirm_pending(&store.replay(id).expect("replay")));
+        clean(&db_path);
+    }
+
+    #[test]
+    fn confirm_path_leaves_the_pr_cap_count_untouched() {
+        // The cap (open_pr_count) is the worker's launch-time gate on NEW
+        // Approved work — the confirm path adds no cap interaction: the
+        // count reads exactly the same before and after the confirm
+        // append. A confirmed row landing back `Approved` stays subject
+        // to the cap's deferral (honored, never bypassed); one landing
+        // back `Implementing` was already counted as in-flight.
+        let (store, db_path) = temp_store("confirm-cap");
+        let id = store.create_task("cap probe", "r").expect("create");
+        to_implementing(&store, id);
+        let before = store.open_pr_count("r").expect("count");
+        store
+            .record(
+                id,
+                &TaskEvent::Escalated {
+                    reason: EscalationReason::ResultsGate,
+                },
+                &format!("results_gate:{id}:1"),
+            )
+            .expect("park");
+        store
+            .record(
+                id,
+                &TaskEvent::PrOpenConfirmed {
+                    actor: "cli:tester".into(),
+                },
+                &format!("open_pr:{id}:r"),
+            )
+            .expect("confirm");
+        let after = store.open_pr_count("r").expect("count");
+        assert_eq!(before, after, "the confirm append changes no cap input");
+        clean(&db_path);
+    }
+
+    #[test]
+    fn confirm_tail_gate_still_labels_a_committed_secret() {
+        // The confirm path runs the SAME pre-push secret gate (unchanged):
+        // a committed credential in the branch labels the scan — the tail
+        // then parks SecurityFinding and refuses the push exactly as
+        // every drive's tail does. The confirm bypasses nothing.
+        let (root, _co, wt) = confirm_fixture("secret");
+        let secret = format!("github_pat_{}", "B".repeat(40));
+        std::fs::write(wt.join("leak.txt"), format!("pat = {secret}\n")).unwrap();
+        factory_git::commit_all(&wt, "leak").unwrap();
+        let touched = vec!["leak.txt".to_string()];
+        let labels = prepush_secret_findings(&wt, "master", &touched, &[]).expect("scan");
+        assert!(
+            labels.iter().any(|l| l.contains("secret_in_diff:leak.txt")),
+            "the file pass labels the committed secret: {labels:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

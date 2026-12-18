@@ -43,11 +43,12 @@ mod sqlite;
 
 pub use redaction::redact;
 pub use sqlite::{
-    CheckObservation, CiRollup, FailedCheck, ForemanAnswer, ForemanEpisode, ForemanObservation,
-    ForemanQuestion, NotificationRow, PlanRow, RunRow, RunStatusName, Store, TaskRow,
-    NOTIFY_ANSWER, NOTIFY_ESCALATED, NOTIFY_FOREMAN_ANSWER, NOTIFY_FOREMAN_CLUSTER,
-    NOTIFY_FOREMAN_PR_CONFIRM, NOTIFY_FOREMAN_SILENT, NOTIFY_PENDING, NOTIFY_PLAN, NOTIFY_RESOLVED,
-    NOTIFY_SECURITY, NOTIFY_SENT,
+    CheckObservation, CiRollup, FailedCheck, ForemanActRow, ForemanAnswer, ForemanDiagnosisRow,
+    ForemanEpisode, ForemanObservation, ForemanQuestion, NotificationRow, PlanRow, RunRow,
+    RunStatusName, Store, TaskRow, NOTIFY_ANSWER, NOTIFY_ESCALATED, NOTIFY_FOREMAN_ANSWER,
+    NOTIFY_FOREMAN_CLOSEOUT, NOTIFY_FOREMAN_CLUSTER, NOTIFY_FOREMAN_PR_CONFIRM,
+    NOTIFY_FOREMAN_SILENT, NOTIFY_PENDING, NOTIFY_PLAN, NOTIFY_RESOLVED, NOTIFY_SECURITY,
+    NOTIFY_SENT,
 };
 
 /// The audit actor for a human action (approve/answer/ack/reclassify):

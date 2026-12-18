@@ -14,7 +14,7 @@ CARGO := $(DOCKER) run --rm \
 	-v $(REGISTRY_VOL):/usr/local/cargo/registry \
 	--entrypoint cargo $(RUST_IMAGE)
 
-.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs foreman foreman-logs egress-smoke judge eval sync-trilium
+.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs foreman foreman-logs egress-smoke judge eval sync-trilium foreman-journal
 
 # M5 operator-side LLM judge: score an exported laya dataset through the live
 # OpenJev decision model (omlx /v1/systemone on 192.168.0.7:8088 — a host
@@ -160,3 +160,21 @@ sync-trilium:
 		-v $(HOME)/.omp/agent/memories:$(HOME)/.omp/agent/memories:ro \
 		--entrypoint python3 $(RUST_IMAGE) \
 		scripts/sync_trilium.py
+
+# Foreman journal mirror (15A §9): one Trilium note per foreman episode
+# under `notes/factory/foreman/` (scripts/foreman_journal.py). The DB is
+# canonical — the script rewrites its notes from the DB on every run
+# (update-always; the journal is a pure mirror, unlike sync-trilium's
+# edit-safe skip). The factory DB lives on the factory-home volume (the
+# daemon + foreman services mount it at /var/lib/factory), so the one-shot
+# runs in the runner image with that volume mounted read-only at the same
+# path — same host-network + mcp.json-token shape as sync-trilium.
+# Advisory: a Trilium outage exits non-zero and blocks nothing; run after
+# episode closes or on schedule.
+foreman-journal:
+	$(DOCKER) run --rm --network=host -u $(shell id -u):$(shell id -g) \
+		-v $(CURDIR):$(CURDIR) -w $(CURDIR) \
+		-v factory_factory-home:/var/lib/factory:ro \
+		-v $(HOME)/.omp/agent/mcp.json:$(HOME)/.omp/agent/mcp.json:ro \
+		--entrypoint python3 $(RUST_IMAGE) \
+		scripts/foreman_journal.py

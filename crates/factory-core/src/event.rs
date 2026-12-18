@@ -113,6 +113,17 @@ pub enum TaskEvent {
     EscalationResume,
     /// Human resolves an escalation by abandoning the task.
     EscalationAbandon,
+    /// The human "open the missing PR" confirm (15A §5.2): a
+    /// ResultsGate-parked row whose branch already carries the
+    /// implementer's committed work is confirmed by a human, and the
+    /// daemon pushes it + opens the PR through the unchanged gate tail
+    /// — no agent re-dispatch, no gate bypass. Escalated-ONLY: `apply`
+    /// refuses it from any other state (a stray click is an anomaly
+    /// note, never a transition). Mirrors the `Answered { actor }`
+    /// shape; the confirm is consumed by the `PrCreated` it produces.
+    PrOpenConfirmed {
+        actor: String,
+    },
     /// First-class human takeover (docs/specs/12A).
     HumanTakeover,
     /// Hand back to the agent after a takeover.
@@ -222,5 +233,17 @@ mod tests {
     #[test]
     fn outcome_dedup_key_is_task_scoped_per_observed_sha() {
         assert_eq!(outcome_dedup_key(42, "cafe1234"), "outcome:42:cafe1234");
+    }
+
+    #[test]
+    fn pr_open_confirmed_serde_roundtrip() {
+        let e = TaskEvent::PrOpenConfirmed {
+            actor: "discord:123".into(),
+        };
+        let json = serde_json::to_value(&e).expect("serializes");
+        assert_eq!(json["type"], "pr_open_confirmed");
+        assert_eq!(json["actor"], "discord:123");
+        let back: TaskEvent = serde_json::from_value(json).expect("deserializes");
+        assert_eq!(back, e);
     }
 }

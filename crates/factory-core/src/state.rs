@@ -43,7 +43,8 @@ pub struct Task {
     pub state: TaskState,
     /// Which state parked the task with `AskPending`; `Answered` returns there.
     pub asked_from: Option<TaskState>,
-    /// Which state the escalation froze; `EscalationResume` returns there.
+    /// Which state the escalation froze; `EscalationResume` and
+    /// `PrOpenConfirmed` (15A §5.2) return there.
     pub pre_escalation: Option<TaskState>,
     /// Which state the takeover froze; `AgentResume` returns there.
     pub pre_takeover: Option<TaskState>,
@@ -76,7 +77,7 @@ impl Default for Task {
 /// print a fixed "(takeover/resume/cancel)" list, but `PrOpen` refuses
 /// both `HumanTakeover` and any resume — the only legal verb there is the
 /// terminal `cancel`). Verb names match the CLI: `takeover`, `resume`,
-/// `abandon`, `cancel`.
+/// `abandon`, `cancel`, `open-pr`.
 pub fn reconciliation_verbs(task: &Task) -> Vec<&'static str> {
     let mut verbs = Vec::new();
     // `HumanTakeover`'s legal sources (the matrix arm below).
@@ -96,6 +97,10 @@ pub fn reconciliation_verbs(task: &Task) -> Vec<&'static str> {
         TaskState::Escalated => {
             if task.pre_escalation.is_some() {
                 verbs.push("resume");
+                // 15A §5.2: the human "open the missing PR" confirm —
+                // needs the same recorded origin (`apply` refuses it
+                // without one, exactly like resume).
+                verbs.push("open-pr");
             }
             verbs.push("abandon");
         }
@@ -146,6 +151,7 @@ fn event_name(event: &TaskEvent) -> &'static str {
         Escalated { .. } => "Escalated",
         EscalationResume => "EscalationResume",
         EscalationAbandon => "EscalationAbandon",
+        PrOpenConfirmed { .. } => "PrOpenConfirmed",
         HumanTakeover => "HumanTakeover",
         AgentResume => "AgentResume",
         Merged { .. } => "Merged",
@@ -296,6 +302,21 @@ pub fn apply(task: &Task, event: &TaskEvent) -> Result<Task, TransitionError> {
                 ))?;
         }
         (TaskState::Escalated, EscalationAbandon) => t.state = TaskState::Rejected,
+        // 15A §5.2 "Open the missing PR": the human confirm resolving a
+        // ResultsGate park — the row returns to the state the escalation
+        // froze, consuming `pre_escalation` exactly like `EscalationResume`
+        // (the daemon's confirm path then drives the committed work to a
+        // PR with the agent dispatch skipped). Escalated-ONLY: a stray
+        // confirm from any other state is refused by the catch-all below.
+        (TaskState::Escalated, PrOpenConfirmed { .. }) => {
+            t.state = t
+                .pre_escalation
+                .take()
+                .ok_or(TransitionError::MissingOrigin(
+                    task.state,
+                    "PrOpenConfirmed",
+                ))?;
+        }
 
         (
             s @ (TaskState::Planning
@@ -1082,7 +1103,8 @@ mod tests {
         escalated.pre_escalation = Some(TaskState::Implementing);
         assert_eq!(
             reconciliation_verbs(&escalated),
-            vec!["resume", "abandon", "cancel"]
+            vec!["resume", "open-pr", "abandon", "cancel"],
+            "the 15A §5.2 confirm rides the same recorded origin as resume"
         );
         let mut takeover = task(TaskState::HumanTakeover);
         takeover.pre_takeover = Some(TaskState::Implementing);
@@ -1110,6 +1132,12 @@ mod tests {
                     },
                     "abandon" => apply(t, &EscalationAbandon),
                     "cancel" => apply(t, &CancelRequested),
+                    "open-pr" => apply(
+                        t,
+                        &PrOpenConfirmed {
+                            actor: "test".into(),
+                        },
+                    ),
                     other => panic!("unknown verb {other}"),
                 };
                 assert!(
@@ -1246,5 +1274,117 @@ mod tests {
             },
         );
         assert_eq!(adopted.state, TaskState::PrOpen);
+    }
+
+    #[test]
+    fn pr_open_confirmed_resolves_an_escalation_to_its_origin() {
+        // 15A §5.2 "Open the missing PR": the human confirm resolving a
+        // ResultsGate park — the row returns to the state the escalation
+        // froze (the daemon's confirm path drives it from there),
+        // consuming `pre_escalation` exactly like `EscalationResume`.
+        let approved = through(
+            Task::new(),
+            &[
+                PlanningStarted {
+                    run_id: "r1".into(),
+                },
+                PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h1".into(),
+                    tier: RiskTier::Tier2,
+                },
+                PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+            ],
+        );
+        let parked = ev(
+            &approved,
+            &Escalated {
+                reason: EscalationReason::ResultsGate,
+            },
+        );
+        assert_eq!(parked.pre_escalation, Some(TaskState::Approved));
+        let confirmed = ev(
+            &parked,
+            &PrOpenConfirmed {
+                actor: "discord:1".into(),
+            },
+        );
+        assert_eq!(confirmed.state, TaskState::Approved);
+        assert_eq!(confirmed.pre_escalation, None);
+        // A second confirm has no origin left: refused, nothing moves.
+        let err = apply(
+            &confirmed,
+            &PrOpenConfirmed {
+                actor: "discord:1".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TransitionError::Invalid(TaskState::Approved, "PrOpenConfirmed")
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn pr_open_confirmed_needs_an_origin_and_only_an_escalated_row() {
+        // Missing origin: `Escalated` without `pre_escalation` refuses.
+        let orphan = Task {
+            state: TaskState::Escalated,
+            ..Task::new()
+        };
+        let err = apply(
+            &orphan,
+            &PrOpenConfirmed {
+                actor: "cli:x".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            TransitionError::MissingOrigin(TaskState::Escalated, "PrOpenConfirmed")
+        );
+        // Non-Escalated states refuse (the matrix catch-all): a stray
+        // click is an anomaly note, never a transition.
+        for state in [
+            TaskState::Received,
+            TaskState::Approved,
+            TaskState::Implementing,
+            TaskState::PrOpen,
+            TaskState::AwaitingAnswer,
+        ] {
+            let err = apply(
+                &Task {
+                    state,
+                    ..Task::new()
+                },
+                &PrOpenConfirmed {
+                    actor: "cli:x".into(),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                err,
+                TransitionError::Invalid(state, "PrOpenConfirmed"),
+                "{state:?} refuses the confirm"
+            );
+        }
+        // Terminal states are frozen.
+        let err = apply(
+            &Task {
+                state: TaskState::Cancelled,
+                ..Task::new()
+            },
+            &PrOpenConfirmed {
+                actor: "cli:x".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, TransitionError::Terminal(TaskState::Cancelled));
     }
 }

@@ -182,6 +182,21 @@ services:
       - ${HOME}/.omp/agent/models.yml:${HOME}/.omp/agent/models.yml:ro
       - ${HOME}/.omp/agent/mcp.json:${HOME}/.omp/agent/mcp.json:ro
       - ${HOME}/factory-traces:${HOME}/factory-traces
+      # §5.2 PR-confirm packets (15A §5.2, unit J): the foreman's
+      # read-only branch-completeness check runs git over the registry
+      # paths — every registry checkout + the shared worktrees root.
+      # Read-only (the foreman NEVER writes a repo) and PATH-IDENTICAL
+      # (a worktree's .git pointer resolves through the checkout mount;
+      # a divergent path would break every check). The registry itself
+      # needs no mount: the image bakes config/ to
+      # /opt/factory/config (the ladder's second rung); FACTORY_CONFIG
+      # overrides. All three registry repos exist on this host
+      # (factory, DiscordMod, discord-bot); a repo whose checkout were
+      # absent would fault its checks loudly (skipped, never packeted).
+      - ${HOME}/factory:${HOME}/factory:ro
+      - ${HOME}/DiscordMod:${HOME}/DiscordMod:ro
+      - ${HOME}/discord-bot:${HOME}/discord-bot:ro
+      - ${HOME}/factory-worktrees:${HOME}/factory-worktrees:ro
 
   # M5 S4 standing capacity (cybernetic plan A5): the scheduled eval + drift
   # scan, on the same host-docker pattern as the daemon — a container that
