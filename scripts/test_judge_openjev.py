@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""Pinned behavior of the OpenJev judge's confidence routing (gap G10).
+
+stdlib unittest only (NO pytest): run with plain `python3
+scripts/test_judge_openjev.py`, following scripts/test_check_pr_policy.py
+conventions (importlib module load, no package context).
+
+OFFLINE only: the judge's three seams — http_get_json, http_post_json,
+resolve_api_key — are stubbed, so the suite never touches the network or the
+LAN model server. End-to-end cases drive main() against a 3-record JSONL
+fixture in a temp dir with report_dir (the documented test seam) pointed at
+that same temp dir.
+
+Pinned surface:
+- parse_answers keeps the four per-answer confidences (the verdict answer's
+  included, not just the score fields') and their minimum as min_conf;
+  missing/NaN/non-numeric confidence degrades to None (never 0); out-of-range
+  clamps via answer_confidence; the rationale format is unchanged; the
+  fail-soft note path is unchanged.
+- flag_state: 'yes' iff min_conf < tau (strict), 'no' when >= tau, '?' when
+  no confidence is available.
+- record_outcome_label: outcome_regressions -> 'regressed' (any state);
+  empty + Merged -> 'clean'; else 'unlabeled'.
+- the report TSV carries min_conf/flagged columns and ends with the
+  '#'-prefixed spot-check section (flag summary + precision line, or
+  'not measurable' when no flagged record carries a label); stdout stays
+  pure TSV; grep -v '^#' recovers strict TSV.
+- --confidence-threshold validates to [0, 1]; values outside exit 2.
+- never-gate invariants: exit codes and the reachability gate unchanged; a
+  single failed /systemone call stays fail-soft (blank row, flagged '?',
+  run continues, exit 0); --post-hoc still appends rank_score last.
+"""
+
+import contextlib
+import csv
+import importlib.util
+import io
+import json
+import os
+import tempfile
+import unittest
+import urllib.error
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load_judge():
+    path = os.path.join(_HERE, "judge_openjev.py")
+    spec = importlib.util.spec_from_file_location("judge_under_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+judge = _load_judge()
+
+# Canned systemone answers; confidence values chosen so the arithmetic below
+# is checkable by hand: min_conf = 0.09 (verdict) for LOW, 0.94 for HIGH,
+# absent for NO_CONF.
+ANSWERS_LOW = {
+    "quality": {"score": 1.0, "confidence": 0.10},
+    "plan_accuracy": {"score": 3.0, "confidence": 0.95},
+    "regression_risk": {"score": 4.0, "confidence": 0.169},
+    "verdict": {"choice": "good", "confidence": 0.09},
+}
+ANSWERS_HIGH = {
+    "quality": {"score": 4.0, "confidence": 0.97},
+    "plan_accuracy": {"score": 4.0, "confidence": 0.94},
+    "regression_risk": {"score": 0.0, "confidence": 0.99},
+    "verdict": {"choice": "good", "confidence": 0.98},
+}
+ANSWERS_NO_CONF = {
+    "quality": {"score": 2.0},
+    "plan_accuracy": {"score": 2.0},
+    "regression_risk": {"score": 2.0},
+    "verdict": {"choice": "borderline"},
+}
+
+# 3-record fixture: (1) low-confidence + regression label, (2) high-confidence
+# Merged (clean label), (3) no confidence in any answer.
+RECORDS = [
+    {"task_id": 1, "repo": "discordmod", "state": "Received",
+     "outcome_regressions": [{"type": "OutcomeRegression", "note": "stub"}]},
+    {"task_id": 2, "repo": "discordmod", "state": "Merged",
+     "outcome_regressions": []},
+    {"task_id": 3, "repo": "discordmod", "state": "Received",
+     "outcome_regressions": []},
+]
+ANSWERS_BY_TASK = {1: ANSWERS_LOW, 2: ANSWERS_HIGH, 3: ANSWERS_NO_CONF}
+
+
+@contextlib.contextmanager
+def judge_env():
+    """Keep the judge's env reads deterministic: OPENJEV_MODEL must not leak
+    in from the host (main() reads it; the stub serves DEFAULT_MODEL)."""
+    keys = ("OPENJEV_MODEL", "OPENJEV_BASE_URL", "OPENJEV_API_KEY")
+    saved = {k: os.environ.get(k) for k in keys}
+    try:
+        for k in keys:
+            os.environ.pop(k, None)
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+@contextlib.contextmanager
+def stubbed_judge(answers_by_task, fail_tasks=()):
+    """Patch the judge's three seams; no network, no LAN model server."""
+    def fake_get(url, timeout, api_key=None):
+        return {"data": [{"id": judge.DEFAULT_MODEL}]}
+
+    def fake_post(url, payload, timeout, api_key=None):
+        digest = json.loads(payload["state"]["message"])
+        if digest["task_id"] in fail_tasks:
+            raise urllib.error.URLError("stub: endpoint dead for this call")
+        # systemone contract: the reply JSON wraps answers under "answers"
+        return {"answers": answers_by_task[digest["task_id"]]}, ""
+
+    saved = (judge.http_get_json, judge.http_post_json, judge.resolve_api_key)
+    judge.http_get_json = fake_get
+    judge.http_post_json = fake_post
+    judge.resolve_api_key = lambda: None
+    try:
+        yield
+    finally:
+        (judge.http_get_json, judge.http_post_json,
+         judge.resolve_api_key) = saved
+
+
+def run_main(records, answers_by_task, extra_args=(), fail_tasks=()):
+    """One main() pass on a temp-dir dataset; returns
+    (exit_code, stdout, stderr, report_text)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        dataset = os.path.join(tmp, "dataset.jsonl")
+        with open(dataset, "w", encoding="utf-8") as fh:
+            for rec in records:
+                fh.write(json.dumps(rec) + "\n")
+        out, err = io.StringIO(), io.StringIO()
+        with stubbed_judge(answers_by_task, fail_tasks), judge_env():
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = judge.main([dataset, *extra_args], report_dir=tmp)
+        reports = [p for p in os.listdir(tmp) if p.startswith("judge-report-")]
+        assert len(reports) == 1, reports
+        with open(os.path.join(tmp, reports[0]), encoding="utf-8") as fh:
+            report_text = fh.read()
+        return code, out.getvalue(), err.getvalue(), report_text
+
+
+class ParseConfidences(unittest.TestCase):
+    def test_extracts_all_four_including_verdict_and_min(self):
+        parsed = judge.parse_answers(ANSWERS_LOW)
+        self.assertEqual(parsed["confidences"], {
+            "quality": 0.10, "plan_accuracy": 0.95,
+            "regression_risk": 0.169, "verdict": 0.09})
+        self.assertEqual(parsed["min_conf"], 0.09)
+
+    def test_rationale_format_unchanged(self):
+        parsed = judge.parse_answers(ANSWERS_LOW)
+        self.assertEqual(parsed["rationale"],
+            "openjev: quality=2.5/10 (conf 0.10) | "
+            "plan_accuracy=7.5/10 (conf 0.95) | "
+            "regression_risk=10/10 (conf 0.17) | verdict=good")
+
+    def test_missing_confidence_is_none_not_zero(self):
+        parsed = judge.parse_answers(ANSWERS_NO_CONF)
+        self.assertEqual(set(parsed["confidences"].values()), {None})
+        self.assertIsNone(parsed["min_conf"])
+
+    def test_nan_and_non_numeric_confidence_degrade(self):
+        answers = {
+            "quality": {"score": 2.0, "confidence": float("nan")},
+            "plan_accuracy": {"score": 2.0, "confidence": "high"},
+            "regression_risk": {"score": 2.0, "confidence": 0.8},
+            "verdict": {"choice": "good"},
+        }
+        parsed = judge.parse_answers(answers)
+        self.assertIsNone(parsed["confidences"]["quality"])
+        self.assertIsNone(parsed["confidences"]["plan_accuracy"])
+        self.assertEqual(parsed["confidences"]["regression_risk"], 0.8)
+        self.assertIsNone(parsed["confidences"]["verdict"])
+        self.assertEqual(parsed["min_conf"], 0.8)
+
+    def test_out_of_range_confidence_clamped(self):
+        answers = dict(ANSWERS_HIGH)
+        answers["quality"] = {"score": 4.0, "confidence": 1.5}
+        parsed = judge.parse_answers(answers)
+        self.assertEqual(parsed["confidences"]["quality"], 1.0)
+        # the clamped 1.0 does not become the min; 0.94 still does
+        self.assertEqual(parsed["min_conf"], 0.94)
+
+    def test_fail_soft_note_path_unchanged(self):
+        parsed = judge.parse_answers({})
+        self.assertIn("quality: answer missing or malformed", parsed["rationale"])
+        self.assertIn("verdict: answer missing or malformed", parsed["rationale"])
+        self.assertEqual(parsed["quality"], "")
+        self.assertEqual(parsed["verdict"], "")
+        self.assertIsNone(parsed["min_conf"])
+        self.assertEqual(set(parsed["confidences"].values()), {None})
+
+
+class FlagState(unittest.TestCase):
+    def test_below_tau_yes(self):
+        self.assertEqual(judge.flag_state(0.49, 0.5), "yes")
+
+    def test_equal_tau_no_strict_comparison(self):
+        self.assertEqual(judge.flag_state(0.5, 0.5), "no")
+
+    def test_above_tau_no(self):
+        self.assertEqual(judge.flag_state(0.9, 0.5), "no")
+
+    def test_no_confidence_is_question_mark(self):
+        self.assertEqual(judge.flag_state(None, 0.5), "?")
+
+
+class OutcomeLabel(unittest.TestCase):
+    def test_regressions_win_over_any_state(self):
+        self.assertEqual(judge.record_outcome_label(
+            {"state": "Merged", "outcome_regressions": [{"x": 1}]}), "regressed")
+        self.assertEqual(judge.record_outcome_label(
+            {"state": "Received", "outcome_regressions": [{"x": 1}]}), "regressed")
+
+    def test_merged_without_regressions_is_clean(self):
+        self.assertEqual(judge.record_outcome_label(
+            {"state": "Merged", "outcome_regressions": []}), "clean")
+
+    def test_other_states_and_missing_keys_unlabeled(self):
+        self.assertEqual(judge.record_outcome_label(
+            {"state": "Received", "outcome_regressions": []}), "unlabeled")
+        self.assertEqual(judge.record_outcome_label({}), "unlabeled")
+
+
+class EndToEnd(unittest.TestCase):
+    def test_default_threshold_is_half(self):
+        self.assertEqual(judge.DEFAULT_CONF_THRESHOLD, 0.5)
+
+    def test_report_shape_and_precision(self):
+        code, out, err, report = run_main(
+            RECORDS, ANSWERS_BY_TASK, ["--confidence-threshold", "0.5"])
+        self.assertEqual(code, 0)
+
+        # stdout stays pure TSV: no '#' lines, uniform csv width
+        self.assertNotIn("#", out)
+        lines = out.strip().split("\n")
+        header = lines[0].split("\t")
+        self.assertEqual(header, judge.TSV_COLUMNS)
+        for row in csv.reader(io.StringIO(out), delimiter="\t"):
+            self.assertEqual(len(row), len(header))
+
+        rows = {row[0]: row for row in (line.split("\t") for line in lines[1:])}
+        self.assertEqual(rows["1"][header.index("min_conf")], "0.09")
+        self.assertEqual(rows["1"][header.index("flagged")], "yes")
+        self.assertEqual(rows["2"][header.index("min_conf")], "0.94")
+        self.assertEqual(rows["2"][header.index("flagged")], "no")
+        self.assertEqual(rows["3"][header.index("min_conf")], "")
+        self.assertEqual(rows["3"][header.index("flagged")], "?")
+
+        # spot-check section: header, routing note, column row, the one
+        # flagged record, summary, precision (1 regressed / 1 labeled = 1)
+        self.assertIn(
+            "# --- spot-check: low-confidence records for human review "
+            "(min_conf < 0.5) ---", report)
+        self.assertIn(
+            "# routing for human review only — informational; never gates a "
+            "factory run, never escalates a task.", report)
+        self.assertIn(
+            "# task_id\trepo\tstate\tverdict\tmin_conf\tquality\t"
+            "plan_accuracy\tregression_risk\toutcome_label", report)
+        self.assertIn(
+            "1\tdiscordmod\tReceived\tgood\t0.09\t2.5\t7.5\t10\tregressed",
+            report)
+        self.assertIn(
+            "# flag summary: 1/3 records flagged (tau=0.5); flagged outcome "
+            "labels: 1 regressed, 0 clean, 0 unlabeled", report)
+        self.assertIn(
+            "# flag precision (regressed / (regressed + clean) among flagged): 1",
+            report)
+
+        # grep -v '^#' recovers strict TSV (header + rows, no blanks)
+        strict = [line for line in report.splitlines()
+                  if line and not line.startswith("#")]
+        self.assertEqual(len(strict), 4)
+        for row in csv.reader(io.StringIO("\n".join(strict)), delimiter="\t"):
+            self.assertEqual(len(row), len(header))
+
+        # stderr summary carries the flag count
+        self.assertIn("(1 flagged low-conf, tau=0.5)", err)
+
+    def test_no_labels_precision_not_measurable(self):
+        records = [{"task_id": 7, "repo": "r", "state": "Received",
+                    "outcome_regressions": []}]
+        code, out, err, report = run_main(records, {7: ANSWERS_LOW})
+        self.assertEqual(code, 0)
+        self.assertIn(
+            "# flag summary: 1/1 records flagged (tau=0.5); flagged outcome "
+            "labels: 0 regressed, 0 clean, 1 unlabeled", report)
+        self.assertIn(
+            "# flag precision: not measurable (0 flagged records carry an "
+            "outcome label)", report)
+
+    def test_threshold_out_of_range_exits_2(self):
+        for bad in ("1.5", "-0.1", "abc", "nan"):
+            with self.subTest(bad=bad):
+                err = io.StringIO()
+                with judge_env(), contextlib.redirect_stderr(err):
+                    with self.assertRaises(SystemExit) as ctx:
+                        judge.main(["dataset.jsonl",
+                                    "--confidence-threshold", bad])
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertIn("--confidence-threshold", err.getvalue())
+
+    def test_reachability_gate_unchanged(self):
+        def dead_get(url, timeout, api_key=None):
+            raise urllib.error.URLError("no route to host")
+
+        saved = judge.http_get_json
+        judge.http_get_json = dead_get
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                dataset = os.path.join(tmp, "dataset.jsonl")
+                with open(dataset, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(RECORDS[0]) + "\n")
+                err = io.StringIO()
+                with judge_env(), contextlib.redirect_stderr(err):
+                    code = judge.main([dataset], report_dir=tmp)
+        finally:
+            judge.http_get_json = saved
+        self.assertEqual(code, 2)
+        self.assertIn("unreachable", err.getvalue())
+
+    def test_failed_judge_call_stays_fail_soft(self):
+        records = [RECORDS[0],
+                   {"task_id": 4, "repo": "discordmod", "state": "Received",
+                    "outcome_regressions": []}]
+        code, out, err, report = run_main(
+            records, {4: ANSWERS_LOW}, fail_tasks=(1,))
+        self.assertEqual(code, 0)
+        lines = out.strip().split("\n")
+        header = lines[0].split("\t")
+        rows = {row[0]: row for row in (line.split("\t") for line in lines[1:])}
+        # failed call: blank scores, no confidence -> flagged '?' not 'no'
+        self.assertEqual(rows["1"][header.index("quality")], "")
+        self.assertEqual(rows["1"][header.index("min_conf")], "")
+        self.assertEqual(rows["1"][header.index("flagged")], "?")
+        self.assertIn("[judge request failed:",
+                      rows["1"][header.index("rationale")])
+        # the surviving record still flags normally; '?' is not counted
+        self.assertEqual(rows["4"][header.index("flagged")], "yes")
+        self.assertIn(
+            "# flag summary: 1/2 records flagged (tau=0.5); flagged outcome "
+            "labels: 0 regressed, 0 clean, 1 unlabeled", report)
+        # the failed call is not spot-checked (it never got a verdict)
+        _, _, section = report.partition("\n# --- spot-check")
+        self.assertNotIn("1\tdiscordmod", section)
+
+    def test_post_hoc_shape_unchanged(self):
+        code, out, err, report = run_main(
+            RECORDS[:1], {1: ANSWERS_LOW}, ["--post-hoc"])
+        self.assertEqual(code, 0)
+        lines = out.strip().split("\n")
+        header = lines[0].split("\t")
+        self.assertEqual(header, judge.TSV_COLUMNS + ["rank_score"])
+        # equal weights -> mean of the three scored fields: (2.5+7.5+10)/3
+        self.assertEqual(lines[1].split("\t")[-1], "6.667")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
