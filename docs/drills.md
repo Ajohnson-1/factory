@@ -10,10 +10,14 @@ loop; these drills are its C3 evidence.
 
 **Schedule: every ≥10th task, or weekly, whichever comes first** (M5 plan
 C3 acceptance line). The weekly half rides the `factory-eval` compose
-service, which runs `make eval` every 86400 s — a scan FAIL prints
+service, which runs `make eval` every 604800 s (weekly) — a scan FAIL prints
 `FACTORY-EVAL FAIL <utc>` into `docker compose logs factory-eval` and keeps
-looping. Log every drill in the plans/ decisions log (the M5 plan file and
-the next review round are that log).
+looping. The same weekly loop also runs the G9 production tranche
+(`scripts/prod_tranche.py`: export the live corpus, sample a fraction,
+judge the sample through the fixed instrument); its failure marker is
+`FACTORY-PROD-TRANCHE FAIL <utc>`, same fail-soft discipline. Log every
+drill in the plans/ decisions log (the M5 plan file and the next review
+round are that log).
 
 ## Rules of the drill
 

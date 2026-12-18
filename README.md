@@ -68,6 +68,12 @@ make eval      # M5 S4 standing capacity (cybernetic plan A5): the scheduled eva
                # `factory-eval` service reruns it weekly; dormant-control drills
                # (C3) follow the schedule in docs/drills.md; the quarterly
                # regulator review (§4 M6 + §8) is docs/ops-quarterly.md.
+make prod-tranche  # G9: sampled production-traffic judging — export the live
+               # laya corpus, sample a fraction (default 5%, the midpoint of the
+               # course's 1-10% band; env FACTORY_EVAL_SAMPLE_FRACTION), run the
+               # fixed OpenJev judge over the sample, append
+               # eval/prod-tranche-summary.tsv + dated eval/prod-report-<stamp>.tsv.
+               # The compose `factory-eval` loop runs it weekly after the drift scan.
 ```
 
 Status: **M4 done** — the sandbox is a policy, not a suggestion: deny-by-default

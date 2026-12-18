@@ -11,6 +11,7 @@ event counts derived from events[], findings+verdicts severity summary, plan
 version count) and send it to the live OpenJev decision model over the omlx
 `/v1/systemone` endpoint. One TSV line per task goes to stdout and to
 eval/judge-report-<utcstamp>.tsv.
+`--report PATH` overrides the report destination (scheduled tranche runs pass it).
 
 Decision-model contract (probed live 2026-12-08, POST /v1/systemone):
 
@@ -415,6 +416,10 @@ def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Judge a laya dataset export via the OpenJev decision model (operator-side, informational).")
     ap.add_argument("dataset", help="path to a `factory export laya` .jsonl file")
+    ap.add_argument("--report", default=None,
+                    help="write the report to PATH instead of the default "
+                         "eval/judge-report-<stamp>.tsv (output path only — "
+                         "the instrument itself is unchanged)")
     ap.add_argument("--base-url", default=os.environ.get("OPENJEV_BASE_URL") or DEFAULT_BASE_URL,
                     help="omlx /v1 base URL (default %(default)s)")
     ap.add_argument("--post-hoc", action="store_true",
@@ -447,9 +452,14 @@ def main(argv=None):
     print(header)
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    report_path = os.path.join(repo_root, "eval", "judge-report-%s.tsv" % stamp)
-    os.makedirs(os.path.dirname(report_path), exist_ok=True)
+    if args.report:
+        report_path = args.report
+    else:
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        report_path = os.path.join(repo_root, "eval", "judge-report-%s.tsv" % stamp)
+    report_dir = os.path.dirname(report_path)
+    if report_dir:
+        os.makedirs(report_dir, exist_ok=True)
 
     rows_out = []
     for record in read_records(args.dataset):
