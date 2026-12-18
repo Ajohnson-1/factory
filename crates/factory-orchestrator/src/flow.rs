@@ -12,10 +12,12 @@
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
+use chrono::Utc;
 use factory_agent::{
     parse_implementer, parse_planner, ImplementerVerdict, OmpAdapter, OmpLaunch, RunStatus,
     RuntimeError, VisualEvidence,
 };
+use factory_core::criterion::{criterion_status, CriterionCheck};
 use factory_core::event::{EscalationReason, FailureKind, InterruptReason, TaskEvent};
 use factory_core::finding::{Finding, FindingClass};
 use factory_core::plan::{hash_body, scope_drift};
@@ -29,7 +31,7 @@ use factory_github::{
     host_pr_image, pr_body, render_visuals, resolve_gist_token, GitHub, OctoGist, PrHead,
     PrImageAsset, PrVisual,
 };
-use factory_store::{actor_id, PlanRow, RunStatusName, Store, StoreError};
+use factory_store::{actor_id, CriterionResult, PlanRow, RunStatusName, Store, StoreError};
 
 /// Hard loop cap for the planner Q&A + plan-change cycle (v0 §8): the 4th
 /// round asks a human, not the model, to resolve it.
@@ -267,6 +269,7 @@ pub fn assemble_plan_md(
     scope_paths: &[String],
     protected_path_decls: &[String],
     acceptance_criteria: &[String],
+    criterion_checks: &[CriterionCheck],
 ) -> String {
     let mut md = format!("# {title}\n\n## Plan\n\n{summary}\n\n## Scope\n\n");
     for p in scope_paths {
@@ -283,6 +286,30 @@ pub fn assemble_plan_md(
     md.push_str("\n## Acceptance criteria\n\n");
     for c in acceptance_criteria {
         md.push_str(&format!("- {c}\n"));
+    }
+    // The bound criterion checks ride INSIDE the hash (8A §3): the
+    // orchestrator executes exactly these commands against the pushed
+    // head, so approving the plan approves exactly what runs (the same
+    // reason the protected-path decls ride the body for the CI judge).
+    // Malformed entries — empty or multi-line command, empty criterion —
+    // drop deterministically (the visuals precedent: invalid claims drop,
+    // never fail the stage); the human sees the assembled body at
+    // approval, so any drop is visible in the approval surface. Zero valid
+    // entries ⇒ no section ⇒ the body is byte-identical to the no-checks
+    // assembly (hash-compatible with existing rows).
+    let checks: Vec<&CriterionCheck> = criterion_checks
+        .iter()
+        .filter(|c| {
+            !c.criterion.trim().is_empty()
+                && !c.command.trim().is_empty()
+                && !c.command.contains('\n')
+        })
+        .collect();
+    if !checks.is_empty() {
+        md.push_str("\n## Criterion checks\n\n");
+        for c in checks {
+            md.push_str(&format!("- {}\n  check: {}\n", c.criterion, c.command));
+        }
     }
     md
 }
@@ -1815,6 +1842,30 @@ pub fn drive_implementation(
         return Ok(StepOutcome::Escalated);
     }
 
+    // 5.7. Criterion evidence record (8A §3): the plan's bound criterion
+    // checks execute against the committed tree — after every gate that
+    // could still park the task (drift/protected/secret), so rows only
+    // ever exist for heads that actually ship — and immediately before
+    // the push, with head = head_before_push (the exact SHA the push
+    // carries). FAILING CHECKS CHANGE NOTHING: no state transition, no
+    // fix-batch feeding, no push refusal — instrument, not gate (8A §4
+    // M6 P2 precedent); reviewers and `factory status` consume the
+    // record, and `merge_ready` does not in this slice.
+    let criterion_checks = parse_criterion_checks(&plan.body);
+    if !criterion_checks.is_empty() {
+        run_criterion_checks(
+            cfg,
+            task_id,
+            &worktree,
+            &head_before_push,
+            &criterion_checks,
+            &parse_acceptance_criteria(&plan.body),
+            store,
+            &mut launched,
+            out,
+        )?;
+    }
+
     // 6. Daemon-side push with the deploy key (mechanical master-guard
     // inside factory-git), then the PR. Idempotence: check GitHub for an
     // open PR from the task branch FIRST and adopt it — a crash between
@@ -2548,6 +2599,214 @@ pub(crate) fn parse_acceptance_criteria(body: &str) -> Vec<String> {
     out
 }
 
+/// The bound criterion checks of an assembled/extended plan body (8A §3):
+/// the line-based twin of [`parse_acceptance_criteria`] — inside the
+/// `## Criterion checks` section, a `- ` line opens an entry (the
+/// criterion text) and a following `  check: ` line carries the command.
+/// A body without the section (or with zero valid entries) returns empty;
+/// the new `## ` heading terminates the criteria section, so
+/// [`parse_acceptance_criteria`] is unaffected either way.
+pub(crate) fn parse_criterion_checks(body: &str) -> Vec<CriterionCheck> {
+    let mut out = Vec::new();
+    let mut inside = false;
+    let mut pending: Option<String> = None;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed == "## Criterion checks" {
+            inside = true;
+        } else if trimmed.starts_with("## ") {
+            inside = false;
+            pending = None;
+        } else if inside {
+            if let Some(item) = trimmed.strip_prefix("- ") {
+                pending = Some(item.to_string());
+            } else if let Some(cmd) = line.strip_prefix("  check: ") {
+                if let Some(criterion) = pending.take() {
+                    out.push(CriterionCheck {
+                        criterion,
+                        command: cmd.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The execution-side binding validation (8A §3): a check whose trimmed
+/// `criterion` text matches no plan acceptance criterion, whose command is
+/// empty or multi-line, or whose criterion text is empty, is DROPPED with
+/// a reason — identical pattern to [`collect_visuals`]: the body keeps the
+/// approved words (never rewritten), the execution side judges binding,
+/// and drops never fail the drive. Bound entries carry the trimmed strings
+/// (the recorded row key and the `bash -c` command).
+fn split_bound_checks(
+    checks: &[CriterionCheck],
+    criteria: &[String],
+) -> (Vec<CriterionCheck>, Vec<(CriterionCheck, String)>) {
+    let mut bound = Vec::new();
+    let mut dropped = Vec::new();
+    for c in checks {
+        let criterion = c.criterion.trim();
+        let command = c.command.trim();
+        if command.is_empty() || c.command.contains('\n') {
+            dropped.push((c.clone(), "command is empty or multi-line".to_string()));
+        } else if criterion.is_empty() {
+            dropped.push((c.clone(), "criterion text is empty".to_string()));
+        } else if !criteria.iter().any(|p| p.trim() == criterion) {
+            dropped.push((
+                c.clone(),
+                "criterion text matches no acceptance criterion".to_string(),
+            ));
+        } else {
+            bound.push(CriterionCheck {
+                criterion: criterion.to_string(),
+                command: command.to_string(),
+            });
+        }
+    }
+    (bound, dropped)
+}
+
+/// Execute the plan's bound criterion checks against the committed tree
+/// (8A §3, criterion evidence record): each bound check runs in the repo's
+/// check sandbox — the exact registry-check enforcement surface (env
+/// allowlist, no credential, registry-only egress, argv timeout) — and
+/// the result is recorded per (task, head, criterion), latest wins, so a
+/// re-driven drive re-runs and overwrites (12A recovery; no new event, no
+/// migration). FAILING CHECKS CHANGE NOTHING: no state transition, no
+/// fix-batch feeding, no push refusal — instrument, not gate (8A §4 M6 P2
+/// precedent). Launch/exec errors record an `error` row and continue —
+/// evidence never kills the drive (by this point the registered checks
+/// have already proven the sandbox launches).
+#[allow(clippy::too_many_arguments)]
+fn run_criterion_checks(
+    cfg: &RepoConfig,
+    task_id: u64,
+    worktree: &Path,
+    head_sha: &str,
+    checks: &[CriterionCheck],
+    criteria: &[String],
+    store: &Store,
+    launched: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> Result<(), FlowError> {
+    let (bound, dropped) = split_bound_checks(checks, criteria);
+    for (check, reason) in &dropped {
+        writeln!(
+            out,
+            "task {task_id}: criterion check dropped — `{}`: {reason}",
+            display_stripped(&check.criterion)
+        )?;
+    }
+    // Container indices sit past the checks + ci_repro band; drives are
+    // sequential, so no name collision (the ci_repro path already reuses
+    // indices across phases).
+    let index_base = cfg.checks.len() + cfg.ci_repro.len();
+    for (i, check) in bound.iter().enumerate() {
+        let spec = check_spec(cfg, task_id, worktree, index_base + i, &check.command);
+        launched.push(spec.container_name.clone());
+        let exec = match DockerSandbox::run(&spec, None) {
+            Ok(exec) => exec,
+            Err(e) => {
+                writeln!(
+                    out,
+                    "task {task_id}: criterion check `{}` errored: {e}",
+                    display_stripped(&check.criterion)
+                )?;
+                store.record_criterion_check(
+                    task_id,
+                    head_sha,
+                    &CriterionResult {
+                        criterion: check.criterion.clone(),
+                        command: check.command.clone(),
+                        status: "error".into(),
+                        exit_code: None,
+                        output_tail: String::new(),
+                        ran_at: Utc::now().to_rfc3339(),
+                    },
+                )?;
+                continue;
+            }
+        };
+        let mut combined = exec.stdout.clone();
+        combined.push('\n');
+        combined.push_str(&exec.stderr);
+        let tail = tail_str(&combined, CHECK_TAIL_BYTES);
+        let status = criterion_status(exec.exit_code);
+        writeln!(
+            out,
+            "task {task_id}: criterion check `{}` {status} (exit {}) — `{}`",
+            display_stripped(&check.criterion),
+            exec.exit_code,
+            display_stripped(&check.command)
+        )?;
+        store.record_criterion_check(
+            task_id,
+            head_sha,
+            &CriterionResult {
+                criterion: check.criterion.clone(),
+                command: check.command.clone(),
+                status: status.to_string(),
+                exit_code: Some(exec.exit_code),
+                output_tail: tail,
+                ran_at: Utc::now().to_rfc3339(),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// The criterion-evidence block the reviewer prompt renders beside the
+/// acceptance criteria (8A §3): for each check the plan declares, the
+/// recorded result for THIS exact SHA — status + exit code + `ran_at` +
+/// output tail. A declared-but-unrecorded check for this SHA renders an
+/// explicit "no orchestrator record for this SHA" line: blindness is
+/// announced, never dressed as satisfaction (drift-warn precedent, 8A §4).
+/// No declared checks ⇒ empty string (the prompt stays byte-identical to
+/// the pre-feature shape).
+pub(crate) fn criterion_evidence_block(
+    store: &Store,
+    task_id: u64,
+    sha: &str,
+    plan_body: &str,
+) -> Result<String, FlowError> {
+    let declared = parse_criterion_checks(plan_body);
+    if declared.is_empty() {
+        return Ok(String::new());
+    }
+    let recorded = store.criterion_results(task_id, sha)?;
+    let mut s = String::new();
+    for c in &declared {
+        s.push_str(&format!("- {}\n", c.criterion));
+        s.push_str(&format!("  check: {}\n", c.command));
+        // The recorded row key is the trimmed criterion text (the binding
+        // validation trims both sides), so match trimmed.
+        match recorded.iter().find(|r| r.criterion == c.criterion.trim()) {
+            Some(r) => {
+                let exit = r
+                    .exit_code
+                    .map(|e| format!(" (exit {e})"))
+                    .unwrap_or_default();
+                s.push_str(&format!("  recorded: {}{exit}\n", r.status.to_uppercase()));
+                s.push_str(&format!("  ran_at: {}\n", r.ran_at));
+                if !r.output_tail.trim().is_empty() {
+                    s.push_str("  output tail:\n");
+                    for line in r.output_tail.trim_end().lines() {
+                        s.push_str("    ");
+                        s.push_str(line);
+                        s.push('\n');
+                    }
+                }
+            }
+            None => {
+                s.push_str("  recorded: no orchestrator record for this SHA\n");
+            }
+        }
+    }
+    Ok(s)
+}
+
 /// The approved plan binding the interactive half hands up: the hash the
 /// implementation must stay bound to (the body itself lives in the
 /// `plan_versions` row `drive_implementation` reads).
@@ -2582,6 +2841,11 @@ pub enum PlannerCycle {
         scope_paths: Vec<String>,
         acceptance_criteria: Vec<String>,
         protected_path_decls: Vec<String>,
+        /// The verdict's bound criterion checks (8A §3): they ride inside
+        /// the hash-bound body — the canonical carrier the execution side
+        /// parses back — this field mirrors the verdict for callers that
+        /// persist or re-assemble plan versions.
+        criterion_checks: Vec<CriterionCheck>,
     },
 }
 
@@ -2665,12 +2929,20 @@ pub fn planner_once(
             let scope_paths = verdict.scope_paths.clone().unwrap_or_default();
             let protected = verdict.protected_path_decls.clone().unwrap_or_default();
             let criteria = verdict.acceptance_criteria.clone().unwrap_or_default();
+            let criterion_checks = verdict.criterion_checks.clone().unwrap_or_default();
             if scope_paths.is_empty() || criteria.is_empty() {
                 return Err(FlowError::Plan(
                     "plan verdict carries no scope_paths or acceptance_criteria".into(),
                 ));
             }
-            let body = assemble_plan_md(&title, &summary, &scope_paths, &protected, &criteria);
+            let body = assemble_plan_md(
+                &title,
+                &summary,
+                &scope_paths,
+                &protected,
+                &criteria,
+                &criterion_checks,
+            );
             let hash = hash_body(&body);
             Ok(PlannerCycle::Plan {
                 run_id: launch.container_name.clone(),
@@ -2680,6 +2952,7 @@ pub fn planner_once(
                 scope_paths,
                 acceptance_criteria: criteria,
                 protected_path_decls: protected,
+                criterion_checks,
             })
         }
         other => Err(FlowError::Plan(format!(
@@ -2805,6 +3078,10 @@ fn plan_and_approve(
                 scope_paths,
                 acceptance_criteria,
                 protected_path_decls,
+                // The bound checks ride inside the hash-bound body (the
+                // canonical carrier); the cycle field mirrors the verdict —
+                // nothing else in the interactive loop consumes them.
+                criterion_checks: _,
                 run_id,
             } => {
                 launched.push(run_id.clone());
@@ -3093,6 +3370,7 @@ mod tests {
             &scope,
             &protected,
             &criteria,
+            &[],
         );
         let b = assemble_plan_md(
             "Add the field",
@@ -3100,6 +3378,7 @@ mod tests {
             &scope,
             &protected,
             &criteria,
+            &[],
         );
         assert_eq!(hash_body(&a), hash_body(&b));
         assert_eq!(hash_body(&a).len(), 64);
@@ -3115,14 +3394,213 @@ mod tests {
                 "add a field",
                 &scope,
                 &protected,
-                &criteria
+                &criteria,
+                &[]
             ))
         );
         assert!(a.contains("add a field") && a.contains("src/api/**") && a.contains("Dockerfile"));
         assert!(a.contains("cargo test green"));
-        let no_protected = assemble_plan_md("Add the field", "x", &scope, &[], &criteria);
+        let no_protected = assemble_plan_md("Add the field", "x", &scope, &[], &criteria, &[]);
         assert!(no_protected.contains("- none"));
         assert_ne!(hash_body(&a), hash_body(&no_protected));
+    }
+
+    #[test]
+    fn assemble_plan_md_criterion_checks_ride_inside_the_hash() {
+        let scope = s(&["src/**"]);
+        let criteria = s(&["cargo test green", "grep finds the marker"]);
+        let checks = vec![factory_core::criterion::CriterionCheck {
+            criterion: "cargo test green".into(),
+            command: "cargo test --workspace".into(),
+        }];
+        let without = assemble_plan_md("T", "sum", &scope, &[], &criteria, &[]);
+        let with = assemble_plan_md("T", "sum", &scope, &[], &criteria, &checks);
+        // The section renders after the criteria: criterion + command,
+        // verbatim (the approval surface shows exactly what runs).
+        assert!(with.contains("## Criterion checks"));
+        assert!(with.contains("- cargo test green\n  check: cargo test --workspace\n"));
+        // Riding the hash changes the approval: same words, different
+        // hash — approving the plan approves the exact commands that run.
+        assert_ne!(hash_body(&without), hash_body(&with));
+        // Zero checks ⇒ byte-identical to the pre-change assembly.
+        assert_eq!(
+            without,
+            assemble_plan_md("T", "sum", &scope, &[], &criteria, &[])
+        );
+        // Malformed entries drop deterministically inside assembly: empty
+        // command, multi-line command, empty criterion ⇒ no section at
+        // all (the visuals precedent: invalid claims drop, never fail).
+        let malformed = vec![
+            factory_core::criterion::CriterionCheck {
+                criterion: "x".into(),
+                command: String::new(),
+            },
+            factory_core::criterion::CriterionCheck {
+                criterion: "y".into(),
+                command: "line1\nline2".into(),
+            },
+            factory_core::criterion::CriterionCheck {
+                criterion: "  ".into(),
+                command: "true".into(),
+            },
+        ];
+        assert_eq!(
+            assemble_plan_md("T", "sum", &scope, &[], &criteria, &malformed),
+            without
+        );
+        // The criteria parser still sees only the criteria section: the
+        // new `## ` heading terminates it.
+        assert_eq!(parse_acceptance_criteria(&with), criteria);
+        // Round-trip: the parser reads back exactly what assembly rendered.
+        assert_eq!(parse_criterion_checks(&with), checks);
+    }
+
+    #[test]
+    fn criterion_checks_survive_delta_bodies() {
+        let checks = vec![factory_core::criterion::CriterionCheck {
+            criterion: "green".into(),
+            command: "cargo test".into(),
+        }];
+        let body = assemble_plan_md("T", "sum", &s(&["src/**"]), &[], &s(&["green"]), &checks);
+        // Scope-drift and protected-path deltas append AFTER the body: the
+        // section survives intact — the approved commands ride every
+        // extension of the same plan.
+        let extended = extend_plan_md(&body, &s(&["extra/**"]));
+        assert_eq!(parse_criterion_checks(&extended), checks);
+        let prot = extend_plan_md_protected(&body, &s(&["Makefile"]), &s(&["Makefile"]));
+        assert_eq!(parse_criterion_checks(&prot), checks);
+        // The criteria parser is untouched by either.
+        assert_eq!(parse_acceptance_criteria(&extended), s(&["green"]));
+        assert_eq!(parse_acceptance_criteria(&prot), s(&["green"]));
+    }
+
+    #[test]
+    fn split_bound_checks_drops_unbound_and_malformed() {
+        let criteria = s(&["cargo test green"]);
+        let checks = vec![
+            // Bound: trimmed exact-text match; trimmed strings kept.
+            factory_core::criterion::CriterionCheck {
+                criterion: " cargo test green ".into(),
+                command: "cargo test --workspace".into(),
+            },
+            // Dropped: matches no acceptance criterion.
+            factory_core::criterion::CriterionCheck {
+                criterion: "not a criterion".into(),
+                command: "true".into(),
+            },
+            // Dropped: empty command.
+            factory_core::criterion::CriterionCheck {
+                criterion: "cargo test green".into(),
+                command: String::new(),
+            },
+            // Dropped: multi-line command.
+            factory_core::criterion::CriterionCheck {
+                criterion: "cargo test green".into(),
+                command: "a\nb".into(),
+            },
+            // Dropped: empty criterion text.
+            factory_core::criterion::CriterionCheck {
+                criterion: "   ".into(),
+                command: "true".into(),
+            },
+        ];
+        let (bound, dropped) = split_bound_checks(&checks, &criteria);
+        assert_eq!(
+            bound,
+            vec![factory_core::criterion::CriterionCheck {
+                criterion: "cargo test green".into(),
+                command: "cargo test --workspace".into(),
+            }]
+        );
+        assert_eq!(dropped.len(), 4);
+        // Every drop carries a reason (the warning line names it).
+        assert!(dropped.iter().all(|(_, reason)| !reason.is_empty()));
+    }
+
+    #[test]
+    fn criterion_evidence_block_renders_records_and_announces_blindness() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "factory-flow-criterion-{}-{}-{}.sqlite3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).expect("open");
+        let id = store.create_task("p", "r").expect("task");
+        let checks = vec![
+            factory_core::criterion::CriterionCheck {
+                criterion: "green".into(),
+                command: "cargo test".into(),
+            },
+            factory_core::criterion::CriterionCheck {
+                criterion: "marker".into(),
+                command: "grep -r marker src".into(),
+            },
+        ];
+        let body = assemble_plan_md(
+            "T",
+            "sum",
+            &s(&["src/**"]),
+            &[],
+            &s(&["green", "marker"]),
+            &checks,
+        );
+        // No declared checks ⇒ empty block (prompt byte-identical to before).
+        let plain = assemble_plan_md("T", "sum", &s(&["src/**"]), &[], &s(&["green"]), &[]);
+        assert_eq!(
+            criterion_evidence_block(&store, id, "sha1", &plain).unwrap(),
+            ""
+        );
+        // Declared but nothing recorded for this SHA ⇒ every check
+        // announces the blindness line — never dressed as satisfaction.
+        let block = criterion_evidence_block(&store, id, "sha1", &body).unwrap();
+        assert_eq!(
+            block.matches("no orchestrator record for this SHA").count(),
+            2
+        );
+        // Record one ⇒ it renders command/status/exit/tail; the other
+        // still announces.
+        store
+            .record_criterion_check(
+                id,
+                "sha1",
+                &factory_store::CriterionResult {
+                    criterion: "green".into(),
+                    command: "cargo test".into(),
+                    status: "pass".into(),
+                    exit_code: Some(0),
+                    output_tail: "test result: ok".into(),
+                    ran_at: "2026-12-16T00:00:00Z".into(),
+                },
+            )
+            .expect("record");
+        let block = criterion_evidence_block(&store, id, "sha1", &body).unwrap();
+        assert!(block.contains("- green\n  check: cargo test\n"), "{block}");
+        assert!(block.contains("recorded: PASS (exit 0)"), "{block}");
+        assert!(block.contains("ran_at: 2026-12-16T00:00:00Z"), "{block}");
+        assert!(block.contains("output tail:"), "{block}");
+        assert!(block.contains("test result: ok"), "{block}");
+        assert!(
+            block.contains("no orchestrator record for this SHA"),
+            "{block}"
+        );
+        // A different SHA has no rows ⇒ blindness again (SHA-bound).
+        let block2 = criterion_evidence_block(&store, id, "sha2", &body).unwrap();
+        assert_eq!(
+            block2
+                .matches("no orchestrator record for this SHA")
+                .count(),
+            2
+        );
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 
     #[test]
@@ -3133,7 +3611,14 @@ mod tests {
         // emphasis is approval-bound, not a log line (11A §3, 8A §4). The
         // patterns ride the body because the hash must bind what the CI
         // judge will read (finding 6).
-        let base = assemble_plan_md("T", "add a field", &s(&["src/api/**"]), &[], &s(&["green"]));
+        let base = assemble_plan_md(
+            "T",
+            "add a field",
+            &s(&["src/api/**"]),
+            &[],
+            &s(&["green"]),
+            &[],
+        );
         let paths = s(&["Makefile", ".github/workflows/ci.yml"]);
         let patterns = s(&["Makefile", ".github/workflows/**"]);
         let extended = extend_plan_md_protected(&base, &paths, &patterns);
@@ -4097,6 +4582,7 @@ secrets = []
             &s(&["src/**"]),
             &[],
             &s(&["green"]),
+            &[],
         );
         assert_eq!(plan_title(&body), "Add the dark-mode toggle");
         // No title heading at all (legacy `# Plan` body): first prose
@@ -4146,7 +4632,14 @@ secrets = []
         let dir = std::env::temp_dir().join(format!("factory-flow-{}-docs", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("tmp");
-        let plan_body = assemble_plan_md("T", "the summary", &s(&["src/**"]), &[], &s(&["green"]));
+        let plan_body = assemble_plan_md(
+            "T",
+            "the summary",
+            &s(&["src/**"]),
+            &[],
+            &s(&["green"]),
+            &[],
+        );
         let plan = PlanRow {
             id: 1,
             hash: "deadbeef".into(),
