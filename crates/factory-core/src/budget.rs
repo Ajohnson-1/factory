@@ -32,6 +32,11 @@ pub struct Budget {
 pub struct Usage {
     pub tokens: u64,
     pub wall_clock_secs: u64,
+    /// Sum of per-run wall-clock (`agent_runs.duration_secs`, recorded at
+    /// finish) over the task's runs — distinct from `wall_clock_secs`,
+    /// which is TASK age (created → now). Metric only (G12): never
+    /// consulted by [`Usage::first_exhausted`].
+    pub run_wall_clock_secs: u64,
     pub agent_invocations: u64,
     pub tool_calls: u64,
     pub ci_reruns: u64,
@@ -182,6 +187,7 @@ mod tests {
         let base = Usage {
             tokens: 1,
             wall_clock_secs: 0,
+            run_wall_clock_secs: 0,
             agent_invocations: 0,
             tool_calls: 0,
             ci_reruns: 0,

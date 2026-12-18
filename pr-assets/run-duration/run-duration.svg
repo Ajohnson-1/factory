@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 500" font-family="ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#8b949e"/>
+    </marker>
+  </defs>
+  <rect width="900" height="500" fill="#0d1117"/>
+  <text x="40" y="46" fill="#e6edf3" font-size="21" font-weight="700">Per-run wall-clock duration (G12)</text>
+  <text x="40" y="72" fill="#8b949e" font-size="13.5">agent_runs records started_at→finished_at at finish — unknown stays NULL, never zero</text>
+
+  <rect x="40" y="100" width="230" height="64" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="155" y="127" fill="#e6edf3" font-size="15" font-weight="600" text-anchor="middle">start_run</text>
+  <text x="155" y="147" fill="#8b949e" font-size="11" text-anchor="middle">started_at = now</text>
+
+  <rect x="320" y="100" width="300" height="64" rx="8" fill="#161b22" stroke="#f0883e" stroke-width="2"/>
+  <text x="470" y="122" fill="#e6edf3" font-size="15" font-weight="600" text-anchor="middle">finish_run</text>
+  <text x="470" y="140" fill="#f0883e" font-size="11" text-anchor="middle">+ duration_secs = now − started_at</text>
+  <text x="470" y="155" fill="#8b949e" font-size="11" text-anchor="middle">Rust-side, same UPDATE — missing/unparseable → NULL</text>
+
+  <rect x="670" y="100" width="190" height="64" rx="8" fill="#161b22" stroke="#58a6ff" stroke-width="2"/>
+  <text x="765" y="122" fill="#e6edf3" font-size="15" font-weight="600" text-anchor="middle">agent_runs</text>
+  <text x="765" y="140" fill="#58a6ff" font-size="11" text-anchor="middle">+ duration_secs INTEGER</text>
+  <text x="765" y="155" fill="#8b949e" font-size="11" text-anchor="middle">RUN_ADDED_COLUMNS migration</text>
+
+  <g stroke="#8b949e" stroke-width="1.5" fill="none" marker-end="url(#a)">
+    <path d="M270 132 H316"/>
+    <path d="M620 132 H666"/>
+    <path d="M765 164 V226"/>
+    <path d="M700 164 V197 H240 V226"/>
+    <path d="M240 306 V366"/>
+  </g>
+
+  <rect x="40" y="230" width="400" height="76" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="240" y="255" fill="#e6edf3" font-size="15" font-weight="600" text-anchor="middle">laya export runs[]</text>
+  <text x="240" y="275" fill="#8b949e" font-size="11" text-anchor="middle">duration_secs: number | null per run row</text>
+  <text x="240" y="291" fill="#8b949e" font-size="11" text-anchor="middle">RunRow Serialize — zero CLI change for the export path</text>
+
+  <rect x="490" y="230" width="370" height="76" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="675" y="255" fill="#e6edf3" font-size="15" font-weight="600" text-anchor="middle">usage() · token_breakdown()</text>
+  <text x="675" y="275" fill="#8b949e" font-size="11" text-anchor="middle">run_wall_clock_secs · per-role duration_secs</text>
+  <text x="675" y="291" fill="#8b949e" font-size="11" text-anchor="middle">COALESCE SUM — NULL contributes 0, runs never vanish</text>
+
+  <rect x="40" y="370" width="520" height="76" rx="8" fill="#161b22" stroke="#3fb950" stroke-width="2"/>
+  <text x="300" y="395" fill="#e6edf3" font-size="15" font-weight="600" text-anchor="middle">judge digest + TSV report</text>
+  <text x="300" y="415" fill="#3fb950" font-size="11" text-anchor="middle">tokens_total · duration_secs_total</text>
+  <text x="300" y="431" fill="#8b949e" font-size="11" text-anchor="middle">a field no run carries stays null — unknown ≠ 0; TSV cell renders empty</text>
+
+  <rect x="600" y="370" width="260" height="76" rx="8" fill="#161b22" stroke="#d29922" stroke-dasharray="5 4"/>
+  <text x="730" y="395" fill="#e6edf3" font-size="14" font-weight="600" text-anchor="middle">Old / unfinished rows</text>
+  <text x="730" y="415" fill="#d29922" font-size="11" text-anchor="middle">duration_secs = NULL</text>
+  <text x="730" y="431" fill="#8b949e" font-size="11" text-anchor="middle">pre-2026-12-15 rows · never-finished runs</text>
+</svg>

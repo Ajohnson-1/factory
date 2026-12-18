@@ -3049,6 +3049,24 @@ secrets = ["SPEC_REPO_TOKEN"]
                 "exp:plan",
             )
             .expect("record");
+        // G12: a finished run's wall clock rides the export as a JSON
+        // number; a run never finished as null (unknown, never zero).
+        store
+            .start_run(id, "factory-task1-implementer-1", 1, "implementer")
+            .expect("start run");
+        store
+            .finish_run(
+                "factory-task1-implementer-1",
+                factory_store::RunStatusName::Completed,
+                None,
+                None,
+                Some(10),
+                Some(1),
+            )
+            .expect("finish run");
+        store
+            .start_run(id, "factory-task1-implementer-2", 2, "implementer")
+            .expect("start unfinished run");
         let id2 = store.create_task("second task", "other").expect("create");
         drop(store);
         cmd_export(Some(db_path.clone()), out_path.clone());
@@ -3090,6 +3108,18 @@ secrets = ["SPEC_REPO_TOKEN"]
                 lines[0]
             );
         }
+        let runs0 = lines[0]["runs"].as_array().expect("runs array");
+        assert_eq!(runs0.len(), 2, "finished AND running rows export");
+        assert!(
+            runs0[0]["duration_secs"].is_number(),
+            "finished run carries its wall clock: {}",
+            runs0[0]
+        );
+        assert!(
+            runs0[1]["duration_secs"].is_null(),
+            "unfinished run's duration is null, never 0: {}",
+            runs0[1]
+        );
         // The second task's line is empty-collection clean and one line
         // (no embedded newline broke the JSONL framing).
         assert_eq!(lines[1]["plan_versions"].as_array().unwrap().len(), 0);
