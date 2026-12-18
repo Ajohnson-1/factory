@@ -509,6 +509,64 @@ fn write_trilium_mcp_config(scratch: &Path) {
     }
 }
 
+/// The factory-owned tool-disclosure stance (gap 7), pinned explicitly
+/// so omp defaults or a host-config change cannot drift it: xdev device
+/// mounting ON, `xdevDocs: catalog` — the context-neutral explicit
+/// stance. Key names verified against omp 19.0.1's own settings schema:
+/// `tools.xdev` (boolean, default true), `tools.xdevDocs` (enum
+/// inline|builtins|catalog, default catalog).
+///
+/// Mode choice is MEASURED, not assumed (2026-12-16, live trivial-launch
+/// A/B in the runner container, fixed context = first assistant turn's
+/// input+cacheRead): baseline/default 9114 tokens; explicit `catalog`
+/// 9114 (identical — the pin reproduces the default); `builtins` 10130
+/// (+1016 — it INLINES full built-in tool doc sections, which the
+/// default does not); `inline` 12746 (+3632). No mode removes the
+/// MCP device catalog/routes section from the system prompt (it renders
+/// whenever MCP devices are mounted), so the factory block in the
+/// prompt — not a mode pin — is the disclosure surface, and `catalog`
+/// is the only pin that keeps the launch context-neutral. `builtins`
+/// stays a recorded follow-up: it would pay off only if a future omp
+/// stops rendering the catalog alongside it.
+///
+/// Staged into the per-task `/agent` scratch — a mount every launch
+/// already carries — and passed via `--config` only when the launch
+/// also carries the disclosure block (the atomic pair, pinned in
+/// `factory_agent::build_spec`). No secrets: plain text.
+pub(crate) const TOOL_DISCLOSURE_OVERLAY_YML: &str = "\
+# Factory tool-disclosure stance (gap 7): xdev device mounting on,
+# MCP device docs on demand (catalog is the context-neutral pin —
+# measured 2026-12-16; builtins/inline ADD prompt tokens in omp 19.x).
+tools:
+  xdev: true
+  xdevDocs: catalog
+";
+
+/// Progressive tool disclosure (gap 7): stage the disclosure stance for
+/// one launch. Reads the repo-owned catalog (`prompts_dir/
+/// tool-disclosure.md`); on success writes the pinned overlay
+/// ([`TOOL_DISCLOSURE_OVERLAY_YML`]) as `disclosure.yml` into the SAME
+/// per-task scratch the other `/agent` files stage into, and returns
+/// the catalog text as the `OmpLaunch.tool_disclosure` block. Every
+/// part is additive: a missing/unreadable/empty catalog stages NOTHING
+/// and returns `None`, leaving the launch byte-identical to the
+/// pre-disclosure baseline (the same philosophy as a missing host
+/// `mcp.json` — disclosure is never a launch requirement).
+pub(crate) fn stage_tool_disclosure(
+    prompts_dir: &Path,
+    traces_dir: &Path,
+    task_id: u64,
+) -> Option<String> {
+    let catalog = std::fs::read_to_string(prompts_dir.join("tool-disclosure.md")).ok()?;
+    let catalog = catalog.trim();
+    if catalog.is_empty() {
+        return None;
+    }
+    let scratch = agent_scratch_dir(traces_dir, task_id).ok()?;
+    std::fs::write(scratch.join("disclosure.yml"), TOOL_DISCLOSURE_OVERLAY_YML).ok()?;
+    Some(catalog.to_string())
+}
+
 /// Stage one omp config file into the per-task scratch (issue #38): the
 /// task container runs as root under `--cap-drop ALL` — no
 /// `CAP_DAC_OVERRIDE` — so a read-only bind of the host's 600
@@ -817,6 +875,9 @@ fn planner_launch(
             .into_iter()
             .chain(allowlisted_egress(cfg))
             .collect(),
+        // Set by the launch call sites (gap 7): `planner_once` stages
+        // the disclosure block + overlay; None = baseline launch.
+        tool_disclosure: None,
         container_name: format!("factory-task{task_id}-planner-{seq}"),
     })
 }
@@ -848,6 +909,9 @@ fn implementer_launch(
         cache_volumes: cargo_caches(cfg, true),
         network: NetworkPolicy::GithubOnly,
         egress,
+        // Set by the launch call sites (gap 7): `run_implementer_attempt`
+        // stages the disclosure block + overlay; None = baseline launch.
+        tool_disclosure: None,
         container_name: format!("factory-task{task_id}-implementer-{seq}"),
     })
 }
@@ -1484,6 +1548,7 @@ pub fn drive_implementation(
         &rec,
         omp,
         cfg,
+        prompts_dir,
         llm_endpoint.as_deref(),
         traces_dir,
         task_id,
@@ -1534,6 +1599,7 @@ pub fn drive_implementation(
                     &rec,
                     omp,
                     cfg,
+                    prompts_dir,
                     llm_endpoint.as_deref(),
                     traces_dir,
                     task_id,
@@ -2020,6 +2086,7 @@ fn run_implementer_attempt(
     rec: &Recorder,
     omp: &mut OmpAdapter,
     cfg: &RepoConfig,
+    prompts_dir: &Path,
     llm_endpoint: Option<&str>,
     traces_dir: &Path,
     task_id: u64,
@@ -2056,7 +2123,7 @@ fn run_implementer_attempt(
             run_id: run_id.clone(),
         },
     )?;
-    let launch = implementer_launch(
+    let mut launch = implementer_launch(
         cfg,
         llm_endpoint,
         traces_dir,
@@ -2064,6 +2131,11 @@ fn run_implementer_attempt(
         worktree,
         attempt as u32,
     )?;
+    // Progressive tool disclosure (gap 7): stage the pinned overlay +
+    // block for this attempt (every attempt re-stages into the same
+    // scratch; the write is idempotent). Catalog missing = None =
+    // baseline launch, byte-identical.
+    launch.tool_disclosure = stage_tool_disclosure(prompts_dir, traces_dir, task_id);
     launched.push(launch.container_name.clone());
     // `Err` here (launch/io) leaves the run row `running`: the worker
     // closes it as interrupted and retries next tick (12A §5).
@@ -2604,7 +2676,10 @@ pub fn planner_once(
     change_notes: &[String],
 ) -> Result<PlannerCycle, FlowError> {
     let role_prompt = read_prompt_file(prompts_dir, "planner.md")?;
-    let launch = planner_launch(cfg, traces_dir, task_id, seq, llm_endpoint)?;
+    let mut launch = planner_launch(cfg, traces_dir, task_id, seq, llm_endpoint)?;
+    // Progressive tool disclosure (gap 7): stage the pinned overlay +
+    // block for this launch; catalog missing = None = baseline launch.
+    launch.tool_disclosure = stage_tool_disclosure(prompts_dir, traces_dir, task_id);
     let mut text = format!(
         "{role_prompt}\n\n## Task\n\n{prompt}\n\n## Repo\n\nname: `{}`\nbase branch: `{}`",
         cfg.name, cfg.base_branch
@@ -4380,5 +4455,60 @@ secrets = []
             trilium_only_mcp_json(r#"{"mcpServers":{"github":{}}}"#),
             None
         );
+    }
+
+    #[test]
+    fn tool_disclosure_staging_pairs_overlay_and_block() {
+        // Catalog present: the task scratch gains `disclosure.yml` with
+        // the pinned stance AND the catalog text comes back as the
+        // block. The pairing (overlay + `--config` + block, all-or-
+        // nothing) is pinned on the adapter side in
+        // `factory_agent::build_spec` / `build_spec_disclosure_overlay_
+        // is_atomic_and_spec_clean`; this test pins the staging half.
+        let dir =
+            std::env::temp_dir().join(format!("factory-flow-{}-disclose", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let prompts = dir.join("prompts");
+        let traces = dir.join("traces");
+        std::fs::create_dir_all(&prompts).expect("mkdir prompts");
+        std::fs::write(
+            prompts.join("tool-disclosure.md"),
+            "# catalog\n- `mcp__trilium_x` — does x\n",
+        )
+        .expect("write catalog");
+        let block = stage_tool_disclosure(&prompts, &traces, 42).expect("block returned");
+        assert!(block.contains("mcp__trilium_x"), "{block}");
+        // The overlay lands in the SAME per-task scratch the other
+        // /agent files stage into (traces_dir/../omp-state/task-<id>).
+        let scratch = traces.parent().unwrap().join("omp-state").join("task-42");
+        let yml = std::fs::read_to_string(scratch.join("disclosure.yml")).expect("overlay staged");
+        assert!(yml.contains("xdev: true"), "{yml}");
+        assert!(yml.contains("xdevDocs: catalog"), "{yml}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tool_disclosure_staging_absent_or_blank_catalog_is_baseline() {
+        // Degradation: a missing (or blank) catalog stages NOTHING and
+        // returns None — the launch stays byte-identical to the pre-
+        // disclosure baseline (the argv half is pinned in
+        // `factory_agent::omp_argv_shape`). No scratch directory is
+        // even created for the disclosure.
+        let dir = std::env::temp_dir().join(format!(
+            "factory-flow-{}-disclose-absent",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let prompts = dir.join("prompts");
+        let traces = dir.join("traces");
+        std::fs::create_dir_all(&prompts).expect("mkdir prompts");
+        assert_eq!(stage_tool_disclosure(&prompts, &traces, 43), None);
+        // A blank catalog degrades the same way.
+        std::fs::write(prompts.join("tool-disclosure.md"), "   \n ").expect("write blank");
+        assert_eq!(stage_tool_disclosure(&prompts, &traces, 43), None);
+        // Nothing staged for the task: no scratch, no overlay file.
+        let scratch = traces.parent().unwrap().join("omp-state").join("task-43");
+        assert!(!scratch.join("disclosure.yml").exists(), "nothing staged");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
