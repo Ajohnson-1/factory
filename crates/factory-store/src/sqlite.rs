@@ -525,6 +525,33 @@ impl Store {
         Ok(ids.into_iter().map(|id| id.max(0) as u64).collect())
     }
 
+    /// Open-PR projection for a repo's PR cap (backpressure): tasks whose
+    /// PR is recorded (`pr_number` set) and not confirmed merged/cancelled/
+    /// rejected, PLUS tasks currently `Implementing` (their PR is in flight,
+    /// `pr_number` not yet set). Counting in-flight implementations is what
+    /// makes the cap a true ceiling — without them, N launches under the cap
+    /// would each open a PR and overshoot it. Merged/cancelled/rejected PRs
+    /// have drained and drop out of the count.
+    pub fn open_pr_count(&self, repo: &str) -> Result<u64, StoreError> {
+        let conn = self.conn()?;
+        let terminal = TERMINAL_NAMES
+            .iter()
+            .map(enc)
+            .collect::<Result<Vec<_>, _>>()?
+            .join("','");
+        let implementing = enc(&TaskState::Implementing)?;
+        let n: i64 = conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM tasks WHERE repo = ?1 \
+                 AND (state = '{implementing}' \
+                      OR (pr_number IS NOT NULL AND state NOT IN ('{terminal}')))"
+            ),
+            params![repo],
+            |row| row.get(0),
+        )?;
+        Ok(n.max(0) as u64)
+    }
+
     /// Every task for `factory status`.
     pub fn all_tasks(&self) -> Result<Vec<TaskRow>, StoreError> {
         let conn = self.conn()?;
@@ -4456,6 +4483,59 @@ CREATE TABLE IF NOT EXISTS plan_versions (
             ],
             "widening the window adds the aged merges and nothing else"
         );
+    }
+
+    /// The PR-cap projection counts, per repo: tasks whose PR is recorded
+    /// and not yet drained (`pr_number` set, state non-terminal) plus tasks
+    /// currently `Implementing` (PR in flight). Merged/cancelled/rejected
+    /// drop out; another repo's tasks never mix in.
+    #[test]
+    fn open_pr_count_projects_open_and_inflight_per_repo() {
+        let db = TempDb::new("open-pr-count");
+        let store = db.open();
+        assert_eq!(store.open_pr_count("factory").unwrap(), 0, "empty board");
+        // Implementing: PR in flight, pr_number not set yet — still counted
+        // (this is what keeps the cap a true ceiling under simultaneous launches).
+        let inflight = store.create_task("in flight", "factory").unwrap();
+        to_implementing(&store, inflight, RiskTier::Tier2);
+        assert_eq!(store.open_pr_count("factory").unwrap(), 1);
+        // Open PR: PrCreated records pr_number and moves the row off
+        // Implementing into a non-terminal PR state.
+        let open = store.create_task("open pr", "factory").unwrap();
+        to_implementing(&store, open, RiskTier::Tier2);
+        assert!(store
+            .record(
+                open,
+                &TaskEvent::PrCreated {
+                    pr_number: 42,
+                    head_sha: "sha-open".to_string(),
+                },
+                "pr-open",
+            )
+            .unwrap());
+        assert_eq!(
+            store.open_pr_count("factory").unwrap(),
+            2,
+            "in-flight + open PR"
+        );
+        // Merged drains out of the count.
+        let merged = store.create_task("merged", "factory").unwrap();
+        to_merged(&store, merged, RiskTier::Tier2);
+        assert_eq!(
+            store.open_pr_count("factory").unwrap(),
+            2,
+            "merged drops out"
+        );
+        // Another repo never mixes in.
+        let other = store.create_task("other repo", "discordmod").unwrap();
+        to_implementing(&store, other, RiskTier::Tier2);
+        assert_eq!(store.open_pr_count("discordmod").unwrap(), 1);
+        assert_eq!(
+            store.open_pr_count("factory").unwrap(),
+            2,
+            "factory unaffected"
+        );
+        assert_eq!(store.open_pr_count("nosuchrepo").unwrap(), 0);
     }
 
     /// Drift rate reads zero for a clean repo (the honest `0/t` row),

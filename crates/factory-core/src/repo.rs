@@ -365,12 +365,25 @@ pub struct Settings {
     /// pre-C5 registries byte-compatible.
     #[serde(default)]
     pub max_parallel_tasks: Option<u64>,
+    /// Per-repo open-PR ceiling (backpressure): once a repo's open-PR
+    /// projection reaches this count, the daemon launches no NEW
+    /// implementation work for that repo until the count drains below it.
+    /// Review/merge/planning of existing rows run untouched, so the backlog
+    /// keeps clearing. `#[serde(default)]`: absence answers with
+    /// [`DEFAULT_PR_CAP`], keeping pre-cap registries byte-compatible.
+    #[serde(default)]
+    pub pr_cap: Option<u64>,
 }
 
 /// The claim cap per tick when the registry omits `max_parallel_tasks`
 /// (C5): one task per tick — the conservative floor. A daemon that wants
 /// more throughput raises the knob; the default never oversubscribes.
 pub const DEFAULT_MAX_PARALLEL_TASKS: u64 = 1;
+
+/// The per-repo open-PR ceiling when the registry omits `pr_cap`: five
+/// open PRs — enough parallel work in flight, few enough that the review
+/// and merge backlog stays human-scale.
+pub const DEFAULT_PR_CAP: u64 = 5;
 
 impl Settings {
     /// The claim cap per tick: the registry's `max_parallel_tasks` when
@@ -379,6 +392,12 @@ impl Settings {
     pub fn max_parallel_tasks(&self) -> u64 {
         self.max_parallel_tasks
             .unwrap_or(DEFAULT_MAX_PARALLEL_TASKS)
+    }
+
+    /// The per-repo open-PR ceiling: the registry's `pr_cap` when present,
+    /// [`DEFAULT_PR_CAP`] when absent.
+    pub fn pr_cap(&self) -> u64 {
+        self.pr_cap.unwrap_or(DEFAULT_PR_CAP)
     }
 }
 
@@ -432,6 +451,7 @@ pub fn load_settings(text: &str) -> Settings {
         .unwrap_or(Settings {
             self_modification: false,
             max_parallel_tasks: None,
+            pr_cap: None,
         })
 }
 
@@ -769,6 +789,7 @@ secrets = ["DISCORD_BOT_TOKEN", "DISCORD_LOGIN_CLIENT_SECRET", "PROVIDER_OPENAI_
         let closed = Settings {
             self_modification: false,
             max_parallel_tasks: None,
+            pr_cap: None,
         };
         assert!(schedulable(&closed, cfg).is_err());
         assert!(schedulable(&closed, dm).is_ok());
@@ -1087,14 +1108,34 @@ secrets = ["DISCORD_BOT_TOKEN", "DISCORD_LOGIN_CLIENT_SECRET", "PROVIDER_OPENAI_
     }
 
     #[test]
+    fn pr_cap_defaults_to_five_and_parses_explicit() {
+        // Absence is the default ceiling (backpressure on by default):
+        // the getter answers 5. A present key is the cap itself. A malformed
+        // `[settings]` still reads every gate closed AND the cap at its
+        // default — a broken table never disables the cap.
+        let s = load_settings("[settings]\nself_modification = true\n");
+        assert_eq!(s.pr_cap, None);
+        assert_eq!(s.pr_cap(), DEFAULT_PR_CAP);
+        assert_eq!(DEFAULT_PR_CAP, 5, "the operator-set ceiling is five");
+        let s = load_settings("[settings]\nself_modification = true\npr_cap = 3\n");
+        assert_eq!(s.pr_cap, Some(3));
+        assert_eq!(s.pr_cap(), 3);
+        let s = load_settings("[settings]\nself_modification = \"yes\"\npr_cap = 3\n");
+        assert!(!s.self_modification, "malformed gate still reads closed");
+        assert_eq!(s.pr_cap(), DEFAULT_PR_CAP);
+    }
+
+    #[test]
     fn schedulable_refuses_self_modification_while_flagged_off() {
         let closed = Settings {
             self_modification: false,
             max_parallel_tasks: None,
+            pr_cap: None,
         };
         let open = Settings {
             self_modification: true,
             max_parallel_tasks: None,
+            pr_cap: None,
         };
         let mut cfg = example();
         // Non-factory repos schedule regardless of the gate.
