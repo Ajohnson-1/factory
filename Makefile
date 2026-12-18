@@ -24,8 +24,8 @@ CARGO := $(DOCKER) run --rm \
 # never gating. The bearer key rides OPENJEV_API_KEY; when unset the judge
 # falls back to PROVIDER_SUSHI_API_KEY in /opt/discordmod/.env (the same omlx
 # server serves both), so that file is mounted read-only when present.
-# ARGS='<file>.jsonl [--post-hoc --weights q,p,r]'; bare `make judge` judges
-# the newest eval/laya-*.jsonl export if present.
+# ARGS='<file>.jsonl [--confidence-threshold F] [--post-hoc --weights q,p,r]';
+# bare `make judge` judges the newest eval/laya-*.jsonl export if present.
 LAST_LAYA_EXPORT := $(shell ls -t eval/laya-*.jsonl 2>/dev/null | head -n1)
 judge:
 	@if [ -z "$(ARGS)$(LAST_LAYA_EXPORT)" ]; then \
