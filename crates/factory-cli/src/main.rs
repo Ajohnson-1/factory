@@ -134,6 +134,16 @@ enum Command {
     /// row, so the verb that makes it terminal owns the directory; the
     /// branch survives.
     Cancel { task: u64 },
+    /// One host-hygiene sweep (12A §11): the daemon runs this hourly on
+    /// its own; the verb is the on-demand handle. Removes stopped and
+    /// orphaned `factory-task*` containers and prunes dangling images;
+    /// tagged images and other stacks' containers are never touched.
+    Cleanup {
+        /// Also prune the docker build cache (`docker builder prune` —
+        /// the quarterly ops item; costs the next build its cache).
+        #[arg(long)]
+        build_cache: bool,
+    },
     /// Run the orchestrator worker loop (what the daemon container runs).
     Daemon,
     /// Foreman service (docs/specs/15A): the watch-only supervisor loop
@@ -1351,6 +1361,28 @@ fn cmd_cancel(db: Option<PathBuf>, task: u64) {
     reap_worktree(&store, task, &load_registry(None));
 }
 
+/// `factory cleanup`: one housekeeping sweep on demand (12A §11) — the
+/// operator's handle for the daemon's hourly pass (post-crash, drills,
+/// before a disk-pressure scare). The rules are the daemon's exact rules
+/// (`factory-orchestrator::cleanup`): only the `factory-task*` namespace,
+/// removal only on mechanical proof of orphanhood, dangling images only.
+/// `--build-cache` adds `docker builder prune` — the quarterly ops item,
+/// opt-in because it costs the next build its cache. Per-action failures
+/// print and exit 1; the sweep itself is never all-or-nothing.
+fn cmd_cleanup(db: Option<PathBuf>, build_cache: bool) {
+    let store = open_store(db);
+    match factory_orchestrator::cleanup::sweep(&store, build_cache, &mut io::stdout()) {
+        Ok(report) => {
+            if !report.errors.is_empty() {
+                // The per-action errors already printed; the exit code
+                // says the sweep did not fully land.
+                std::process::exit(1);
+            }
+        }
+        Err(e) => die(format!("cleanup: {e}")),
+    }
+}
+
 /// The cancel path's cleanup: registry-driven (the repo entry names the
 /// checkout and the worktrees root — the same two knobs `create_worktree`
 /// used), branch untouched. Prints the outcome; never fails the verb.
@@ -1818,6 +1850,7 @@ fn main() {
         Command::Takeover { task } => cmd_takeover(cli.db, task),
         Command::Resume { task } => cmd_resume(cli.db, task),
         Command::Cancel { task } => cmd_cancel(cli.db, task),
+        Command::Cleanup { build_cache } => cmd_cleanup(cli.db, build_cache),
         Command::Daemon => cmd_daemon(cli.db),
         Command::Foreman { action } => cmd_foreman(cli.db, action),
         Command::DiscordBridge { config } => cmd_discord_bridge(cli.db, config),
@@ -2194,6 +2227,19 @@ mod tests {
         assert!(matches!(c.cmd, Command::Cancel { task: 2 }));
         assert_eq!(c.db, Some(PathBuf::from("/y.sqlite3")));
         assert!(<Cli as clap::Parser>::try_parse_from(["factory", "cancel"]).is_err());
+    }
+
+    #[test]
+    fn cleanup_parses_with_optional_build_cache() {
+        let bare = <Cli as clap::Parser>::try_parse_from(["factory", "cleanup"]).expect("parses");
+        assert!(matches!(bare.cmd, Command::Cleanup { build_cache: false }));
+        let flagged =
+            <Cli as clap::Parser>::try_parse_from(["factory", "cleanup", "--build-cache"])
+                .expect("parses");
+        assert!(matches!(
+            flagged.cmd,
+            Command::Cleanup { build_cache: true }
+        ));
     }
 
     /// The `cmd_run` self-modification refusal, composed from the same
