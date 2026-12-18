@@ -1,4 +1,4 @@
-<!-- factory task 50 · plan-hash cfec22bb7d017e059ec54b60e7806a8134723fc29a75a46978e2089cc37b1aa5 · tier Tier3 -->
+<!-- factory task 50 · plan-hash 0072f8447a7e86102b40c4b48d8d54e7242ce24909f36135049f2fcd4bcac35e · tier Tier3 -->
 
 # Add standing error-analysis routine and trace-coding tooling
 
@@ -145,4 +145,8 @@ Untouched by design: `run_eval.py`, `judge_openjev.py`, `eval/cases.jsonl` (appe
 - Sampling is deterministic: same seed+files → identical sample (pinned by test); population smaller than n → all records.
 - docs/error-analysis.md documents the quarterly routine: sampling, three-pass open/axial coding, crosswalk to EscalationReason/FailureKind/13A §7 (incl. enum-vs-packet-reason distinction and the human-only 13A rows), harm rubric, frequency×harm ranking, fixed-failure→cases.jsonl rule with dated band-calibration note, and an explicit 'what still needs human coders' section; docs/ops-quarterly.md links it with a quarterly checklist item.
 - Change surface is limited to the declared scope: no edits to run_eval.py, judge_openjev.py, eval/cases.jsonl, Makefile, compose.yaml, docs/specs/**, or crates/**; PR declares the scripts/** protected-path touch for the base-commit recheck.
+
+## Scope extension (approved drift)
+
+- `pr-assets/error-analysis/routine.svg`
 
