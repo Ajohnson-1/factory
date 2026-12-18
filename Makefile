@@ -17,7 +17,7 @@ CARGO := $(DOCKER) run --rm \
 .PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs egress-smoke judge eval sync-trilium
 
 # M5 operator-side LLM judge: score an exported laya dataset through the live
-# OpenJev decision model (omlx /v1/systemone on 192.168.0.126:8088 — a host
+# OpenJev decision model (omlx /v1/systemone on 192.168.0.7:8088 — a host
 # fact, see docs/onboarding/discordmod.md). One-shot python3 in the runner
 # image (python3 present — egress-smoke above), repo mounted path-identically,
 # host network so the LAN model server is reachable. Scoring is informational,

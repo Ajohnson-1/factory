@@ -58,7 +58,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
-DEFAULT_BASE_URL = "http://192.168.0.126:8088/v1"
+DEFAULT_BASE_URL = "http://192.168.0.7:8088/v1"
 DEFAULT_MODEL = "OpenJev-Flash-9B-MLX"
 DEPLOY_ENV_PATH = "/opt/discordmod/.env"
 MODELS_TIMEOUT = 10.0
@@ -438,7 +438,7 @@ def main(argv=None):
         print("judge: decision model %s up at %s" % (model, args.base_url), file=sys.stderr)
     except (urllib.error.URLError, OSError, ValueError) as err:
         print("error: OpenJev endpoint unreachable at %s/models: %s\n"
-              "       check the omlx server (192.168.0.126:8088) and OPENJEV_API_KEY, "
+              "       check the omlx server (192.168.0.7:8088) and OPENJEV_API_KEY, "
               "or pass --base-url" % (args.base_url, err), file=sys.stderr)
         return 2
 
