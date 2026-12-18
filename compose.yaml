@@ -142,12 +142,24 @@ services:
   # foreman outage never stalls daemon ticks (the same isolation reason as
   # factory-discord). Shares the SQLite volume — WAL multi-process access is
   # proven by CLI-vs-daemon since M2; the foreman holds no task leases and
-  # only appends events. P0 is watch-only: no docker.sock — the P1 diagnosis
-  # launches add the socket mount here.
+  # only appends events. The P1 diagnosis launches add docker.sock +
+  # the staging mounts below — with the daemon's network posture.
   factory-foreman:
     image: factory:local
     restart: unless-stopped
     command: ["foreman"]
+    # The daemon's exact posture, for one reason: the diagnosis launch
+    # path rebuilds the egress chain before every launch (11A §2
+    # fail-closed ordering — `egress::ensure_task_network`), and chain
+    # sync needs the host netns + NET_ADMIN. The foreman is
+    # orchestrator-side (the docker.sock it already holds implies host
+    # control); the chain it syncs ENFORCES the egress policy — the
+    # foreman syncs it, never waives it (15A §8, P1 live lesson
+    # 2026-12-18: the original bridge posture failed every diagnosis
+    # launch with `iptables -S DOCKER-USER: Could not fetch rules`).
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
     environment:
       FACTORY_DB: /var/lib/factory/factory.sqlite3
       FACTORY_FOREMAN_POLL_SECS: "60"

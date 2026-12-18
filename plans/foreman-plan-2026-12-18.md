@@ -163,6 +163,7 @@ are the contract between foreman and bridge. P4 items parallel after P3.
 | Bridge becomes a single point for Q&A | Q&A is best-effort by design; CLI `factory ask` is the fallback path; daemon/worker untouched by any foreman outage |
 | The live git-provisioning blocker is itself a factory-repo bug the foreman can't heal env-level | P3 exit accepts "proposes the exact repair" as success for that cluster; the repair itself ships as a normal task |
 | Liveness check defers while a daemon tick blocks on a long synchronous agent run (P0 live run: task51's reviewer blocked the tick >10 min; a `foreman_silent` alert fires on the next unblocked tick, late but never lost — the dedup flag persists) | Dedicated monitor thread is a P4 hardening item; until then the check inherits the daemon's tick cadence, same as every other supervisory act |
+| Diagnosis launches need the egress-chain sync, which needs the host netns (P1 live run: every launch failed `iptables -S DOCKER-USER: Could not fetch rules` under the original bridge posture) | The foreman joins the daemon's posture (host netns + NET_ADMIN); the chain it syncs enforces the policy — sync ≠ waive (spec §8 corrected in the same change) |
 
 ## Out of scope (spec §12)
 

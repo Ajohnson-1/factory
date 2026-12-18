@@ -289,8 +289,14 @@ tasks 47/50/53") and the per-task packets keep working independently.
   genuinely read-only diagnosis token is recorded hardening, not a
   blocker. `spec_violations` judges the launch like every other.
 - The foreman container itself: docker.sock + DB volume + omp config
-  mounts (it is orchestrator-side); no host network, no NET_ADMIN (the
-  daemon owns the egress chain); compose `restart: unless-stopped`.
+  mounts (it is orchestrator-side); the daemon's network posture (host
+  netns + NET_ADMIN) — the diagnosis launch path rebuilds the egress
+  chain before every launch (11A §2 fail-closed ordering), and chain
+  sync needs the host netns; the chain ENFORCES the policy, the foreman
+  syncs it but never waives it (P1 live lesson 2026-12-18: the original
+  bridge-network posture failed every diagnosis launch with `iptables
+  -S DOCKER-USER: Could not fetch rules`); compose `restart:
+  unless-stopped`.
 - Allowlists: Discord Q&A inherits the bridge allowlist; CLI inherits
   CLI privilege. No new anonymous surface.
 - Audit: every act and every diagnosis verdict is stored; the event log
