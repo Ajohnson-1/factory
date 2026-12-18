@@ -40,6 +40,16 @@ Fail-soft: endpoint unreachable (or the decision model not served) -> clear
 error, exit 2, before any /systemone request. A single missing or malformed
 answer -> that field blank plus a note in the rationale, run continues.
 
+G7 repeat scoring: `--repeats` (default 3, accepted 1-10; 3-5 is the
+measurement band) scores each record N times. The row's score/verdict/
+rationale values are the FIRST successful run's (all-failed keeps the blank
+row + rationale note above); the appended TSV columns report the stability
+measurement: repeats, verdict_flips (flip rate over successful runs'
+verdicts — a malformed/blank verdict counts as its own category), and
+per-field score spans. A JSON sidecar eval/judge-report-<utcstamp>.json
+(gitignored, same stamp as the TSV) carries the per-run detail for any
+future before/after analysis.
+
 Credentials: bearer key from OPENJEV_API_KEY; when unset, falls back to
 PROVIDER_SUSHI_API_KEY in /opt/discordmod/.env (host fact: one omlx server
 serves both sushi and OpenJev; that file is not mounted inside the runner
@@ -58,11 +68,16 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
+from eval_stats import DEFAULT_REPEATS, flip_rate, repeat_count
+
 DEFAULT_BASE_URL = "http://192.168.0.126:8088/v1"
 DEFAULT_MODEL = "OpenJev-Flash-9B-MLX"
 DEPLOY_ENV_PATH = "/opt/discordmod/.env"
 MODELS_TIMEOUT = 10.0
 EVALUATE_TIMEOUT = 120.0
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+EVAL_DIR = os.path.join(REPO_ROOT, "eval")
 
 # FIXED judge framing — never reword casually: it is part of the instrument.
 RUBRIC_INSTRUCTIONS = (
@@ -137,6 +152,13 @@ TSV_COLUMNS = [
     "task_id", "repo", "tier", "state", "quality",
     "plan_accuracy", "regression_risk", "verdict", "rationale",
 ]
+
+# G7 stability block: appended AFTER the fixed columns (and after the
+# optional post-hoc rank_score) so every existing column keeps its position
+# and meaning under every flag combination — additive-only TSV change.
+STABILITY_COLUMNS = ["repeats", "verdict_flips",
+                     "quality_span", "plan_accuracy_span",
+                     "regression_risk_span"]
 
 
 def event_payload(event):
@@ -421,6 +443,9 @@ def main(argv=None):
                     help="append a weighted rank_score column (weights applied AFTER runs, M3)")
     ap.add_argument("--weights", type=parse_weights, default="1,1,1",
                     metavar="q,p,r", help="quality/plan/regression weights for rank_score (default equal)")
+    ap.add_argument("--repeats", type=repeat_count, default=DEFAULT_REPEATS,
+                    help="repeat-scoring runs per record (3-5 is the measurement "
+                         "band; default %(default)s)")
     args = ap.parse_args(argv)
     # parse_weights returned a list when given, keep default tuple otherwise
     weights = args.weights if isinstance(args.weights, list) else [1.0, 1.0, 1.0]
@@ -442,27 +467,64 @@ def main(argv=None):
               "or pass --base-url" % (args.base_url, err), file=sys.stderr)
         return 2
 
-    columns = list(TSV_COLUMNS) + (["rank_score"] if args.post_hoc else [])
+    # The fixed 9 columns keep position and meaning under every flag
+    # combination; rank_score keeps its post-hoc slot; the G7 stability
+    # block is appended last (additive-only TSV change, one row per record).
+    columns = list(TSV_COLUMNS)
+    if args.post_hoc:
+        columns.append("rank_score")
+    columns += STABILITY_COLUMNS
     header = "\t".join(columns)
     print(header)
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    report_path = os.path.join(repo_root, "eval", "judge-report-%s.tsv" % stamp)
-    os.makedirs(os.path.dirname(report_path), exist_ok=True)
+    os.makedirs(EVAL_DIR, exist_ok=True)
+    report_path = os.path.join(EVAL_DIR, "judge-report-%s.tsv" % stamp)
+    sidecar_path = os.path.join(EVAL_DIR, "judge-report-%s.json" % stamp)
 
     rows_out = []
+    sidecar_records = []
+    unstable = 0
+    failed_runs = 0
+    flip_values = []
     for record in read_records(args.dataset):
         digest = build_digest(record)
-        try:
-            score = evaluate_record(args.base_url, model, api_key, digest)
-        except (urllib.error.URLError, OSError, ValueError) as err:
-            # a single failed call is fail-soft, but the endpoint going fully
-            # dead mid-run is worth repeating loudly:
-            print("warning: %s: /systemone failed (%s)"
-                  % (record.get("task_id"), err), file=sys.stderr)
+        runs = []
+        first = None
+        for i in range(args.repeats):
+            try:
+                score = evaluate_record(args.base_url, model, api_key, digest)
+            except (urllib.error.URLError, OSError, ValueError) as err:
+                # a single failed call is fail-soft, but the endpoint going fully
+                # dead mid-run is worth repeating loudly:
+                print("warning: %s: /systemone failed (run %d/%d: %s)"
+                      % (record.get("task_id"), i + 1, args.repeats, err), file=sys.stderr)
+                failed_runs += 1
+                runs.append({"error": str(err)})
+                continue
+            runs.append({"score": score})
+            if first is None:
+                first = score
+        if first is None:
+            # Today's fail-soft row, preserved exactly: blank scores plus the
+            # note in the rationale.
+            note = next(run["error"] for run in runs if "error" in run)
             score = {"quality": "", "plan_accuracy": "", "regression_risk": "",
-                     "verdict": "", "rationale": "[judge request failed: %s]" % err}
+                     "verdict": "", "rationale": "[judge request failed: %s]" % note}
+        else:
+            score = first
+        # G7 stability: verdict flip rate over the successful runs (a
+        # malformed/blank verdict counts as its own category — instability,
+        # not silence); per-field score spans over the same runs (a field
+        # blank in every successful run gets a blank span).
+        ok_runs = [run for run in runs if "score" in run]
+        flips = flip_rate([run["score"]["verdict"] for run in ok_runs])
+
+        def span(field):
+            values = [float(run["score"][field]) for run in ok_runs
+                      if run["score"].get(field, "") != ""]
+            return "%g" % (max(values) - min(values)) if values else ""
+
         row = {
             "task_id": record.get("task_id", ""),
             "repo": record.get("repo", ""),
@@ -470,9 +532,25 @@ def main(argv=None):
             "state": record.get("state", ""),
         }
         row.update(score)
+        row["repeats"] = args.repeats
+        row["verdict_flips"] = "" if flips is None else "%.2f" % flips
+        row["quality_span"] = span("quality")
+        row["plan_accuracy_span"] = span("plan_accuracy")
+        row["regression_risk_span"] = span("regression_risk")
         if args.post_hoc:
             row["rank_score"] = rank_score(row, weights)
         rows_out.append("\t".join(tsv_cell(row[c]) for c in columns))
+
+        if flips is not None:
+            flip_values.append(flips)
+            if flips > 0:
+                unstable += 1
+        sidecar_records.append({
+            "task_id": record.get("task_id", ""),
+            "runs": runs,
+            "verdict_flips": flips,
+            "stable": flips == 0.0 and len(ok_runs) == len(runs),
+        })
 
     body = "\n".join(rows_out)
     if body:
@@ -481,7 +559,23 @@ def main(argv=None):
         fh.write(header + "\n")
         for line in rows_out:
             fh.write(line + "\n")
-    print("judge: %d task(s) -> %s" % (len(rows_out), report_path), file=sys.stderr)
+    sidecar = {
+        "schema": 1,
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "model": model,
+        "base_url": args.base_url,
+        "repeats": args.repeats,
+        "dataset": args.dataset,
+        "records": sidecar_records,
+    }
+    with open(sidecar_path, "w", encoding="utf-8") as fh:
+        json.dump(sidecar, fh, indent=1)
+        fh.write("\n")
+    mean_flip = sum(flip_values) / len(flip_values) if flip_values else 0.0
+    print("judge: %d task(s) -> %s; %d verdict-unstable, mean flip %.2f; "
+          "%d failed run(s)"
+          % (len(rows_out), report_path, unstable, mean_flip, failed_runs),
+          file=sys.stderr)
     return 0
 
 

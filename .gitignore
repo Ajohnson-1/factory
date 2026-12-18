@@ -20,6 +20,8 @@ images/runner-rust/.omp-binary
 # stay tracked; they are inputs, not outputs.)
 eval/laya-m5-*.jsonl
 eval/judge-report-*.tsv
+eval/cases-report-*.json
+eval/judge-report-*.json
 
 # python bytecode from `make judge`/scans in the runtime clone —
 # same standing as the eval artifacts: a regenerated file must never

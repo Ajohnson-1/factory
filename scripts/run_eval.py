@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """M5 S4 standing capacity: the scheduled eval + environment-drift scan
-(cybernetic plan A5). Three scan modes, one entry point:
+(cybernetic plan A5). Four scan modes, one entry point:
 
     run_eval.py fixtures   # offline: GitHub API-shape fixtures vs their metas
     run_eval.py env        # offline: environment drift (toolchain, configs)
@@ -9,6 +9,8 @@
                            #        drifting, not the code
     run_eval.py all        # fixtures, env, cases in sequence; nonzero if any
                            #        mode FAILs (what `make eval` runs)
+    run_eval.py compare    # offline: exact McNemar before/after over two
+                           #        cases reports written by `cases`
 
 fixtures mode: every eval/fixtures/*.json must carry a sibling .meta.json
 listing required_key_paths (e.g. "jobs[].name") whose keys must still exist
@@ -26,10 +28,11 @@ launch depends on, and eval/fixtures/ is self-consistent (pair + delegation).
 cases mode: reuses the decision-model contract of scripts/judge_openjev.py
 (probed live 2026-12-08): POST {base}/systemone {model, state:{message,
 recent_context, server_instructions}, questions:{probe:{type:noul,
-instructions}}} -> {answers:{probe:{noul: 0..1}}}. Each case sends ONE
-request built from title + verdictText with a FIXED server_instructions (the
-scan must only move when the JUDGE moves, never when the prompt text does),
-and asserts the noul probability lands in the case's expected band:
+instructions}}} -> {answers:{probe:{noul: 0..1}}}. Each case sends `--repeats`
+sequential requests (default 3, accepted 1-10) built from title + verdictText
+with a FIXED server_instructions (the scan must only move when the JUDGE
+moves, never when the prompt text does), and asserts each run's noul
+probability lands in the case's expected band:
 
   expected_band field present  -> use it (bad-tide cases state it explicitly)
   else KIND_EXPECT[kind]       -> use the table below
@@ -41,6 +44,21 @@ out of the regime the verdict cards were scored in — a judge that goes blind
 (everything ~0) is as broken as one that panics (everything ~1). Boundaries
 are deliberately loose around the measured points; retune deliberately, never
 silently.
+
+G7 repeat scoring: the repeats add MEASUREMENT, not a new threshold — the
+gate is unchanged (a case PASSes only when EVERY run lands in band; any
+out-of-band or errored run FAILs it; a majority-vote gate would be a new
+aggregation rule, rejected). Each case line reports per-run scores, the flip
+rate, and stable/UNSTABLE (pass^k: all runs agree); the closing summary
+reports suite stability, mean flip rate, and per-kind flip rates. Every scan
+persists eval/cases-report-<utcstamp>.json (gitignored) with per-run detail.
+
+compare mode (G7): `run_eval.py compare BEFORE.json AFTER.json` pairs cases
+by id across two cases reports and reports the exact two-sided McNemar test
+on the discordant (flipped) cases — before/after claims come from
+flipped-case statistics, never raw pass counts. Informational: exit 0 on
+valid input; a model/base_url mismatch between the two reports warns
+(cross-model comparison is not provable) but never gates.
 
 Endpoint unreachable (or the model not served) -> clear error, exit 2, before
 any /systemone request (same fail-soft ladder as judge_openjev.py).
@@ -60,7 +78,9 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 
+from eval_stats import DEFAULT_REPEATS, flip_rate, mcnemar_exact, repeat_count
 from judge_openjev import resolve_api_key
 
 DEFAULT_BASE_URL = os.environ.get("OPENJEV_BASE_URL") or "http://192.168.0.126:8088/v1"
@@ -114,6 +134,13 @@ def repo_path(*parts):
     return os.path.join(REPO_ROOT, *parts)
 
 
+def cases_report_path(stamp):
+    """Default persisted cases report: eval/cases-report-<stamp>.json
+    (gitignored runtime artifact — the self-driver dirty-check counts
+    untracked files)."""
+    return repo_path("eval", "cases-report-%s.json" % stamp)
+
+
 def http_get_json(url, timeout, api_key=None):
     headers = {"Accept": "application/json"}
     if api_key:
@@ -163,8 +190,19 @@ def read_jsonl(path):
     return rows
 
 
-def run_cases(base_url, cases_path):
-    """One PASS/FAIL/SKIP line per case; nonzero exit on any FAIL."""
+def run_cases(base_url, cases_path, repeats=DEFAULT_REPEATS, report_path=None):
+    """Repeat-scored cases scan: one PASS/FAIL/SKIP line per case (each case
+    gets `repeats` sequential /systemone runs), nonzero exit on any FAIL, and
+    a persisted JSON report for `compare`.
+
+    Gate semantics are UNCHANGED from the single-run scan: a case PASSes only
+    when EVERY run lands in band; any out-of-band or errored run FAILs it
+    (a majority-vote gate would be a new aggregation threshold — rejected).
+    The repeats add measurement (flip rate, stable/UNSTABLE), not a new
+    threshold. On request error the remaining repeats of that case are
+    skipped — one failed request already FAILs the case today, and a dead
+    endpoint must not burn `repeats` timeouts per case.
+    """
     api_key = resolve_api_key()
     try:
         listing = http_get_json(base_url.rstrip("/") + "/models", MODELS_TIMEOUT, api_key)
@@ -178,12 +216,19 @@ def run_cases(base_url, cases_path):
               % (base_url, err))
         return 2
 
+    entries = []        # report rows, in file order
     failures = 0
+    skipped = 0
+    stable = 0
+    flips_by_kind = {}  # kind -> [flip_rate of each scored case]
     for lineno, case in read_jsonl(cases_path):
         if isinstance(case, ValueError):
             print("cases: FAIL %s:%d — malformed JSONL line (%s)"
                   % (cases_path, lineno, case))
             failures += 1
+            entries.append({"id": "<malformed:%d>" % lineno, "kind": "",
+                            "band": None, "status": "fail", "runs": [],
+                            "flip_rate": None, "stable": False})
             continue
         cid = case.get("id", "<no id>")
         kind = case.get("kind", "")
@@ -191,11 +236,18 @@ def run_cases(base_url, cases_path):
         if band_name is None:
             print("cases: SKIP %s — unknown kind %r, no expected_band "
                   "(add it to KIND_EXPECT or the case)" % (cid, kind))
+            skipped += 1
+            entries.append({"id": cid, "kind": kind, "band": None,
+                            "status": "skip", "runs": [],
+                            "flip_rate": None, "stable": False})
             continue
         if band_name not in BANDS:
             print("cases: FAIL %s — expected band %r is not one of %s"
                   % (cid, band_name, sorted(BANDS)))
             failures += 1
+            entries.append({"id": cid, "kind": kind, "band": band_name,
+                            "status": "fail", "runs": [],
+                            "flip_rate": None, "stable": False})
             continue
         lo, hi = BANDS[band_name]
         payload = {
@@ -207,25 +259,180 @@ def run_cases(base_url, cases_path):
             },
             "questions": {"probe": {"type": "noul", "instructions": PROBE_INSTRUCTIONS}},
         }
-        try:
-            reply = http_post_json(
-                base_url.rstrip("/") + "/systemone", payload, EVALUATE_TIMEOUT, api_key)
-            score = float(reply["answers"]["probe"]["noul"])
-        except (urllib.error.URLError, OSError, ValueError,
-                KeyError, TypeError) as err:
-            print("cases: FAIL %s — /systemone failed or malformed (%s)"
-                  % (cid, err))
+        url = base_url.rstrip("/") + "/systemone"
+        runs = []
+        for _ in range(repeats):
+            try:
+                reply = http_post_json(url, payload, EVALUATE_TIMEOUT, api_key)
+                score = float(reply["answers"]["probe"]["noul"])
+            except (urllib.error.URLError, OSError, ValueError,
+                    KeyError, TypeError) as err:
+                runs.append({"error": str(err)})
+                break
+            runs.append({"score": score, "in_band": lo <= score < hi})
+        ok_runs = [run for run in runs if "score" in run]
+        flips = flip_rate([run["in_band"] for run in ok_runs])
+        case_pass = all(run.get("in_band") for run in runs)
+        # stable = the runs' band verdicts all agreed AND no run errored:
+        # pass^k agreement; a failed request is not a stability measurement.
+        case_stable = flips == 0.0 and len(ok_runs) == len(runs)
+        if not case_pass:
             failures += 1
-            continue
-        in_band = lo <= score < hi
-        verdict = "PASS" if in_band else "FAIL"
-        if not in_band:
-            failures += 1
-        print("cases: %s %s — kind=%s band=%s [%.2f,%.2f) score=%.4f%s"
-              % (verdict, cid, kind, band_name, lo, hi, score,
-                 "" if in_band else " <- JUDGE DRIFT: retune or investigate"))
+        if case_stable:
+            stable += 1
+        scores_txt = ",".join("%.4f" % run["score"] if "score" in run else "ERR"
+                              for run in runs)
+        flip_txt = "??" if flips is None else "%.2f" % flips
+        drift = "" if case_pass else " <- JUDGE DRIFT: retune or investigate"
+        print("cases: %s %s — kind=%s band=%s [%.2f,%.2f) scores=%s flip=%s %s%s"
+              % ("PASS" if case_pass else "FAIL", cid, kind, band_name, lo, hi,
+                 scores_txt, flip_txt,
+                 "stable" if case_stable else "UNSTABLE", drift))
+        entries.append({"id": cid, "kind": kind, "band": band_name,
+                        "status": "pass" if case_pass else "fail",
+                        "runs": runs, "flip_rate": flips, "stable": case_stable})
+        if flips is not None:
+            flips_by_kind.setdefault(kind, []).append(flips)
     print("cases: %d failure(s)" % failures)
+
+    scored = [e for e in entries if e["flip_rate"] is not None]
+    mean_flip = (sum(e["flip_rate"] for e in scored) / len(scored)) if scored else None
+    kinds_txt = ", ".join("%s=%.2f" % (kind, sum(values) / len(values))
+                          for kind, values in sorted(flips_by_kind.items())) or "none"
+    print("cases: stability: %s; mean flip %s; per-kind flip: %s"
+          % ("%d/%d stable" % (stable, len(scored)) if scored else "no scored cases",
+             "n/a" if mean_flip is None else "%.2f" % mean_flip,
+             kinds_txt))
+
+    if report_path is None:
+        report_path = cases_report_path(
+            datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
+    report = {
+        "schema": 1,
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "model": DEFAULT_MODEL,
+        "base_url": base_url,
+        "repeats": repeats,
+        "cases_path": cases_path,
+        "cases": entries,
+        "summary": {
+            "cases": len(entries),
+            "failed": failures,
+            "skipped": skipped,
+            "stable": stable,
+            "mean_flip_rate": mean_flip,
+            "flip_rate_by_kind": {kind: sum(values) / len(values)
+                                  for kind, values in sorted(flips_by_kind.items())},
+        },
+    }
+    os.makedirs(os.path.dirname(report_path), exist_ok=True)
+    with open(report_path, "w", encoding="utf-8") as fh:
+        json.dump(report, fh, indent=1)
+        fh.write("\n")
+    print("cases: report -> %s" % report_path)
     return 1 if failures else 0
+
+
+# ---------------------------------------------------------------- compare ----
+
+def load_report(path):
+    """Load a cases-report JSON; None + a clear stderr error when missing,
+    malformed, or not schema 1."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            report = json.load(fh)
+    except OSError as err:
+        print("compare: cannot read %s: %s" % (path, err), file=sys.stderr)
+        return None
+    except ValueError as err:
+        print("compare: %s is not valid JSON (%s)" % (path, err), file=sys.stderr)
+        return None
+    schema = report.get("schema") if isinstance(report, dict) else None
+    if schema != 1:
+        print("compare: %s is not a schema-1 cases report (schema=%r)"
+              % (path, schema), file=sys.stderr)
+        return None
+    if not isinstance(report.get("cases"), list):
+        print("compare: %s has no cases list" % path, file=sys.stderr)
+        return None
+    return report
+
+
+def run_compare(before_path, after_path):
+    """Exact two-sided McNemar over two cases reports, paired by case id.
+
+    Before/after claims come from the flipped (discordant) cases, never raw
+    pass counts. Informational: exit 0 on valid input (the scan itself never
+    gates on this); exit 2 on unusable input.
+    """
+    before = load_report(before_path)
+    after = load_report(after_path)
+    if before is None or after is None:
+        return 2
+    for path, report in ((before_path, before), (after_path, after)):
+        ids = [case.get("id") for case in report["cases"]]
+        dupes = sorted({i for i in ids if ids.count(i) > 1}, key=str)
+        if dupes:
+            print("compare: %s has duplicate case id(s): %s"
+                  % (path, ", ".join(str(i) for i in dupes)), file=sys.stderr)
+            return 2
+    # Cross-model/cross-endpoint comparisons are not provable: warn loudly,
+    # never gate — this tool is informational.
+    for field in ("model", "base_url"):
+        if before.get(field) != after.get(field):
+            print("warning: cross-%s comparison is not provable: %s=%r vs %s=%r"
+                  % (field, before_path, before.get(field),
+                     after_path, after.get(field)), file=sys.stderr)
+
+    before_by_id = {case.get("id"): case for case in before["cases"]}
+    after_by_id = {case.get("id"): case for case in after["cases"]}
+    print("compare: BEFORE=%s AFTER=%s" % (before_path, after_path))
+
+    improved = regressed = 0
+    paired = 0
+    pass_before = pass_after = 0
+    for cid in before_by_id:
+        before_case = before_by_id[cid]
+        after_case = after_by_id.get(cid)
+        before_status = before_case.get("status")
+        after_status = after_case.get("status") if after_case else None
+        if after_case is None or before_status not in ("pass", "fail") \
+                or after_status not in ("pass", "fail"):
+            print("compare: unpaired %s (BEFORE=%s, AFTER=%s) — excluded"
+                  % (cid, before_status,
+                     after_status if after_case else "missing"))
+            continue
+        paired += 1
+        if before_status == "pass":
+            pass_before += 1
+        if after_status == "pass":
+            pass_after += 1
+        if before_status == "fail" and after_status == "pass":
+            improved += 1
+            print("compare: %s fail->pass (improved)" % cid)
+        elif before_status == "pass" and after_status == "fail":
+            regressed += 1
+            print("compare: %s pass->fail (regressed)" % cid)
+    for cid in after_by_id:
+        if cid not in before_by_id:
+            print("compare: unpaired %s (BEFORE=missing, AFTER=%s) — excluded"
+                  % (cid, after_by_id[cid].get("status")))
+
+    p = mcnemar_exact(improved, regressed)
+    print("compare: McNemar b=%d (fail->pass) c=%d (pass->fail), "
+          "exact two-sided p=%g" % (improved, regressed, p))
+    if paired:
+        print("compare: pass counts: BEFORE %d/%d, AFTER %d/%d (paired cases)"
+              % (pass_before, paired, pass_after, paired))
+    else:
+        print("compare: no paired pass/fail cases — nothing to compare")
+    if p < 0.05:
+        direction = "improved" if improved > regressed else "regressed"
+        print("compare: p < 0.05 — significant change (%s)" % direction)
+    else:
+        print("compare: no significant change — raw count differences are "
+              "within noise")
+    return 0
 
 
 # ------------------------------------------------------------- fixtures ----
@@ -423,22 +630,38 @@ def run_env():
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="M5 S4 standing eval + environment-drift scan.")
-    ap.add_argument("mode", choices=["cases", "env", "fixtures", "all"],
-                    help="which scan to run; `all` runs fixtures, env, cases")
+    ap.add_argument("mode", choices=["cases", "env", "fixtures", "all", "compare"],
+                    help="which scan to run; `all` runs fixtures, env, cases; "
+                         "`compare` runs McNemar over two cases reports")
+    ap.add_argument("files", nargs="*",
+                    help="compare mode: exactly two cases-report JSON paths "
+                         "(BEFORE.json AFTER.json); no other mode takes files")
     ap.add_argument("--base-url", default=DEFAULT_BASE_URL,
                     help="OpenJev /v1 base URL for cases (default %(default)s)")
     ap.add_argument("--cases", default=CASES_PATH,
                     help="verdict-card JSONL (default %(default)s)")
     ap.add_argument("--fixtures-dir", default=FIXTURES_DIR,
                     help="fixture directory (default %(default)s)")
+    ap.add_argument("--repeats", type=repeat_count, default=DEFAULT_REPEATS,
+                    help="repeat-scoring runs per case (3-5 is the measurement "
+                         "band; default %(default)s)")
     args = ap.parse_args(argv)
+
+    if args.mode == "compare":
+        if len(args.files) != 2:
+            ap.error("compare needs exactly two report paths: "
+                     "compare BEFORE.json AFTER.json")
+        return run_compare(args.files[0], args.files[1])
+    if args.files:
+        ap.error("unexpected positional argument(s) %s — only `compare` "
+                 "takes files" % " ".join(args.files))
 
     modes = ["fixtures", "env", "cases"] if args.mode == "all" else [args.mode]
     codes = []
     for mode in modes:
         print("=== run_eval: %s ===" % mode)
         if mode == "cases":
-            codes.append(run_cases(args.base_url, args.cases))
+            codes.append(run_cases(args.base_url, args.cases, args.repeats))
         elif mode == "env":
             codes.append(run_env())
         else:
