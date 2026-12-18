@@ -50,6 +50,13 @@ const HEARTBEAT_SECS: u64 = 15;
 const DEFAULT_POLL_SECS: u64 = 15;
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
 const DEFAULT_DRAIN_SECS: u64 = 300;
+/// Housekeeping cadence (12A §11): the docker-hygiene sweep — stopped and
+/// orphaned `factory-task*` containers, dangling images — runs the first
+/// pass at boot (boot is where the previous daemon life's orphans
+/// concentrate) and at most this often after that. Hourly: a task
+/// container orphaned by a crash burns at most one hour of host compute,
+/// and a rebuild streak strands at most one hour of dangling-image bytes.
+const DEFAULT_CLEANUP_SECS: u64 = 3600;
 /// The self-deploy restart sentinel (M6 P1, 13A §3): the durable record that
 /// a merged factory PR is waiting to be deployed. The daemon owns neither
 /// its image build nor its recreate, so the sentinel does not claim to make
@@ -93,41 +100,11 @@ pub enum DaemonExit {
 
 /// The lease-idle predicate for the restart gate (M6 P1): a task holds a
 /// LIVE lease when it has an owner and an expiry that is not provably in the
-/// past. Timestamps are parsed, not string-compared: `to_rfc3339` prints
-/// seconds or nanoseconds depending on the clock's sub-second digits, so a
-/// lexical compare would call an expiry inside the current second live or
-/// dead by luck.
-///
-/// An expiry that cannot be read counts as LIVE, not dead (M6 review round
-/// 2 on #14, owner decision). `Store::claim` decides the same column by
-/// lexical compare (`lease_expires_at < ?4`), so on a corrupted row the two
-/// surfaces disagree and neither reading is "the" one: `'n' > '2'` makes
-/// `"not-a-timestamp"` unclaimable — `claim` treats it as a live lease —
-/// while `""` sorts before every timestamp and `claim` would steal it. The
-/// store only ever writes `to_rfc3339`, so this fires on tampering or
-/// corruption alone, but it is exactly the case the gate exists for: exiting
-/// on a string we cannot read is how a merged deploy would cut a sibling run
-/// whose lease was merely mangled, and re-attach is not free. Deferring is
-/// the recoverable error — the sentinel stays on disk and
-/// [`unreadable_lease`] names the row a human has to clear — so the gate
-/// takes the side that cannot destroy work, and `run_forever` says which
-/// task is holding it instead of waiting silently.
+/// past. The per-row predicate is [`crate::cleanup::lease_live`] — the
+/// housekeeping sweep reads the same definition, so the gate and the sweep
+/// can never disagree about whether a lease is live (12A §5).
 fn any_live_lease(rows: &[TaskRow], now: DateTime<Utc>) -> bool {
-    rows.iter().any(
-        |row| match (&row.lease_owner, row.lease_expires_at.as_deref()) {
-            // No owner: nobody holds it and `claim` may steal it (12A §5).
-            (None, _) => false,
-            // An owner with no expiry at all is not a state the store writes
-            // (`claim` and `release` set or clear the pair together), and there
-            // is no timestamp that could prove it dead — so it holds.
-            (Some(_), None) => true,
-            (Some(_), Some(at)) => match DateTime::parse_from_rfc3339(at) {
-                Ok(at) => at.with_timezone(&Utc) > now,
-                // Unreadable is not proof of death: see the doc above.
-                Err(_) => true,
-            },
-        },
-    )
+    rows.iter().any(|row| crate::cleanup::lease_live(row, now))
 }
 
 /// The lease that defers the restart and will NOT resolve on its own: an
@@ -1305,6 +1282,7 @@ pub struct Worker {
     poll_secs: u64,
     lease_ttl_secs: i64,
     drain_timeout_secs: u64,
+    cleanup_secs: u64,
 }
 
 impl Worker {
@@ -1376,6 +1354,7 @@ impl Worker {
             poll_secs: env_num("FACTORY_POLL_SECS", DEFAULT_POLL_SECS),
             lease_ttl_secs: env_num("FACTORY_LEASE_TTL_SECS", DEFAULT_LEASE_TTL_SECS),
             drain_timeout_secs: env_num("FACTORY_DRAIN_SECS", DEFAULT_DRAIN_SECS),
+            cleanup_secs: env_num("FACTORY_CLEANUP_SECS", DEFAULT_CLEANUP_SECS),
         })
     }
 
@@ -1414,6 +1393,10 @@ impl Worker {
         // while the daemon was down; `tick` itself never syncs, so tests
         // and `factory tick` stay network-free by construction.
         let mut checkout_sync_at: HashMap<String, Instant> = HashMap::new();
+        // Housekeeping throttle (12A §11): process-local like every other
+        // daemon latch. The first pass runs before the first tick — boot is
+        // where the previous daemon life's orphans concentrate.
+        let mut last_cleanup: Option<Instant> = None;
         loop {
             if let Some(force) = self.store.take_stop()? {
                 self.handle_stop(force, out)?;
@@ -1421,6 +1404,7 @@ impl Worker {
                 return Ok(DaemonExit::Stopped);
             }
             self.sync_checkouts(&mut checkout_sync_at, out)?;
+            self.housekeeping(&mut last_cleanup, out)?;
             let report = self.tick(out)?;
             if report.stop_requested.is_some() {
                 return Ok(DaemonExit::Stopped);
@@ -1454,6 +1438,32 @@ impl Worker {
             }
             thread::sleep(Duration::from_secs(self.poll_secs));
         }
+    }
+
+    /// The housekeeping sweep (12A §11): the docker-hygiene pass —
+    /// stopped and orphaned `factory-task*` containers, dangling images —
+    /// throttled like the checkout sync, first pass at boot (boot is where
+    /// the previous daemon life's orphans concentrate). Never fails the
+    /// loop: a docker hiccup prints a line and the next pass retries; the
+    /// rules that decide what is debris are mechanical and store-aware
+    /// ([`crate::cleanup`]), so the sweep can never cut work it cannot
+    /// prove dead.
+    fn housekeeping(
+        &self,
+        last: &mut Option<Instant>,
+        out: &mut impl Write,
+    ) -> Result<(), WorkerError> {
+        let now = Instant::now();
+        if let Some(at) = *last {
+            if now.duration_since(at).as_secs() < self.cleanup_secs {
+                return Ok(());
+            }
+        }
+        *last = Some(now);
+        if let Err(e) = crate::cleanup::sweep(&self.store, false, out) {
+            writeln!(out, "cleanup: sweep skipped: {e}")?;
+        }
+        Ok(())
     }
 
     /// One throttled pass of [`factory_git::sync_base_branch`] over every
@@ -3982,6 +3992,35 @@ is_factory = true
         assert_eq!(store.project(bad).unwrap().state, TaskState::Received);
         // The tick also swept traces (idempotent: nothing expired here).
         assert_eq!(report.failed + report.claimed, 0, "nothing dispatched");
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn housekeeping_runs_once_at_boot_and_never_fails_the_loop() {
+        // 12A §11 wiring: the first pass runs before the first tick (boot
+        // is where the previous daemon life's orphans concentrate) and
+        // latches the throttle clock; a second pass inside the window is
+        // silent. The sweep is hygiene, never a daemon fault: whatever
+        // the docker state (the gate image has no docker at all), the
+        // pass returns Ok — a failure prints the skip line and the next
+        // pass retries.
+        let (_store, db_path) = temp_store("housekeeping");
+        let (worker, dir) = worker_on(db_path.as_path(), "housekeeping");
+        let mut out = Vec::new();
+        let mut last: Option<Instant> = None;
+        worker
+            .housekeeping(&mut last, &mut out)
+            .expect("housekeeping never fails the loop");
+        assert!(last.is_some(), "the first pass latches the throttle clock");
+        out.clear();
+        worker
+            .housekeeping(&mut last, &mut out)
+            .expect("the throttled pass is still ok");
+        assert!(
+            out.is_empty(),
+            "a pass inside the window is silent: {out:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
         clean(&db_path);
     }

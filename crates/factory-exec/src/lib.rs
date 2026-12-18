@@ -31,6 +31,12 @@ use std::process::{Command, Stdio};
 /// daemon installs before every networked launch (11A §2 Network row).
 pub mod egress;
 
+/// Host-hygiene sweep (12A §11): the docker-state enumeration, the pure
+/// removal plan, and the removal/prune executor. The liveness verdict on
+/// a RUNNING task container is the caller's (only the store knows which
+/// tasks are alive); this crate stays docker-only.
+pub mod cleanup;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NetworkPolicy {
