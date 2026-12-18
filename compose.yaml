@@ -151,8 +151,25 @@ services:
     environment:
       FACTORY_DB: /var/lib/factory/factory.sqlite3
       FACTORY_FOREMAN_POLL_SECS: "60"
+      # P1 diagnosis launches (15A §8): the egress dest the diagnosis
+      # TaskSpecs allowlist (same endpoint the daemon uses; exactly one
+      # runtime_llm destination per launch), and the traces dir the
+      # redacted diagnosis traces land in.
+      FACTORY_LLM_API_BASE: http://192.168.0.7:8088/v1
+      FACTORY_TRACES_DIR: /home/factory/factory-traces
     volumes:
       - factory-home:/var/lib/factory
+      # Diagnosis containers launch as SIBLINGS on the mounted socket (the
+      # daemon's pattern); the omp staging sources must be host-visible
+      # path-identical binds or the staged files never reach the container.
+      # mcp.json also feeds the redaction inventory (token values to scrub
+      # from traces).
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${HOME}/omp-state:${HOME}/omp-state
+      - ${HOME}/.omp/agent/config.yml:${HOME}/.omp/agent/config.yml:ro
+      - ${HOME}/.omp/agent/models.yml:${HOME}/.omp/agent/models.yml:ro
+      - ${HOME}/.omp/agent/mcp.json:${HOME}/.omp/agent/mcp.json:ro
+      - ${HOME}/factory-traces:${HOME}/factory-traces
 
   # M5 S4 standing capacity (cybernetic plan A5): the scheduled eval + drift
   # scan, on the same host-docker pattern as the daemon — a container that

@@ -579,7 +579,9 @@ name = "factory-foreman"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "factory-agent",
  "factory-core",
+ "factory-exec",
  "factory-store",
  "serde",
  "serde_json",

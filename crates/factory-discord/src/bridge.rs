@@ -12,8 +12,8 @@ use chrono::Utc;
 use factory_core::event::TaskEvent;
 use factory_core::state::TaskState;
 use factory_store::{
-    NotificationRow, Store, NOTIFY_ANSWER, NOTIFY_ESCALATED, NOTIFY_PENDING, NOTIFY_PLAN,
-    NOTIFY_RESOLVED, NOTIFY_SECURITY, NOTIFY_SENT,
+    NotificationRow, Store, NOTIFY_ANSWER, NOTIFY_ESCALATED, NOTIFY_FOREMAN_CLUSTER,
+    NOTIFY_PENDING, NOTIFY_PLAN, NOTIFY_RESOLVED, NOTIFY_SECURITY, NOTIFY_SENT,
 };
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -174,6 +174,14 @@ impl<C: DiscordClient> Bridge<C> {
             }
             NOTIFY_ESCALATED => state == TaskState::Escalated,
             NOTIFY_SECURITY => self.store.pending_security_escalations(row.task_id)? > 0,
+            // 15A P1: the foreman owns the cluster packet's lifecycle —
+            // it resolves the notification when the episode closes (P3).
+            // The packet's episode is not the task's state, so the sweep
+            // must never auto-resolve it: cluster rows stay open. The
+            // `task_id == 0` guard above does not shadow this arm — a
+            // cluster packet always names its first task, so it reaches
+            // the kind match with a real id.
+            NOTIFY_FOREMAN_CLUSTER => true,
             _ => false,
         })
     }
@@ -739,7 +747,7 @@ mod tests {
     use super::*;
     use factory_core::event::EscalationReason;
     use factory_core::tier::RiskTier;
-    use factory_store::NOTIFY_FOREMAN_SILENT;
+    use factory_store::{NOTIFY_FOREMAN_CLUSTER, NOTIFY_FOREMAN_SILENT};
     use serde_json::Value;
     use std::collections::BTreeMap;
     use std::sync::Mutex as StdMutex;
@@ -1086,6 +1094,132 @@ mod tests {
         let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
         assert_eq!(bridge.sweep_resolved().await.unwrap(), 1);
         assert!(store.sent_notifications().unwrap().is_empty());
+    }
+
+    /// 15A P1: a cluster packet posts like any packet — embed with the
+    /// store's synthesized title, the markdown body as description, and
+    /// NO buttons (P1's options are read in-thread; P3 adds the confirm
+    /// kind separately) — and its thread is named after the cluster from
+    /// the packet's opening heading, not `task-<id> <kind>`.
+    #[tokio::test]
+    async fn foreman_cluster_packet_posts_without_buttons() {
+        let (store, _p) = temp_store("cluster_post");
+        let id = store.create_task("clustered tasks", "discordmod").unwrap();
+        store
+            .foreman_enqueue_notification(
+                NOTIFY_FOREMAN_CLUSTER,
+                Some(id),
+                "## Foreman — cache layer cluster\n### Root cause\nshared stale cache\n### Options\n1. wait — cheap — low — [recommended]",
+                "discordmod",
+            )
+            .unwrap();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        assert_eq!(bridge.drain_once().await.unwrap(), 1);
+        let posts = bridge.client.posts.lock().unwrap().clone();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].0, "c1", "repo discordmod routes to c1");
+        let payload = &posts[0].1;
+        let embed = &payload["embeds"][0];
+        assert_eq!(embed["title"], "Foreman cluster packet");
+        assert!(
+            embed["description"]
+                .as_str()
+                .unwrap()
+                .starts_with("## Foreman — cache layer cluster"),
+            "markdown body rides the embed description"
+        );
+        assert!(
+            payload.get("components").is_none(),
+            "P1 cluster packets carry no buttons"
+        );
+        let threads = bridge.client.threads.lock().unwrap().clone();
+        assert_eq!(threads[0].2, "Foreman: cache layer cluster");
+    }
+
+    /// 15A P1: the sweep never auto-resolves a cluster packet — the
+    /// foreman owns its lifecycle (it resolves the packet when the
+    /// episode closes, P3). Even with the task parked in AwaitingAnswer
+    /// (the state that would keep its own answer packet open), the
+    /// cluster row stays sent.
+    #[tokio::test]
+    async fn sweep_leaves_cluster_packets_to_the_foreman() {
+        let (store, _p) = temp_store("cluster_sweep");
+        let id = park_answer(&store); // task ends in AwaitingAnswer
+        store
+            .foreman_enqueue_notification(
+                NOTIFY_FOREMAN_CLUSTER,
+                Some(id),
+                "## Foreman — cache layer cluster\n### Options\n1. wait",
+                "discordmod",
+            )
+            .unwrap();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge.drain_once().await.unwrap();
+        // The auto-enqueued answer packet + the cluster packet are sent.
+        assert_eq!(store.sent_notifications().unwrap().len(), 2);
+        assert_eq!(
+            bridge.sweep_resolved().await.unwrap(),
+            0,
+            "cluster packets are the foreman's to resolve"
+        );
+        let sent = store.sent_notifications().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(sent.iter().any(|r| r.kind == NOTIFY_FOREMAN_CLUSTER));
+        assert!(
+            bridge.client.thread_posts().is_empty(),
+            "the bridge resolved nothing — no in-thread post"
+        );
+    }
+
+    /// When the foreman resolves the packet itself (episode closed,
+    /// P3), the row leaves sent/pending and later sweeps never see it —
+    /// the bridge posts no "Resolved" message (it only posts that for
+    /// rows it resolves itself) and does not crash.
+    #[tokio::test]
+    async fn foreman_resolved_cluster_row_leaves_the_sweep() {
+        let (store, _p) = temp_store("cluster_resolve");
+        let id = park_answer(&store);
+        store
+            .foreman_enqueue_notification(
+                NOTIFY_FOREMAN_CLUSTER,
+                Some(id),
+                "## Foreman — cache layer cluster\n### Options\n1. wait",
+                "discordmod",
+            )
+            .unwrap();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge.drain_once().await.unwrap();
+        let cluster = store
+            .sent_notifications()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.kind == NOTIFY_FOREMAN_CLUSTER)
+            .unwrap();
+        // The foreman closes the episode and resolves the packet.
+        store.foreman_resolve_notification(cluster.id).unwrap();
+        assert!(
+            store
+                .sent_notifications()
+                .unwrap()
+                .iter()
+                .all(|r| r.id != cluster.id),
+            "store-resolved row left the sent set"
+        );
+        assert!(
+            store
+                .pending_notifications(10)
+                .unwrap()
+                .iter()
+                .all(|r| r.id != cluster.id),
+            "store-resolved row never re-enters the outbox"
+        );
+        // The remaining answer packet is still open (task awaits an
+        // answer): the sweep succeeds and resolves nothing.
+        assert_eq!(bridge.sweep_resolved().await.unwrap(), 0);
+        assert!(
+            bridge.client.thread_posts().is_empty(),
+            "no bridge-side resolved post for a store-resolved row"
+        );
     }
 
     /// A sent row whose task row does not exist errors inside

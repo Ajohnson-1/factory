@@ -1,14 +1,24 @@
-//! The watcher loop (15A §3.2, P0 watch-only): heartbeat + trigger sweeps
-//! over open tasks into deduped `foreman_observations`. No diagnosis, no
-//! acts, no notifications — those are P1+ (plans/foreman-plan-2026-12-18.md).
+//! The watcher loop (15A §3.2): heartbeat + trigger sweeps over open
+//! tasks into deduped `foreman_observations` (P0), then the P1 diagnosis
+//! stage (plans/foreman-plan-2026-12-18.md): cluster observations into
+//! candidate episodes, dispatch one bounded diagnosis per candidate
+//! within the §10 budget, record it, and packet diagnosed clusters
+//! (15A §6). No acts — those are P3.
 //!
 //! Truth is the event log: every sweep re-derives from the store on every
 //! tick (15A §9 recovery — the foreman is stateless by construction), and
 //! dedup is the store's `(trigger, task_id, signature)` index, so a
 //! re-observation refreshes `detail`/`at` instead of appending. The
 //! foreman holds no task leases and never writes task projections.
+//!
+//! Liveness (15A §9): the heartbeat write lives on a DEDICATED thread
+//! ([`spawn_heartbeat_thread`], 30 s) — a diagnosis run can take minutes
+//! and must not gap the heartbeat or the daemon alerts falsely;
+//! [`tick_once`] keeps the rest of the tick's work.
 
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -18,8 +28,13 @@ use factory_core::event::TaskEvent;
 use factory_core::state::TaskState;
 use factory_store::{Store, StoreError, TaskRow};
 
-/// Poll period default (15A §3.2); the env knob is the foreman's whole
-/// configuration surface in P0.
+use crate::clustering::{
+    packets_today, run_diagnosis_stage, CLUSTER_PACKETS_PER_DAY, DIAGNOSIS_RUNS_PER_DAY,
+};
+use crate::diagnosis::{DiagnosisRunner, OmpDiagnosisRunner};
+
+/// Poll period default (15A §3.2); the poll knob is `FACTORY_FOREMAN_POLL_SECS`
+/// (the diagnosis layer adds its own knobs — see `diagnosis::from_env`).
 const DEFAULT_POLL_SECS: u64 = 60;
 /// Stall threshold (15A §4, decision #15): a moving-state task with no
 /// live lease and no event for this long is stalled.
@@ -27,9 +42,10 @@ const STALL_THRESHOLD_HOURS: i64 = 8;
 /// Observation-detail prompt excerpts cap at this many chars — the detail
 /// is an excerpt, not a dump.
 const DETAIL_PROMPT_CHARS: usize = 200;
-/// §10 daily diagnosis budget (run count); P0 records no diagnoses, the
-/// `status` line reports the counter against this cap anyway.
-const DIAGNOSIS_RUNS_PER_DAY: u64 = 20;
+/// The heartbeat cadence (15A §9): the dedicated thread writes every 30 s
+/// regardless of how long a diagnosis run blocks the tick (the daemon
+/// alerts when the heartbeat is older than 3× the foreman tick).
+pub const HEARTBEAT_INTERVAL_SECS: u64 = 30;
 /// The pause control key (15A §3.4): `"paused"` = `"1"`/`"0"` — resume
 /// sets `"0"`, there is no delete.
 pub const CONTROL_PAUSED: &str = "paused";
@@ -45,6 +61,11 @@ pub enum ForemanError {
     Store(#[from] StoreError),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    /// Diagnosis-layer failure (verdict parse, runner construction): the
+    /// stage records run failures as failed diagnoses; `run` announces a
+    /// construction failure once and degrades to watch-only.
+    #[error("diagnosis: {0}")]
+    Diagnosis(String),
 }
 
 /// Moving states (15A §4): the states the factory is driving.
@@ -194,40 +215,62 @@ pub fn sweep_stalled(store: &Store) -> Result<usize, StoreError> {
     Ok(new)
 }
 
-/// One tick's results (15A §3.2, P0 subset).
+/// One tick's results (15A §3.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TickReport {
-    /// The `paused` control flag as read this tick. P0 has no acts to
-    /// suspend — the flag is carried for status output and gates P3's act
-    /// engine.
+    /// The `paused` control flag as read this tick. Paused suspends
+    /// autonomous acts (P3's act engine); diagnosis and packeting
+    /// continue while paused (15A §3.4).
     pub paused: bool,
     /// NEW observations this tick (dedup refreshes do not count).
     pub new_observations: usize,
     /// Open (non-terminal) task count — the fleet the sweeps saw.
     pub open_tasks: usize,
+    /// Diagnoses recorded this tick (successes + failures — §10 counts
+    /// every recorded run against the daily budget).
+    pub diagnoses: usize,
+    /// Cluster packets enqueued this tick.
+    pub packets: usize,
+    /// A cap (or a missing runner) deferred a candidate: the foreman
+    /// degraded to observe-and-report this tick (one voice line, §10).
+    pub degraded: bool,
 }
 
-/// One tick (15A §3.2, P0 subset): heartbeat write, pause flag read,
-/// `parked` + `stalled` sweeps, then the one-line summary — the stdout
-/// voice of the daemon loop. Callable against any store for tests;
-/// [`run`] calls it in a loop.
-pub fn tick_once(store: &Store, out: &mut impl Write) -> Result<TickReport, ForemanError> {
-    store.foreman_heartbeat_write()?;
+/// One tick (15A §3.2): pause flag read, `parked` + `stalled` sweeps,
+/// then the P1 diagnosis stage (cluster → dispatch within budget →
+/// record → packet, [`crate::clustering::run_diagnosis_stage`]), then the
+/// one-line summary — the stdout voice of the daemon loop. The heartbeat
+/// is NOT written here: it lives on its dedicated thread ([`run`], 15A
+/// §9), so a long diagnosis run cannot gap it. `runner: None` degrades
+/// the stage to defer-with-announcement (watch-only). Callable against
+/// any store for tests; [`run`] calls it in a loop.
+pub fn tick_once(
+    store: &Store,
+    runner: Option<&dyn DiagnosisRunner>,
+    out: &mut impl Write,
+) -> Result<TickReport, ForemanError> {
+    let now = Utc::now();
     let paused = is_paused(store)?;
     let parked = sweep_parked(store)?;
     let stalled = sweep_stalled(store)?;
     let open_tasks = store.open_tasks()?.len();
+    let stage = run_diagnosis_stage(store, runner, now, out)?;
     let report = TickReport {
         paused,
         new_observations: parked + stalled,
         open_tasks,
+        diagnoses: stage.diagnosed + stage.failed,
+        packets: stage.packets,
+        degraded: stage.degraded(),
     };
     writeln!(
         out,
-        "foreman tick: {} new observation(s), {} open task(s), paused: {}, heartbeat ok",
+        "foreman tick: {} new observation(s), {} open task(s), paused: {}, diagnoses: {}, packets: {}",
         report.new_observations,
         report.open_tasks,
-        if report.paused { "yes" } else { "no" }
+        if report.paused { "yes" } else { "no" },
+        report.diagnoses,
+        report.packets,
     )?;
     let _ = out.flush();
     Ok(report)
@@ -240,24 +283,73 @@ pub fn tick_once(store: &Store, out: &mut impl Write) -> Result<TickReport, Fore
 /// `FACTORY_POLL_SECS`. The store is passed in: the DB path ladder is
 /// CLI-side (same split as the daemon, where the worker owns the loop and
 /// the CLI owns the knob).
+///
+/// P1 wiring (15A §3.3): the diagnosis runner is built from the env
+/// ladder; a missing `FACTORY_LLM_API_BASE` degrades the service to
+/// watch-only, announced ONCE here (a half-wired layer that fails every
+/// dispatch is worse than a loud start — the pr-agent rule). The
+/// heartbeat runs on its own thread and is joined on exit.
 pub fn run(store: &Store, out: &mut impl Write) -> Result<(), ForemanError> {
     let poll_secs = env_num("FACTORY_FOREMAN_POLL_SECS", DEFAULT_POLL_SECS);
     writeln!(
         out,
-        "foreman: watch-only, poll {poll_secs} s, stall threshold {STALL_THRESHOLD_HOURS} h"
+        "foreman: watch + diagnose, poll {poll_secs} s, stall threshold {STALL_THRESHOLD_HOURS} h"
     )?;
+    let runner = match OmpDiagnosisRunner::from_env() {
+        Ok(r) => Some(r),
+        Err(e) => {
+            writeln!(out, "foreman: diagnosis disabled ({e}) — watch-only")?;
+            None
+        }
+    };
     let _ = out.flush();
-    loop {
-        tick_once(store, out)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let heartbeat = spawn_heartbeat_thread(store.clone(), Arc::clone(&stop));
+    let outcome = loop {
+        match tick_once(store, runner_arg(runner.as_ref()), out) {
+            Ok(_) => {}
+            Err(e) => break Err(e),
+        }
         thread::sleep(Duration::from_secs(poll_secs));
-    }
+    };
+    stop.store(true, Ordering::Relaxed);
+    let _ = heartbeat.join();
+    outcome
+}
+
+/// Widen a concrete runner reference to the trait object the tick takes.
+fn runner_arg(runner: Option<&OmpDiagnosisRunner>) -> Option<&dyn DiagnosisRunner> {
+    runner.map(|r| r as &dyn DiagnosisRunner)
+}
+
+/// The heartbeat thread (15A §9, the factory-cli cmd_run interactive-run
+/// precedent): writes `foreman_heartbeat` every
+/// [`HEARTBEAT_INTERVAL_SECS`] until `stop` flips — a diagnosis run
+/// blocking the tick must not gap the heartbeat or the daemon alerts
+/// falsely. Best-effort: a write error is the daemon liveness alert's job
+/// to notice, never the thread's to fix. The sleep runs in 1 s slices so
+/// the join on exit waits ≤ 1 s instead of up to a full cadence (the
+/// cadence itself is unchanged).
+pub fn spawn_heartbeat_thread(store: Store, stop: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            let _ = store.foreman_heartbeat_write();
+            for _ in 0..HEARTBEAT_INTERVAL_SECS {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                thread::sleep(Duration::from_secs(1));
+            }
+        }
+    })
 }
 
 /// `factory foreman status` (15A §3.4): heartbeat + age, pause flag,
 /// observations in the last 24 h (count + newest 10 one-liners), open
-/// episodes, and today's diagnosis budget usage (count + tokens since UTC
-/// midnight — P0 records no diagnoses, the counters are read anyway so the
-/// line is honest from day one). `now` is injected for tests.
+/// episodes, today's diagnosis budget usage (count + tokens since UTC
+/// midnight), and the P1 counters: diagnoses today + packets today
+/// against the §10 caps (the open-episode line is the third). `now` is
+/// injected for tests.
 pub fn status(store: &Store, now: DateTime<Utc>, out: &mut impl Write) -> Result<(), ForemanError> {
     match store.foreman_heartbeat_latest()? {
         Some(ts) => {
@@ -290,8 +382,8 @@ pub fn status(store: &Store, now: DateTime<Utc>, out: &mut impl Write) -> Result
         )?;
     }
 
-    // P0 has no episode lifecycle transitions — every episode the store
-    // carries is `open`; the P1 clustering layer grows the statuses.
+    // Episode lifecycle (P1): open → diagnosed → packeted (plus the
+    // over-cap terminal); this line lists the open ones.
     let episodes = store.foreman_episodes_by_status("open")?;
     writeln!(out, "episodes (open): {}", episodes.len())?;
     for ep in &episodes {
@@ -311,6 +403,17 @@ pub fn status(store: &Store, now: DateTime<Utc>, out: &mut impl Write) -> Result
     writeln!(
         out,
         "diagnosis budget (today): {runs} runs, {tokens} tokens (cap {DIAGNOSIS_RUNS_PER_DAY} runs/day)"
+    )?;
+    // P1 lines (the status contract): diagnoses today + packets today
+    // against the §10 caps; the open-episode line above is the third.
+    writeln!(
+        out,
+        "diagnoses today: {runs} (cap {DIAGNOSIS_RUNS_PER_DAY})"
+    )?;
+    let packets = packets_today(store, now)?;
+    writeln!(
+        out,
+        "packets today: {packets} (cap {CLUSTER_PACKETS_PER_DAY})"
     )?;
     let _ = out.flush();
     Ok(())
@@ -337,9 +440,10 @@ fn env_num<T: std::str::FromStr>(name: &str, default: T) -> T {
         .unwrap_or(default)
 }
 
-/// Char-bound truncation for observation details (same shape as the
-/// store's packet truncation — the detail is an excerpt, not a dump).
-fn trunc_chars(s: &str, max: usize) -> String {
+/// Char-bound truncation for observation details, context exports, and
+/// packets (same shape as the store's packet truncation — the detail is
+/// an excerpt, not a dump). Shared across the foreman modules.
+pub(crate) fn trunc_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
     } else {
@@ -351,8 +455,10 @@ fn trunc_chars(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clustering::testkit::FakeRunner;
     use factory_core::event::EscalationReason;
     use factory_core::tier::RiskTier;
+    use factory_store::NOTIFY_FOREMAN_CLUSTER;
     use std::path::PathBuf;
 
     /// Throwaway db with a unique name; no state shared between tests
@@ -413,7 +519,9 @@ mod tests {
         ];
         for (i, ev) in steps.iter().enumerate() {
             assert!(
-                store.record(id, ev, &format!("seed-{i}")).expect("record"),
+                store
+                    .record(id, ev, &format!("seed-{id}-{i}"))
+                    .expect("record"),
                 "step {i}"
             );
         }
@@ -591,35 +699,135 @@ mod tests {
     }
 
     #[test]
-    fn tick_once_writes_heartbeat_and_summary_line() {
+    fn tick_once_sweeps_and_writes_the_summary_line() {
         let db = TempDb::new("tick");
         let store = db.open();
         let id = seed_escalated(&store, "parked work");
         store
             .write_escalation(id, "results_gate", "spend cap")
             .expect("escalation row");
+        // Watch-only tick (no runner wired): the candidate defers as
+        // NoRunner. The P0 sweep behavior is unchanged; the heartbeat is
+        // the dedicated thread's job now (15A §9), not the tick's.
         let mut buf: Vec<u8> = Vec::new();
-        let report = tick_once(&store, &mut buf).expect("tick");
+        let report = tick_once(&store, None, &mut buf).expect("tick");
         assert!(!report.paused);
         assert_eq!(report.new_observations, 1);
         assert_eq!(report.open_tasks, 1);
-        assert!(store
-            .foreman_heartbeat_latest()
-            .expect("heartbeat")
-            .is_some());
+        assert_eq!(report.diagnoses, 0);
+        assert_eq!(report.packets, 0);
         let line = String::from_utf8(buf).expect("utf8");
         assert!(line.contains("foreman tick"), "{line}");
         assert!(line.contains("1 new observation(s)"), "{line}");
-        assert!(line.contains("heartbeat ok"), "{line}");
+        assert!(line.contains("paused: no"), "{line}");
         // A second tick sees the same fleet: the observation
-        // dedup-refreshes, the heartbeat rewrites.
+        // dedup-refreshes, the episode stays open.
         let mut buf2: Vec<u8> = Vec::new();
-        let report2 = tick_once(&store, &mut buf2).expect("tick 2");
+        let report2 = tick_once(&store, None, &mut buf2).expect("tick 2");
         assert_eq!(report2.new_observations, 0);
-        assert!(store
-            .foreman_heartbeat_latest()
-            .expect("heartbeat")
-            .is_some());
+        assert!(
+            store
+                .foreman_observations_since("1970-01-01T00:00:00Z")
+                .expect("observations")
+                .len()
+                == 1
+        );
+    }
+
+    #[test]
+    fn watch_only_tick_defers_candidates_with_one_announcement() {
+        // §10 degradation: a candidate awaiting diagnosis with no runner
+        // wired announces observe-and-report with ONE voice line per
+        // tick (no spam), and the state is visible in `status`.
+        let db = TempDb::new("tick-watch");
+        let store = db.open();
+        let a = seed_escalated(&store, "parked work");
+        store
+            .write_escalation(a, "results_gate", "spend cap")
+            .expect("escalation row");
+        let mut buf: Vec<u8> = Vec::new();
+        let report = tick_once(&store, None, &mut buf).expect("tick");
+        assert!(report.degraded);
+        assert_eq!(report.diagnoses, 0);
+        assert_eq!(report.packets, 0);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.contains("observe-and-report"))
+                .count(),
+            1,
+            "one voice line per tick: {text}"
+        );
+    }
+
+    #[test]
+    fn tick_integrates_diagnosis_and_isolates_a_failing_candidate() {
+        let db = TempDb::new("tick-p1");
+        let store = db.open();
+        let a = seed_escalated(&store, "results-gate work");
+        store
+            .write_escalation(a, "results_gate", "spend cap")
+            .expect("escalation row");
+        let b = seed_escalated(&store, "flaky work");
+        store
+            .write_escalation(b, "flaky_checks", "flaky")
+            .expect("escalation row");
+        // Two signature groups; the runner fails one of them — the tick
+        // must survive (per-candidate isolation, the worker's discipline).
+        let runner = FakeRunner::new("git-provisioning").fail_on("escalated:flaky_checks");
+        let mut buf: Vec<u8> = Vec::new();
+        let report = tick_once(&store, Some(&runner), &mut buf).expect("tick");
+        assert_eq!(report.new_observations, 2);
+        assert_eq!(report.diagnoses, 2, "one success + one failure recorded");
+        assert_eq!(report.packets, 1);
+        assert!(!report.degraded);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(text.contains("foreman tick"), "{text}");
+        assert!(text.contains("diagnoses: 2, packets: 1"), "{text}");
+        // The successful candidate finalized + packeted.
+        let final_ep = store
+            .foreman_episodes_by_status("packeted")
+            .expect("packeted")
+            .into_iter()
+            .find(|e| e.cluster_key == "git-provisioning")
+            .expect("final episode");
+        assert_eq!(final_ep.task_ids, vec![a]);
+        assert!(final_ep.packet_msg_id.is_some());
+        // The failed candidate recorded its failure and stayed open.
+        let prov_failed = store
+            .foreman_get_episode(
+                store
+                    .foreman_open_episode("obs:escalated:flaky_checks", "x", &[b])
+                    .expect("reopen"),
+            )
+            .expect("prov")
+            .expect("row");
+        assert_eq!(prov_failed.status, "open");
+        // The outbox carries the cluster packet: kind, first task, repo.
+        let notes = store.pending_notifications(10).expect("notes");
+        let cluster = notes
+            .iter()
+            .find(|n| n.kind == NOTIFY_FOREMAN_CLUSTER)
+            .expect("cluster packet");
+        assert_eq!(cluster.task_id, a);
+        assert_eq!(cluster.repo, "factory");
+        assert!(cluster.body.contains("## Foreman —"), "{}", cluster.body);
+    }
+
+    #[test]
+    fn heartbeat_write_is_standalone_and_the_thread_honors_stop() {
+        let db = TempDb::new("heartbeat");
+        let store = db.open();
+        assert!(store.foreman_heartbeat_latest().expect("latest").is_none());
+        store.foreman_heartbeat_write().expect("write");
+        assert!(store.foreman_heartbeat_latest().expect("latest").is_some());
+        // The thread wiring (no timing assertion — the cadence is the
+        // 30 s constant): spawn with stop pre-set, the thread exits and
+        // joins. `run` owns the live wiring (spawn + join on exit).
+        let stop = Arc::new(AtomicBool::new(true));
+        let handle = spawn_heartbeat_thread(store.clone(), stop);
+        handle.join().expect("join");
+        assert!(store.foreman_heartbeat_latest().expect("latest").is_some());
     }
 
     #[test]
@@ -630,7 +838,12 @@ mod tests {
         store
             .write_escalation(id, "results_gate", "spend cap")
             .expect("escalation row");
-        tick_once(&store, &mut Vec::new()).expect("tick"); // heartbeat exists
+        // The observation the status line counts: the parked sweep is the
+        // producer (production: the watcher tick; here: directly).
+        sweep_parked(&store).expect("sweep");
+        // The heartbeat lives on its dedicated thread in production
+        // (`run`); the test seeds it directly so `status` has a stamp.
+        store.foreman_heartbeat_write().expect("heartbeat");
         store
             .foreman_open_episode("cluster-x", "git provisioning cluster", &[id])
             .expect("episode");
@@ -675,6 +888,45 @@ mod tests {
                 .as_deref(),
             Some("0")
         );
+    }
+
+    #[test]
+    fn status_renders_the_p1_counter_lines() {
+        let db = TempDb::new("status-p1");
+        let store = db.open();
+        let a = seed_escalated(&store, "parked work");
+        store
+            .write_escalation(a, "results_gate", "spend cap")
+            .expect("escalation row");
+        // One diagnosis today + one packeted episode today.
+        store
+            .foreman_record_diagnosis(
+                None,
+                None,
+                "cluster",
+                "{\"ok\":true,\"over_cap\":false}",
+                "{\"tokens\":5,\"wall_clock_secs\":1,\"agent_invocations\":1,\"tool_calls\":0,\"ci_reruns\":0,\"pr_updates\":0,\"review_rounds\":0,\"dollars_cents\":0}",
+                None,
+            )
+            .expect("diagnosis");
+        let ep = store
+            .foreman_open_episode("git-provisioning", "cluster", &[a])
+            .expect("episode");
+        store
+            .foreman_update_episode_status(ep, "packeted")
+            .expect("packet");
+        let now = Utc::now();
+        let mut buf: Vec<u8> = Vec::new();
+        status(&store, now, &mut buf).expect("status");
+        let text = String::from_utf8(buf).expect("utf8");
+        for needle in [
+            "diagnoses today: 1 (cap 20)",
+            "packets today: 1 (cap 10)",
+            "episodes (open): 0",
+            "diagnosis budget (today): 1 runs, 5 tokens",
+        ] {
+            assert!(text.contains(needle), "status lacks {needle:?}: {text}");
+        }
     }
 
     #[test]

@@ -5,7 +5,9 @@
 //! rendering truncates again (defence in depth: a hand-written packet
 //! row must never produce an API-rejected payload).
 
-use factory_store::{NotificationRow, NOTIFY_ESCALATED, NOTIFY_PLAN, NOTIFY_SECURITY};
+use factory_store::{
+    NotificationRow, NOTIFY_ESCALATED, NOTIFY_FOREMAN_CLUSTER, NOTIFY_PLAN, NOTIFY_SECURITY,
+};
 use serde_json::{json, Value};
 
 /// Button verbs carried in `custom_id`s. One verb per discrete human
@@ -120,7 +122,12 @@ pub fn embed_for(row: &NotificationRow) -> Value {
     })
 }
 
-/// Full `POST /channels/{id}/messages` payload for a packet.
+/// Full `POST /channels/{id}/messages` payload for a packet. All kinds
+/// share one shape (title, markdown body as description, Task/Repo/State
+/// fields, footer; per-kind color via `color_for`, buttons via
+/// `buttons_for`). The foreman cluster kind (15A P1) rides this shared
+/// arm: no buttons — its options are read in-thread, and P3 adds the
+/// PR-confirm kind separately.
 pub fn post_payload(row: &NotificationRow) -> Value {
     let buttons = buttons_for(row);
     let mut payload = json!({ "embeds": [embed_for(row)] });
@@ -131,8 +138,29 @@ pub fn post_payload(row: &NotificationRow) -> Value {
 }
 
 /// Thread name for a packet: `task-<id> <kind>`, Discord thread names
-/// cap at 100 chars (ours are far below).
+/// cap at 100 chars (ours are far below). Cluster packets (15A §6) name
+/// the thread after the cluster instead: the packet body opens with
+/// `## Foreman — <cluster title>`; a body without that heading falls
+/// back to the row's synthesized title.
 pub fn thread_name(row: &NotificationRow) -> String {
+    if row.kind == NOTIFY_FOREMAN_CLUSTER {
+        let head = row
+            .body
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim_start_matches(['#', ' ']);
+        let name = head
+            .split_once('—')
+            .map(|(_, title)| title.trim())
+            .filter(|t| !t.is_empty())
+            .unwrap_or(if head.is_empty() {
+                row.title.as_str()
+            } else {
+                head
+            });
+        return trunc(&format!("Foreman: {name}"), 100);
+    }
     trunc(&format!("task-{} {}", row.task_id, row.kind), 100)
 }
 
@@ -222,5 +250,21 @@ mod tests {
             p["components"][0]["components"].as_array().unwrap().len(),
             2
         );
+    }
+
+    #[test]
+    fn cluster_thread_name_uses_packet_heading() {
+        let mut r = row(NOTIFY_FOREMAN_CLUSTER);
+        r.title = "Foreman cluster packet".into();
+        r.body = "## Foreman — cache layer cluster\n### Root cause\nstale cache".into();
+        assert_eq!(thread_name(&r), "Foreman: cache layer cluster");
+        // No heading in the body: the first line itself names the thread.
+        r.body = "loose first line".into();
+        assert_eq!(thread_name(&r), "Foreman: loose first line");
+        // Empty body: fall back to the row's synthesized title.
+        r.body = String::new();
+        assert_eq!(thread_name(&r), "Foreman: Foreman cluster packet");
+        // Non-cluster kinds keep the `task-<id> <kind>` discipline.
+        assert_eq!(thread_name(&row(NOTIFY_ANSWER)), "task-42 awaiting_answer");
     }
 }
