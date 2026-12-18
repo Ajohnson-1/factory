@@ -1,29 +1,30 @@
-<!-- factory task 51 · plan-hash 076407fec40bf908fde9c567148a2cb6e5f1eb9a5f349f8f664f192f76a400d5 -->
+<!-- factory task 51 · plan-hash 61420e39c45de4ba70baa8af5aef73776127f6f32e8614ba9005b10a0089a959 -->
 
 # Implementation evidence
 
 ## Evidence
 
-cargo fmt --all -- --check -> clean; cargo clippy --workspace --all-targets -- -D warnings -> 0 warnings; cargo test --workspace --all-targets -> 'TOTAL passed=588 failed=0' (factory-store 68 incl. new followup_task_is_one_per_source_at_priority_one + open_tasks_orders_followups_before_the_backlog + extended open_migrates_the_m2_task_shape; factory-orchestrator 106 incl. outcome_regression_creates_one_prioritized_followup, outcome_followup_survives_restart_without_duplication, outcome_second_distinct_sha_appends_event_no_second_task, tick_walk_claims_the_followup_before_the_backlog, extended outcome_window_expiry opt-out test; claim_cap_finishes_in_flight_rows_before_starting_new_ones passes unmodified; factory-cli cmd_status_prints_the_effective_spec_line updated). Commit attempts: eval commit.draft()->take('**') (688 lines selected) -> commit failed 'git apply write blob: Could not create named temp file in /home/factory/factory/.git/worktrees/task-51/../../objects'; 'git commit --allow-empty' -> 'error: insufficient permission for adding an object to repository database /home/factory/factory/.git/objects'; touch probes on .git/objects, objects/info, refs/heads/factory -> Permission denied; chown -> EPERM; cat /proc/self/uid_map -> '0 100000 65536' vs repo files owned uid 1000; docker/sudo absent, no uid-1000 account. git status shows exactly the 5 intended paths uncommitted; no partial git state (probe artifacts removed). Would-not-catch: live GitHub probe behavior (seam-tested only; detector unchanged), real-registry daemon end-to-end, host-side harvest of the dirty worktree.
+docker absent in this environment => the Makefile's exact cargo commands ran directly (cargo/rustc 1.100.0, git 2.39.5 present so git-dependent tests executed for real). IMPORTANT: first workspace test run was stale-cache (shared /tmp/omp-target built 16:4x from another branch base; source mtimes 2026-12-16 older than artifacts => cargo freshness skipped recompiles; the cached orchestrator binary had 102 tests, missing the 4 new ones). Invalidated all 46 workspace .rs sources via touch (Cargo.lock byte-identical between master and HEAD, so third-party dependency cache remained valid) and re-ran: (1) cargo fmt --all -- --check => exit 0, 'FMT-CHECK-OK'. (2) cargo clippy --workspace --all-targets -- -Dwarnings => 'Checking' lines for all 12 workspace crates (core, exec, github, git, deploy, store, verify, agent, discord, tui, orchestrator, cli), zero warnings/errors, exit 0. (3) cargo test --workspace --all-targets => exit 0, 'test result: ok' on all 12 binaries, aggregate 588 passed / 0 failed; log shows 'Compiling factory-store/factory-orchestrator/factory-cli ...' confirming current-source rebuild. Named tests observed passing by name: worker::tests::outcome_regression_creates_one_prioritized_followup, outcome_followup_survives_restart_without_duplication, outcome_second_distinct_sha_appends_event_no_second_task, tick_walk_claims_the_followup_before_the_backlog, claim_cap_finishes_in_flight_rows_before_starting_new_ones (pin, unmodified), sqlite::tests::followup_task_is_one_per_source_at_priority_one, open_tasks_orders_followups_before_the_backlog, open_migrates_the_m2_task_shape. Acceptance criteria 2-7 map to these tests (one-follow-up + FOLLOWUP-CREATED + event/packet unchanged; restart redelivery + distinct-dedup-key no-second-task; second distinct sha appends event but no task; outcome_watch_days=0 asserts zero followup rows; claim order + pin; migration backfill priority 0/origin NULL/index present/None on existing origin; CLI status test asserts the new aggregate wording). Would NOT catch: live GitHub outcome probing (ScriptedProbe only), real container launches for the created task (pre-existing drive path), TUI/Discord rendering of the status line beyond unit assertions, and the migration test uses a synthesized pre-change DB shape rather than a real production DB file.
 
 ## Risk
 
-Nothing is committed, so shipping risk today is zero-code: worst case the pipeline proceeds on the stale base ref and the PR/embed step fails visibly (no silent content). If the work is later committed and misbehaves: auto follow-up tasks could spend planner budget on regressions the detector misclassifies (bounded — one task per regressed source, human plan-approval gate before any container, outcome_watch_days=0 opts a repo out entirely); priority ordering shifts only claim-boundary credit allocation, in-flight leases/completion are pinned untouched by the unmodified claim-cap test.
+Worst case if shipped: a false-positive detector observation spawns a priority-1 Received task that claims claim-cap credit ahead of the backlog and whose prompt misleads the planner; the origin UNIQUE guard caps it at one per source, the human plan-approval gate plus NOTIFY_PLAN ping stand in front of any implementation, and in-flight tasks are never interrupted — so the blast radius is backlog noise and one wasted human plan review per bad observation, never unattended code change. Schema risk is bounded: two additive columns with defaults plus a partial index, migration-tested on the old shape.
 
 ## How to revert
 
-No commit exists to revert — discard the dirty worktree (git -C /home/factory/factory-worktrees/factory/task-51 checkout -- . && clean untracked pr-assets/) or drop branch factory/task-51 once committed. If committed and later found bad: git revert the factory(task-51) commit (factory owns branch lifecycle); per-repo behavior is also gated by the existing outcome_watch_days=0 registry knob.
+git revert 762078c (single commit on factory/task-51). Operational opt-out without code revert: set outcome_watch_days = 0 for every repo in config/repos.toml — the watch stops, so no new follow-ups are created (existing follow-up rows remain ordinary Received tasks a human can cancel).
 
 ## Visual evidence
 
 ```mermaid
-flowchart TD; S["Merged task S"] -->|"daily within outcome_watch_days"| P["outcome probe"]
-P -->|"Some sha + summary"| E["append OutcomeRegression event + packet — unchanged (dedup outcome:S:sha)"]
-P -->|"Some sha + summary — every observation"| F["create_followup_task S→F: Received, priority 1, origin_task_id=S, seed event followup:S:sha, FOLLOWUP-CREATED log"]
-F -->|"second call for same origin (any dedup key)"| G["UNIQUE index collision ⇒ Ok(None), nothing written — one follow-up per source"]
-F --> W["tick walk: ORDER BY priority DESC, id — F claims before older priority-0 rows"]
-W --> PL["daemon planner"] --> AP["AwaitingPlanApproval + NOTIFY_PLAN — human gate"]
-AP -->|approve| IM["Implement → PR → merge"]
-IM -.->|"F's own merge re-observed on S — guard blocks a 2nd task"| P
+flowchart TD
+  M["Merged task S"] -->|"daily within outcome_watch_days"| P["OutcomeProbe.observe"]
+  P -->|"Some sha + summary"| E["append OutcomeRegression event — UNCHANGED<br/>dedup outcome:S:sha + escalation packet"]
+  P -->|"Some sha + summary, EVERY observation"| F["NEW create_followup_task S->F<br/>Received · priority 1 · origin_task_id = S<br/>partial UNIQUE: at most one per source"]
+  F -->|"FOLLOWUP-CREATED log line"| W["tick walk: ORDER BY priority DESC, id"]
+  W --> PL["daemon planner cycle"]
+  PL --> AP["AwaitingPlanApproval — human gate + NOTIFY_PLAN"]
+  AP -->|"approve"| IM["Implement -> PR -> merge"]
+  F -.->|"F's own merge re-observed on S — blocked by origin guard"| P
 ```
 

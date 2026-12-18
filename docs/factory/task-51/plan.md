@@ -1,4 +1,4 @@
-<!-- factory task 51 · plan-hash 076407fec40bf908fde9c567148a2cb6e5f1eb9a5f349f8f664f192f76a400d5 · tier Tier3 -->
+<!-- factory task 51 · plan-hash 61420e39c45de4ba70baa8af5aef73776127f6f32e8614ba9005b10a0089a959 · tier Tier3 -->
 
 # Auto-create prioritized follow-up tasks from outcome regressions
 
@@ -124,4 +124,8 @@ Touching: `crates/factory-store/**`, `crates/factory-orchestrator/**`, `docs/spe
 - A pre-change tasks table opens and migrates: priority backfilled 0, origin_task_id NULL, partial unique index on origin_task_id present; create_followup_task for an existing origin returns None
 - factory status prints the updated outcome aggregate line mentioning auto-created follow-ups; existing status tests updated accordingly
 - No new TaskEvent variants, no new TaskState variants, no config/repos.toml changes, and no changes to Laya export output
+
+## Scope extension (approved drift)
+
+- `pr-assets/outcome-followups/loop.svg`
 
