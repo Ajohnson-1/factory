@@ -403,7 +403,8 @@ pub enum PrPoll {
     /// The branch has no PR on GitHub (not yet created, or the crash
     /// window between push and `PrCreated`).
     NoPr,
-    /// An open PR (the head was reconciled when it moved).
+    /// An open PR (adopted when the row had no recorded head; the head
+    /// was reconciled when it moved).
     Open,
     /// A merged PR — whatever the closeout/guard/defer did with it.
     Merged,
@@ -476,9 +477,16 @@ fn apply_merge_observation(
                 PrPoll::ClosedUnmerged,
             ));
         }
-        // Open PR: reconcile the head — the human may have pushed (12A §9).
-        if let Some((_, recorded)) = &store.latest_head(task_id)? {
-            if &pr.head_sha != recorded {
+        // Open PR: adopt or reconcile. A row with NO recorded head whose
+        // branch carries an open PR was opened by a human (or a drive
+        // crashed between push and its `PrCreated` append): adopt it under
+        // the drive's canonical `pr:{task}:{pr}` key — the results-gate
+        // resolution (12A §10: "open the PR, then resume") for the rows the
+        // gate parks at pr_number=None — and the watch owns the row from
+        // here (`PrOpen`). A row WITH a recorded head reconciles a moved
+        // head: the human may have pushed (12A §9).
+        match store.latest_head(task_id)? {
+            Some((_, recorded)) if recorded != pr.head_sha => {
                 watch_append(
                     store,
                     task_id,
@@ -494,6 +502,34 @@ fn apply_merge_observation(
                     recorded, pr.head_sha
                 )?;
             }
+            None => {
+                let appended = watch_append(
+                    store,
+                    task_id,
+                    &TaskEvent::PrCreated {
+                        pr_number: pr.number,
+                        head_sha: pr.head_sha.clone(),
+                    },
+                    &format!("pr:{task_id}:{}", pr.number),
+                    out,
+                )?;
+                if appended {
+                    store.add_pr_update(task_id)?; // the PR counts against the budget (12A §10)
+                }
+                store.set_pr_url(
+                    task_id,
+                    &format!(
+                        "https://github.com/{}/{}/pull/{}",
+                        cfg.github.owner, cfg.github.repo, pr.number
+                    ),
+                )?;
+                writeln!(
+                    out,
+                    "task {task_id}: adopting open PR #{} at {} — no recorded head; the row watches from PrOpen",
+                    pr.number, pr.head_sha
+                )?;
+            }
+            _ => {}
         }
         return Ok((StepOutcome::Waiting, PrPoll::Open));
     }
@@ -2881,11 +2917,103 @@ mod tests {
     }
 
     #[test]
+    fn open_pr_without_recorded_head_is_adopted() {
+        // The results-gate resolution (12A §10: "open the PR, then
+        // resume") for the rows the gate parks at pr_number=None: a
+        // human opened a PR on the task branch and the store never saw
+        // it — without adoption the gate re-parks forever (tasks
+        // 45/47 re-parked 2026-12-17 eight hours after resume, PR-less
+        // in the store's view). The observation adopts the open PR
+        // under the drive's canonical `pr:{task}:{pr}` key, sets the
+        // pr_url, counts it against the budget, and the row watches
+        // from `PrOpen`. Both park shapes adopt: `Approved` (the row
+        // never drove an implementation) and `Implementing`.
+        use factory_core::repo::parse_registry;
+        let repos = parse_registry(TRI_REVIEWER_REGISTRY).expect("registry parses");
+        let cfg = repos.iter().find(|r| r.name == "demo").expect("demo entry");
+        for (tag, walk_len, from) in [
+            ("adopt-approved", 3usize, TaskState::Approved),
+            ("adopt-implementing", 4, TaskState::Implementing),
+        ] {
+            let (store, path) = gate_store(tag);
+            let id = store.create_task("adopt me", "demo").expect("create");
+            let walk: Vec<(TaskEvent, String)> = vec![
+                (
+                    TaskEvent::PlanningStarted {
+                        run_id: "r1".into(),
+                    },
+                    format!("planning:{id}"),
+                ),
+                (
+                    TaskEvent::PlanGenerated {
+                        plan_version_id: 1,
+                        hash: "h".into(),
+                        tier: RiskTier::Tier2,
+                    },
+                    format!("plan_generated:{id}:1"),
+                ),
+                (
+                    TaskEvent::PlanApproved {
+                        plan_version_id: 1,
+                        actor: "human".into(),
+                    },
+                    format!("plan_approved:{id}:1"),
+                ),
+                (
+                    TaskEvent::ImplementationStarted {
+                        run_id: format!("factory-task{id}-implementer-1"),
+                    },
+                    format!("impl:{id}"),
+                ),
+            ];
+            for (e, k) in &walk[..walk_len] {
+                store.record(id, e, k).expect("walk");
+            }
+            assert_eq!(store.project(id).expect("project").state, from);
+            let head = sha40("be5cf17");
+            let pr = PrState {
+                number: 42,
+                head_sha: head.clone(),
+                merged: false,
+                closed: false,
+                merge_sha: None,
+            };
+            let mut out = Vec::new();
+            let (outcome, poll) =
+                apply_merge_observation(cfg, &store, id, &pr, &mut out).expect("adopt");
+            assert_eq!(outcome, StepOutcome::Waiting);
+            assert_eq!(poll, PrPoll::Open);
+            assert_eq!(
+                store.project(id).expect("project").state,
+                TaskState::PrOpen,
+                "the adopted row watches the PR"
+            );
+            assert_eq!(
+                store.latest_head(id).expect("latest_head"),
+                Some((42, head.clone()))
+            );
+            let replay = store.replay(id).expect("replay");
+            assert!(
+                replay.iter().any(|r| matches!(
+                    &r.event,
+                    TaskEvent::PrCreated { pr_number, head_sha }
+                        if *pr_number == 42 && head_sha == &head
+                )),
+                "the adoption is a PrCreated under the drive's key"
+            );
+            let log = String::from_utf8(out).expect("utf8");
+            assert!(log.contains("adopting open PR #42"), "{log}");
+            gate_clean(&path);
+        }
+    }
+
+    #[test]
     fn no_recorded_head_at_merge_defers_too() {
-        // Fail-closed defense (unreachable in production — the worker
-        // gates headless rows out of `observe_merge`): a row with no
-        // recorded head cannot verify the merge, so it defers and writes
-        // nothing.
+        // Fail-closed defense: a row with no recorded head cannot verify
+        // the merge, so it defers and writes nothing. Reachable since
+        // headless rows now reach `observe_merge` (the adoption path):
+        // adoption records an OPEN PR; a MERGED one still has no head to
+        // certify, and the stale-head gate keeps that fail-closed.
         use factory_core::repo::parse_registry;
         let repos = parse_registry(TRI_REVIEWER_REGISTRY).expect("registry parses");
         let cfg = repos.iter().find(|r| r.name == "demo").expect("demo entry");

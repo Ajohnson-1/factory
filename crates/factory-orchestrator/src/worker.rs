@@ -1985,23 +1985,28 @@ impl Worker {
                     })
                 }
                 _ => self.drive_with_heartbeat(id, drive_start, &mut deps, out, &mut |d, o| {
-                    // A merged PR closes the row from ANY state that already
-                    // has a PR attached (observed on M4 exit run b: a budget
-                    // escalation mid-Implementing resumed after the owner
-                    // merged #25 — the row sat `Implementing` forever, its
-                    // merge invisible to a watch that only runs in PR states).
-                    if d.store.latest_head(id)?.is_some() {
-                        let (observed, poll) = observe_merge(cfg, d, o)?;
-                        // Issue #36: only a not-yet-created or still-open PR
-                        // licenses the implementation drive. A merged PR —
-                        // closeout applied (`Merged`), stranded, stale-head
-                        // deferred, or factory-merge-guard parked — and a PR
-                        // closed unmerged all mean STOP: driving re-ran the
-                        // implementer onto an already-merged head and pushed
-                        // onto the merged PR's branch (tasks 26/28).
-                        if !matches!(poll, PrPoll::NoPr | PrPoll::Open) {
-                            return Ok(observed);
-                        }
+                    // The merge observation runs UNCONDITIONALLY: a merged PR
+                    // closes the row from ANY state that already has a PR
+                    // attached (observed on M4 exit run b: a budget escalation
+                    // mid-Implementing resumed after the owner merged #25 —
+                    // the row sat `Implementing` forever, its merge invisible
+                    // to a watch that only runs in PR states), AND a row with
+                    // no recorded head whose branch carries a human-opened PR
+                    // is ADOPTED there (`PrCreated` under the drive's canonical
+                    // key) — the results-gate resolution (12A §10: "open the
+                    // PR, then resume") for the pr_number=None rows the gate
+                    // parks. One GitHub poll per launch-capable drive, bounded
+                    // by the claim cap.
+                    let (observed, poll) = observe_merge(cfg, d, o)?;
+                    // Issue #36: only a not-yet-created or still-open PR
+                    // licenses the implementation drive. A merged PR —
+                    // closeout applied (`Merged`), stranded, stale-head
+                    // deferred, or factory-merge-guard parked — and a PR
+                    // closed unmerged all mean STOP: driving re-ran the
+                    // implementer onto an already-merged head and pushed
+                    // onto the merged PR's branch (tasks 26/28).
+                    if !matches!(poll, PrPoll::NoPr | PrPoll::Open) {
+                        return Ok(observed);
                     }
                     drive_implementation(cfg, d, o)
                 }),
