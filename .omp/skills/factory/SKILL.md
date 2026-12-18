@@ -57,6 +57,13 @@ make cli ARGS='approve N'                       # approve a parked protected-pat
 make cli ARGS='stop [--force]'                  # stop the daemon
 ```
 
+`[settings] yolo_mode = true` in `config/repos.toml` (owner directive 2026-12-16):
+plans auto-approve — the daemon records plan approval itself (actor `yolo`) for rows
+parked `AwaitingPlanApproval`, and the CLI skips its approval prompt. Security acks
+and human merge are unchanged; set `false` to restore the per-plan human gate (the
+daemon re-reads the registry every tick, no restart). `factory status` prints the
+raised flag.
+
 ## Protected paths (13A §2)
 
 `config/repos.toml`, `scripts/**`, `.github/workflows/**`, `compose.yaml`,

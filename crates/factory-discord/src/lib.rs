@@ -8,6 +8,7 @@
 pub mod bridge;
 pub mod client;
 pub mod config;
+pub mod diagram;
 pub mod embed;
 pub mod gateway;
 

@@ -74,7 +74,7 @@ fn trunc(s: &str, max: usize) -> String {
     }
 }
 
-fn color_for(kind: &str) -> u32 {
+pub(crate) fn color_for(kind: &str) -> u32 {
     match kind {
         NOTIFY_PLAN => 0x5865F2,      // blurple: a decision is offered
         NOTIFY_SECURITY => 0xED4245,  // red: merge blocked until ack
@@ -133,9 +133,16 @@ pub fn embed_for(row: &NotificationRow) -> Value {
 /// `buttons_for`). The foreman cluster kind (15A P1) rides this shared
 /// arm: no buttons — its options are read in-thread. The PR-confirm kind
 /// (15A §5.2) rides it with its single Open PR button (`buttons_for`).
-pub fn post_payload(row: &NotificationRow) -> Value {
+/// Posts are SILENT embeds: no operator mention/ping — owner directive
+/// 2026-12-16 turned the same-day ping off; packets are found by
+/// checking the channel, not by notification. `with_image` attaches the
+/// packet diagram referenced from the embed.
+pub fn post_payload(row: &NotificationRow, with_image: bool) -> Value {
     let buttons = buttons_for(row);
     let mut payload = json!({ "embeds": [embed_for(row)] });
+    if with_image {
+        payload["embeds"][0]["image"] = json!({ "url": "attachment://diagram.svg" });
+    }
     if !buttons.is_empty() {
         payload["components"] = json!([{ "type": 1, "components": buttons }]);
     }
@@ -267,14 +274,32 @@ mod tests {
 
     #[test]
     fn post_payload_omits_components_without_buttons() {
-        assert!(post_payload(&row(NOTIFY_ANSWER))
+        assert!(post_payload(&row(NOTIFY_ANSWER), false)
             .get("components")
             .is_none());
-        let p = post_payload(&row(NOTIFY_PLAN));
+        let p = post_payload(&row(NOTIFY_PLAN), false);
         assert_eq!(
             p["components"][0]["components"].as_array().unwrap().len(),
             2
         );
+        // Silent embed: no content key, image only when attached.
+        assert!(p.get("content").is_none());
+        assert!(p["embeds"][0].get("image").is_none());
+    }
+
+    #[test]
+    fn post_payload_never_mentions_operators() {
+        // Owner directive 2026-12-16: packet posts stay silent — no
+        // operator ping, with or without the diagram attachment. The
+        // ping shipped the same morning and was turned off the same
+        // day; this pins the off state.
+        let p = post_payload(&row(NOTIFY_PLAN), true);
+        assert!(p.get("content").is_none(), "no ping content: {p}");
+        assert!(
+            p.get("allowed_mentions").is_none(),
+            "no mention parsing: {p}"
+        );
+        assert_eq!(p["embeds"][0]["image"]["url"], "attachment://diagram.svg");
     }
 
     #[test]

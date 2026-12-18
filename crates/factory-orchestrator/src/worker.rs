@@ -40,7 +40,8 @@ use factory_store::NOTIFY_FOREMAN_SILENT;
 use factory_store::{RunRow, RunStatusName, Store, StoreError, TaskRow};
 
 use crate::flow::{
-    drive_implementation, planner_once, Deps, FlowError, PlannerCycle, StepOutcome, MAX_PLAN_CYCLES,
+    drive_implementation, planner_once, yolo_approve, Deps, FlowError, PlannerCycle, StepOutcome,
+    MAX_PLAN_CYCLES,
 };
 use crate::review::{drive_review_cycle, observe_merge, spot_audit_pass, PrPoll};
 
@@ -425,7 +426,15 @@ fn drive_plan_cycle(
                 .map(|(i, q)| format!("{}. {q}", i + 1))
                 .collect::<Vec<_>>()
                 .join("\n");
-            let _ = d.store.enrich_answer_packet(task_id, &questions_body);
+            let packet_title = format!(
+                "Answer needed? Task {}: {} question(s)",
+                task_id,
+                questions.len()
+            );
+            let packet_body = format!("**Problem:** Planner needs {} answer(s) before it can plan.\n{questions_body}\n**Solution:** Reply in this thread (one answer per question); the daemon re-plans with them.", questions.len());
+            let _ = d
+                .store
+                .enrich_answer_packet(task_id, &packet_title, &packet_body);
             writeln!(
                 o,
                 "task {task_id}: planner asked {} question(s) — parked",
@@ -1978,6 +1987,18 @@ impl Worker {
             let Some(row) = rows.iter().find(|r| r.id == id) else {
                 continue;
             };
+            // YOLO mode (owner directive, `[settings] yolo_mode`): a row
+            // parked AwaitingPlanApproval is approved by the daemon itself
+            // — the same transactional path `factory approve` uses, actor
+            // "yolo" — instead of waiting for a human. The approvals row +
+            // event stay in the audit log; security acks and human merge
+            // are untouched. No lease, no launch credit: the row drives
+            // from the next tick.
+            if settings.yolo_mode && row.state == TaskState::AwaitingPlanApproval {
+                yolo_approve(&self.store, id, out)?;
+                report.skipped += 1;
+                continue;
+            }
             // C5 claim cap: at most `max_parallel_tasks` LAUNCHING claims
             // per tick pass. The float bounds container launches, not
             // claims: `plan_for_task` Skips (human-parked rows, whose
@@ -3039,6 +3060,7 @@ fn registry_settings(path: &Path) -> Settings {
             self_modification: false,
             max_parallel_tasks: None,
             pr_cap: None,
+            yolo_mode: false,
         })
 }
 
@@ -6376,6 +6398,65 @@ spot_audit_every = 1
                 "task {id}: walked claims release their lease"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn yolo_mode_auto_approves_parked_plan_rows() {
+        // Owner directive ([settings] yolo_mode): a daemon walking a row
+        // parked AwaitingPlanApproval records the approval itself (actor
+        // "yolo") instead of skipping for a human; the row drives from the
+        // next tick. The gate stays OFF by default — the claim-cap test
+        // above pins the skip shape for the off case.
+        let (store, db_path) = temp_store("yolo-walk");
+        let id = store.create_task("ship it", "r").expect("create");
+        store
+            .record(
+                id,
+                &TaskEvent::PlanningStarted {
+                    run_id: "r1".into(),
+                },
+                "planning_started:r1",
+            )
+            .expect("park");
+        let plan_id = store
+            .insert_plan_version(
+                id,
+                "h1",
+                "# Do the thing",
+                factory_core::tier::RiskTier::Tier2,
+                &[],
+                &[],
+                &[],
+            )
+            .expect("plan");
+        store
+            .record(
+                id,
+                &TaskEvent::PlanGenerated {
+                    plan_version_id: plan_id,
+                    hash: "h1".into(),
+                    tier: factory_core::tier::RiskTier::Tier2,
+                },
+                &format!("plan_generated:{id}:{plan_id}"),
+            )
+            .expect("generated");
+        let (worker, dir) = worker_on(&db_path, "yolo-walk");
+        std::fs::write(
+            &worker.config_path,
+            "[settings]\nself_modification = false\nyolo_mode = true\n",
+        )
+        .expect("settings");
+        let mut out = Vec::new();
+        worker.tick(&mut out).expect("tick");
+        let log = String::from_utf8(out).expect("utf8");
+        assert!(log.contains("yolo"), "yolo approval printed: {log}");
+        assert_eq!(
+            store.project(id).expect("p").state,
+            factory_core::state::TaskState::Approved,
+            "the parked plan was auto-approved: {log}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
         clean(&db_path);
     }

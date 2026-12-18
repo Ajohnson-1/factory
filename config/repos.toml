@@ -14,6 +14,12 @@ self_modification = true
 # what is started, then fill. Pinned by the worker test
 # `claim_cap_finishes_in_flight_rows_before_starting_new_ones`.
 max_parallel_tasks = 4
+# YOLO mode (owner directive 2026-12-16): plans auto-approve — the daemon
+# records plan approval itself (actor "yolo") for rows parked
+# AwaitingPlanApproval, and the interactive CLI skips its approval prompt.
+# Security acks and human merge are unchanged; flip to false to restore the
+# per-plan human gate (the daemon re-reads this file every tick, no restart).
+yolo_mode = true
 # Deployment note: the daemon reads its registry from the image-baked
 # /opt/factory/config/repos.toml (compose sets no FACTORY_CONFIG), so a
 # host-side edit reaches a running daemon via `docker cp` into the
