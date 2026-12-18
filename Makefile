@@ -50,6 +50,9 @@ judge:
 # it probes, so `docker run` failing on a missing image gates it upstream.
 # Any FAIL exits nonzero; compose.yaml's factory-eval service keeps it weekly
 # (docs/drills.md).
+# The env mode's step 6 (gap P2.8) gates agent-readiness degradation:
+# `factory:local readiness --check` against the committed eval/readiness.json
+# baseline (SKIPs with the same honest ladder when factory:local/socket absent).
 # The judge key rides OPENJEV_API_KEY with the same /opt/discordmod/.env
 # fallback as `judge` (mounted read-only when present).
 eval:
