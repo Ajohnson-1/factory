@@ -3028,6 +3028,14 @@ secrets = ["SPEC_REPO_TOKEN"]
     /// as `Recorded` JSON, and every collection present as an array.
     #[test]
     fn cmd_export_writes_one_parseable_line_per_task() {
+        // `laya_inventory` reads $FACTORY_CONFIG fail-closed: a NAMED but
+        // unreadable registry is `die` — process::exit takes the whole test
+        // binary down — and the drift-warn test points that knob at an
+        // absent path mid-test. Guard and declare the knob unset: the export
+        // assertions never depend on a registry (same hygiene as the deploy
+        // tests, which clear their knobs first).
+        let _env = env_guard();
+        std::env::remove_var("FACTORY_CONFIG");
         static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let pid = std::process::id();
