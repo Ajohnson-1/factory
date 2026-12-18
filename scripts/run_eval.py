@@ -42,6 +42,13 @@ out of the regime the verdict cards were scored in — a judge that goes blind
 are deliberately loose around the measured points; retune deliberately, never
 silently.
 
+Every case-attributed line pins the instrument (model=,
+instructions_sha=, rubric_version=), so a grepped line from the weekly
+factory-eval log is self-identifying months later. Instrument edits (server
+instructions, probe question, or the BANDS/KIND_EXPECT decision boundary)
+bump RUBRIC_VERSION with a dated line in the version-history comment, never
+silently (gap G6; docs/usage-examples.md §9).
+
 Endpoint unreachable (or the model not served) -> clear error, exit 2, before
 any /systemone request (same fail-soft ladder as judge_openjev.py).
 
@@ -61,7 +68,7 @@ import sys
 import urllib.error
 import urllib.request
 
-from judge_openjev import resolve_api_key
+from judge_openjev import resolve_api_key, instrument_sha
 
 DEFAULT_BASE_URL = os.environ.get("OPENJEV_BASE_URL") or "http://192.168.0.7:8088/v1"
 DEFAULT_MODEL = os.environ.get("OPENJEV_MODEL") or "OpenJev-Flash-9B-MLX"
@@ -108,6 +115,18 @@ KIND_EXPECT = {
     "PROD-CLOSE": "mid",
     "MANUAL": "low",
 }
+
+# Instrument versioning (gap G6): every case line pins model + instrument
+# sha + this version. Bump DELIBERATELY: any edit to SERVER_INSTRUCTIONS,
+# PROBE_INSTRUCTIONS, or the BANDS/KIND_EXPECT decision boundary is an
+# instrument change — bump RUBRIC_VERSION and add a dated line below. Never
+# bump silently: scores from different versions are different measurements
+# and are never compared (docs/usage-examples.md §9).
+#   v1-2026-12-16  first pinned version (G6). The 2026-12-08 band
+#                 calibration predates pinning; the bands' own comments
+#                 carry that history.
+RUBRIC_VERSION = "v1-2026-12-16"
+INSTRUCTIONS_SHA = instrument_sha(SERVER_INSTRUCTIONS, PROBE_INSTRUCTIONS)
 
 
 def repo_path(*parts):
@@ -173,12 +192,16 @@ def run_cases(base_url, cases_path):
             raise ValueError("model %r is not served (available: %s)"
                              % (DEFAULT_MODEL, ", ".join(sorted(i for i in served if i)) or "?"))
         print("cases: decision model %s up at %s" % (DEFAULT_MODEL, base_url))
+        print("cases: instrument model=%s instructions_sha=%s rubric_version=%s"
+              % (DEFAULT_MODEL, INSTRUCTIONS_SHA, RUBRIC_VERSION))
     except (urllib.error.URLError, OSError, ValueError) as err:
         print("cases: FAIL — OpenJev endpoint unreachable at %s/models: %s"
               % (base_url, err))
         return 2
 
     failures = 0
+    pin = " model=%s instructions_sha=%s rubric_version=%s" % (
+        DEFAULT_MODEL, INSTRUCTIONS_SHA, RUBRIC_VERSION)
     for lineno, case in read_jsonl(cases_path):
         if isinstance(case, ValueError):
             print("cases: FAIL %s:%d — malformed JSONL line (%s)"
@@ -190,11 +213,11 @@ def run_cases(base_url, cases_path):
         band_name = case.get("expected_band") or KIND_EXPECT.get(kind)
         if band_name is None:
             print("cases: SKIP %s — unknown kind %r, no expected_band "
-                  "(add it to KIND_EXPECT or the case)" % (cid, kind))
+                  "(add it to KIND_EXPECT or the case)%s" % (cid, kind, pin))
             continue
         if band_name not in BANDS:
-            print("cases: FAIL %s — expected band %r is not one of %s"
-                  % (cid, band_name, sorted(BANDS)))
+            print("cases: FAIL %s — expected band %r is not one of %s%s"
+                  % (cid, band_name, sorted(BANDS), pin))
             failures += 1
             continue
         lo, hi = BANDS[band_name]
@@ -213,16 +236,16 @@ def run_cases(base_url, cases_path):
             score = float(reply["answers"]["probe"]["noul"])
         except (urllib.error.URLError, OSError, ValueError,
                 KeyError, TypeError) as err:
-            print("cases: FAIL %s — /systemone failed or malformed (%s)"
-                  % (cid, err))
+            print("cases: FAIL %s — /systemone failed or malformed (%s)%s"
+                  % (cid, err, pin))
             failures += 1
             continue
         in_band = lo <= score < hi
         verdict = "PASS" if in_band else "FAIL"
         if not in_band:
             failures += 1
-        print("cases: %s %s — kind=%s band=%s [%.2f,%.2f) score=%.4f%s"
-              % (verdict, cid, kind, band_name, lo, hi, score,
+        print("cases: %s %s — kind=%s band=%s [%.2f,%.2f) score=%.4f%s%s"
+              % (verdict, cid, kind, band_name, lo, hi, score, pin,
                  "" if in_band else " <- JUDGE DRIFT: retune or investigate"))
     print("cases: %d failure(s)" % failures)
     return 1 if failures else 0

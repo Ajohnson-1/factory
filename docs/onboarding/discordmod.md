@@ -208,4 +208,7 @@ instead of hardcoding topology, and its one-shot container runs with `--network=
 The scores it writes (`eval/judge-report-*.tsv`) are operator-side and informational
 only: they never gate a factory run. The laya-era judge (`scripts/judge_laya.py`,
 fallback risk×10 mapping) was retired 2026-12-08; typed score/choice questions
-replaced it.
+replaced it. Every report pins the instrument — `model`,
+`instructions_sha` (sha256 of the rubric text + questions), and
+`rubric_version` columns — so scores are never compared across silent
+instrument changes; comparisons across different pins are invalid (gap G6).

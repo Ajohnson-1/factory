@@ -10,7 +10,17 @@ state, outcome_regressions as the ground-truth label, scope-drift/escalation
 event counts derived from events[], findings+verdicts severity summary, plan
 version count) and send it to the live OpenJev decision model over the omlx
 `/v1/systemone` endpoint. One TSV line per task goes to stdout and to
-eval/judge-report-<utcstamp>.tsv.
+eval/judge-report-<utcstamp>.tsv: columns task_id, repo, tier, state,
+model, instructions_sha, rubric_version, quality, plan_accuracy,
+regression_risk, verdict, rationale (rank_score appended last only with
+--post-hoc).
+
+Instrument pinning (gap G6): every row pins the model id, the sha256 of the
+instrument text (RUBRIC_INSTRUCTIONS + QUESTIONS, computed at import — never
+stored), and RUBRIC_VERSION. Any instrument edit bumps RUBRIC_VERSION with a
+dated line in the version-history comment, never silently: scores from
+different pins are different measurements and are never compared
+(docs/usage-examples.md §9).
 
 Decision-model contract (probed live 2026-12-08, POST /v1/systemone):
 
@@ -51,6 +61,7 @@ reached).
 """
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -63,6 +74,18 @@ DEFAULT_MODEL = "OpenJev-Flash-9B-MLX"
 DEPLOY_ENV_PATH = "/opt/discordmod/.env"
 MODELS_TIMEOUT = 10.0
 EVALUATE_TIMEOUT = 120.0
+
+
+def instrument_sha(*parts):
+    """sha256 over the canonical JSON of the instrument parts.
+
+    Derived from the instrument text itself — never stored — so a silent
+    reword can never keep the sha. run_eval.py reuses it.
+    """
+    blob = json.dumps(list(parts), sort_keys=True, ensure_ascii=False,
+                      separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
 
 # FIXED judge framing — never reword casually: it is part of the instrument.
 RUBRIC_INSTRUCTIONS = (
@@ -129,13 +152,25 @@ QUESTIONS = {
     },
 }
 
+# Instrument versioning (gap G6): every score pins model + instrument sha +
+# this version. Bump DELIBERATELY: any edit to RUBRIC_INSTRUCTIONS, QUESTIONS,
+# or the criteria lists is an instrument change — bump RUBRIC_VERSION and add
+# a dated line below. Never bump silently: scores from different versions are
+# different measurements and are never compared (docs/usage-examples.md §9).
+#   v1-2026-12-16  first pinned version (G6). Reports before this date
+#                 (2026-12-03 laya-era, 2026-12-08 openjev) predate pinning
+#                 and carry no instrument identity.
+RUBRIC_VERSION = "v1-2026-12-16"
+INSTRUCTIONS_SHA = instrument_sha(RUBRIC_INSTRUCTIONS, QUESTIONS)
+
 SCORE_FIELDS = (("quality", QUALITY_CRITERIA),
                 ("plan_accuracy", PLAN_CRITERIA),
                 ("regression_risk", RISK_CRITERIA))
 
 TSV_COLUMNS = [
-    "task_id", "repo", "tier", "state", "quality",
-    "plan_accuracy", "regression_risk", "verdict", "rationale",
+    "task_id", "repo", "tier", "state", "model", "instructions_sha",
+    "rubric_version", "quality", "plan_accuracy", "regression_risk",
+    "verdict", "rationale",
 ]
 
 
@@ -396,6 +431,29 @@ def tsv_cell(value):
     return str(value).replace("\t", " ").replace("\r", " ").replace("\n", " ")
 
 
+def tsv_row(record, score, columns, model, post_hoc=False, weights=(1.0, 1.0, 1.0)):
+    """Assemble ONE report line; the instrument columns pin every row.
+
+    Fail-soft rows (empty score fields, endpoint died mid-run) still carry
+    model/instructions_sha/rubric_version: a blank score is a measurement of
+    *this* instrument too. rank_score stays appended last under --post-hoc
+    (weights applied AFTER runs, M3 §3).
+    """
+    row = {
+        "task_id": record.get("task_id", ""),
+        "repo": record.get("repo", ""),
+        "tier": record.get("tier", ""),
+        "state": record.get("state", ""),
+        "model": model,
+        "instructions_sha": INSTRUCTIONS_SHA,
+        "rubric_version": RUBRIC_VERSION,
+    }
+    row.update(score)
+    if post_hoc:
+        row["rank_score"] = rank_score(row, weights)
+    return "\t".join(tsv_cell(row[c]) for c in columns)
+
+
 def read_records(path):
     records = []
     with open(path, "r", encoding="utf-8") as fh:
@@ -435,7 +493,9 @@ def main(argv=None):
         if model not in served:
             raise ValueError("model %r is not served (available: %s)"
                              % (model, ", ".join(sorted(i for i in served if i)) or "?"))
-        print("judge: decision model %s up at %s" % (model, args.base_url), file=sys.stderr)
+        print("judge: decision model %s up at %s (rubric %s, instructions_sha %s)"
+              % (model, args.base_url, RUBRIC_VERSION, INSTRUCTIONS_SHA),
+              file=sys.stderr)
     except (urllib.error.URLError, OSError, ValueError) as err:
         print("error: OpenJev endpoint unreachable at %s/models: %s\n"
               "       check the omlx server (192.168.0.7:8088) and OPENJEV_API_KEY, "
@@ -463,16 +523,8 @@ def main(argv=None):
                   % (record.get("task_id"), err), file=sys.stderr)
             score = {"quality": "", "plan_accuracy": "", "regression_risk": "",
                      "verdict": "", "rationale": "[judge request failed: %s]" % err}
-        row = {
-            "task_id": record.get("task_id", ""),
-            "repo": record.get("repo", ""),
-            "tier": record.get("tier", ""),
-            "state": record.get("state", ""),
-        }
-        row.update(score)
-        if args.post_hoc:
-            row["rank_score"] = rank_score(row, weights)
-        rows_out.append("\t".join(tsv_cell(row[c]) for c in columns))
+        rows_out.append(tsv_row(record, score, columns, model,
+                                args.post_hoc, weights))
 
     body = "\n".join(rows_out)
     if body:
@@ -481,7 +533,8 @@ def main(argv=None):
         fh.write(header + "\n")
         for line in rows_out:
             fh.write(line + "\n")
-    print("judge: %d task(s) -> %s" % (len(rows_out), report_path), file=sys.stderr)
+    print("judge: %d task(s) rubric %s -> %s"
+          % (len(rows_out), RUBRIC_VERSION, report_path), file=sys.stderr)
     return 0
 
 
