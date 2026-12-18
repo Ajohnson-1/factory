@@ -265,3 +265,10 @@ blowing past any threshold (task-23 shape — the gate is pre-dispatch; per-run 
 bound remain the instruments there); verification spend on an open PR passes at any spend (the PR is the result
 the gate exists to require). Tokens dimension only — the other budget dimensions stay metric-only, and the
 raw-cap machinery stays the dormant restore point.
+
+Human-opened-PR adoption is the mechanical resolution for `pr_number=None` rows: the merge observation
+**adopts** an open PR on the task branch — recording the drive's canonical `PrCreated` for a row with no
+recorded head, a legal edge from both `Approved` and `Implementing` — so an opened PR *is* the recorded
+result: the gate reads it on the next drive and the watch owns the row. Without it the gate is a one-way
+ratchet (it fires exactly when no head is recorded, and only the blocked drive records heads) — observed
+2026-12-17 on tasks 45/47, re-parked eight hours after resume with their PRs invisible to the store.
