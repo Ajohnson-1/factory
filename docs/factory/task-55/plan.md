@@ -1,4 +1,4 @@
-<!-- factory task 55 · plan-hash f18ca0666f0c4d73afd2e6ffe7072fd2ddd257d017c1a225c5acd60eba23eccf · tier Tier3 -->
+<!-- factory task 55 · plan-hash ed5021e5bd925748ce81eede4ec4ed3b4204dc8c2803b4ed3d75753b135dca43 · tier Tier3 -->
 
 # Bind plan criteria to orchestrator-executed evidence checks
 
@@ -177,4 +177,8 @@ Docker execution itself stays integration-level (no docker in unit tests — sam
 - factory status (print_gate) prints the per-head criterion summary when rows exist and nothing when they do not.
 - docs/specs/8A-verification-contracts.md documents the criterion-evidence record, including the explicit statement that merge_ready does not consume it in this slice.
 - make test (cargo test --workspace, in-container) is green; the implementer's evidence shows the new tests failing (red) before implementation and passing (green) after; make clippy and make fmt are clean.
+
+## Scope extension (approved drift)
+
+- `pr-assets/criterion-evidence/criterion-evidence.svg`
 
