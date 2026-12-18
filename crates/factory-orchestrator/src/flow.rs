@@ -440,13 +440,15 @@ pub(crate) fn agent_env(cargo: bool) -> Vec<(String, String)> {
 /// Per-task scratch dir mounted rw at `/agent` (omp needs to write
 /// `agent.db` there); the auth files land inside it as read-only files and
 /// the shared omp memory root as a read-write subtree (see
-/// [`omp_memories_dir`]).
+/// [`omp_memories_dir`]). `FACTORY_OMP_STATE_DIR` overrides the base —
+/// unset/empty keeps the historical `traces_dir/../omp-state` derivation
+/// (compose pins it beside the fast disk while traces ride cold storage).
 fn agent_scratch_dir(traces_dir: &Path, task_id: u64) -> Result<PathBuf, FlowError> {
-    let dir = traces_dir
-        .parent()
-        .unwrap_or(traces_dir)
-        .join("omp-state")
-        .join(format!("task-{task_id}"));
+    let base = match std::env::var("FACTORY_OMP_STATE_DIR") {
+        Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
+        _ => traces_dir.parent().unwrap_or(traces_dir).join("omp-state"),
+    };
+    let dir = base.join(format!("task-{task_id}"));
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -4342,6 +4344,62 @@ secrets = []
         assert!(omp_memories_dir().expect("memories dir").is_dir());
         std::env::remove_var("FACTORY_OMP_CONFIG");
         std::env::remove_var("FACTORY_OMP_MODELS");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `FACTORY_OMP_STATE_DIR` decouples the per-task scratch (omp's
+    /// `agent.db` lives here — hot random I/O) from the traces directory
+    /// (append-only, cold-storage-friendly): compose points
+    /// `FACTORY_TRACES_DIR` at /mnt/coldStorage and pins the scratch to
+    /// the fast disk. The override must win over the historical
+    /// `traces_dir/../omp-state` derivation; unset keeps it (the
+    /// derivation the test above pins).
+    #[test]
+    fn agent_scratch_follows_omp_state_dir_override() {
+        let _guard = MOUNTS_ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("factory-flow-{}-scratchenv", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cfg_src = dir.join("cfg-src.yml");
+        let models_src = dir.join("models-src.yml");
+        std::fs::write(&cfg_src, "providers: fixture\n").expect("cfg");
+        std::fs::write(&models_src, "models: fixture\n").expect("models");
+        std::env::set_var("FACTORY_OMP_CONFIG", &cfg_src);
+        std::env::set_var("FACTORY_OMP_MODELS", &models_src);
+        std::env::set_var("FACTORY_OMP_MEMORIES", dir.join("memories"));
+        std::env::set_var("FACTORY_MCP_JSON", dir.join("absent-mcp.json"));
+        let state = dir.join("state");
+        std::env::set_var("FACTORY_OMP_STATE_DIR", &state);
+        let traces = dir.join("traces");
+        let mounts = agent_mounts(&traces, 7).expect("mounts");
+        // The scratch rides the override — NOT traces_dir/../omp-state.
+        let scratch = state.join("task-7");
+        assert!(
+            scratch.is_dir(),
+            "scratch exists under FACTORY_OMP_STATE_DIR"
+        );
+        assert!(
+            !dir.join("omp-state").exists(),
+            "the historical derivation is bypassed"
+        );
+        assert!(
+            scratch.join("config.yml").is_file(),
+            "configs stage into it"
+        );
+        let agent = mounts
+            .iter()
+            .find(|m| m.container.to_string_lossy() == "/agent")
+            .expect("agent mount");
+        assert_eq!(
+            agent.host, scratch,
+            "the /agent mount IS the override scratch"
+        );
+        std::env::remove_var("FACTORY_OMP_CONFIG");
+        std::env::remove_var("FACTORY_OMP_MODELS");
+        std::env::remove_var("FACTORY_OMP_MEMORIES");
+        std::env::remove_var("FACTORY_MCP_JSON");
+        std::env::remove_var("FACTORY_OMP_STATE_DIR");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

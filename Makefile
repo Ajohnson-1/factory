@@ -105,7 +105,7 @@ runner-node:
 # The daemon: same compose service the host runs in production (sibling task
 # launches through the mounted socket; DB on the shared factory-home volume).
 daemon: image
-	mkdir -p $(HOME)/factory-worktrees $(HOME)/factory-traces
+	mkdir -p $(HOME)/factory-worktrees /mnt/coldStorage/factory-traces
 	docker compose up -d factory
 
 daemon-logs:
@@ -130,7 +130,7 @@ egress-smoke:
 # too. Only secrets the daemon itself reads (deploy key, GitHub token) hide
 # behind /run/secrets, never mounted into a task container (11A §2).
 cli: image
-	mkdir -p $(HOME)/factory-worktrees $(HOME)/factory-traces
+	mkdir -p $(HOME)/factory-worktrees /mnt/coldStorage/factory-traces
 	docker compose run --rm -e GITHUB_TOKEN factory $(ARGS)
 
 # Trilium upkeep (replaces the retired Obsidian sync-vault/push-vault,
