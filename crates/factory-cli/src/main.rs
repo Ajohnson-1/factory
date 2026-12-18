@@ -855,6 +855,10 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
     // escalation packet on its task row, readable with
     // `factory status <task>`; the row itself stays `Merged` (the event
     // is a no-op self-loop), so the packet is the handle a human pulls.
+    // Gap 4: each observed regression also auto-creates ONE prioritized
+    // follow-up task per source (priority 1, origin-guarded — the loop
+    // guard); the follow-up is a plain `Received` task behind the human
+    // plan-approval gate.
     let (merged, regressed) = match store.outcome_stats() {
         Ok(s) => s,
         Err(e) => die(format!("cannot read outcome stats: {e}")),
@@ -868,7 +872,7 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
     };
     let _ = writeln!(
         out,
-        "outcome: {regressed}/{merged} merged tasks regressed (watched {watched_days}d; each carries an outcome_regression packet — the labels ride `factory export laya`; a Merged row is terminal and no verb reopens it)"
+        "outcome: {regressed}/{merged} merged tasks regressed (watched {watched_days}d; each regression auto-creates one prioritized follow-up task per source and carries an outcome_regression packet — the labels ride `factory export laya`; a Merged row is terminal and no verb reopens it)"
     );
     // M6 exit instrument: the weekly merge rate, the number the milestone is
     // judged on — read from `Merged` event timestamps (`merged_counts_since`),
@@ -2412,8 +2416,9 @@ secrets = ["SPEC_REPO_TOKEN"]
         // The M5 outcome aggregate under the table: nothing merged or
         // regressed in this store, and the fixture registry omits the
         // `outcome_watch_days` knob — the core getter answers the default.
+        // Gap 4: the line now names the auto follow-up actuator too.
         assert!(
-            text.contains("outcome: 0/0 merged tasks regressed (watched 7d; each carries an outcome_regression packet"),
+            text.contains("outcome: 0/0 merged tasks regressed (watched 7d; each regression auto-creates one prioritized follow-up task per source and carries an outcome_regression packet"),
             "outcome aggregate line missing: {text}"
         );
         // The A2 drift aggregate under the table: one task, nothing

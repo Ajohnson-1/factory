@@ -69,7 +69,7 @@ One line of operational semantics each; the state effect is exactly what `apply`
 | `HumanTakeover` | First-class takeover (8A §7, §9 below); legal from `Planning`/`AwaitingAnswer`/`Implementing`/`ChecksAndReview`/`AwaitingMerge`; origin saved in `pre_takeover`. |
 | `AgentResume` | Hand back after takeover: `HumanTakeover → pre_takeover`; the new head SHA (if the human pushed) starts the next verification round (8A §1). |
 | `Merged { sha }` | Human merged; `AwaitingMerge → Merged` (terminal); token revoked (11A §5), container removed. |
-| `OutcomeRegression { observed_sha, summary }` | Post-merge outcome sensing (M5): a revert / follow-up fix / CI regression on the PR's touched files, observed within the repo's `outcome_watch_days` window (registry knob, default 7). The only event legal from a terminal state: a **no-op self-transition from `Merged`** — state unchanged, the task stays closed, never un-closed; illegal everywhere else. Feeds the Laya outcome labels (§1 exports the log). Dedup key `outcome:{task_id}:{observed_sha}` (§6). |
+| `OutcomeRegression { observed_sha, summary }` | Post-merge outcome sensing (M5): a revert / follow-up fix / CI regression on the PR's touched files, observed within the repo's `outcome_watch_days` window (registry knob, default 7). The only event legal from a terminal state: a **no-op self-transition from `Merged`** — state unchanged, the task stays closed, never un-closed; illegal everywhere else. Feeds the Laya outcome labels (§1 exports the log). Dedup key `outcome:{task_id}:{observed_sha}` (§6). **Loop closing (gap 4):** every observation ALSO auto-creates one prioritized follow-up task for its source — `tasks.priority = 1`, `tasks.origin_task_id = source`, the partial UNIQUE index on `origin_task_id` keeping **at most ONE auto follow-up per source** (a second observation on the same source appends its event + packet as before but creates no task). The follow-up is a genesis `Received` row — the human plan-approval gate is its proposal state; its seed event rides the dedup key `followup:{source_task}:{observed_sha}` (§6, §7). |
 | `CancelRequested` | Legal from **every** non-terminal state ⇒ `Cancelled` (terminal), bookkeeping fields cleared (§8). |
 
 Invalid combinations (e.g. `PlanApproved` while `Implementing`) return `TransitionError::Invalid` and are recorded
@@ -120,6 +120,12 @@ appropriate to the unchanged state (a fresh container, a fresh token per 11A §5
 a crashed daemon, an OOM-killed worker, or a `docker rm -f` all converge on "someone claims the lease, records
 `LeaseExpired`, and resumes the same step." `LeaseExpired` is idempotent under duplicate delivery via its
 `dedup_key` (§6).
+
+**Claim order is `priority DESC, id`** (`open_tasks`, the tick walk's entry list): the `tasks.priority` column
+(default 0; auto follow-ups from outcome regressions carry 1, §2) allocates the claim walk — a priority-1 row is
+claimed before the priority-0 backlog, and within equal priority the walk stays FIFO by id. The owner's
+2026-12-10 "finish in-flight first" decision is untouched: ordering only allocates leftover claim-cap credit at
+the claim boundary; in-flight rows keep their leases and finish their drives.
 
 ## 4. Interrupted ≠ failed
 
@@ -177,6 +183,10 @@ insert is ignored and the handler never runs twice. Consequence: side effects (�
 insert that actually appended, and `apply` never sees the same transition twice. Event handling is therefore
 idempotent without any handler keeping its own "seen" set.
 
+The auto follow-up task's genesis event rides the deterministic key `followup:{source_task}:{observed_sha}`
+(§2); the dedup that actually guards the side effect is the partial UNIQUE index on `tasks.origin_task_id` — a
+replayed observation collides at insert and creates nothing.
+
 ## 7. Idempotent side effects
 
 Side effects are dispatched after the transaction and are check-exists-before-create, so any replay lands on the
@@ -190,6 +200,9 @@ existing artifact:
   `PrCreated` with its number/head SHA), absent ⇒ create then re-verify. The head SHA from GitHub's response is
   what gets recorded — never a locally guessed SHA.
 - **Token mint**: per launch, revocable, file-mounted (11A §5) — minting twice is harmless; leaking once is not.
+- **Auto follow-up task create** (outcome regressions, §2): `create_followup_task` is check-exists-before-create
+  via the partial UNIQUE index on `tasks.origin_task_id` — a replayed observation (restart re-observation,
+  collided dedup append) lands on the existing artifact; at most one follow-up per source, ever.
 
 ## 8. Cancellation
 
