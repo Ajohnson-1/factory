@@ -9,3 +9,4 @@ pub mod plan;
 pub mod repo;
 pub mod state;
 pub mod tier;
+pub mod trust;
