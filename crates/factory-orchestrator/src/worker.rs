@@ -1818,6 +1818,28 @@ impl Worker {
                 )?;
                 continue;
             }
+            // Per-repo PR cap (backpressure): a repo sitting at its
+            // open-PR ceiling launches no NEW implementation work. The
+            // gate is on the Approved -> implementer launch (the step
+            // that opens a PR); review/merge (Watch) and planning (Plan)
+            // of existing rows run untouched, so the backlog keeps
+            // draining and the count can fall back under the cap. Rows
+            // already Implementing are not gated here — a launched
+            // implementer runs to completion — and open_pr_count folds
+            // them in, so the ceiling holds against simultaneous launches.
+            if row.state == TaskState::Approved {
+                let open = self.store.open_pr_count(&row.repo)?;
+                if open >= settings.pr_cap() {
+                    report.skipped += 1;
+                    writeln!(
+                        out,
+                        "task {id}: repo {} at PR cap ({open} >= {}); implementation launch deferred until it drains",
+                        row.repo,
+                        settings.pr_cap()
+                    )?;
+                    continue;
+                }
+            }
             let claimed = self.store.claim(id, &self.owner, self.lease_ttl_secs)?;
             if claimed && launch_eligible(row.state) {
                 // Credit is spent only by claims that CAN launch (see the
@@ -2790,6 +2812,7 @@ fn registry_settings(path: &Path) -> Settings {
         .unwrap_or(Settings {
             self_modification: false,
             max_parallel_tasks: None,
+            pr_cap: None,
         })
 }
 
