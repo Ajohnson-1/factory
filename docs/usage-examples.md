@@ -16,7 +16,7 @@ engineering plan is `RewritePlan.md`, the system map is
 | Deploy keys | `~/.ssh/factory_github_deploy_*` + `known_hosts` (compose mounts, ro) |
 | Repo registry | `config/repos.toml` — repos, checks, protected paths, reviewers, deploy targets |
 | LLM endpoint | `FACTORY_LLM_API_BASE` / `_MODEL` / `_KEY` (host `.env`; omlx) |
-| OpenJev decision model | omlx `192.168.0.126:8088/v1` (`/v1/systemone`) — DiscordMod moderation provider + eval/judge; bearer key shared with sushi |
+| OpenJev decision model | omlx `192.168.0.7:8088/v1` (`/v1/systemone`) — DiscordMod moderation provider + eval/judge; bearer key shared with sushi |
 
 Host rule: only docker, git, and the omp binary exist on the host. Every cargo
 invocation is a `make` target that shells into a container.
