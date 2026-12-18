@@ -1,0 +1,12 @@
+[package]
+name = "factory-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+factory-core.workspace = true
+factory-store = { path = "../factory-store" }
+factory-verify = { path = "../factory-verify" }
+serde_json.workspace = true

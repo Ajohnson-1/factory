@@ -521,6 +521,7 @@ dependencies = [
  "factory-store",
  "factory-tui",
  "factory-verify",
+ "factory-web",
  "serde_json",
  "tokio",
 ]
@@ -621,6 +622,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "toml",
 ]
 
 [[package]]
@@ -641,6 +643,17 @@ version = "0.1.0"
 dependencies = [
  "factory-core",
  "serde",
+]
+
+[[package]]
+name = "factory-web"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "factory-core",
+ "factory-store",
+ "factory-verify",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,0 +1,517 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>factory web</title>
+<!-- Self-contained: no external assets/CDN (the landing-page convention).
+     Polls every 10 s (Q8). Four views: Dashboard, Tasks, Completed,
+     Settings. Every metric block labels its source query/window. -->
+<style>
+  :root {
+    --bg: #10141a; --panel: #171d26; --line: #2a3342; --text: #d7dee8;
+    --dim: #8492a6; --accent: #6ab0ff; --ok: #7bc86c; --warn: #e5c07b;
+    --bad: #e06c75; --pending: #c678dd;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.45 ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  header { display: flex; gap: 1rem; align-items: baseline; padding: .8rem 1rem;
+           border-bottom: 1px solid var(--line); position: sticky; top: 0;
+           background: var(--bg); z-index: 5; }
+  header h1 { font-size: 1rem; margin: 0; color: var(--accent); }
+  header .sub { color: var(--dim); font-size: .8rem; }
+  nav { display: flex; gap: .25rem; margin-left: auto; }
+  nav button { background: none; border: 1px solid var(--line); color: var(--dim);
+               padding: .3rem .8rem; cursor: pointer; font: inherit; border-radius: 4px; }
+  nav button.active { color: var(--text); border-color: var(--accent); }
+  main { padding: 1rem; max-width: 1200px; margin: 0 auto; }
+  section { display: none; }
+  section.active { display: block; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+           gap: .8rem; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+          padding: .8rem; }
+  .card h2 { margin: 0 0 .2rem; font-size: .9rem; color: var(--accent); }
+  .card .src { color: var(--dim); font-size: .7rem; margin-bottom: .5rem;
+               word-break: break-all; }
+  .kv { display: flex; justify-content: space-between; gap: .5rem; padding: .12rem 0; }
+  .kv .k { color: var(--dim); }
+  table { border-collapse: collapse; width: 100%; font-size: .82rem; }
+  th, td { text-align: left; padding: .3rem .5rem; border-bottom: 1px solid var(--line);
+           vertical-align: top; }
+  th { color: var(--dim); font-weight: normal; white-space: nowrap; }
+  tr.clickable { cursor: pointer; }
+  tr.clickable:hover td { background: #1d2530; }
+  .badge { display: inline-block; padding: 0 .4rem; border-radius: 3px; font-size: .75rem;
+           border: 1px solid var(--line); white-space: nowrap; }
+  .b-ok { color: var(--ok); border-color: var(--ok); }
+  .b-bad { color: var(--bad); border-color: var(--bad); }
+  .b-warn { color: var(--warn); border-color: var(--warn); }
+  .b-pending { color: var(--pending); border-color: var(--pending); }
+  .b-dim { color: var(--dim); }
+  .alert { color: var(--bad); font-weight: bold; }
+  h3.section { color: var(--text); font-size: .9rem; margin: 1.2rem 0 .4rem; }
+  .filters { display: flex; gap: .5rem; flex-wrap: wrap; margin-bottom: .8rem; }
+  .filters input, .filters select {
+    background: var(--panel); border: 1px solid var(--line); color: var(--text);
+    padding: .25rem .5rem; font: inherit; border-radius: 4px; }
+  button.act { background: var(--panel); border: 1px solid var(--line); color: var(--text);
+               padding: .15rem .55rem; cursor: pointer; font: inherit; border-radius: 4px;
+               margin: .1rem; }
+  button.act:hover { border-color: var(--accent); }
+  button.act.danger:hover { border-color: var(--bad); color: var(--bad); }
+  #drawer { position: fixed; top: 0; right: 0; width: min(680px, 92vw); height: 100vh;
+            background: var(--panel); border-left: 1px solid var(--line); z-index: 10;
+            overflow-y: auto; padding: 1rem; display: none; }
+  #drawer.open { display: block; }
+  #drawer .close { float: right; }
+  .pre { white-space: pre-wrap; word-break: break-word; background: var(--bg);
+         border: 1px solid var(--line); border-radius: 4px; padding: .5rem;
+         font-size: .78rem; max-height: 240px; overflow-y: auto; }
+  .timeline div { border-bottom: 1px dotted var(--line); padding: .15rem 0;
+                  font-size: .78rem; }
+  .muted { color: var(--dim); }
+  .settings-row { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+  .settings-row input[type=text] { flex: 1; min-width: 180px; background: var(--bg);
+    border: 1px solid var(--line); color: var(--text); padding: .25rem .5rem;
+    font: inherit; border-radius: 4px; }
+  .settings-row textarea { flex: 1; min-width: 260px; min-height: 90px; background: var(--bg);
+    border: 1px solid var(--line); color: var(--text); padding: .4rem; font: inherit;
+    border-radius: 4px; }
+  .err { color: var(--bad); font-size: .78rem; white-space: pre-wrap; }
+  .okmsg { color: var(--ok); font-size: .78rem; }
+</style>
+</head>
+<body>
+<header>
+  <h1>factory</h1>
+  <span class="sub" id="poll-status">web interface — polls every 10 s</span>
+  <nav>
+    <button data-view="dashboard" class="active">Dashboard</button>
+    <button data-view="tasks">Tasks</button>
+    <button data-view="completed">Completed</button>
+    <button data-view="settings">Settings</button>
+  </nav>
+</header>
+<main>
+  <section id="view-dashboard" class="active"><div class="cards" id="dash-cards"></div></section>
+  <section id="view-tasks">
+    <h3 class="section">Pending — human-actionable</h3>
+    <div id="pending-table"></div>
+    <h3 class="section">Current — active tasks</h3>
+    <div id="current-table"></div>
+  </section>
+  <section id="view-completed">
+    <div class="filters">
+      <input id="f-repo" placeholder="repo">
+      <select id="f-tier">
+        <option value="">tier</option><option>Tier1</option><option>Tier2</option><option>Tier3</option>
+      </select>
+      <label class="muted">from <input id="f-from" type="date"></label>
+      <label class="muted">to <input id="f-to" type="date"></label>
+      <label class="muted"><input id="f-regressed" type="checkbox"> outcome-regressed only</label>
+      <input id="f-q" placeholder="search prompt / PR">
+      <button class="act" onclick="loadCompleted()">filter</button>
+    </div>
+    <div id="completed-table"></div>
+  </section>
+  <section id="view-settings">
+    <p class="muted">Saved values are <b>pending-restart</b>: the daemon materializes them into
+      the container-local baked paths at boot (Q3). The web service never writes
+      config/repos.toml, prompts/, or compose.yaml. Env values apply at daemon restart;
+      compose-structural values need a service recreation (operator action).</p>
+    <div id="settings-body"></div>
+    <h3 class="section">Audit history</h3>
+    <div id="audit-table"></div>
+  </section>
+</main>
+<aside id="drawer"></aside>
+<script>
+"use strict";
+const $ = (sel) => document.querySelector(sel);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
+  (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const POLL_MS = 10000; // Q8
+
+let currentView = "dashboard";
+let drawerTask = null;
+
+async function api(path, opts) {
+  const res = await fetch(path, opts);
+  let body = null;
+  try { body = await res.json(); } catch (_) { /* non-JSON */ }
+  if (!res.ok) {
+    throw new Error((body && body.error) || ("HTTP " + res.status));
+  }
+  return body;
+}
+
+function age(secs) {
+  if (secs == null) return "";
+  secs = Number(secs);
+  if (secs < 60) return secs + "s";
+  if (secs < 3600) return Math.floor(secs / 60) + "m";
+  if (secs < 86400) return Math.floor(secs / 3600) + "h";
+  return Math.floor(secs / 86400) + "d";
+}
+
+function stateBadge(state) {
+  const cls = state === "Escalated" || state === "HumanTakeover" ? "b-warn"
+    : state === "AwaitingPlanApproval" || state === "AwaitingAnswer" || state === "AwaitingMerge"
+      ? "b-pending" : "b-dim";
+  return `<span class="badge ${cls}">${esc(state)}</span>`;
+}
+
+function tri(v) {
+  if (v === true) return '<span class="badge b-ok">yes</span>';
+  if (v === false) return '<span class="badge b-bad">no</span>';
+  return '<span class="badge b-dim">—</span>';
+}
+
+// ---- views -----------------------------------------------------------------
+
+function setView(name) {
+  currentView = name;
+  document.querySelectorAll("nav button").forEach((b) =>
+    b.classList.toggle("active", b.dataset.view === name));
+  document.querySelectorAll("main section").forEach((s) =>
+    s.classList.toggle("active", s.id === "view-" + name));
+  refresh();
+}
+document.querySelectorAll("nav button").forEach((b) =>
+  b.addEventListener("click", () => setView(b.dataset.view)));
+
+async function refresh() {
+  try {
+    if (currentView === "dashboard") await loadDashboard();
+    else if (currentView === "tasks") await loadTasks();
+    else if (currentView === "completed") await loadCompleted();
+    else if (currentView === "settings") await loadSettings();
+    if (drawerTask != null) await openDrawer(drawerTask, true);
+    $("#poll-status").textContent = "updated " + new Date().toLocaleTimeString();
+  } catch (e) {
+    $("#poll-status").textContent = "poll error: " + e.message;
+  }
+}
+
+// ---- dashboard ----------------------------------------------------------------
+
+function card(title, src, inner) {
+  return `<div class="card"><h2>${esc(title)}</h2><div class="src">${esc(src)}</div>${inner}</div>`;
+}
+function kv(k, v) { return `<div class="kv"><span class="k">${esc(k)}</span><span>${v}</span></div>`; }
+
+async function loadDashboard() {
+  const m = await api("/api/metrics");
+  const cards = [];
+  const tp = m.throughput;
+  cards.push(card("Throughput — merges per window", tp.source,
+    kv("total (" + tp.window_days + "d)", `<b>${tp.total}</b>`) +
+    kv("target", "&ge; " + tp.target_in_window + " per " + tp.window_days + " days") +
+    (tp.per_repo.length
+      ? tp.per_repo.map((r) => kv(r.repo, r.merged)).join("")
+      : '<div class="muted">no merges in the window</div>')));
+  const oc = m.outcomes;
+  cards.push(card("Outcome regressions", oc.source,
+    kv("merged", oc.merged) + kv("regressed", `<b>${oc.regressed}</b>`) +
+    kv("watch window", oc.watched_days + "d")));
+  const dr = m.drift;
+  cards.push(card("Scope drift per repo", dr.source,
+    dr.per_repo.length ? dr.per_repo.map((d) =>
+      kv(d.repo, `${d.drifted}/${d.total} (${(d.rate * 100).toFixed(0)}% vs ${d.threshold}` +
+        (d.warn ? ') <span class="badge b-warn">warn</span>' : ")"))).join("")
+      : '<div class="muted">no tasks</div>'));
+  const oh = m.overhead;
+  cards.push(card("Verification overhead per tier", oh.source,
+    oh.rows.length ? oh.rows.map((o) =>
+      kv("tier " + o.tier,
+        `${o.verification_tokens}/${o.implementation_tokens} tokens (ratio ${o.ratio.toFixed(1)}, ` +
+        `ceiling ${o.threshold}) ` + (o.alert ? '<span class="alert">OVERHEAD-ALERT</span>' : ""))
+    ).join("") : '<div class="muted">no usage yet</div>'));
+  const us = m.usage;
+  cards.push(card("Usage by role", us.source,
+    us.by_role.length ? us.by_role.map((r) =>
+      kv(r.name, `${r.tokens} tokens / ${r.tool_calls} calls / ${r.runs} runs`)).join("")
+      : '<div class="muted">no runs yet</div>'));
+  cards.push(card("Usage by tier", us.source,
+    us.by_tier.length ? us.by_tier.map((r) =>
+      kv(r.name, `${r.tokens} tokens / ${r.runs} runs`)).join("")
+      : '<div class="muted">no tiered usage yet</div>'));
+  const j = m.judge;
+  cards.push(card("Judge / eval", "newest eval/judge-report-*.tsv under the checkout mount (ro)",
+    j.available
+      ? kv("file", esc(j.file)) + kv("timestamp", esc(j.timestamp)) +
+        kv("rows", j.rows) + kv("model", esc(j.model)) +
+        kv("mean quality", j.mean_quality ?? "no data") +
+        kv("mean plan_accuracy", j.mean_plan_accuracy ?? "no data") +
+        kv("mean regression_risk", j.mean_regression_risk ?? "no data") +
+        kv("verdicts", Object.entries(j.verdicts || {}).map(([v, n]) => esc(v) + ":" + n).join(", ") || "—")
+      : '<div class="muted">' + esc(j.message || "no data") + "</div>"));
+  const es = m.escalations;
+  cards.push(card("Escalations / anomalies", es.source,
+    es.open.length ? es.open.map((e) =>
+      kv("task " + e.task_id + " (" + esc(e.state) + ")", esc(e.reason) + " — " + esc(e.summary))).join("")
+      : '<div class="muted">no open escalations</div>') +
+    kv("daemon stop latch", es.stop_requested == null ? "not requested"
+      : (es.stop_requested ? '<span class="alert">force stop pending</span>' : "graceful stop pending")));
+  $("#dash-cards").innerHTML = cards.join("");
+}
+
+// ---- tasks -----------------------------------------------------------------
+
+function taskTable(tasks, withActions) {
+  if (!tasks.length) return '<div class="muted">none</div>';
+  const rows = tasks.map((t) => `
+    <tr class="clickable" onclick="openDrawer(${t.id})">
+      <td>${t.id}</td><td>${esc(t.repo)}</td><td>${esc(t.tier ?? "-")}</td>
+      <td>${stateBadge(t.state)} <span class="muted">${age(t.state_age_secs)}</span></td>
+      <td>${esc(t.head_sha ?? "-")}</td>
+      <td>${tri(t.ci_green)}</td><td>${tri(t.reviewers_approved)}</td>
+      <td>${t.blocking_findings ?? "—"}</td>
+      <td>${tri(t.merge_ready)}${t.regressed ? ' <span class="badge b-bad">regressed</span>' : ""}</td>
+      <td>${t.pr_url ? `<a href="${esc(t.pr_url)}" onclick="event.stopPropagation()">${esc(t.pr_url)}</a>` : "-"}</td>
+    </tr>`).join("");
+  return `<table><thead><tr><th>id</th><th>repo</th><th>tier</th><th>state</th>
+    <th>head</th><th>ci</th><th>review</th><th>blocking</th><th>merge</th><th>pr</th></tr></thead>
+    <tbody>${rows}</tbody></table>`;
+}
+
+async function loadTasks() {
+  const [pending, current] = await Promise.all([
+    api("/api/tasks?view=pending"), api("/api/tasks?view=current"),
+  ]);
+  $("#pending-table").innerHTML = taskTable(pending.tasks);
+  $("#current-table").innerHTML = taskTable(current.tasks);
+}
+
+async function loadCompleted() {
+  const params = new URLSearchParams({ view: "terminal" });
+  const repo = $("#f-repo").value.trim(); if (repo) params.set("repo", repo);
+  const tier = $("#f-tier").value; if (tier) params.set("tier", tier);
+  const from = $("#f-from").value; if (from) params.set("from", from);
+  const to = $("#f-to").value; if (to) params.set("to", to);
+  const q = $("#f-q").value.trim(); if (q) params.set("q", q);
+  if ($("#f-regressed").checked) params.set("regressed", "true");
+  const res = await api("/api/tasks?" + params.toString());
+  $("#completed-table").innerHTML = taskTable(res.tasks);
+}
+
+// ---- drawer (task detail + actions) -----------------------------------------
+
+async function openDrawer(id, silent) {
+  drawerTask = id;
+  let d;
+  try { d = await api("/api/tasks/" + id); }
+  catch (e) { if (!silent) $("#drawer").innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
+  const t = d.row;
+  const verbs = (d.verbs || []).map((v) => {
+    const danger = v === "cancel" || v === "escalate_abandon";
+    const extra = v === "answer" ? `prompt("answer for task ${id}:")` :
+      `confirm("${v} task ${id}?")`;
+    return `<button class="act ${danger ? "danger" : ""}"
+      onclick="runAction(${id}, '${v}', ${v === "answer" ? "true" : "false"})">${v}</button>`;
+  }).join("");
+  const findings = (d.findings || []).map((f) => `
+    <div class="kv"><span class="k">#${f.id} ${esc(f.reviewer)} ${esc(f.file)}:${f.line}</span>
+    <span>${esc(f.severity)}/${esc(f.class)} — ${esc(f.rationale)}
+    ${f.class !== "false_positive" ? `<button class="act" onclick="overrideFinding(${id}, ${f.id})">false-positive</button>` : ""}
+    </span></div>`).join("") || '<div class="muted">none</div>';
+  const escalations = (d.escalations || []).map((e) =>
+    `<div class="kv"><span class="k">${esc(e.reason)}</span><span>${esc(e.summary)}</span></div>`).join("")
+    || '<div class="muted">none</div>';
+  const outcome = (d.outcome_packets || []).map((p) =>
+    `<div class="kv"><span class="k">${esc(p.observed_sha)}</span><span>${esc(p.summary)} <span class="muted">${esc(p.at)}</span></span></div>`).join("");
+  const runs = (d.runs || []).map((r) =>
+    `<div class="kv"><span class="k">${esc(r.role)} #${r.attempt} ${esc(r.status)}</span>
+     <span>${r.tokens ?? "?"} tokens ${r.trace_path ? "· " + esc(r.trace_path) : ""}</span></div>`).join("")
+    || '<div class="muted">none</div>';
+  const answers = (d.answers || []).map((a) =>
+    `<div class="kv"><span class="k">${esc(a.question) || "(answer)"}</span><span>${esc(a.answer)}</span></div>`).join("");
+  const timeline = (d.timeline || []).map((e) =>
+    `<div><span class="muted">#${e.seq} ${esc(e.at)}</span> ${esc(e.event.type)}
+     <span class="muted">${esc(e.dedup_key)}</span></div>`).join("");
+  const plans = (d.plans || []).map((p) =>
+    `<div class="kv"><span class="k">v${p.id} ${esc(p.hash.slice(0, 12))} ${esc(p.tier)}${
+      d.approved_plan && d.approved_plan.id === p.id ? " <span class='badge b-ok'>approved</span>" : ""}</span></div>`).join("")
+    || '<div class="muted">none</div>';
+  $("#drawer").innerHTML = `
+    <button class="act close" onclick="closeDrawer()">close</button>
+    <h2>task ${t.id} — ${esc(t.repo)} ${stateBadge(t.state)}</h2>
+    <div class="muted">tier ${esc(t.tier ?? "-")} · head ${esc(t.head_sha ?? "-")} ·
+      ci ${tri(t.ci_green)} · review ${tri(t.reviewers_approved)} ·
+      blocking ${t.blocking_findings ?? "—"} · merge ${tri(t.merge_ready)}
+      ${t.regressed ? '· <span class="badge b-bad">outcome-regressed</span>' : ""}</div>
+    <div style="margin:.5rem 0">${verbs || '<span class="muted">no actions from this state</span>'}</div>
+    <div id="action-msg"></div>
+    <h3 class="section">Prompt</h3><div class="pre">${esc(d.prompt)}</div>
+    <h3 class="section">Plans</h3>${plans}
+    <h3 class="section">Findings</h3>${findings}
+    <h3 class="section">Escalations</h3>${escalations}
+    ${outcome ? `<h3 class="section">Outcome regression packets</h3>${outcome}` : ""}
+    <h3 class="section">Runs</h3>${runs}
+    ${answers ? `<h3 class="section">Answers</h3>${answers}` : ""}
+    ${d.latest_escalation ? `<h3 class="section">Latest escalation</h3><div class="pre">${esc(d.latest_escalation)}</div>` : ""}
+    <h3 class="section">Event timeline</h3><div class="timeline">${timeline}</div>`;
+  $("#drawer").classList.add("open");
+}
+
+function closeDrawer() { drawerTask = null; $("#drawer").classList.remove("open"); }
+
+async function runAction(id, verb, askText) {
+  let body = { verb };
+  if (askText) {
+    const text = window.prompt("answer for task " + id + ":");
+    if (text == null || !text.trim()) return;
+    body.text = text;
+  } else if (!window.confirm(verb + " task " + id + "?")) {
+    return;
+  }
+  try {
+    const res = await api(`/api/tasks/${id}/actions`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    $("#action-msg").innerHTML = `<div class="okmsg">${esc(JSON.stringify(res))}</div>`;
+  } catch (e) {
+    $("#action-msg").innerHTML = `<div class="err">${esc(e.message)}</div>`;
+  }
+  setTimeout(() => { openDrawer(id, true); }, 400);
+}
+
+async function overrideFinding(id, fid) {
+  if (!window.confirm(`reclassify finding ${fid} as false-positive?`)) return;
+  try {
+    await api(`/api/tasks/${id}/actions`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ verb: "finding_override", finding_id: fid }),
+    });
+    openDrawer(id, true);
+  } catch (e) {
+    $("#action-msg").innerHTML = `<div class="err">${esc(e.message)}</div>`;
+  }
+}
+
+// ---- settings ----------------------------------------------------------------
+
+let settingsData = null;
+
+async function loadSettings() {
+  settingsData = await api("/api/settings");
+  const s = settingsData;
+  const snapLabel = s.snapshot_applied_at
+    ? "effective = daemon boot snapshot (" + esc(s.snapshot_applied_at) + ")"
+    : "effective = seed baseline (daemon has not booted yet)";
+  const pendingMap = {};
+  for (const p of s.pending) pendingMap[p.category + "|" + p.key] = p;
+  const driftMap = {};
+  for (const d of s.drift) driftMap[d.category + "|" + d.key] = d;
+  const seedMap = {};
+  for (const r of s.seed) seedMap[r.category + "|" + r.key] = r.value;
+
+  const sections = { global: "Global [settings]", repo: "Per-repo knobs", prompt: "Prompts", env: "Compose / env" };
+  let html = `<p class="muted">${snapLabel} · pending values apply at daemon restart (Q3)</p>`;
+  for (const cat of s.categories) {
+    const keys = new Set();
+    for (const r of s.seed) if (r.category === cat) keys.add(r.key);
+    for (const p of s.pending) if (p.category === cat) keys.add(p.key);
+    html += `<div class="card" style="margin-bottom:.8rem"><h2>${esc(sections[cat] || cat)}</h2>`;
+    if (!keys.size) html += '<div class="muted">no keys' +
+      (cat === "env" ? " — env starts empty (no file seed exists for it)" : "") + "</div>";
+    for (const key of [...keys].sort()) {
+      const seedVal = seedMap[cat + "|" + key] ?? null;
+      const pend = pendingMap[cat + "|" + key] || null;
+      const driftEntry = s.drift.find(
+        (d) => d.category === cat && d.key === key
+      );
+      const isDrift = !!driftEntry;
+      // Effective = what runs now: the boot snapshot (or seed) — NOT the
+      // pending value; the badge says "pending restart" when they differ.
+      const effectiveShown = pend
+        ? (driftEntry ? (driftEntry.effective ?? "(default)") : pend.value)
+        : (seedVal ?? "(default)");
+      const input = cat === "prompt"
+        ? `<textarea id="set-${cat}-${esc(key).replace(/\W/g, "_")}" data-cat="${cat}" data-key="${esc(key)}">${esc(pend ? pend.value : (seedVal ?? ""))}</textarea>`
+        : `<input type="text" id="set-${cat}-${esc(key).replace(/\W/g, "_")}" data-cat="${cat}" data-key="${esc(key)}" value="${esc(pend ? pend.value : (seedVal ?? ""))}">`;
+      html += `<div class="settings-row" style="margin:.4rem 0">
+        <span style="min-width:220px">${esc(key)}</span>
+        <span class="muted" style="min-width:140px">effective: ${esc(String(effectiveShown))}</span>
+        ${isDrift ? '<span class="badge b-pending">pending restart</span>' : ""}
+        ${input}
+        <button class="act" onclick="saveSetting('${cat}', '${esc(key)}')">save</button>
+        <button class="act" onclick="rollbackSetting('${cat}', '${esc(key)}', 'seed')">rollback → seed</button>
+        <span class="muted" id="msg-${cat}-${esc(key).replace(/\W/g, "_")}"></span>
+      </div>`;
+    }
+    html += "</div>";
+  }
+  $("#settings-body").innerHTML = html;
+
+  const auditRows = (s.audit || [])
+    .map(
+      (a) => `
+    <tr><td>#${a.id}</td><td>${esc(a.at)}</td><td>${esc(a.actor)}</td>
+    <td>${esc(a.category)}/${esc(a.key)}</td>
+    <td>${esc(a.old_value ?? "(none)")}</td><td>${esc(a.new_value ?? "(cleared)")}</td>
+    <td><button class="act" onclick="rollbackAudit('${esc(a.category)}', '${esc(a.key)}', ${a.id})">rollback → this</button></td></tr>`
+    )
+    .join("");
+  $("#audit-table").innerHTML = auditRows
+    ? `<table><thead><tr><th>id</th><th>at</th><th>actor</th><th>key</th><th>old</th><th>new</th></tr></thead><tbody>${auditRows}</tbody></table>`
+    : '<div class="muted">no audit rows</div>';
+}
+
+function settingEl(cat, key) {
+  return document.getElementById(`set-${cat}-${key.replace(/\W/g, "_")}`);
+}
+
+async function saveSetting(cat, key) {
+  const el = settingEl(cat, key);
+  const msg = document.getElementById(`msg-${cat}-${key.replace(/\W/g, "_")}`);
+  try {
+    await api(`/api/settings/${cat}/${encodeURIComponent(key)}`, {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ value: el.value }),
+    });
+    msg.innerHTML = '<span class="okmsg">saved — pending restart</span>';
+    loadSettings();
+  } catch (e) {
+    msg.innerHTML = `<span class="err">${esc(e.message)}</span>`;
+  }
+}
+
+async function rollbackSetting(cat, key, to) {
+  if (!window.confirm(`rollback ${cat}/${key} (to ${to})? (pending-restart semantics)`)) return;
+  try {
+    await api(`/api/settings/${cat}/${encodeURIComponent(key)}/rollback`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ to }),
+    });
+    loadSettings();
+  } catch (e) {
+    const msg = document.getElementById(`msg-${cat}-${key.replace(/\W/g, "_")}`);
+    if (msg) msg.innerHTML = `<span class="err">${esc(e.message)}</span>`;
+  }
+}
+
+async function rollbackAudit(cat, key, auditId) {
+  if (!window.confirm(`rollback ${cat}/${key} to audit revision #${auditId}? (pending-restart semantics)`)) return;
+  try {
+    await api(`/api/settings/${cat}/${encodeURIComponent(key)}/rollback`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ to: "audit", id: auditId }),
+    });
+    loadSettings();
+  } catch (e) {
+    const msg = document.getElementById(`msg-${cat}-${key.replace(/\W/g, "_")}`);
+    if (msg) msg.innerHTML = `<span class="err">${esc(e.message)}</span>`;
+  }
+}
+
+// ---- boot --------------------------------------------------------------------
+
+setInterval(refresh, POLL_MS);
+refresh();
+</script>
+</body>
+</html>
