@@ -1,4 +1,4 @@
-<!-- factory task 47 · plan-hash bfab86cc09bd6f83765074967f4ff1a9d184aff86a08a535a11b831ebabed1fe · tier Tier3 -->
+<!-- factory task 47 · plan-hash d3ea70c23697551533928142877dbee7f0785f1b6b2ff3038b1be51430bb91b9 · tier Tier3 -->
 
 # Add human-alignment labeling pack and judge TPR/TNR report
 
@@ -147,4 +147,13 @@ Still needs a human (stated precisely, per the task):
 ## Scope extension (approved drift)
 
 - `pr-assets/human-alignment/alignment-loop.svg`
+
+## Protected paths touched
+
+- `Makefile`
+- `crates/factory-store/src/sqlite.rs`
+
+Protected paths: Makefile, crates/factory-store/**
+
+The implementation touched these registry-protected paths without a declaration in the approved plan version. The approval binding is revoked for the delta (11A §3); this version is forced to Tier3 — protected-path changes are hard to reverse (8A §4) and ride the forced-rollback policy. Approving it approves exactly the files named above.
 

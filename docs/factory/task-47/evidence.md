@@ -1,31 +1,33 @@
-<!-- factory task 47 · plan-hash bfab86cc09bd6f83765074967f4ff1a9d184aff86a08a535a11b831ebabed1fe -->
+<!-- factory task 47 · plan-hash d3ea70c23697551533928142877dbee7f0785f1b6b2ff3038b1be51430bb91b9 -->
 
 # Implementation evidence
 
 ## Evidence
 
-Gates re-run this session: (1) `python3 scripts/test_judge_alignment.py` → 'Ran 37 tests in 0.183s OK' exit 0 (35 committed + 2 new: test_reseed_of_unchanged_export_is_byte_stable, test_changed_seed_content_gets_a_fresh_timestamp). (2) `python3 scripts/judge_alignment.py seed eval/laya-x.jsonl` → '4 machine regression_risk row(s) — 1 FAIL (observed regression), 3 PASS clean, 0 provisional'; '0 human reclassified FP label(s); 0 reviewer-self-filed FP excluded'; then `git diff --quiet eval/alignment/labels.jsonl` → clean (byte-stable re-seed; without the patch this probe showed 4 changed lines — the defect). (3) `cargo test --workspace` → 'passed=586 failed=0' exit 0, four consecutive clean full runs plus 2 standalone factory-tui runs; the first background run showed one factory-tui test 'FAILED. 44 passed; 1 failed' whose name was not captured — not reproduced in 5 subsequent runs (load flake). No docker in container (as tasks 44/53): make test == cargo test --workspace, run directly. (4) `OPENJEV_BASE_URL=http://127.0.0.1:9 python3 scripts/judge_alignment.py report eval/laya-x.jsonl` → exit 2, 'error: OpenJev endpoint unreachable at http://127.0.0.1:9/models: <urlopen error [Errno 111] Connection refused>' (fail-soft pre-flight pinned). (5) kappa with 0 human rows → backlog list, exit 0; pack → pack-cecfcb252889.md + inbox TSV, prints '10/100 (10%) in this export'; ingest matrix: bad label exit 1, duplicate exit 1, missing --labeler exit 2, valid row appended with labeler provenance (reverted). Blocker evidence: `git add` → 'error: insufficient permission for adding an object to repository database /home/factory/factory/.git/objects'; eval commit bridge → 'git apply write blob: Could not create named temp file in /home/factory/factory/.git/worktrees/task-47/../../objects'; `touch` into .git/objects and .git/refs/heads/factory → EACCES; `setpriv --reuid 1000` → 'setresuid failed: Operation not permitted'; /proc/self/uid_map = '0 100000 65536', CapEff all-zero; no /var/run/docker.sock. Would NOT catch: a live /systemone round trip (endpoint unreachable from here; pre-flight exit-2 is the pinned offline behavior) and the judge's 2-criteria choice answer shape (first operator run detects; fallback documented). Core fix hunk (full 3-file patch in Trilium AY9NC4lSOHwi): +def _carry_stable_labeled_at(new_rows, existing_rows, key_fields, kind=None): identical-except-labeled_at rows keep old timestamp; cmd_seed applies it to machine rows (task_id+question, kind='machine') and finding rows (task_id+finding_id) before write_jsonl.
+python3 scripts/test_judge_alignment.py -> 'Ran 37 tests ... OK' (exit 0; covers split determinism, seed matrix incl. byte-stable re-seed, kappa known-value + machine exclusion, metric math incl. zero-denominator n/a + Wilson bounds, ingest validation, pack fields). Seed on committed export: 'seed: 4 machine regression_risk row(s) - 1 FAIL (observed regression), 3 PASS clean, 0 provisional'; labels.jsonl md5 c6588f5d87cbaa3ab15711cddc249b8e identical before and after a second seed run; git status --short empty. Offline report: 'python3 scripts/judge_alignment.py report eval/laya-x.jsonl --split test' -> exit 2, 'error: OpenJev endpoint unreachable at http://192.168.0.126:8088/v1/models' (fail-soft pre-flight is the pinned offline behavior). pack -> exit 0, writes packets/pack-cecfcb252889.md + inbox-cecfcb252889.tsv, prints '10/100 (10%) ... missing 26 of 30 slots'. kappa with zero human rows -> backlog message, exit 0. cargo test --workspace -> 583 passed, 0 failed across 12 crates (factory_store 67 incl. findings_all_with_reclass_roundtrips_the_actor_stamp ... ok; factory-cli 19 incl. cmd_export_writes_one_parseable_line_per_task ... ok which asserts reclassified_by key ships; factory_tui 45 unchanged). Code grep: label_kind "human" written only in seed reclassification extraction and ingest; report/kappa read-only. pr-assets/human-alignment/alignment-loop.svg parses as valid XML. Would NOT catch: live-endpoint judge behavior (2-criteria choice acceptance, digest framing) — unreachable from this environment, so the HTTP call path is exercised only by its pinned exit-2 pre-flight and the unit-tested metric core; operator-facing docker target not dry-run (no make/docker in this container).
 
 ## Risk
 
-Committed state (5caa59b) worst case: additive 'reclassified_by' key per finding row in export (judge_openjev summarize_findings unaffected; factory-tui untouched — findings_all signature preserved); alignment machinery is informational, never gates a factory run; 4 committed machine labels are outcome-sensor ground truth, human-overridable. Without the hardening patch: an operator `seed` re-run after export refresh rewrites labeled_at on tracked labels.jsonl → dirty tree after a legitimate action (self-driver dirty-check trips); row-set content stays correct, metrics unaffected. Hardening patch worst case: carryover keyed on (task_id,question)/(task_id,finding_id) — a hand-edited existing machine row differing in ANY other field correctly gets a fresh timestamp, so stale-timestamp exposure is nil; tests pin both branches.
+Additive surface only: new store method, one new JSON key in export rows, new scripts + eval/alignment inputs, Makefile target. Worst case if shipped: a math bug in seed/report produces misleading alignment metrics — metrics are informational and never gating (documented in README/usage-examples), and every report pins sha256 + rubric version so a bad reading is attributable; no runtime path of the daemon, judge instrument (judge_openjev.py untouched), or TUI changes behavior. Export rows gain a key — consumers parse by key, additive-safe.
 
 ## How to revert
 
-Nothing to revert for 5caa59b (additive operator tooling; no deployment, config flip, or feature flag). If the hardening patch is applied host-side and later causes trouble: `git revert <new factory(task-47) commit>`, or restore the three files: `git checkout 5caa59b -- scripts/judge_alignment.py scripts/test_judge_alignment.py eval/alignment/README.md`. Deleting eval/alignment/labels.jsonl + the two scripts removes the alignment leg entirely.
+Revert the two branch commits on factory/task-47: git revert 39cb4fc 5caa59b (or drop the PR merge commit); the change is self-contained in those commits — no config flip, no feature flag needed.
 
 ## Visual evidence
 
 ```mermaid
-flowchart LR
-  E[factory export laya<br/>operator refresh] --> S[seed<br/>machine ground truth<br/>12A outcome sensor]
-  E --> P[pack<br/>worksheet + inbox TSV]
-  S --> L[(labels.jsonl<br/>4 machine rows:<br/>t7 FAIL w/ observed_sha<br/>t1/3/9 PASS)]
-  P --> H[HUMAN labels<br/>quality/plan_accuracy 100% human]
-  H --> I[ingest --labeler<br/>append-only human rows]
-  I --> L
-  L --> K[kappa<br/>Cohen's k, human rows only<br/>>0.6 acceptable, >0.8 strong]
-  L --> R[report --split test<br/>live judge, binary PASS/FAIL<br/>TPR/TNR/precision/recall/F1<br/>Wilson 95% + pins + exit-2 pre-flight]
-  R --> G[gate evidence per question<br/>caveat: digest leaks labels until G1]
+graph LR
+  E[factory export laya] --> P[judge_alignment.py pack]
+  P --> H[human labels PASS/FAIL per mode]
+  H --> I[ingest -> labels.jsonl human rows]
+  E --> S[seed -> machine rows + FP rows]
+  I --> K[kappa Cohen's kappa]
+  S --> K
+  I --> R[report live judge binary questions test split]
+  S --> R
+  R --> G[TPR/TNR/precision/recall per question]
 ```
+
+![Committed alignment-loop diagram (same loop, rendered SVG)](https://github.com/Ajohnson-1/factory/raw/factory/task-47/docs/factory/task-47/images/alignment-loop.svg)
 
