@@ -8,7 +8,15 @@ RUST_IMAGE ?= factory-runner-rust:local
 TARGET_VOL ?= factory-cargo-target
 REGISTRY_VOL ?= factory-cargo-registry
 
+# Run as the host user: the workspace is mounted rw, and `cargo fmt` REWRITES
+# files — as root (the image default) every reformatted file lands root:root
+# on the host and breaks host-side edits (the 2026-12-18 foreman-session
+# incident: the gates kept re-rooting the tree; the journal script already
+# pins -u the same way). The cargo cache volumes are chowned to the host uid
+# once (a root `docker run` does it without host root).
 CARGO := $(DOCKER) run --rm \
+	-u $(shell id -u):$(shell id -g) \
+	-e HOME=/tmp \
 	-v $(CURDIR):/w -w /w \
 	-v $(TARGET_VOL):/w/target \
 	-v $(REGISTRY_VOL):/usr/local/cargo/registry \

@@ -4518,6 +4518,14 @@ secrets = []
             .expect("models mode");
         std::env::set_var("FACTORY_OMP_CONFIG", &cfg_src);
         std::env::set_var("FACTORY_OMP_MODELS", &models_src);
+        // The memories root defaults to the HOST path
+        // (/home/factory/.omp/agent/memories) and `agent_mounts`
+        // create_dir_all's it — only a root process can create that
+        // chain, so the non-root gate container (Makefile CARGO runs as
+        // the host user) failed here. Override to the temp fixture: the
+        // test's own contract is "works on CI, where /home/factory does
+        // not exist".
+        std::env::set_var("FACTORY_OMP_MEMORIES", dir.join("memories"));
         let traces = dir.join("traces");
         let mounts = agent_mounts(&traces, 99).expect("mounts");
         let shape: Vec<(String, bool)> = mounts
