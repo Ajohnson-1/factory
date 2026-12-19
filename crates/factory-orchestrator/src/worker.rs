@@ -367,9 +367,15 @@ fn drive_plan_cycle(
     let attempt = d.store.next_attempt(task_id, "planner")?;
     // Same budget discipline as the interactive loop: planner cycles are
     // capped; exhaustion is a budget failure, which `apply` routes to
-    // Escalated from `Planning`.
-    if attempt > MAX_PLAN_CYCLES * 2 {
-        d.store.record(
+    // Escalated from `Planning`. The cap is per episode: every human
+    // `EscalationResume` grants a fresh budget (task 43 — see
+    // `planner_cycle_budget`). The cap-hit attempt is unique per episode
+    // (the counter advances with the cycles each episode launches), so
+    // the dedup key pins one event per real cap and a resumed row can
+    // escalate again; a collided append (racing/replayed tick) appends
+    // nothing and prints nothing.
+    if attempt > planner_cycle_budget(&d.store.replay(task_id)?) {
+        let appended = d.store.record(
             task_id,
             &TaskEvent::AgentRunFailed {
                 run_id: format!("factory-task{task_id}-planner-{attempt}"),
@@ -377,7 +383,9 @@ fn drive_plan_cycle(
             },
             &format!("planner_budget:{task_id}:{attempt}"),
         )?;
-        writeln!(o, "task {task_id}: planner cycle cap reached — escalated")?;
+        if appended {
+            writeln!(o, "task {task_id}: planner cycle cap reached — escalated")?;
+        }
         return Ok(StepOutcome::Escalated);
     }
     // `apply` takes the plan outcomes only from `Planning`: the interactive
@@ -706,6 +714,25 @@ pub const INFRA_FAULT_BOUND: usize = 5;
 /// collides and stays quiet.
 pub(crate) fn replay_tail_seq(events: &[Recorded]) -> i64 {
     events.last().map(|r| r.seq).unwrap_or(0)
+}
+
+/// The planner cycle budget for ONE daemon planning episode (task 43,
+/// 2026-12-18): `MAX_PLAN_CYCLES * 2` cycles, one fresh budget per human
+/// `EscalationResume` in the row's log. The all-time cap this replaces
+/// froze the attempt counter at the cap — the cap check precedes the
+/// launch, so a resumed row never created the run rows that advance it —
+/// and the budget event pinned on its dedup key: the resumed row re-hit
+/// the spent cap every tick, the collided append never re-escalated, and
+/// the row livelocked in `Planning` while the log claimed "escalated".
+/// The resume is the human valve (the same discipline the infra bound
+/// uses — resume cuts the streak); derived from the replay, never a side
+/// counter.
+pub fn planner_cycle_budget(events: &[Recorded]) -> u64 {
+    let resumes = events
+        .iter()
+        .filter(|r| matches!(r.event, TaskEvent::EscalationResume))
+        .count();
+    MAX_PLAN_CYCLES * 2 * (1 + resumes as u64)
 }
 
 /// The bound check, after an Infrastructure failure was recorded: at/above
@@ -3172,6 +3199,288 @@ mod tests {
             .is_err());
         assert_eq!(store.project(id2).expect("proj").state, TaskState::Received);
         clean(&db_path);
+    }
+
+    /// A minimal registry for the planner budget tests: `drive_plan_cycle`
+    /// passes `cfg` only to `planner_once`, and the tests below fail on the
+    /// empty prompts dir before any launch, so the content is irrelevant —
+    /// it only has to parse.
+    const PLAN_REGISTRY: &str = r#"
+[[repos]]
+name = "planrepo"
+github = { owner = "AJohnson-1", repo = "planrepo" }
+checkout = "/checkout"
+base_branch = "master"
+runner_image = "factory-runner-rust:local"
+checks = []
+protected_paths = []
+env_allowlist = []
+worktrees_root = "/worktrees"
+required_checks = []
+reviewers = ["correctness"]
+registries = []
+egress_allow = []
+secrets = []
+is_factory = false
+"#;
+
+    /// A `Planning` row that already spent `spent` planner cycles (run
+    /// rows) — the task-43 (2026-12-18) shape.
+    fn planner_row(store: &Store, spent: u64, tag: &str) -> u64 {
+        let id = store
+            .create_task("testing the run feature", "planrepo")
+            .expect("create");
+        store
+            .record(
+                id,
+                &TaskEvent::PlanningStarted {
+                    run_id: format!("factory-task{id}-planner-1"),
+                },
+                &format!("ps:{id}"),
+            )
+            .expect("planning");
+        for attempt in 1..=spent {
+            store
+                .start_run(
+                    id,
+                    &format!("factory-task{id}-planner-{attempt}"),
+                    attempt,
+                    "planner",
+                )
+                .expect("run row");
+        }
+        assert_eq!(
+            store.project(id).expect("proj").state,
+            TaskState::Planning,
+            "{tag}: setup leaves the row in Planning"
+        );
+        id
+    }
+
+    /// The `Deps` for the planner-budget drives. The empty prompts dir is
+    /// the launch guard: `planner_once` reads the role prompt before
+    /// anything else, so the unit tests never touch docker — a drive that
+    /// reaches the launch fails `FlowError::Io`.
+    fn planner_deps(store: &Store, id: u64, tag: &str) -> Deps {
+        let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "factory-worker-test-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        Deps {
+            store: store.clone(),
+            task_id: id,
+            omp: OmpAdapter::new(DockerSandbox, dir.clone(), Vec::new()),
+            gh: GitHub::from_token(String::new()),
+            ssh_key: PathBuf::from("/nonexistent-ssh-key"),
+            known_hosts: PathBuf::from("/nonexistent-known-hosts"),
+            prompts_dir: dir.clone(),
+            traces_dir: dir,
+            llm_endpoint: None,
+            gh_credential: String::new(),
+        }
+    }
+
+    fn plan_repo_cfg() -> RepoConfig {
+        let repos = parse_registry(PLAN_REGISTRY).expect("registry parses");
+        find(&repos, "planrepo").expect("planrepo entry").clone()
+    }
+
+    fn planner_budget_event_count(store: &Store, id: u64) -> usize {
+        store
+            .replay(id)
+            .expect("replay")
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.event,
+                    TaskEvent::AgentRunFailed {
+                        kind: FailureKind::BudgetExhaustion,
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
+
+    #[test]
+    fn resumed_planner_row_earns_a_fresh_budget_instead_of_livelocking() {
+        // Task 43 (2026-12-18): the planner budget was an all-time
+        // `MAX_PLAN_CYCLES * 2` cap and the attempt counter froze at the
+        // cap — the cap check precedes the launch, so a resumed row never
+        // created the run rows that would advance it. The budget event
+        // pinned on its dedup key (recorded once, 2026-12-14): every tick
+        // re-hit the spent cap, the collided append never re-escalated,
+        // and the row livelocked in `Planning` while the log claimed
+        // "escalated" on every tick. The budget is per episode: a human
+        // `EscalationResume` grants a fresh one and the resumed row must
+        // plan again.
+        let (store, db_path) = temp_store("planner-zombie");
+        let id = planner_row(&store, 6, "zombie");
+        let cfg = plan_repo_cfg();
+        let mut deps = planner_deps(&store, id, "zombie");
+
+        // Episode 0: attempt 7 > budget 6 — park with one honest event.
+        let mut out = Vec::new();
+        let outcome = drive_plan_cycle(&cfg, &mut deps, &mut out).expect("cap drive");
+        assert!(matches!(outcome, StepOutcome::Escalated));
+        assert_eq!(store.project(id).expect("proj").state, TaskState::Escalated);
+        assert_eq!(planner_budget_event_count(&store, id), 1);
+        let log = String::from_utf8(out.clone()).expect("utf8");
+        assert!(log.contains("planner cycle cap reached"), "{log}");
+
+        // The human valve: resume returns the row to `Planning`.
+        store
+            .record(id, &TaskEvent::EscalationResume, "resume:1")
+            .expect("resume");
+        assert_eq!(store.project(id).expect("proj").state, TaskState::Planning);
+
+        // Episode 1: the fresh budget (12) covers attempt 7 — the drive
+        // must reach the planner launch (which fails on the empty prompts
+        // dir: no agent in unit tests). No second budget event, no park.
+        out.clear();
+        let result = drive_plan_cycle(&cfg, &mut deps, &mut out);
+        assert!(
+            matches!(result, Err(FlowError::Io(_))),
+            "the cap must pass and the planner launch must fail on the missing prompt file, got {result:?}"
+        );
+        assert_eq!(store.project(id).expect("proj").state, TaskState::Planning);
+        assert_eq!(
+            planner_budget_event_count(&store, id),
+            1,
+            "no second budget event"
+        );
+        let log = String::from_utf8(out).expect("utf8");
+        assert!(
+            !log.contains("planner cycle cap"),
+            "the non-cap path prints nothing new: {log}"
+        );
+        clean(&db_path);
+    }
+
+    #[test]
+    fn the_planner_cap_parks_again_once_a_resumed_budget_is_spent() {
+        // The re-escalation leg of task 43: the cap-hit attempt advances
+        // between episodes (each episode launches its own cycles), so the
+        // second cap hit appends a NEW budget event — the dedup key pins
+        // one event per real cap, not one per task, ever.
+        let (store, db_path) = temp_store("planner-recap");
+        let id = planner_row(&store, 6, "recap");
+        let cfg = plan_repo_cfg();
+        let mut deps = planner_deps(&store, id, "recap");
+        let mut out = Vec::new();
+        let outcome = drive_plan_cycle(&cfg, &mut deps, &mut out).expect("episode 0");
+        assert!(matches!(outcome, StepOutcome::Escalated));
+        assert_eq!(store.project(id).expect("proj").state, TaskState::Escalated);
+        store
+            .record(id, &TaskEvent::EscalationResume, "resume:1")
+            .expect("resume");
+        // The fresh budget, spent: six more run rows (attempts 7-12).
+        for attempt in 7..=12 {
+            store
+                .start_run(
+                    id,
+                    &format!("factory-task{id}-planner-{attempt}"),
+                    attempt,
+                    "planner",
+                )
+                .expect("run row");
+        }
+        assert_eq!(
+            store.next_attempt(id, "planner").expect("attempt"),
+            13,
+            "the attempt counter advances with the launched cycles"
+        );
+        out.clear();
+        let outcome = drive_plan_cycle(&cfg, &mut deps, &mut out).expect("episode 1");
+        assert!(matches!(outcome, StepOutcome::Escalated));
+        assert_eq!(store.project(id).expect("proj").state, TaskState::Escalated);
+        assert_eq!(
+            planner_budget_event_count(&store, id),
+            2,
+            "the second cap appends its own event"
+        );
+        let log = String::from_utf8(out).expect("utf8");
+        assert_eq!(
+            log.matches("planner cycle cap reached").count(),
+            1,
+            "one cap verdict per real cap: {log}"
+        );
+        clean(&db_path);
+    }
+
+    #[test]
+    fn a_collided_planner_budget_append_prints_nothing() {
+        // The race/replay leg: two ticks in the same episode compute the
+        // same cap key and the loser's append collides. It must append
+        // nothing and print nothing — the old code claimed "escalated"
+        // unconditionally (task 43's log repeated the same false claim
+        // every tick, for days).
+        let (store, db_path) = temp_store("planner-collide");
+        let id = planner_row(&store, 6, "collide");
+        // Pre-record the cap event the way a racing winning tick would —
+        // the exact key the drive computes.
+        store
+            .record(
+                id,
+                &TaskEvent::AgentRunFailed {
+                    run_id: format!("factory-task{id}-planner-7"),
+                    kind: FailureKind::BudgetExhaustion,
+                },
+                &format!("planner_budget:{id}:7"),
+            )
+            .expect("race winner");
+        assert_eq!(store.project(id).expect("proj").state, TaskState::Escalated);
+        let cfg = plan_repo_cfg();
+        let mut deps = planner_deps(&store, id, "collide");
+        let mut out = Vec::new();
+        // The losing tick: the cap check fires, the append collides.
+        let outcome = drive_plan_cycle(&cfg, &mut deps, &mut out).expect("losing tick");
+        assert!(matches!(outcome, StepOutcome::Escalated));
+        assert_eq!(planner_budget_event_count(&store, id), 1, "no second event");
+        assert!(
+            out.is_empty(),
+            "a collided append prints nothing: {}",
+            String::from_utf8_lossy(&out)
+        );
+        clean(&db_path);
+    }
+
+    #[test]
+    fn planner_budget_grants_one_fresh_episode_per_resume() {
+        // Task 43 (2026-12-18): the per-episode budget formula — every
+        // human resume grants a fresh `MAX_PLAN_CYCLES * 2` budget; any
+        // other event leaves the budget alone.
+        let rec = |e: TaskEvent| Recorded {
+            seq: 0,
+            task_id: 1,
+            dedup_key: String::new(),
+            at: Utc::now(),
+            event: e,
+        };
+        let base = MAX_PLAN_CYCLES * 2;
+        assert_eq!(planner_cycle_budget(&[]), base);
+        let events = vec![
+            rec(TaskEvent::PlanningStarted { run_id: "r".into() }),
+            rec(TaskEvent::AgentRunFailed {
+                run_id: "r".into(),
+                kind: FailureKind::BudgetExhaustion,
+            }),
+            rec(TaskEvent::AskPending { run_id: "r".into() }),
+        ];
+        assert_eq!(
+            planner_cycle_budget(&events),
+            base,
+            "non-resume events do not extend the budget"
+        );
+        let events = vec![rec(TaskEvent::EscalationResume)];
+        assert_eq!(planner_cycle_budget(&events), base * 2);
+        let events = vec![
+            rec(TaskEvent::EscalationResume),
+            rec(TaskEvent::EscalationResume),
+            rec(TaskEvent::EscalationResume),
+        ];
+        assert_eq!(planner_cycle_budget(&events), base * 4);
     }
 
     #[test]

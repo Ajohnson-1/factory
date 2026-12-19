@@ -137,8 +137,13 @@ park threads.
   The human event that returns the row to `Planning` (`Answered`,
   `ChangesRequested`) makes the next tick run the next cycle: the planner
   never blocks on a human, the state machine does. Planner cycles are
-  capped (`MAX_PLAN_CYCLES * 2`); exhaustion is a budget failure routed
-  to `Escalated` by `apply`.
+  capped per episode (`MAX_PLAN_CYCLES * 2`); exhaustion is a budget
+  failure routed to `Escalated` by `apply`. Each human `EscalationResume`
+  grants the row a fresh budget — the all-time cap this replaced froze
+  the attempt counter at the cap (the cap check precedes the launch, so
+  a resumed row never created the run rows that advance it) and the
+  deduped budget event never re-escalated, livelocking resumed rows in
+  `Planning` (task 43, 2026-12-18).
 - **Change notes**: while a plan waits, a thread reply IS the change
   request — `ChangesRequested` now carries `notes` (serde-defaulted so
   pre-v2 rows replay); the re-plan prompt carries them. Approve/Reject
