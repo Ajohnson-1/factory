@@ -13,6 +13,15 @@ FROM ${BASE_IMAGE}
 RUN apt-get update \
 	&& apt-get install -y --no-install-recommends git ca-certificates docker.io openssh-client iptables nftables iproute2 \
 	&& rm -rf /var/lib/apt/lists/*
+# Host-uid entry (2026-12-19): the repo gates run as 1000:996 (Makefile
+# CARGO -u); the daemon/foreman/bridge stay ROOT (the egress-chain sync
+# needs netfilter — runc clears CapEff for non-root users; see compose).
+# The entry keeps the image consistent for any non-root run and costs
+# nothing. Direct appends, not useradd/groupadd: bookworm-slim's
+# docker.io package already owns a 'docker' group at a different gid, and
+# useradd refuses a -g gid with no group entry. Guarded + deterministic.
+RUN getent group 996 >/dev/null 2>&1 || printf 'hostdocker:x:996:\n' >> /etc/group; \
+	getent passwd 1000 >/dev/null 2>&1 || printf 'factory:x:1000:996:factory:/home/factory:/bin/sh\n' >> /etc/passwd
 COPY .docker-bin/factory /usr/local/bin/factory
 # Stage prompts + repo registry travel with the binary (policy outside the worktree).
 COPY prompts /opt/factory/prompts

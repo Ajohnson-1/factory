@@ -10,6 +10,14 @@ services:
     image: factory:local
     restart: unless-stopped
     command: ["daemon"]
+    # Root, verified necessary (2026-12-19): runc clears the effective
+    # capability set for non-root container users (CapEff=0 even with
+    # cap_add: NET_ADMIN below), and the egress-chain sync (egress.rs)
+    # needs netfilter — a non-root daemon cannot launch tasks or run
+    # diagnoses. The root:root file churn is fixed at the source that
+    # matters (the Makefile gates run as the host user); the remaining
+    # root writers (the checkout-sync merge, task containers) are the
+    # host chown watchdog's job.
     # M4 egress firewall (11A §2): docker here runs the nftables backend, so
     # the FACTORY-Egress rules that gate factory-task-net live in the HOST
     # netfilter — host netns is the only way to reach them, and NET_ADMIN is
@@ -126,6 +134,7 @@ services:
   factory-discord:
     image: factory:local
     restart: unless-stopped
+    # Root: the shared WAL's writers share one uid (see the factory service).
     profiles: ["discord"]
     command: ["discord-bridge", "--config", "/run/secrets/discord-bridge.toml"]
     network_mode: host
