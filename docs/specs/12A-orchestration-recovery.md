@@ -69,7 +69,7 @@ One line of operational semantics each; the state effect is exactly what `apply`
 | `HumanTakeover` | First-class takeover (8A §7, §9 below); legal from `Planning`/`AwaitingAnswer`/`Implementing`/`ChecksAndReview`/`AwaitingMerge`; origin saved in `pre_takeover`. |
 | `AgentResume` | Hand back after takeover: `HumanTakeover → pre_takeover`; the new head SHA (if the human pushed) starts the next verification round (8A §1). |
 | `Merged { sha }` | Human merged; `AwaitingMerge → Merged` (terminal); token revoked (11A §5), container removed. |
-| `OutcomeRegression { observed_sha, summary }` | Post-merge outcome sensing (M5): a revert / follow-up fix / CI regression on the PR's touched files, observed within the repo's `outcome_watch_days` window (registry knob, default 7). The only event legal from a terminal state: a **no-op self-transition from `Merged`** — state unchanged, the task stays closed, never un-closed; illegal everywhere else. Feeds the Laya outcome labels (§1 exports the log). Dedup key `outcome:{task_id}:{observed_sha}` (§6). |
+| `OutcomeRegression { observed_sha, summary }` | Post-merge outcome sensing (M5): a revert / follow-up fix / CI regression on the PR's touched files, observed within the repo's `outcome_watch_days` window (registry knob, default 7). The only event legal from a terminal state: a **no-op self-transition from `Merged`** — state unchanged, the task stays closed, never un-closed; illegal everywhere else. Feeds the Laya outcome labels (§1 exports the log). Dedup key `outcome:{task_id}:{observed_sha}` (§6). **Loop closing (gap 4):** every observation ALSO auto-creates one prioritized follow-up task for its source — `tasks.priority = 1`, `tasks.origin_task_id = source`, the partial UNIQUE index on `origin_task_id` keeping **at most ONE auto follow-up per source** (a second observation on the same source appends its event + packet as before but creates no task). The follow-up is a genesis `Received` row — the human plan-approval gate is its proposal state; its seed event rides the dedup key `followup:{source_task}:{observed_sha}` (§6, §7). |
 | `CancelRequested` | Legal from **every** non-terminal state ⇒ `Cancelled` (terminal), bookkeeping fields cleared (§8). |
 
 Invalid combinations (e.g. `PlanApproved` while `Implementing`) return `TransitionError::Invalid` and are recorded
@@ -90,7 +90,10 @@ closed from open). The daemon never merges; a human merges, on every repo.
 One JSONL line per task: the full event log (the `Recorded` rows verbatim —
 `seq`/`dedup_key`/`at` envelope around the event payload), the projected
 state, plan versions, run rows, findings, verdicts, escalation summaries,
-and the outcome labels above. **Traces ship as REFERENCES, not bodies**: the
+and the outcome labels above. Run rows also carry `duration_secs`
+(2026-12-15, G12): the wall-clock seconds from `started_at` to `finished_at`
+recorded at finish — unknown (null) for rows finished before this change and
+for runs never finished. **Traces ship as REFERENCES, not bodies**: the
 run rows carry `trace_path` — the path of the redacted trace file on the
 daemon host (redacted at write time, 11A §6) — and the dataset itself
 embeds the path, never the trace content. That is the deliberate reading of
@@ -120,6 +123,12 @@ appropriate to the unchanged state (a fresh container, a fresh token per 11A §5
 a crashed daemon, an OOM-killed worker, or a `docker rm -f` all converge on "someone claims the lease, records
 `LeaseExpired`, and resumes the same step." `LeaseExpired` is idempotent under duplicate delivery via its
 `dedup_key` (§6).
+
+**Claim order is `priority DESC, id`** (`open_tasks`, the tick walk's entry list): the `tasks.priority` column
+(default 0; auto follow-ups from outcome regressions carry 1, §2) allocates the claim walk — a priority-1 row is
+claimed before the priority-0 backlog, and within equal priority the walk stays FIFO by id. The owner's
+2026-12-10 "finish in-flight first" decision is untouched: ordering only allocates leftover claim-cap credit at
+the claim boundary; in-flight rows keep their leases and finish their drives.
 
 ## 4. Interrupted ≠ failed
 
@@ -177,6 +186,10 @@ insert is ignored and the handler never runs twice. Consequence: side effects (�
 insert that actually appended, and `apply` never sees the same transition twice. Event handling is therefore
 idempotent without any handler keeping its own "seen" set.
 
+The auto follow-up task's genesis event rides the deterministic key `followup:{source_task}:{observed_sha}`
+(§2); the dedup that actually guards the side effect is the partial UNIQUE index on `tasks.origin_task_id` — a
+replayed observation collides at insert and creates nothing.
+
 ## 7. Idempotent side effects
 
 Side effects are dispatched after the transaction and are check-exists-before-create, so any replay lands on the
@@ -190,6 +203,9 @@ existing artifact:
   `PrCreated` with its number/head SHA), absent ⇒ create then re-verify. The head SHA from GitHub's response is
   what gets recorded — never a locally guessed SHA.
 - **Token mint**: per launch, revocable, file-mounted (11A §5) — minting twice is harmless; leaking once is not.
+- **Auto follow-up task create** (outcome regressions, §2): `create_followup_task` is check-exists-before-create
+  via the partial UNIQUE index on `tasks.origin_task_id` — a replayed observation (restart re-observation,
+  collided dedup append) lands on the existing artifact; at most one follow-up per source, ever.
 
 ## 8. Cancellation
 
@@ -218,7 +234,7 @@ nothing. In-flight agent runs are not recorded as `AgentRunFailed`; the cancel i
 
 ## 10. Escalation summaries and the cleanup reserve
 
-On `Escalated { reason }` (loop cap, budget cap, security finding, unresolved scope drift, reviewer disagreement, infrastructure fault, closed-unmerged PR)
+On `Escalated { reason }` (loop cap, budget cap, results gate, security finding, unresolved scope drift, reviewer disagreement, infrastructure fault, closed-unmerged PR)
 and on `BudgetExhausted { budget }`, the orchestrator MUST write an escalation summary as a store row (beside the
 events) with exactly three sections — this is the human's decision packet:
 
@@ -245,3 +261,75 @@ returns `None`, usage is recorded and reported as a metric only (agent_runs rows
 laya export). The `Budget` numbers, `escalate_budget`, and this section's reserve rule stay wired and dormant as the
 restore point; enforcement returns by re-enabling the gate. Why: task 23 — a cold-cache implementer run (14.97M
 tokens) tripped the 10M Tier2 cap and parked a done task behind the review gate.
+
+**Results-based spend gate (live enforcement, gap P1.2 close):** spend governance is no longer metric-only.
+`factory_core::budget::large_spend_tokens(tier)` returns the tier's own token cap (5M/10M/20M — the disabled caps'
+numbers, one source) as the LARGE-SPEND threshold, and `flow::spend_gate` fires when `usage().tokens >= threshold`
+AND `store.latest_head(task_id)` is `None`: "result" = PR existence, deliberately not merge-ready (red-CI fix
+batches are not merge-ready by definition and must not be parked). Planner tokens count — `planner_once` books
+role "planner" into `agent_runs` (since 7b0fc69), so `usage` includes them and a planner-only over-threshold
+spend trips the gate. The gate is wired at the implementer dispatch only (`run_implementer_attempt`, after the
+dormant `budget_exhausted` call and before `start_run` — a refused dispatch leaves no run row); the reviewer
+dispatch takes its head sha from `latest_head`, so PR existence is a precondition there and the gate is
+structurally a no-op. Firing parks the task `Escalated { reason: ResultsGate }` (dedup key
+`results_gate:{task}:{tail}` — tail-keyed like every park: post-resume re-escalation appends fresh, crashed-tick
+re-runs collide) plus an escalations row (reason `results_gate`) whose packet states tokens spent, threshold, and
+the missing result. `EscalationResume` restores the prior state; a re-gate after resume parks again — never a
+silent spin (the budget-gate discipline). Resolutions: produce the result (open the PR, then resume),
+`factory escalate abandon` (resubmit smaller), or `factory takeover`. **Not covered:** a single in-flight run
+blowing past any threshold (task-23 shape — the gate is pre-dispatch; per-run loop caps and the attempt-streak
+bound remain the instruments there); verification spend on an open PR passes at any spend (the PR is the result
+the gate exists to require). Tokens dimension only — the other budget dimensions stay metric-only, and the
+raw-cap machinery stays the dormant restore point.
+
+Human-opened-PR adoption is the mechanical resolution for `pr_number=None` rows: the merge observation
+**adopts** an open PR on the task branch — recording the drive's canonical `PrCreated` for a row with no
+recorded head, a legal edge from both `Approved` and `Implementing` — so an opened PR *is* the recorded
+result: the gate reads it on the next drive and the watch owns the row. Without it the gate is a one-way
+ratchet (it fires exactly when no head is recorded, and only the blocked drive records heads) — observed
+2026-12-17 on tasks 45/47, re-parked eight hours after resume with their PRs invisible to the store.
+
+## 11. Housekeeping: the docker-hygiene sweep
+
+The daemon owns the host's docker state as much as it owns the event log:
+task containers are siblings it launches, and debris outlives the drive that
+made it — a daemon killed mid-run leaves its task containers running (the
+launch path's `docker rm -f` handles never ran), and every
+`make runner`/`make image` rebuild strands the previous image dangling. A
+throttled housekeeping pass — first at boot (boot is where the previous daemon
+life's orphans concentrate), then at most hourly (`FACTORY_CLEANUP_SECS`,
+default 3600) — sweeps mechanically. `factory cleanup [--build-cache]` runs
+the same sweep on demand; the two surfaces can never drift, because both call
+`factory-orchestrator::cleanup::sweep`.
+
+The rules, in the order the sweep applies them:
+
+- **Namespace.** Only `factory-task*` containers are the factory's to clean.
+  The host runs other stacks; their containers and images are never touched.
+- **Containers.** A non-running container in the namespace is debris — `--rm`
+  reaps a finished run — and is removed. A RUNNING container is removed only
+  on mechanical proof of orphanhood, read from the store: (a) its task row is
+  terminal (`Merged`/`Cancelled`/`Rejected`) — the task is over, the container
+  outlived it; or (b) the task is active but holds no live lease (§5
+  liveness: an unreadable expiry is LIVE, never dead — the sweep takes the
+  side that cannot destroy work). A container under a live lease, one whose
+  name carries no task id, or one with no task row in this store is KEPT: the
+  sweep's authority is this store, and it never cuts work it cannot trace.
+  Egress rules need no cleanup — the next launch's firewall sync carries rules
+  only for live containers (11A §2), so a removed container's rules retire on
+  their own.
+- **Images.** Dangling only (`docker image prune -f`): the untagged strays of
+  rebuilds. Tagged images — the runner image, the daemon image, deploy `sha-*`
+  tags — are referenced or deliberately retained (`.deploy-history` rollback
+  re-pulls or fails loudly); their pruning stays a quarterly human judgment
+  (`docs/ops-quarterly.md`), never automatic. `--build-cache` adds
+  `docker builder prune -f`, the quarterly item, opt-in because it costs the
+  next build its cache.
+- **Volumes and networks.** Never touched: the `*-target` cargo volumes are
+  cache the gates are designed around; `factory-task-net` carries the egress
+  chain's reconciliation.
+
+The sweep never fails a tick — a docker hiccup prints one line and the next
+pass retries — and appends no events: it is host hygiene, like the trace
+purge (11A §6); task truth is untouched. A quiet pass (nothing removed,
+nothing reclaimed) prints nothing, the same discipline as the checkout sync.
