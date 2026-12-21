@@ -13,6 +13,7 @@
 //! text. Spec assembly, argv, and the whole output-parse pipeline are pure
 //! functions so they are testable without docker, from captured streams.
 
+use factory_core::criterion::CriterionCheck;
 use factory_core::finding::{Finding, FindingClass, Severity};
 use factory_exec::{
     CacheVolume, DockerSandbox, EgressDest, ExecError, Mount, NetworkPolicy, TaskSpec,
@@ -186,6 +187,11 @@ pub struct OmpLaunch {
     pub egress: Vec<EgressDest>,
     /// `factory-task<id>-<role>-<seq>`; doubles as the trace file stem.
     pub container_name: String,
+    /// Ordered model failover chain (gap P1.1): the flow resolves it
+    /// from the registry `[repos.models]` table; the adapter only
+    /// consumes. First element is the primary; empty = host default
+    /// (no `--model` flag, exactly today's behavior).
+    pub models: Vec<String>,
 }
 
 /// The omp headless argv, recon-verified (exit 0) inside
@@ -198,13 +204,21 @@ pub struct OmpLaunch {
 /// `--offline` restricts omp auxiliary services to the active provider
 /// (safe default, not a firewall); `--no-rules`, `--no-context-files`,
 /// `--no-extensions`, `--no-skills`, `--no-lsp` pin the run to this
-/// prompt + tools only — no host or repo settings can steer a role;
-/// `--max-time` caps session wall time. The prompt is the trailing
-/// positional and needs no `--` separator (verified). This function is
+/// prompt + tools only — no host or repo settings can steer a role.
+/// The `--no-skills` pin STAYS with the staged `/skills` mount class
+/// (P3.10): the curated packages ride as prompt-referenced
+/// read-on-demand material (the orchestrator's catalog block lists
+/// them), never as harness-discovered skills — `/skills` sits outside
+/// every omp discovery root (the `/work` walk-up dirs, the `/tmp` HOME,
+/// the `/agent` agentDir), so no repo or host skill directory can join
+/// the set, and the bind is read-only, so the staged set cannot be
+/// rewritten for the next run. `--max-time` caps session wall time.
+/// The prompt is the trailing positional and needs no `--` separator
+/// (verified). This function is
 /// the single source for the argv shape; `build_spec` and the parsers
 /// must not depend on its specifics.
-pub fn omp_argv(prompt: &str, timeout_secs: u64) -> Vec<String> {
-    vec![
+pub fn omp_argv(prompt: &str, timeout_secs: u64, model: Option<&str>) -> Vec<String> {
+    let mut argv = vec![
         "omp".into(),
         "-p".into(),
         "--mode".into(),
@@ -219,10 +233,19 @@ pub fn omp_argv(prompt: &str, timeout_secs: u64) -> Vec<String> {
         "--no-extensions".into(),
         "--no-skills".into(),
         "--no-lsp".into(),
-        "--max-time".into(),
-        timeout_secs.to_string(),
-        prompt.into(),
-    ]
+    ];
+    // The pinned model (gap P1.1): the single-arg `--model=<value>` form
+    // (verified against omp v19.0.1), so a registry value beginning with
+    // `-` can never be parsed as a separate flag. After the fixed flag
+    // block, before the --max-time/prompt positionals. `None` = the host
+    // default: no flag at all, byte-identical to the pre-models shape.
+    if let Some(model) = model {
+        argv.push(format!("--model={model}"));
+    }
+    argv.push("--max-time".into());
+    argv.push(timeout_secs.to_string());
+    argv.push(prompt.into());
+    argv
 }
 
 /// Minimal env every task container gets (recon-verified): the
@@ -356,7 +379,11 @@ pub fn build_spec(launch: &OmpLaunch, prompt: &str, timeout_secs: u64) -> TaskSp
         cache_volumes: launch.cache_volumes.clone(),
         container_name: launch.container_name.clone(),
         worktree_readonly: launch.worktree_readonly,
-        command: omp_argv(prompt, timeout_secs),
+        command: omp_argv(
+            prompt,
+            timeout_secs,
+            launch.models.first().map(String::as_str),
+        ),
         env_assignments,
         // Agent launches keep the credential-env rule in full (§10).
         allow_credential_env: false,
@@ -370,6 +397,111 @@ fn task_id_from_container_name(name: &str) -> u64 {
         .and_then(|rest| rest.split('-').next())
         .and_then(|digits| digits.parse().ok())
         .unwrap_or(0)
+}
+
+/// One attempt's classified outcome inside a model failover chain
+/// (gap P1.1). The failure-kind split IS the switch rule:
+/// **provider-class** failures (`ProviderFailed`: non-zero exit — model
+/// not found, provider down, auth; `LaunchFailed`: docker/spec failure)
+/// advance the chain; **model-behavior** outcomes (`Finished`: the run
+/// completed or was interrupted; `ParseFailed`: exit 0 with a
+/// gated/aborted stream — timeout or malformed verdict) end it — those
+/// belong to the flow's existing recovery machinery (plan cycles, review
+/// rounds, next-tick re-dispatch), and retrying a model-behavior outcome
+/// on another model doubles cost without a defined benefit.
+enum AttemptOutcome {
+    /// Completed/Interrupted: the chain ends here, the result returns.
+    Finished(AgentResult),
+    /// Non-zero exit: the chain advances; the usage accumulates.
+    ProviderFailed(AgentResult),
+    /// Docker/spec launch failure: the chain advances; on exhaustion it
+    /// surfaces as a `Launch` error naming the models tried.
+    LaunchFailed(RuntimeError),
+    /// Exit 0 with a gated stream: the chain ends, the `Err` surfaces.
+    ParseFailed(RuntimeError),
+}
+
+/// Drives the ordered model chain: one attempt per model, in declared
+/// order; an empty chain runs exactly ONE host-default attempt (`None`
+/// model, no `--model` flag) — byte-identical to a registry without a
+/// `[repos.models]` table.
+///
+/// Usage sums across ALL attempts into the returned `AgentResult.usage`
+/// (12A §10 budget accounting sees every token burned, including the
+/// failed ones); a `ParseFailed` drops usage, matching `?`-propagation —
+/// the on-disk per-attempt traces carry the events.
+///
+/// Exhaustion is decided by the LAST attempt's failure class: a non-zero
+/// exit returns the last `Failed` result (summed usage) as `Ok` — the
+/// callers' existing `RunStatus::Failed` handling is unchanged — and a
+/// launch error surfaces as `Err(Launch)` naming the models tried (an
+/// empty chain keeps the bare error: no chain, nothing "tried").
+///
+/// Pure: the closure is the only seam — `DockerSandbox` is a unit struct
+/// with an inherent `run` and no injection point, so the policy lives
+/// here, testable without docker.
+fn drive_model_chain<F>(models: &[String], mut run_one: F) -> Result<AgentResult, RuntimeError>
+where
+    F: FnMut(Option<&str>) -> AttemptOutcome,
+{
+    let attempts = models.len().max(1);
+    let mut burned = RunUsage::default();
+    // The LAST attempt's failure class decides exhaustion; each failure
+    // clears the other's slot, so "last" is exact.
+    let mut last_failed: Option<AgentResult> = None;
+    let mut last_launch: Option<RuntimeError> = None;
+    for i in 0..attempts {
+        match run_one(models.get(i).map(String::as_str)) {
+            AttemptOutcome::Finished(mut result) => {
+                result.usage = sum_usage(burned, result.usage);
+                return Ok(result);
+            }
+            AttemptOutcome::ProviderFailed(result) => {
+                burned = sum_usage(burned, result.usage);
+                last_failed = Some(result);
+                last_launch = None;
+            }
+            AttemptOutcome::LaunchFailed(err) => {
+                last_failed = None;
+                last_launch = Some(err);
+            }
+            AttemptOutcome::ParseFailed(err) => return Err(err),
+        }
+    }
+    if let Some(err) = last_launch {
+        return Err(if models.is_empty() {
+            err
+        } else {
+            RuntimeError::Launch(format!(
+                "{err} (model chain exhausted; tried: {})",
+                models.join(", ")
+            ))
+        });
+    }
+    let mut result = last_failed.expect("the chain ran at least one attempt");
+    result.usage = burned;
+    Ok(result)
+}
+
+fn sum_usage(a: RunUsage, b: RunUsage) -> RunUsage {
+    RunUsage {
+        tokens: a.tokens + b.tokens,
+        tool_calls: a.tool_calls + b.tool_calls,
+    }
+}
+
+/// The container name of one failover-chain attempt: the launch's base
+/// name for the first attempt, `-m<attempt>`-suffixed from the second
+/// on (`-m2`, `-m3`, …). Docker `--rm` reaps finished containers, but
+/// unique names keep the trace stems distinct (every attempt's redacted
+/// trace lands on disk — the audit trail of what was tried) and the
+/// cancel handles clean.
+fn attempt_container_name(base: &str, attempt: usize) -> String {
+    if attempt <= 1 {
+        base.to_string()
+    } else {
+        format!("{base}-m{attempt}")
+    }
 }
 
 /// Runs roles as omp headless inside runner containers and persists every
@@ -398,14 +530,21 @@ impl OmpAdapter {
         }
     }
 
-    /// Launches omp on `prompt_text` per `launch`, persists the redacted
-    /// trace *before* interpreting anything, then gates the run on its
-    /// event stream (`parse_run_output`) so `AgentResult.output` is the
-    /// final assistant text — the verdict source for `parse_planner` /
-    /// `parse_implementer`. A run whose stream is missing or gated out
-    /// (`stopReason != stop`, e.g. timeout-killed "aborted") is a Parse
-    /// failure even when the container exited 0; a non-zero exit is
-    /// `Failed` with the (in-memory) stdout kept for triage.
+    /// Launches omp on `prompt_text` per `launch`, walking the launch's
+    /// model failover chain (gap P1.1): one attempt per model, declared
+    /// order; provider-class failures advance the chain
+    /// ([`drive_model_chain`]), an empty chain is the single
+    /// host-default attempt — byte-identical to before the models table
+    /// existed. Every attempt's redacted trace is persisted *before*
+    /// anything is interpreted (the per-attempt container name is the
+    /// trace stem, so the trail of what was tried is on disk), then the
+    /// run is gated on its event stream (`parse_run_output`) so
+    /// `AgentResult.output` is the final assistant text — the verdict
+    /// source for `parse_planner` / `parse_implementer`. A run whose
+    /// stream is missing or gated out (`stopReason != stop`, e.g.
+    /// timeout-killed "aborted") is a Parse failure even when the
+    /// container exited 0; a non-zero exit is `Failed` with the
+    /// (in-memory) stdout kept for triage.
     pub fn run_role(
         &self,
         launch: &OmpLaunch,
@@ -417,41 +556,81 @@ impl OmpAdapter {
         // here because the argv pins `--no-context-files`.
         let user_context = load_user_agents_md(&user_agents_md_path());
         let prompt_text = with_user_agents_md(prompt_text, user_context.as_deref());
-        let spec = build_spec(launch, &prompt_text, timeout_secs);
-        let exec = DockerSandbox::run(&spec, None).map_err(|e| match e {
-            ExecError::SpecViolations(v) => RuntimeError::Launch(format!("launch rejected: {v:?}")),
-            ExecError::Docker(d) => RuntimeError::Launch(d),
-        })?;
         // The effective redaction inventory for this run: the adapter's
         // standing pairs (registry secret names + daemon env values +
         // the GitHub token), assembled at construction (11A §6). Task
         // containers carry no credential, so there is no per-launch
-        // pair to merge.
-        let mut redactions: Vec<(&str, &str)> = self
-            .traces_redactions
+        // pair to merge. The trilium MCP token rides the container's
+        // `/agent/mcp.json` (flow-staged file, never env/argv): a trace
+        // echoing it is scrubbed like the other inventory values
+        // (11A §6). Computed once — stable across the chain's attempts.
+        let mut redactions: Vec<(String, String)> = self.traces_redactions.clone();
+        if let Some(token) = load_trilium_token() {
+            redactions.push(("trilium_token".into(), token));
+        }
+        let redaction_refs: Vec<(&str, &str)> = redactions
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .collect();
-        // The trilium MCP token rides the container's `/agent/mcp.json`
-        // (flow-staged file, never env/argv): a trace echoing it is
-        // scrubbed like the other inventory values (11A §6).
-        let trilium_token = load_trilium_token();
-        if let Some(token) = &trilium_token {
-            redactions.push(("trilium_token", token.as_str()));
-        }
-        let trace_path = write_trace(
+        // Per-attempt launch clone: the attempt's model alone
+        // (`build_spec` takes `.first()`, so the chain never rides a
+        // spec twice), and from attempt 2 on a unique container name
+        // (`-m2`, `-m3`, …). Docker `--rm` reaps finished containers,
+        // but unique names keep traces (the stem IS the container name)
+        // and cancel handles clean, and every attempt's redacted trace
+        // lands on disk: the audit trail of what was tried.
+        let mut attempt = 0usize;
+        drive_model_chain(&launch.models, |model| {
+            attempt += 1;
+            let mut attempt_launch = launch.clone();
+            attempt_launch.models = model.map(|m| vec![m.to_string()]).unwrap_or_default();
+            attempt_launch.container_name = attempt_container_name(&launch.container_name, attempt);
+            self.run_attempt(&attempt_launch, &prompt_text, timeout_secs, &redaction_refs)
+        })
+    }
+
+    /// One attempt of the chain: builds the spec carrying the attempt's
+    /// model, runs it, persists the redacted trace under the attempt's
+    /// container name, and classifies the outcome for
+    /// [`drive_model_chain`].
+    fn run_attempt(
+        &self,
+        launch: &OmpLaunch,
+        prompt_text: &str,
+        timeout_secs: u64,
+        redactions: &[(&str, &str)],
+    ) -> AttemptOutcome {
+        let spec = build_spec(launch, prompt_text, timeout_secs);
+        let exec = match DockerSandbox::run(&spec, None) {
+            Ok(exec) => exec,
+            Err(e) => {
+                return AttemptOutcome::LaunchFailed(match e {
+                    ExecError::SpecViolations(v) => {
+                        RuntimeError::Launch(format!("launch rejected: {v:?}"))
+                    }
+                    ExecError::Docker(d) => RuntimeError::Launch(d),
+                });
+            }
+        };
+        // Accounting comes from the same captured stdout the trace was
+        // just built from — the run is never re-executed for it, and a
+        // failed run still reports what it burned. A trace that cannot
+        // be written fails the attempt: the trace is a mandated artifact,
+        // not a best-effort side effect (launch class — an io fault, not
+        // model behavior).
+        let trace_path = match write_trace(
             &self.traces_dir,
             &launch.container_name,
             &exec.stdout,
             &exec.stderr,
-            &redactions,
-        )?;
-        // Accounting comes from the same captured stdout the trace was
-        // just built from — the run is never re-executed for it, and a
-        // failed run still reports what it burned.
+            redactions,
+        ) {
+            Ok(path) => path,
+            Err(e) => return AttemptOutcome::LaunchFailed(e),
+        };
         let usage = extract_run_usage(&exec.stdout);
         if exec.exit_code != 0 {
-            return Ok(AgentResult {
+            return AttemptOutcome::ProviderFailed(AgentResult {
                 run_id: launch.container_name.clone(),
                 status: RunStatus::Failed,
                 output: exec.stdout,
@@ -460,15 +639,17 @@ impl OmpAdapter {
                 usage,
             });
         }
-        let final_text = parse_run_output(&exec.stdout, &exec.stderr)?;
-        Ok(AgentResult {
-            run_id: launch.container_name.clone(),
-            status: RunStatus::Completed,
-            output: final_text,
-            tool_trace_path: trace_path.to_string_lossy().into_owned(),
-            artifacts: Vec::new(),
-            usage,
-        })
+        match parse_run_output(&exec.stdout, &exec.stderr) {
+            Ok(final_text) => AttemptOutcome::Finished(AgentResult {
+                run_id: launch.container_name.clone(),
+                status: RunStatus::Completed,
+                output: final_text,
+                tool_trace_path: trace_path.to_string_lossy().into_owned(),
+                artifacts: Vec::new(),
+                usage,
+            }),
+            Err(e) => AttemptOutcome::ParseFailed(e),
+        }
     }
 }
 
@@ -682,6 +863,17 @@ pub struct PlannerVerdict {
     pub scope_paths: Option<Vec<String>>,
     pub protected_path_decls: Option<Vec<String>>,
     pub acceptance_criteria: Option<Vec<String>>,
+    /// Deterministic commands bound to acceptance criteria (8A §3,
+    /// criterion evidence record): each entry pairs a criterion (copied
+    /// verbatim — execution-side matching is trimmed exact text) with the
+    /// command the orchestrator executes against the pushed head in the
+    /// repo's check sandbox. The bindings ride inside the hash-bound plan
+    /// body, so plan approval approves exactly what runs. Absent = no
+    /// checks: a verdict without the field parses exactly as before.
+    /// Malformed entries (missing `criterion`/`command`) fail `parse_planner`
+    /// like any verdict shape error.
+    #[serde(default)]
+    pub criterion_checks: Option<Vec<CriterionCheck>>,
 }
 
 /// Parsed implementer verdict; `status` is `"done"` or `"blocked"`.
@@ -878,6 +1070,7 @@ mod tests {
                 container: "/agent/config.yml".into(),
                 read_only: true,
                 repo_store: false,
+                skills: false,
             }],
             env_assignments: vec![("GIT_TERMINAL_PROMPT".into(), "0".into())],
             cache_volumes: vec![CacheVolume {
@@ -887,6 +1080,7 @@ mod tests {
             network: NetworkPolicy::GithubOnly,
             egress: vec![],
             container_name: container_name.into(),
+            models: vec![],
         }
     }
 
@@ -974,6 +1168,7 @@ mod tests {
                 scope_paths: Some(vec!["src/**".into()]),
                 protected_path_decls: Some(vec!["Makefile".into()]),
                 acceptance_criteria: Some(vec!["cargo test green".into()]),
+                criterion_checks: None,
             }
         );
         // A verdict WITHOUT title still parses (None) — the orchestrator
@@ -1004,6 +1199,46 @@ mod tests {
         ));
         assert!(matches!(
             parse_planner("```json\n{\"tier\":\"tier1\"}\n```"),
+            Err(RuntimeError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn parse_planner_carries_criterion_checks() {
+        let text = "```json\n{\"status\":\"plan\",\"tier\":\"tier1\",\"summary\":\"s\",\
+            \"scope_paths\":[\"src/**\"],\"acceptance_criteria\":[\"cargo test green\"],\
+            \"criterion_checks\":[{\"criterion\":\"cargo test green\",\"command\":\"cargo test --workspace\"}]}\n```";
+        let v = parse_planner(text).unwrap();
+        assert_eq!(
+            v.criterion_checks,
+            Some(vec![factory_core::criterion::CriterionCheck {
+                criterion: "cargo test green".into(),
+                command: "cargo test --workspace".into(),
+            }])
+        );
+    }
+
+    #[test]
+    fn parse_planner_without_criterion_checks_is_none() {
+        // Backward compat: a verdict without the field parses exactly as
+        // before the field existed — the orchestrator executes zero checks.
+        let v = parse_planner(
+            "```json\n{\"status\":\"plan\",\"tier\":\"tier1\",\"summary\":\"s\",\
+             \"scope_paths\":[\"src/**\"],\"acceptance_criteria\":[\"green\"]}\n```",
+        )
+        .unwrap();
+        assert_eq!(v.criterion_checks, None);
+    }
+
+    #[test]
+    fn parse_planner_criterion_checks_malformed_fails() {
+        // An entry missing `command` is a verdict shape error like any
+        // other: the verdict contract is machine-checked, and the
+        // execution side never guesses a missing command.
+        assert!(matches!(
+            parse_planner(
+                "```json\n{\"status\":\"plan\",\"criterion_checks\":[{\"criterion\":\"x\"}]}\n```"
+            ),
             Err(RuntimeError::Parse(_))
         ));
     }
@@ -1262,7 +1497,7 @@ mod tests {
         assert_eq!(s.worktree, PathBuf::from("/worktrees/discordmod/7"));
         assert!(!s.worktree_readonly);
         assert_eq!(s.network, NetworkPolicy::GithubOnly);
-        assert_eq!(s.command, omp_argv("do the thing", 900));
+        assert_eq!(s.command, omp_argv("do the thing", 900, None));
         assert_eq!(s.mounts, l.mounts);
         assert_eq!(s.cache_volumes, l.cache_volumes);
         // env is exactly the recon default triple plus the launch
@@ -1344,8 +1579,38 @@ mod tests {
     }
 
     #[test]
+    fn build_spec_passes_skills_mount_through_and_the_gate_accepts_it() {
+        // P3.10: the staged-skills mount rides the launch recipe
+        // untouched through `build_spec`, and the launch gate accepts
+        // exactly the shape the flow builds (ro at /skills, skills
+        // class, no other class flag) — the mirror of
+        // `build_spec_passes_egress_through`.
+        let mut l = launch("factory-task9-planner-1", true);
+        l.mounts.push(Mount {
+            host: "/home/factory/factory/skills".into(),
+            container: factory_exec::SKILLS_CONTAINER_PATH.into(),
+            read_only: true,
+            repo_store: false,
+            skills: true,
+        });
+        let s = build_spec(&l, "go", 600);
+        assert!(
+            s.mounts.iter().any(|m| m.skills && m.read_only),
+            "the skills mount passes through: {:?}",
+            s.mounts
+        );
+        assert!(
+            factory_exec::spec_violations(&s).is_empty(),
+            "{:?}",
+            factory_exec::spec_violations(&s)
+        );
+    }
+
+    #[test]
     fn omp_argv_shape() {
-        let argv = omp_argv("hello world", 600);
+        // The regression pin: WITHOUT a model the argv is byte-identical
+        // to the pre-models shape (host default, no `--model` flag).
+        let argv = omp_argv("hello world", 600, None);
         assert_eq!(
             &argv[..14],
             [
@@ -1369,6 +1634,13 @@ mod tests {
         // prompt is the trailing positional; no `--` separator (recon).
         assert_eq!(&argv[16..], ["hello world"]);
         assert_eq!(argv.len(), 17);
+        // WITH a model: the single-arg `--model=<value>` form slots in
+        // after the fixed flag block, before --max-time/prompt.
+        let argv = omp_argv("hello world", 600, Some("openai/gpt-5.2"));
+        assert_eq!(argv.len(), 18);
+        assert_eq!(argv[14], "--model=openai/gpt-5.2");
+        assert_eq!(&argv[15..17], ["--max-time", "600"]);
+        assert_eq!(&argv[17..], ["hello world"]);
     }
 
     #[test]
@@ -1635,6 +1907,241 @@ mod tests {
             trilium_token_from_mcp_json(r#"{"mcpServers":{"trilium":{"type":"http"}}}"#),
             None,
             "a trilium entry without headers contributes no token"
+        );
+    }
+
+    fn agent_result(status: RunStatus, tokens: u64) -> AgentResult {
+        AgentResult {
+            run_id: "run".into(),
+            status,
+            output: String::new(),
+            tool_trace_path: String::new(),
+            artifacts: Vec::new(),
+            usage: RunUsage {
+                tokens,
+                tool_calls: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn omp_argv_with_model_pins_the_single_arg_form() {
+        // The `--model=<value>` single-arg form (verified against omp
+        // v19.0.1): a registry value beginning with `-` can never be
+        // parsed as a separate flag. Placed after the fixed flag block,
+        // before the --max-time/prompt positionals.
+        let argv = omp_argv("hello world", 600, Some("openai/gpt-5.2"));
+        let model_at = argv
+            .iter()
+            .position(|a| a == "--model=openai/gpt-5.2")
+            .expect("the model flag is present");
+        let max_at = argv.iter().position(|a| a == "--max-time").unwrap();
+        assert!(model_at < max_at, "the model flag precedes --max-time");
+        assert_eq!(argv.last().unwrap(), "hello world", "prompt still trailing");
+        // Without a model: byte-identical to the no-flag shape — no
+        // --model element at all, everything else in place.
+        let bare = omp_argv("hello world", 600, None);
+        assert!(!bare.iter().any(|a| a.starts_with("--model")));
+        assert_eq!(
+            bare,
+            omp_argv("hello world", 600, None),
+            "the None model is the host-default argv"
+        );
+    }
+
+    #[test]
+    fn build_spec_passes_only_the_chain_primary_to_argv() {
+        // Only the FIRST model of the chain reaches argv; the chain is
+        // the adapter's runtime business (the failover loop clones the
+        // launch per attempt with the attempt's model alone).
+        let mut l = launch("factory-task7-implementer-1", false);
+        l.models = vec!["primary-model".into(), "fallback-model".into()];
+        let s = build_spec(&l, "do the thing", 900);
+        assert!(
+            s.command.contains(&"--model=primary-model".to_string()),
+            "{:?}",
+            s.command
+        );
+        assert!(
+            !s.command.iter().any(|a| a.contains("fallback-model")),
+            "the chain beyond the primary never rides argv: {:?}",
+            s.command
+        );
+        // Empty chain: no --model flag at all (today's shape).
+        let mut l = launch("factory-task7-implementer-1", false);
+        l.models = Vec::new();
+        let s = build_spec(&l, "do the thing", 900);
+        assert!(
+            !s.command.iter().any(|a| a.starts_with("--model")),
+            "{:?}",
+            s.command
+        );
+    }
+
+    #[test]
+    fn drive_model_chain_empty_chain_is_one_host_default_attempt() {
+        let mut seen = Vec::new();
+        let out = drive_model_chain(&[], |model| {
+            seen.push(model.map(str::to_string));
+            AttemptOutcome::Finished(agent_result(RunStatus::Completed, 10))
+        })
+        .unwrap();
+        assert_eq!(seen, vec![None::<String>], "exactly one attempt, no model");
+        assert_eq!(out.usage.tokens, 10);
+        assert_eq!(out.status, RunStatus::Completed);
+    }
+
+    #[test]
+    fn drive_model_chain_finished_first_attempt_stops() {
+        let mut seen = Vec::new();
+        let out = drive_model_chain(&["a".to_string(), "b".to_string()], |model| {
+            seen.push(model.map(str::to_string));
+            AttemptOutcome::Finished(agent_result(RunStatus::Completed, 5))
+        })
+        .unwrap();
+        assert_eq!(seen, vec![Some("a".to_string())], "declared order");
+        assert_eq!(out.usage.tokens, 5);
+    }
+
+    #[test]
+    fn drive_model_chain_provider_failed_advances_with_summed_usage() {
+        let mut seen = Vec::new();
+        let out = drive_model_chain(&["a".to_string(), "b".to_string()], |model| {
+            seen.push(model.map(str::to_string));
+            match seen.len() {
+                1 => AttemptOutcome::ProviderFailed(agent_result(RunStatus::Failed, 100)),
+                _ => AttemptOutcome::Finished(agent_result(RunStatus::Completed, 7)),
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            seen,
+            vec![Some("a".to_string()), Some("b".to_string())],
+            "a non-zero exit advances the chain"
+        );
+        assert_eq!(out.status, RunStatus::Completed);
+        assert_eq!(
+            out.usage.tokens, 107,
+            "the failed attempt's tokens count (12A §10 budget accounting)"
+        );
+    }
+
+    #[test]
+    fn drive_model_chain_parse_failed_stops_and_surfaces() {
+        // Exit 0 with a gated stream is a MODEL-BEHAVIOR failure: the
+        // chain ends and the Err surfaces — the flow's existing recovery
+        // machinery owns it, never a retry on another model.
+        let mut seen = Vec::new();
+        let err = drive_model_chain(&["a".to_string(), "b".to_string()], |model| {
+            seen.push(model.map(str::to_string));
+            AttemptOutcome::ParseFailed(RuntimeError::Parse("gated".into()))
+        })
+        .unwrap_err();
+        assert_eq!(seen.len(), 1, "a parse failure never retries");
+        assert!(matches!(err, RuntimeError::Parse(_)), "{err}");
+    }
+
+    #[test]
+    fn drive_model_chain_exhaustion_returns_last_failed_with_summed_usage() {
+        let mut seen = Vec::new();
+        let out = drive_model_chain(&["a".to_string(), "b".to_string()], |model| {
+            seen.push(model.map(str::to_string));
+            AttemptOutcome::ProviderFailed(agent_result(RunStatus::Failed, 10))
+        })
+        .unwrap();
+        assert_eq!(seen.len(), 2, "every model in the chain was tried");
+        assert_eq!(out.status, RunStatus::Failed);
+        assert_eq!(out.usage.tokens, 20, "both attempts' tokens count");
+    }
+
+    #[test]
+    fn drive_model_chain_launch_exhaustion_names_the_tried_models() {
+        let err = drive_model_chain(&["a".to_string(), "b".to_string()], |_| {
+            AttemptOutcome::LaunchFailed(RuntimeError::Launch("docker died".into()))
+        })
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, RuntimeError::Launch(_)), "{err}");
+        assert!(msg.contains("docker died"), "{err}");
+        assert!(
+            msg.contains('a') && msg.contains('b'),
+            "names the tried models: {err}"
+        );
+    }
+
+    #[test]
+    fn drive_model_chain_launch_failure_advances_and_later_success_returns() {
+        // Launch errors are provider-class: they advance the chain.
+        let mut seen = Vec::new();
+        let out = drive_model_chain(&["a".to_string(), "b".to_string()], |model| {
+            seen.push(model.map(str::to_string));
+            match seen.len() {
+                1 => AttemptOutcome::LaunchFailed(RuntimeError::Launch("boom".into())),
+                _ => AttemptOutcome::Finished(agent_result(RunStatus::Completed, 3)),
+            }
+        })
+        .unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(out.status, RunStatus::Completed);
+        assert_eq!(out.usage.tokens, 3);
+    }
+
+    #[test]
+    fn drive_model_chain_last_failure_class_decides_exhaustion() {
+        // ProviderFailed then LaunchFailed: the LAST attempt was a
+        // launch error -> Err naming the models, even though an earlier
+        // attempt produced a Failed result.
+        let mut n = 0;
+        let err = drive_model_chain(&["a".to_string(), "b".to_string()], |_| {
+            n += 1;
+            if n == 1 {
+                AttemptOutcome::ProviderFailed(agent_result(RunStatus::Failed, 5))
+            } else {
+                AttemptOutcome::LaunchFailed(RuntimeError::Launch("boom".into()))
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(err, RuntimeError::Launch(_)), "{err}");
+        // The reverse order: the last attempt's Failed result wins.
+        let mut n = 0;
+        let out = drive_model_chain(&["a".to_string(), "b".to_string()], |_| {
+            n += 1;
+            if n == 1 {
+                AttemptOutcome::LaunchFailed(RuntimeError::Launch("boom".into()))
+            } else {
+                AttemptOutcome::ProviderFailed(agent_result(RunStatus::Failed, 5))
+            }
+        })
+        .unwrap();
+        assert_eq!(out.status, RunStatus::Failed);
+        assert_eq!(out.usage.tokens, 5, "the launch failure burned nothing");
+    }
+
+    #[test]
+    fn drive_model_chain_empty_chain_launch_error_is_bare() {
+        // Byte-identical to today: no chain, no "tried models" suffix.
+        let err = drive_model_chain(&[], |_| {
+            AttemptOutcome::LaunchFailed(RuntimeError::Launch("boom".into()))
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "launch failed: boom");
+    }
+    #[test]
+    fn attempt_container_name_suffixes_from_the_second_attempt() {
+        // The first attempt keeps the launch's base name; every later
+        // attempt gets the `-m<attempt>` suffix (trace stem uniqueness,
+        // clean cancel handles, no name the previous --rm reap still holds).
+        assert_eq!(
+            attempt_container_name("factory-task7-implementer-1", 1),
+            "factory-task7-implementer-1"
+        );
+        assert_eq!(
+            attempt_container_name("factory-task7-implementer-1", 2),
+            "factory-task7-implementer-1-m2"
+        );
+        assert_eq!(
+            attempt_container_name("factory-task7-implementer-1", 3),
+            "factory-task7-implementer-1-m3"
         );
     }
 }

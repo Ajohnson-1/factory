@@ -33,8 +33,8 @@ use factory_verify::{consolidate, readiness, security_triggers, SecurityTrigger}
 
 use crate::flow::{
     agent_env, agent_mounts, allowlisted_egress, budget_exhausted, checkout_store_mounts,
-    escalate_budget, finding_line, llm_egress, parse_acceptance_criteria, read_prompt_file,
-    review_guide_mount, AGENT_TIMEOUT_SECS,
+    criterion_evidence_block, escalate_budget, finding_line, llm_egress, parse_acceptance_criteria,
+    read_prompt_file, review_guide_mount, AGENT_TIMEOUT_SECS,
 };
 use crate::flow::{Deps, FlowError, StepOutcome};
 use crate::worker::escalation_summary;
@@ -403,7 +403,8 @@ pub enum PrPoll {
     /// The branch has no PR on GitHub (not yet created, or the crash
     /// window between push and `PrCreated`).
     NoPr,
-    /// An open PR (the head was reconciled when it moved).
+    /// An open PR (adopted when the row had no recorded head; the head
+    /// was reconciled when it moved).
     Open,
     /// A merged PR — whatever the closeout/guard/defer did with it.
     Merged,
@@ -476,9 +477,16 @@ fn apply_merge_observation(
                 PrPoll::ClosedUnmerged,
             ));
         }
-        // Open PR: reconcile the head — the human may have pushed (12A §9).
-        if let Some((_, recorded)) = &store.latest_head(task_id)? {
-            if &pr.head_sha != recorded {
+        // Open PR: adopt or reconcile. A row with NO recorded head whose
+        // branch carries an open PR was opened by a human (or a drive
+        // crashed between push and its `PrCreated` append): adopt it under
+        // the drive's canonical `pr:{task}:{pr}` key — the results-gate
+        // resolution (12A §10: "open the PR, then resume") for the rows the
+        // gate parks at pr_number=None — and the watch owns the row from
+        // here (`PrOpen`). A row WITH a recorded head reconciles a moved
+        // head: the human may have pushed (12A §9).
+        match store.latest_head(task_id)? {
+            Some((_, recorded)) if recorded != pr.head_sha => {
                 watch_append(
                     store,
                     task_id,
@@ -494,6 +502,34 @@ fn apply_merge_observation(
                     recorded, pr.head_sha
                 )?;
             }
+            None => {
+                let appended = watch_append(
+                    store,
+                    task_id,
+                    &TaskEvent::PrCreated {
+                        pr_number: pr.number,
+                        head_sha: pr.head_sha.clone(),
+                    },
+                    &format!("pr:{task_id}:{}", pr.number),
+                    out,
+                )?;
+                if appended {
+                    store.add_pr_update(task_id)?; // the PR counts against the budget (12A §10)
+                }
+                store.set_pr_url(
+                    task_id,
+                    &format!(
+                        "https://github.com/{}/{}/pull/{}",
+                        cfg.github.owner, cfg.github.repo, pr.number
+                    ),
+                )?;
+                writeln!(
+                    out,
+                    "task {task_id}: adopting open PR #{} at {} — no recorded head; the row watches from PrOpen",
+                    pr.number, pr.head_sha
+                )?;
+            }
+            _ => {}
         }
         return Ok((StepOutcome::Waiting, PrPoll::Open));
     }
@@ -1117,6 +1153,11 @@ fn dispatch_round(
         roles: pending.iter().map(|(n, _)| n.clone()).collect(),
     };
     writeln!(out, "task {task_id}: {step:?}")?;
+    // Criterion evidence record (8A §3): the orchestrator-executed bound
+    // checks for this exact SHA, rendered beside the acceptance criteria;
+    // computed once per round (empty when the plan declares none — the
+    // prompt stays byte-identical to the pre-feature shape).
+    let criterion_evidence = criterion_evidence_block(store, task_id, sha, &plan.body)?;
     for (name, role) in pending {
         let attempt = store.next_attempt(task_id, &name)?;
         let run_id = format!("factory-task{task_id}-{name}-{attempt}");
@@ -1130,7 +1171,7 @@ fn dispatch_round(
             attempt,
             llm_endpoint,
         )?;
-        let prompt = reviewer_prompt(cfg, prompts_dir, role, plan, sha, tier)?;
+        let prompt = reviewer_prompt(cfg, prompts_dir, role, plan, sha, tier, &criterion_evidence)?;
         let store = store.clone();
         let traces = traces_dir.to_path_buf();
         let sha = sha.to_string();
@@ -1500,7 +1541,16 @@ pub fn spot_audit_pass(
         attempt,
         llm_endpoint,
     )?;
-    let prompt = reviewer_prompt(cfg, prompts_dir, role, &plan, sha, tier)?;
+    let criterion_evidence = criterion_evidence_block(store, task_id, sha, &plan.body)?;
+    let prompt = reviewer_prompt(
+        cfg,
+        prompts_dir,
+        role,
+        &plan,
+        sha,
+        tier,
+        &criterion_evidence,
+    )?;
     let interrupt_detail = serde_json::to_string(&InterruptReason::ProcessExit { code: None })?;
     let failure_detail = serde_json::to_string(&FailureKind::Agent)?;
     // Trace-redaction inventory: the repo's declared secret NAMES against
@@ -1590,13 +1640,19 @@ fn reviewer_launch(
         // No credential crosses into a reviewer container: read-only
         // identity, and no role carries one any more (11A §5).
         container_name: format!("factory-task{task_id}-{role_name}-{attempt}"),
+        // Gap P1.1: the registry chain for THIS reviewer role (the wire
+        // name from the `reviewers` list); empty vec = host default.
+        models: cfg.model_chain_for_role(role_name),
     })
 }
 
 /// Role prompt + the orchestrator-owned constraint block: frozen sha,
 /// base branch, diff instruction, plan body/hash + acceptance criteria,
 /// tier, and the review-guide mount (contract §7 step 4). Constraints are
-/// handed over; authority never is.
+/// handed over; authority never is. `criterion_evidence` is the 8A §3
+/// criterion-evidence block for this exact SHA (empty when the plan
+/// declares no bound checks — the prompt then stays byte-identical to the
+/// pre-feature shape).
 fn reviewer_prompt(
     cfg: &RepoConfig,
     prompts_dir: &std::path::Path,
@@ -1604,6 +1660,7 @@ fn reviewer_prompt(
     plan: &PlanRow,
     sha: &str,
     tier: RiskTier,
+    criterion_evidence: &str,
 ) -> Result<String, FlowError> {
     let base = read_prompt_file(prompts_dir, role.prompt_file())?;
     let mut s = String::from("\n\n## Round constraints (orchestrator-owned)\n");
@@ -1630,6 +1687,13 @@ fn reviewer_prompt(
         for c in &criteria {
             s.push_str(&format!("- {c}\n"));
         }
+    }
+    // Criterion evidence record (8A §3): recorded results for this exact
+    // SHA, beside the criteria they verify. Empty block ⇒ nothing
+    // appended ⇒ the prompt is byte-identical to the pre-feature shape.
+    if !criterion_evidence.is_empty() {
+        s.push_str("\n## Criterion checks (orchestrator-executed evidence)\n");
+        s.push_str(criterion_evidence);
     }
     Ok(format!("{base}{s}"))
 }
@@ -2881,11 +2945,103 @@ mod tests {
     }
 
     #[test]
+    fn open_pr_without_recorded_head_is_adopted() {
+        // The results-gate resolution (12A §10: "open the PR, then
+        // resume") for the rows the gate parks at pr_number=None: a
+        // human opened a PR on the task branch and the store never saw
+        // it — without adoption the gate re-parks forever (tasks
+        // 45/47 re-parked 2026-12-17 eight hours after resume, PR-less
+        // in the store's view). The observation adopts the open PR
+        // under the drive's canonical `pr:{task}:{pr}` key, sets the
+        // pr_url, counts it against the budget, and the row watches
+        // from `PrOpen`. Both park shapes adopt: `Approved` (the row
+        // never drove an implementation) and `Implementing`.
+        use factory_core::repo::parse_registry;
+        let repos = parse_registry(TRI_REVIEWER_REGISTRY).expect("registry parses");
+        let cfg = repos.iter().find(|r| r.name == "demo").expect("demo entry");
+        for (tag, walk_len, from) in [
+            ("adopt-approved", 3usize, TaskState::Approved),
+            ("adopt-implementing", 4, TaskState::Implementing),
+        ] {
+            let (store, path) = gate_store(tag);
+            let id = store.create_task("adopt me", "demo").expect("create");
+            let walk: Vec<(TaskEvent, String)> = vec![
+                (
+                    TaskEvent::PlanningStarted {
+                        run_id: "r1".into(),
+                    },
+                    format!("planning:{id}"),
+                ),
+                (
+                    TaskEvent::PlanGenerated {
+                        plan_version_id: 1,
+                        hash: "h".into(),
+                        tier: RiskTier::Tier2,
+                    },
+                    format!("plan_generated:{id}:1"),
+                ),
+                (
+                    TaskEvent::PlanApproved {
+                        plan_version_id: 1,
+                        actor: "human".into(),
+                    },
+                    format!("plan_approved:{id}:1"),
+                ),
+                (
+                    TaskEvent::ImplementationStarted {
+                        run_id: format!("factory-task{id}-implementer-1"),
+                    },
+                    format!("impl:{id}"),
+                ),
+            ];
+            for (e, k) in &walk[..walk_len] {
+                store.record(id, e, k).expect("walk");
+            }
+            assert_eq!(store.project(id).expect("project").state, from);
+            let head = sha40("be5cf17");
+            let pr = PrState {
+                number: 42,
+                head_sha: head.clone(),
+                merged: false,
+                closed: false,
+                merge_sha: None,
+            };
+            let mut out = Vec::new();
+            let (outcome, poll) =
+                apply_merge_observation(cfg, &store, id, &pr, &mut out).expect("adopt");
+            assert_eq!(outcome, StepOutcome::Waiting);
+            assert_eq!(poll, PrPoll::Open);
+            assert_eq!(
+                store.project(id).expect("project").state,
+                TaskState::PrOpen,
+                "the adopted row watches the PR"
+            );
+            assert_eq!(
+                store.latest_head(id).expect("latest_head"),
+                Some((42, head.clone()))
+            );
+            let replay = store.replay(id).expect("replay");
+            assert!(
+                replay.iter().any(|r| matches!(
+                    &r.event,
+                    TaskEvent::PrCreated { pr_number, head_sha }
+                        if *pr_number == 42 && head_sha == &head
+                )),
+                "the adoption is a PrCreated under the drive's key"
+            );
+            let log = String::from_utf8(out).expect("utf8");
+            assert!(log.contains("adopting open PR #42"), "{log}");
+            gate_clean(&path);
+        }
+    }
+
+    #[test]
     fn no_recorded_head_at_merge_defers_too() {
-        // Fail-closed defense (unreachable in production — the worker
-        // gates headless rows out of `observe_merge`): a row with no
-        // recorded head cannot verify the merge, so it defers and writes
-        // nothing.
+        // Fail-closed defense: a row with no recorded head cannot verify
+        // the merge, so it defers and writes nothing. Reachable since
+        // headless rows now reach `observe_merge` (the adoption path):
+        // adoption records an OPEN PR; a MERGED one still has no head to
+        // certify, and the stale-head gate keeps that fail-closed.
         use factory_core::repo::parse_registry;
         let repos = parse_registry(TRI_REVIEWER_REGISTRY).expect("registry parses");
         let cfg = repos.iter().find(|r| r.name == "demo").expect("demo entry");
@@ -3449,5 +3605,144 @@ secrets = []
             "the maintainability approval for THIS sha flips merge_ready"
         );
         tri_clean(&path);
+    }
+
+    #[test]
+    fn reviewer_launch_carries_the_role_model_chain_independently() {
+        // Gap P1.1: the reviewer launch resolves the failover chain for
+        // ITS role name (the wire name from the `reviewers` list); two
+        // roles resolve independently, and a role without an explicit
+        // pin gets the empty vec even when the repo has a models table
+        // (failover is insurance for an explicit commitment).
+        use crate::flow::{stage_omp_config_fixtures, MOUNTS_ENV_GUARD};
+        use factory_core::repo::parse_registry;
+        let _guard = MOUNTS_ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("factory-review-{}-modelchain", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        stage_omp_config_fixtures(&dir);
+        let traces = dir.join("traces");
+        let worktree = std::path::Path::new("/w/task/7");
+        // correctness pins a primary; security pins a DIFFERENT one; the
+        // repo fallback is shared. maintainability pins nothing.
+        let text = format!(
+            "{TRI_REVIEWER_REGISTRY}\n[repos.models]\ncorrectness = \"m-corr\"\nsecurity = \"m-sec\"\nfallback = [\"m-fb\"]\n"
+        );
+        let repos = parse_registry(&text).expect("registry parses");
+        let cfg = repos.iter().find(|r| r.name == "demo").expect("demo entry");
+        let correctness = reviewer_launch(cfg, &traces, 7, worktree, "correctness", 1, None)
+            .expect("correctness launch");
+        assert_eq!(
+            correctness.models,
+            vec!["m-corr".to_string(), "m-fb".to_string()],
+            "the correctness chain is its primary + the repo fallback"
+        );
+        let security = reviewer_launch(cfg, &traces, 7, worktree, "security", 1, None)
+            .expect("security launch");
+        assert_eq!(
+            security.models,
+            vec!["m-sec".to_string(), "m-fb".to_string()],
+            "the security chain resolves independently of correctness's"
+        );
+        let maintainability =
+            reviewer_launch(cfg, &traces, 7, worktree, "maintainability", 1, None)
+                .expect("maintainability launch");
+        assert!(
+            maintainability.models.is_empty(),
+            "an unpinned role runs the host default even with a fallback set"
+        );
+
+        // Without the models table: every reviewer launch is empty.
+        let repos = parse_registry(TRI_REVIEWER_REGISTRY).expect("registry parses");
+        let cfg = repos.iter().find(|r| r.name == "demo").expect("demo entry");
+        for role in ["correctness", "security", "maintainability"] {
+            let launch = reviewer_launch(cfg, &traces, 7, worktree, role, 1, None).expect("launch");
+            assert!(
+                launch.models.is_empty(),
+                "{role} has no chain without the table"
+            );
+        }
+
+        std::env::remove_var("FACTORY_OMP_CONFIG");
+        std::env::remove_var("FACTORY_OMP_MODELS");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reviewer_prompt_criterion_evidence_is_appended_and_empty_is_byte_identical() {
+        use factory_core::repo::parse_registry;
+        let repos = parse_registry(TRI_REVIEWER_REGISTRY).expect("registry parses");
+        let cfg = repos.iter().find(|r| r.name == "demo").expect("demo entry");
+        // Temp role-prompt file: the base is the file content verbatim.
+        let dir = std::env::temp_dir().join(format!(
+            "factory-review-prompt-{}-criterion",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        std::fs::write(dir.join("correctness.md"), "ROLE TEXT\n").expect("role file");
+
+        // Hand-built body: exactly what `assemble_plan_md` emits with zero
+        // criterion checks, plus the plan row the prompt binds.
+        let body = "# T\n\n## Plan\n\nsum\n\n## Scope\n\n- `src/**`\n\n\
+                    ## Protected paths declared\n\n- none\n\n\
+                    ## Acceptance criteria\n\n- green\n";
+        let plan = PlanRow {
+            id: 1,
+            hash: "deadbeef".into(),
+            body: body.into(),
+            tier: "Tier2".into(),
+            scope_paths: vec![],
+            protected_path_decls: vec![],
+        };
+        let prompt = reviewer_prompt(
+            cfg,
+            &dir,
+            AgentRole::CorrectnessReviewer,
+            &plan,
+            "sha123",
+            RiskTier::Tier2,
+            "",
+        )
+        .expect("prompt");
+        // Byte-identical to the pre-feature prompt: base + the
+        // orchestrator constraint block + the plan + the criteria, and
+        // nothing else. This pin IS the backward-compat guarantee: a plan
+        // without declared checks produces today's prompt, byte for byte.
+        let expected = format!(
+            // The base file ends `\n`; the constraint block starts `\n\n` —
+            // three newlines between them is the exact pre-feature shape.
+            "ROLE TEXT\n\n\n## Round constraints (orchestrator-owned)\n\
+             - frozen head SHA: `sha123` — `/work` is checked out at exactly this commit.\n\
+             - judge `git diff master...sha123` plus full-file reads of every touched file.\n\
+             - the verdict MUST echo `head_sha` = `sha123`; a verdict citing anything else is discarded (8A §1.4).\n\
+             - `/work` is READ-ONLY: review changes nothing, commits nothing.\n\
+             - the review guide is mounted read-only at `/review-guide`; apply its README path map and name the docs applied, or write `no area doc matched` in the summary.\n\
+             - tier: `Tier2`.\n\
+             \n## Approved plan (hash `deadbeef`)\n\n{body}\n\
+             \n## Acceptance criteria\n\n- green\n"
+        );
+        assert_eq!(prompt, expected);
+
+        // With evidence, the section appends after everything else,
+        // verbatim: the relation pins placement without re-pinning the
+        // base bytes a second time.
+        let evidence = "- green\n  check: cargo test\n  recorded: PASS (exit 0)\n";
+        let with = reviewer_prompt(
+            cfg,
+            &dir,
+            AgentRole::CorrectnessReviewer,
+            &plan,
+            "sha123",
+            RiskTier::Tier2,
+            evidence,
+        )
+        .expect("prompt with evidence");
+        assert_eq!(
+            with,
+            format!("{prompt}\n## Criterion checks (orchestrator-executed evidence)\n{evidence}")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
