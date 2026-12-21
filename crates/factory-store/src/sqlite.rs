@@ -1235,6 +1235,77 @@ impl Store {
             .collect()
     }
 
+    /// Like [`Store::findings_all`] but each row also carries its
+    /// `reclassified_by` stamp: `(id, head_sha, finding, reclassified_by)`.
+    /// `Finding` itself has no reclassification field and a reclassification
+    /// overwrites `class` in place, so WITHOUT this column an export cannot
+    /// tell a human FP reclassification (8A §2 — a human label) from a
+    /// reviewer-self-filed `false_positive` (no human acted). The alignment
+    /// seed reads this method; `findings_all` keeps its signature so the TUI
+    /// (protected) is untouched.
+    // The 4-tuple is the plan's shape (id, head, finding, stamp); the
+    // named-struct alternative would churn the export reader for one
+    // consumer. Targeted allow — the repo carries no blanket one.
+    #[allow(clippy::type_complexity)]
+    pub fn findings_all_with_reclass(
+        &self,
+        task_id: u64,
+    ) -> Result<Vec<(i64, String, Finding, Option<String>)>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, head_sha, reviewer, file, line, severity, class, rationale, \
+             suggested_fix, reclassified_by FROM findings WHERE task_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map(params![task_id as i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(
+                |(
+                    id,
+                    head_sha,
+                    reviewer,
+                    file,
+                    line,
+                    severity,
+                    class,
+                    rationale,
+                    suggested_fix,
+                    reclassified_by,
+                )| {
+                    Ok((
+                        id,
+                        head_sha.clone(),
+                        Finding {
+                            reviewer,
+                            head_sha,
+                            file,
+                            line: line.max(0) as u32,
+                            severity: dec(&severity)?,
+                            class: dec(&class)?,
+                            rationale,
+                            suggested_fix,
+                        },
+                        reclassified_by,
+                    ))
+                },
+            )
+            .collect()
+    }
+
     /// Every reviewer verdict for a task, insertion order:
     /// `(reviewer, head_sha, approved)`.
     pub fn verdicts_for(&self, task_id: u64) -> Result<Vec<(String, String, bool)>, StoreError> {
@@ -5246,5 +5317,63 @@ CREATE TABLE IF NOT EXISTS plan_versions (
         assert!(store.findings_all(other).unwrap().is_empty());
         assert!(store.verdicts_for(other).unwrap().is_empty());
         assert!(store.escalations_for(other).unwrap().is_empty());
+    }
+
+    /// The alignment export prerequisite: `findings_all_with_reclass`
+    /// round-trips the human reclassification stamp. `Finding` carries no
+    /// reclassification field and reclassifying overwrites `class` in place,
+    /// so without this column an export cannot tell a human FP reclassification
+    /// (8A §2 — a human label) from a reviewer-self-filed false positive.
+    #[test]
+    fn findings_all_with_reclass_roundtrips_the_actor_stamp() {
+        let db = TempDb::new("reclass-exports");
+        let store = db.open();
+        let id = store.create_task("p", "r").unwrap();
+        open_pr(&store, id, "sha1");
+        assert!(store
+            .insert_finding(
+                id,
+                "rev-1",
+                &finding_at(
+                    "src/a.rs",
+                    3,
+                    Severity::Blocking,
+                    FindingClass::BlockingDefect
+                ),
+            )
+            .unwrap());
+        assert!(store
+            .insert_finding(
+                id,
+                "rev-2",
+                &finding_at(
+                    "src/b.rs",
+                    9,
+                    Severity::Minor,
+                    FindingClass::NonBlockingSuggestion
+                ),
+            )
+            .unwrap());
+        // No reclassification yet: every row stamps None.
+        let found = store.findings_all_with_reclass(id).unwrap();
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|(_, _, _, reclass)| reclass.is_none()));
+        // Reclassify the second row to false_positive as a human actor.
+        let second_id = found[1].0;
+        assert!(store
+            .reclassify_finding(second_id, FindingClass::FalsePositive, "stirmmy")
+            .unwrap());
+        let found = store.findings_all_with_reclass(id).unwrap();
+        assert!(found[0].3.is_none(), "untouched row still stamps None");
+        assert_eq!(
+            found[1].3.as_deref(),
+            Some("stirmmy"),
+            "the human actor round-trips"
+        );
+        assert_eq!(found[1].2.class, FindingClass::FalsePositive);
+        // The legacy reader is unchanged: same rows, no stamp column.
+        let plain = store.findings_all(id).unwrap();
+        assert_eq!(plain.len(), 2);
+        assert_eq!(plain[1].2.class, FindingClass::FalsePositive);
     }
 }
