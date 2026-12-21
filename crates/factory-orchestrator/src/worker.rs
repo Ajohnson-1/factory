@@ -50,6 +50,13 @@ const HEARTBEAT_SECS: u64 = 15;
 const DEFAULT_POLL_SECS: u64 = 15;
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
 const DEFAULT_DRAIN_SECS: u64 = 300;
+/// Housekeeping cadence (12A §11): the docker-hygiene sweep — stopped and
+/// orphaned `factory-task*` containers, dangling images — runs the first
+/// pass at boot (boot is where the previous daemon life's orphans
+/// concentrate) and at most this often after that. Hourly: a task
+/// container orphaned by a crash burns at most one hour of host compute,
+/// and a rebuild streak strands at most one hour of dangling-image bytes.
+const DEFAULT_CLEANUP_SECS: u64 = 3600;
 /// The self-deploy restart sentinel (M6 P1, 13A §3): the durable record that
 /// a merged factory PR is waiting to be deployed. The daemon owns neither
 /// its image build nor its recreate, so the sentinel does not claim to make
@@ -93,41 +100,11 @@ pub enum DaemonExit {
 
 /// The lease-idle predicate for the restart gate (M6 P1): a task holds a
 /// LIVE lease when it has an owner and an expiry that is not provably in the
-/// past. Timestamps are parsed, not string-compared: `to_rfc3339` prints
-/// seconds or nanoseconds depending on the clock's sub-second digits, so a
-/// lexical compare would call an expiry inside the current second live or
-/// dead by luck.
-///
-/// An expiry that cannot be read counts as LIVE, not dead (M6 review round
-/// 2 on #14, owner decision). `Store::claim` decides the same column by
-/// lexical compare (`lease_expires_at < ?4`), so on a corrupted row the two
-/// surfaces disagree and neither reading is "the" one: `'n' > '2'` makes
-/// `"not-a-timestamp"` unclaimable — `claim` treats it as a live lease —
-/// while `""` sorts before every timestamp and `claim` would steal it. The
-/// store only ever writes `to_rfc3339`, so this fires on tampering or
-/// corruption alone, but it is exactly the case the gate exists for: exiting
-/// on a string we cannot read is how a merged deploy would cut a sibling run
-/// whose lease was merely mangled, and re-attach is not free. Deferring is
-/// the recoverable error — the sentinel stays on disk and
-/// [`unreadable_lease`] names the row a human has to clear — so the gate
-/// takes the side that cannot destroy work, and `run_forever` says which
-/// task is holding it instead of waiting silently.
+/// past. The per-row predicate is [`crate::cleanup::lease_live`] — the
+/// housekeeping sweep reads the same definition, so the gate and the sweep
+/// can never disagree about whether a lease is live (12A §5).
 fn any_live_lease(rows: &[TaskRow], now: DateTime<Utc>) -> bool {
-    rows.iter().any(
-        |row| match (&row.lease_owner, row.lease_expires_at.as_deref()) {
-            // No owner: nobody holds it and `claim` may steal it (12A §5).
-            (None, _) => false,
-            // An owner with no expiry at all is not a state the store writes
-            // (`claim` and `release` set or clear the pair together), and there
-            // is no timestamp that could prove it dead — so it holds.
-            (Some(_), None) => true,
-            (Some(_), Some(at)) => match DateTime::parse_from_rfc3339(at) {
-                Ok(at) => at.with_timezone(&Utc) > now,
-                // Unreadable is not proof of death: see the doc above.
-                Err(_) => true,
-            },
-        },
-    )
+    rows.iter().any(|row| crate::cleanup::lease_live(row, now))
 }
 
 /// The lease that defers the restart and will NOT resolve on its own: an
@@ -1305,6 +1282,7 @@ pub struct Worker {
     poll_secs: u64,
     lease_ttl_secs: i64,
     drain_timeout_secs: u64,
+    cleanup_secs: u64,
 }
 
 impl Worker {
@@ -1376,6 +1354,7 @@ impl Worker {
             poll_secs: env_num("FACTORY_POLL_SECS", DEFAULT_POLL_SECS),
             lease_ttl_secs: env_num("FACTORY_LEASE_TTL_SECS", DEFAULT_LEASE_TTL_SECS),
             drain_timeout_secs: env_num("FACTORY_DRAIN_SECS", DEFAULT_DRAIN_SECS),
+            cleanup_secs: env_num("FACTORY_CLEANUP_SECS", DEFAULT_CLEANUP_SECS),
         })
     }
 
@@ -1414,6 +1393,10 @@ impl Worker {
         // while the daemon was down; `tick` itself never syncs, so tests
         // and `factory tick` stay network-free by construction.
         let mut checkout_sync_at: HashMap<String, Instant> = HashMap::new();
+        // Housekeeping throttle (12A §11): process-local like every other
+        // daemon latch. The first pass runs before the first tick — boot is
+        // where the previous daemon life's orphans concentrate.
+        let mut last_cleanup: Option<Instant> = None;
         loop {
             if let Some(force) = self.store.take_stop()? {
                 self.handle_stop(force, out)?;
@@ -1421,6 +1404,7 @@ impl Worker {
                 return Ok(DaemonExit::Stopped);
             }
             self.sync_checkouts(&mut checkout_sync_at, out)?;
+            self.housekeeping(&mut last_cleanup, out)?;
             let report = self.tick(out)?;
             if report.stop_requested.is_some() {
                 return Ok(DaemonExit::Stopped);
@@ -1454,6 +1438,32 @@ impl Worker {
             }
             thread::sleep(Duration::from_secs(self.poll_secs));
         }
+    }
+
+    /// The housekeeping sweep (12A §11): the docker-hygiene pass —
+    /// stopped and orphaned `factory-task*` containers, dangling images —
+    /// throttled like the checkout sync, first pass at boot (boot is where
+    /// the previous daemon life's orphans concentrate). Never fails the
+    /// loop: a docker hiccup prints a line and the next pass retries; the
+    /// rules that decide what is debris are mechanical and store-aware
+    /// ([`crate::cleanup`]), so the sweep can never cut work it cannot
+    /// prove dead.
+    fn housekeeping(
+        &self,
+        last: &mut Option<Instant>,
+        out: &mut impl Write,
+    ) -> Result<(), WorkerError> {
+        let now = Instant::now();
+        if let Some(at) = *last {
+            if now.duration_since(at).as_secs() < self.cleanup_secs {
+                return Ok(());
+            }
+        }
+        *last = Some(now);
+        if let Err(e) = crate::cleanup::sweep(&self.store, false, out) {
+            writeln!(out, "cleanup: sweep skipped: {e}")?;
+        }
+        Ok(())
     }
 
     /// One throttled pass of [`factory_git::sync_base_branch`] over every
@@ -1818,6 +1828,28 @@ impl Worker {
                 )?;
                 continue;
             }
+            // Per-repo PR cap (backpressure): a repo sitting at its
+            // open-PR ceiling launches no NEW implementation work. The
+            // gate is on the Approved -> implementer launch (the step
+            // that opens a PR); review/merge (Watch) and planning (Plan)
+            // of existing rows run untouched, so the backlog keeps
+            // draining and the count can fall back under the cap. Rows
+            // already Implementing are not gated here — a launched
+            // implementer runs to completion — and open_pr_count folds
+            // them in, so the ceiling holds against simultaneous launches.
+            if row.state == TaskState::Approved {
+                let open = self.store.open_pr_count(&row.repo)?;
+                if open >= settings.pr_cap() {
+                    report.skipped += 1;
+                    writeln!(
+                        out,
+                        "task {id}: repo {} at PR cap ({open} >= {}); implementation launch deferred until it drains",
+                        row.repo,
+                        settings.pr_cap()
+                    )?;
+                    continue;
+                }
+            }
             let claimed = self.store.claim(id, &self.owner, self.lease_ttl_secs)?;
             if claimed && launch_eligible(row.state) {
                 // Credit is spent only by claims that CAN launch (see the
@@ -1985,23 +2017,28 @@ impl Worker {
                     })
                 }
                 _ => self.drive_with_heartbeat(id, drive_start, &mut deps, out, &mut |d, o| {
-                    // A merged PR closes the row from ANY state that already
-                    // has a PR attached (observed on M4 exit run b: a budget
-                    // escalation mid-Implementing resumed after the owner
-                    // merged #25 — the row sat `Implementing` forever, its
-                    // merge invisible to a watch that only runs in PR states).
-                    if d.store.latest_head(id)?.is_some() {
-                        let (observed, poll) = observe_merge(cfg, d, o)?;
-                        // Issue #36: only a not-yet-created or still-open PR
-                        // licenses the implementation drive. A merged PR —
-                        // closeout applied (`Merged`), stranded, stale-head
-                        // deferred, or factory-merge-guard parked — and a PR
-                        // closed unmerged all mean STOP: driving re-ran the
-                        // implementer onto an already-merged head and pushed
-                        // onto the merged PR's branch (tasks 26/28).
-                        if !matches!(poll, PrPoll::NoPr | PrPoll::Open) {
-                            return Ok(observed);
-                        }
+                    // The merge observation runs UNCONDITIONALLY: a merged PR
+                    // closes the row from ANY state that already has a PR
+                    // attached (observed on M4 exit run b: a budget escalation
+                    // mid-Implementing resumed after the owner merged #25 —
+                    // the row sat `Implementing` forever, its merge invisible
+                    // to a watch that only runs in PR states), AND a row with
+                    // no recorded head whose branch carries a human-opened PR
+                    // is ADOPTED there (`PrCreated` under the drive's canonical
+                    // key) — the results-gate resolution (12A §10: "open the
+                    // PR, then resume") for the pr_number=None rows the gate
+                    // parks. One GitHub poll per launch-capable drive, bounded
+                    // by the claim cap.
+                    let (observed, poll) = observe_merge(cfg, d, o)?;
+                    // Issue #36: only a not-yet-created or still-open PR
+                    // licenses the implementation drive. A merged PR —
+                    // closeout applied (`Merged`), stranded, stale-head
+                    // deferred, or factory-merge-guard parked — and a PR
+                    // closed unmerged all mean STOP: driving re-ran the
+                    // implementer onto an already-merged head and pushed
+                    // onto the merged PR's branch (tasks 26/28).
+                    if !matches!(poll, PrPoll::NoPr | PrPoll::Open) {
+                        return Ok(observed);
                     }
                     drive_implementation(cfg, d, o)
                 }),
@@ -2300,6 +2337,13 @@ impl Worker {
     /// nothing, and the DAEMON's latch stays clear: a GitHub blip on a
     /// closed task is not a state-machine fault, the same fault-vs-anomaly
     /// split as `tick`'s verify-fault arm.
+    /// The loop-closing half (gap 4): every `Some` observation ALSO
+    /// attempts an auto follow-up task — `create_followup_task` at
+    /// priority 1, origin-guarded to at most ONE per source — regardless
+    /// of the append's dedup outcome (the 12A §7 idempotent side effect:
+    /// the origin UNIQUE guard is the check-exists, a replay lands on the
+    /// existing artifact). The follow-up is a plain `Received` task: the
+    /// human plan-approval gate is its only proposal state.
     fn observe_merged_outcomes(
         &self,
         now: DateTime<Utc>,
@@ -2373,7 +2417,7 @@ impl Worker {
                         &self.store,
                         id,
                         TaskEvent::OutcomeRegression {
-                            observed_sha,
+                            observed_sha: observed_sha.clone(),
                             summary: summary.clone(),
                         },
                         &key,
@@ -2382,6 +2426,27 @@ impl Worker {
                         self.store
                             .write_escalation(id, "outcome_regression", &summary)?;
                         writeln!(out, "OUTCOME-REGRESSION task {id}: {summary}")?;
+                    }
+                    // Auto follow-up: attempted on EVERY observation,
+                    // appended or deduped — the 12A §7 crash-window close:
+                    // event committed then a crash before task creation,
+                    // restart re-runs the probe (the day-stamp is
+                    // process-local), the append dedups, the origin guard
+                    // is still free, the follow-up gets created. A
+                    // collided origin (restart re-observation, or a second
+                    // distinct-sha observation on a source that already
+                    // has its follow-up) is silent: the guard is the
+                    // loop guard, not an error.
+                    if let Some(new_id) = self.store.create_followup_task(
+                        &followup_prompt(id, pr_number, &observed_sha, &summary),
+                        &row.repo,
+                        id,
+                        &format!("followup:{id}:{observed_sha}"),
+                    )? {
+                        writeln!(
+                            out,
+                            "FOLLOWUP-CREATED task {new_id} for task {id}: {summary}"
+                        )?;
                     }
                 }
                 Ok(None) => {}
@@ -2684,6 +2749,22 @@ impl Worker {
     }
 }
 
+/// The auto follow-up prompt (the outcome-regression loop, 12A §2): pure,
+/// facts only, no agent judgment — the planner reads it cold. Names the
+/// source task, the PR number, the FULL observed sha, and the detector's
+/// one-line summary; the ask is to investigate what regressed on the
+/// merged work and land a fix or document why the observation stands,
+/// citing source + sha so the follow-up's own plan is traceable.
+fn followup_prompt(source_task: u64, pr_number: u64, observed_sha: &str, summary: &str) -> String {
+    format!(
+        "Post-merge outcome regression detected on task {source_task} (PR #{pr_number}): \
+         commit {observed_sha} touched the PR's changed files after the merge — \
+         {summary}. Investigate what regressed on the merged work; land a fix or \
+         document why the observed follow-up stands; cite task {source_task} and sha \
+         {observed_sha} in the plan."
+    )
+}
+
 /// Append one worker event; an illegal transition is an anomaly print (the
 /// human or another tick already moved the task — resume/cancel/abandon
 /// races land here by design), never a tick abort and never a regulator
@@ -2785,6 +2866,7 @@ fn registry_settings(path: &Path) -> Settings {
         .unwrap_or(Settings {
             self_modification: false,
             max_parallel_tasks: None,
+            pr_cap: None,
         })
 }
 
@@ -3958,6 +4040,35 @@ is_factory = true
         clean(&db_path);
     }
 
+    #[test]
+    fn housekeeping_runs_once_at_boot_and_never_fails_the_loop() {
+        // 12A §11 wiring: the first pass runs before the first tick (boot
+        // is where the previous daemon life's orphans concentrate) and
+        // latches the throttle clock; a second pass inside the window is
+        // silent. The sweep is hygiene, never a daemon fault: whatever
+        // the docker state (the gate image has no docker at all), the
+        // pass returns Ok — a failure prints the skip line and the next
+        // pass retries.
+        let (_store, db_path) = temp_store("housekeeping");
+        let (worker, dir) = worker_on(db_path.as_path(), "housekeeping");
+        let mut out = Vec::new();
+        let mut last: Option<Instant> = None;
+        worker
+            .housekeeping(&mut last, &mut out)
+            .expect("housekeeping never fails the loop");
+        assert!(last.is_some(), "the first pass latches the throttle clock");
+        out.clear();
+        worker
+            .housekeeping(&mut last, &mut out)
+            .expect("the throttled pass is still ok");
+        assert!(
+            out.is_empty(),
+            "a pass inside the window is silent: {out:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
     /// A worker on the same db file as `store`, with the standard knob
     /// ladder — the single guarded construction every worker test uses.
     fn worker_on(db_path: &std::path::Path, tag: &str) -> (Worker, std::path::PathBuf) {
@@ -4532,6 +4643,11 @@ outcome_watch_days = 0
             "window expiry evicts the throttle entry"
         );
         assert_eq!(outcome_events(&store, expired), 0, "nothing recorded");
+        assert_eq!(
+            followup_rows(&db_path).len(),
+            0,
+            "no probe, no event, no follow-up: the opt-out covers the loop too"
+        );
         let _ = std::fs::remove_dir_all(&dir);
         clean(&db_path);
     }
@@ -4731,6 +4847,266 @@ outcome_watch_days = 0
             probe.last_call().map(|c| c.0),
             Some(25),
             "the probe sees the real PR number, not the synthetic zero"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    /// Every auto follow-up row in the DB, oldest first: `(id, prompt)`.
+    /// `origin_task_id IS NOT NULL` IS the follow-up marker — the
+    /// partial UNIQUE index keeps it one per source.
+    fn followup_rows(db_path: &std::path::Path) -> Vec<(u64, String)> {
+        let conn = rusqlite::Connection::open(db_path).expect("read conn");
+        let mut stmt = conn
+            .prepare("SELECT id, prompt FROM tasks WHERE origin_task_id IS NOT NULL ORDER BY id")
+            .expect("prepare");
+        stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?))
+        })
+        .expect("query")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("rows")
+    }
+
+    /// The stored `(priority, origin_task_id)` of one task row.
+    fn followup_columns(db_path: &std::path::Path, id: u64) -> (i64, Option<i64>) {
+        let conn = rusqlite::Connection::open(db_path).expect("read conn");
+        conn.query_row(
+            "SELECT priority, origin_task_id FROM tasks WHERE id = ?1",
+            rusqlite::params![id as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("row")
+    }
+
+    #[test]
+    fn outcome_regression_creates_one_prioritized_followup() {
+        // Gap 4, the loop closed: a `Some` observation fires the event +
+        // packet EXACTLY as before AND creates exactly one priority-1
+        // follow-up task at `Received` (the human plan-approval gate is
+        // its proposal state), origin-recorded, with the deterministic
+        // seed event and the FOLLOWUP-CREATED daemon line.
+        let (store, db_path) = temp_store("outcome-followup");
+        let merged_at = outcome_now();
+        let id = merged_task_at(&store, &db_path, "watched", merged_at);
+        let (mut worker, dir) = outcome_worker(&db_path, "outcome-followup");
+        let sha = "b".repeat(40);
+        let summary = format!(
+            "revert {}: one fixup commit touching 2 of the PR's files",
+            &sha[..7]
+        );
+        let probe = ScriptedProbe::new(Ok(Some((sha.clone(), summary.clone()))));
+        worker.outcome_probe = Box::new(probe.clone());
+        let mut o1 = Vec::new();
+        worker
+            .observe_merged_outcomes(merged_at + TimeDelta::hours(1), &mut o1)
+            .expect("observe");
+        let log1 = String::from_utf8(o1).expect("utf8");
+        // The event + packet leg is unchanged.
+        assert_eq!(outcome_events(&store, id), 1, "one observation event");
+        assert_eq!(
+            count_escalations(&db_path, "outcome_regression"),
+            1,
+            "packet on the append"
+        );
+        assert!(
+            log1.contains(&format!("OUTCOME-REGRESSION task {id}: {summary}")),
+            "{log1}"
+        );
+        // The follow-up leg: exactly one row, priority 1, origin = source,
+        // `Received`, prompt self-contained for the planner.
+        let rows = followup_rows(&db_path);
+        assert_eq!(rows.len(), 1, "exactly one follow-up: {rows:?}");
+        let (fid, prompt) = &rows[0];
+        assert_eq!(
+            store.project(*fid).expect("project").state,
+            TaskState::Received,
+            "the follow-up parks at the human-gated genesis state"
+        );
+        assert_eq!(
+            followup_columns(&db_path, *fid),
+            (1, Some(id as i64)),
+            "priority 1, origin is the regressed source"
+        );
+        for wanted in [
+            format!("task {id}"),
+            "PR #25".to_string(),
+            sha.clone(),
+            summary.clone(),
+        ] {
+            assert!(
+                prompt.contains(&wanted),
+                "the prompt names {wanted:?} (no agent judgment, facts only): {prompt}"
+            );
+        }
+        assert!(
+            log1.contains(&format!(
+                "FOLLOWUP-CREATED task {fid} for task {id}: {summary}"
+            )),
+            "the daemon line names new task, source, summary: {log1}"
+        );
+        // The seed event carries the deterministic follow-up key, and the
+        // projection verifies (genesis shape).
+        let seed = store.replay(*fid).expect("replay");
+        assert_eq!(seed.len(), 1, "one seed event, exactly like genesis");
+        assert_eq!(seed[0].dedup_key, format!("followup:{id}:{sha}"));
+        assert!(store.verify_projection(*fid).expect("verify"));
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn outcome_followup_survives_restart_without_duplication() {
+        // The restart shape: a FRESH worker over the same DB (the
+        // process-local day-stamp is gone) re-observes the merged row and
+        // the probe answers the SAME sha — the append dedups and the
+        // origin guard blocks a second task. The new probe's call count
+        // proves the re-observation happened; the guard collision is
+        // silent (the §7 idempotent side effect landing on its artifact).
+        let (store, db_path) = temp_store("outcome-followup-restart");
+        let merged_at = outcome_now();
+        let id = merged_task_at(&store, &db_path, "watched", merged_at);
+        let sha = "b".repeat(40);
+        let summary = "revert bbbb: one fixup commit touching 2 of the PR's files".to_string();
+        let (mut worker, dir) = outcome_worker(&db_path, "outcome-followup-restart");
+        worker.outcome_probe =
+            Box::new(ScriptedProbe::new(Ok(Some((sha.clone(), summary.clone())))));
+        worker
+            .observe_merged_outcomes(merged_at + TimeDelta::hours(1), &mut Vec::new())
+            .expect("observe 1");
+        assert_eq!(
+            followup_rows(&db_path).len(),
+            1,
+            "first observation creates"
+        );
+        // Restart: fresh worker, fresh throttle, probe answers Some again.
+        let (mut worker2, dir2) = outcome_worker(&db_path, "outcome-followup-restart-2");
+        let probe2 = ScriptedProbe::new(Ok(Some((sha.clone(), summary.clone()))));
+        worker2.outcome_probe = Box::new(probe2.clone());
+        let mut o2 = Vec::new();
+        worker2
+            .observe_merged_outcomes(merged_at + TimeDelta::hours(2), &mut o2)
+            .expect("observe 2");
+        let log2 = String::from_utf8(o2).expect("utf8");
+        assert_eq!(probe2.calls(), 1, "the restart re-observed the row");
+        assert_eq!(outcome_events(&store, id), 1, "the append deduped");
+        assert_eq!(
+            count_escalations(&db_path, "outcome_regression"),
+            1,
+            "dedup-false writes no second packet"
+        );
+        assert_eq!(
+            followup_rows(&db_path).len(),
+            1,
+            "the origin guard holds: no second task for the same source"
+        );
+        assert!(
+            !log2.contains("FOLLOWUP-CREATED"),
+            "the guard collision is silent: {log2}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn outcome_second_distinct_sha_appends_event_no_second_task() {
+        // A second DISTINCT sha on the same source (e.g. a revert after
+        // the first fix): its `OutcomeRegression` event + packet fire
+        // exactly as today — deeper triage stays human-mediated — but the
+        // origin guard creates no second task and prints no second
+        // FOLLOWUP-CREATED.
+        let (store, db_path) = temp_store("outcome-followup-second");
+        let merged_at = outcome_now();
+        let id = merged_task_at(&store, &db_path, "watched", merged_at);
+        let sha1 = "b".repeat(40);
+        let sha2 = "c".repeat(40);
+        let summary1 = "revert b: first fixup commit".to_string();
+        let summary2 = "follow-up fix c: second observation".to_string();
+        let (mut worker, dir) = outcome_worker(&db_path, "outcome-followup-second");
+        worker.outcome_probe = Box::new(ScriptedProbe::new(Ok(Some((
+            sha1.clone(),
+            summary1.clone(),
+        )))));
+        worker
+            .observe_merged_outcomes(merged_at + TimeDelta::hours(1), &mut Vec::new())
+            .expect("observe 1");
+        assert_eq!(
+            followup_rows(&db_path).len(),
+            1,
+            "first observation creates"
+        );
+        // Next calendar day, a second distinct sha.
+        worker.outcome_probe = Box::new(ScriptedProbe::new(Ok(Some((
+            sha2.clone(),
+            summary2.clone(),
+        )))));
+        let mut o2 = Vec::new();
+        worker
+            .observe_merged_outcomes(merged_at + TimeDelta::hours(25), &mut o2)
+            .expect("observe 2");
+        let log2 = String::from_utf8(o2).expect("utf8");
+        assert_eq!(
+            outcome_events(&store, id),
+            2,
+            "the second observation appends its own event (existing behavior)"
+        );
+        assert_eq!(
+            count_escalations(&db_path, "outcome_regression"),
+            2,
+            "its packet fires as today"
+        );
+        assert!(
+            log2.contains(&format!("OUTCOME-REGRESSION task {id}: {summary2}")),
+            "{log2}"
+        );
+        assert_eq!(
+            followup_rows(&db_path).len(),
+            1,
+            "the origin guard holds: no second task"
+        );
+        assert!(!log2.contains("FOLLOWUP-CREATED"), "{log2}");
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn tick_walk_claims_the_followup_before_the_backlog() {
+        // The claim-boundary allocation: `open_tasks` walks priority DESC,
+        // id — the priority-1 follow-up's claim trace precedes the OLDER
+        // priority-0 row. Empty registry (worker_on): every claimed row
+        // prints the registry refusal AFTER claiming, so the trace order
+        // IS the walk order. In-flight completion is untouched (no
+        // in-flight rows here; the claim-cap pin covers that side).
+        let (store, db_path) = temp_store("followup-walk");
+        let older = store.create_task("backlog one", "r").expect("create");
+        let followup = store
+            .create_followup_task(
+                "regression follow-up",
+                "r",
+                older,
+                &format!("followup:{older}:x"),
+            )
+            .expect("create")
+            .expect("lands");
+        let (worker, dir) = worker_on(&db_path, "followup-walk");
+        std::fs::write(
+            &worker.config_path,
+            "[settings]\nself_modification = false\nmax_parallel_tasks = 4\n",
+        )
+        .expect("registry settings");
+        let mut out = Vec::new();
+        worker.tick(&mut out).expect("tick");
+        let log = String::from_utf8(out).expect("utf8");
+        let f_at = log
+            .find(&format!("task {followup}:"))
+            .unwrap_or_else(|| panic!("follow-up left no trace: {log}"));
+        let o_at = log
+            .find(&format!("task {older}:"))
+            .unwrap_or_else(|| panic!("backlog row left no trace: {log}"));
+        assert!(
+            f_at < o_at,
+            "the priority-1 follow-up claims before the older priority-0 row: {log}"
         );
         let _ = std::fs::remove_dir_all(&dir);
         clean(&db_path);

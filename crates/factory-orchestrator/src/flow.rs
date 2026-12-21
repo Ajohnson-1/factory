@@ -12,10 +12,12 @@
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
+use chrono::Utc;
 use factory_agent::{
     parse_implementer, parse_planner, ImplementerVerdict, OmpAdapter, OmpLaunch, RunStatus,
     RuntimeError, VisualEvidence,
 };
+use factory_core::criterion::{criterion_status, CriterionCheck};
 use factory_core::event::{EscalationReason, FailureKind, InterruptReason, TaskEvent};
 use factory_core::finding::{Finding, FindingClass};
 use factory_core::plan::{hash_body, scope_drift};
@@ -23,13 +25,14 @@ use factory_core::repo::RepoConfig;
 use factory_core::state::{TaskState, TransitionError};
 use factory_core::tier::RiskTier;
 use factory_exec::{
-    CacheVolume, DockerSandbox, EgressDest, EgressSource, ExecError, Mount, NetworkPolicy, TaskSpec,
+    CacheVolume, DockerSandbox, EgressDest, EgressSource, ExecError, Mount, NetworkPolicy,
+    TaskSpec, SKILLS_CONTAINER_PATH,
 };
 use factory_github::{
     host_pr_image, pr_body, render_visuals, resolve_gist_token, GitHub, OctoGist, PrHead,
     PrImageAsset, PrVisual,
 };
-use factory_store::{actor_id, PlanRow, RunStatusName, Store, StoreError};
+use factory_store::{actor_id, CriterionResult, PlanRow, RunStatusName, Store, StoreError};
 
 /// Hard loop cap for the planner Q&A + plan-change cycle (v0 §8): the 4th
 /// round asks a human, not the model, to resolve it.
@@ -267,6 +270,7 @@ pub fn assemble_plan_md(
     scope_paths: &[String],
     protected_path_decls: &[String],
     acceptance_criteria: &[String],
+    criterion_checks: &[CriterionCheck],
 ) -> String {
     let mut md = format!("# {title}\n\n## Plan\n\n{summary}\n\n## Scope\n\n");
     for p in scope_paths {
@@ -283,6 +287,30 @@ pub fn assemble_plan_md(
     md.push_str("\n## Acceptance criteria\n\n");
     for c in acceptance_criteria {
         md.push_str(&format!("- {c}\n"));
+    }
+    // The bound criterion checks ride INSIDE the hash (8A §3): the
+    // orchestrator executes exactly these commands against the pushed
+    // head, so approving the plan approves exactly what runs (the same
+    // reason the protected-path decls ride the body for the CI judge).
+    // Malformed entries — empty or multi-line command, empty criterion —
+    // drop deterministically (the visuals precedent: invalid claims drop,
+    // never fail the stage); the human sees the assembled body at
+    // approval, so any drop is visible in the approval surface. Zero valid
+    // entries ⇒ no section ⇒ the body is byte-identical to the no-checks
+    // assembly (hash-compatible with existing rows).
+    let checks: Vec<&CriterionCheck> = criterion_checks
+        .iter()
+        .filter(|c| {
+            !c.criterion.trim().is_empty()
+                && !c.command.trim().is_empty()
+                && !c.command.contains('\n')
+        })
+        .collect();
+    if !checks.is_empty() {
+        md.push_str("\n## Criterion checks\n\n");
+        for c in checks {
+            md.push_str(&format!("- {}\n  check: {}\n", c.criterion, c.command));
+        }
     }
     md
 }
@@ -440,13 +468,15 @@ pub(crate) fn agent_env(cargo: bool) -> Vec<(String, String)> {
 /// Per-task scratch dir mounted rw at `/agent` (omp needs to write
 /// `agent.db` there); the auth files land inside it as read-only files and
 /// the shared omp memory root as a read-write subtree (see
-/// [`omp_memories_dir`]).
+/// [`omp_memories_dir`]). `FACTORY_OMP_STATE_DIR` overrides the base —
+/// unset/empty keeps the historical `traces_dir/../omp-state` derivation
+/// (compose pins it beside the fast disk while traces ride cold storage).
 fn agent_scratch_dir(traces_dir: &Path, task_id: u64) -> Result<PathBuf, FlowError> {
-    let dir = traces_dir
-        .parent()
-        .unwrap_or(traces_dir)
-        .join("omp-state")
-        .join(format!("task-{task_id}"));
+    let base = match std::env::var("FACTORY_OMP_STATE_DIR") {
+        Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
+        _ => traces_dir.parent().unwrap_or(traces_dir).join("omp-state"),
+    };
+    let dir = base.join(format!("task-{task_id}"));
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -561,12 +591,14 @@ pub(crate) fn agent_mounts(traces_dir: &Path, task_id: u64) -> Result<Vec<Mount>
             container: "/agent".into(),
             read_only: false,
             repo_store: false,
+            skills: false,
         },
         Mount {
             host: omp_memories_dir()?,
             container: "/agent/memories".into(),
             read_only: false,
             repo_store: false,
+            skills: false,
         },
     ])
 }
@@ -754,6 +786,7 @@ pub(crate) fn checkout_store_mounts(cfg: &RepoConfig, task_id: u64, writable: bo
         container: cfg.checkout.clone(),
         read_only: true,
         repo_store: true,
+        skills: false,
     };
     if !writable {
         return vec![base];
@@ -771,6 +804,7 @@ pub(crate) fn checkout_store_mounts(cfg: &RepoConfig, task_id: u64, writable: bo
             container: path,
             read_only: false,
             repo_store: true,
+            skills: false,
         });
     }
     mounts
@@ -790,7 +824,178 @@ pub(crate) fn review_guide_mount() -> Mount {
         container: "/review-guide".into(),
         read_only: true,
         repo_store: false,
+        skills: false,
     }
+}
+
+/// The staged-skills bind (P3.10): the factory checkout's curated
+/// `skills/` dir (env knob `FACTORY_SKILLS_DIR`, default
+/// `/home/factory/factory/skills` — the SAME deployment-plumbing class
+/// as `FACTORY_REVIEW_GUIDE_DIR`: it relocates the curated source, it
+/// cannot add content beyond what the operator's checkout holds)
+/// mounted read-only at `/skills` by every opted-in launch. SINGLE
+/// SOURCE for launch + preview, the `review_guide_mount` contract. The
+/// catalog the prompt lists is a live fact this pure constructor never
+/// sees (the `effective_spec` honest-preview caveat).
+pub(crate) fn skills_mount() -> Mount {
+    Mount {
+        host: env_or("FACTORY_SKILLS_DIR", "/home/factory/factory/skills"),
+        container: SKILLS_CONTAINER_PATH.into(),
+        read_only: true,
+        repo_store: false,
+        skills: true,
+    }
+}
+
+/// One parsed skill package from the staged catalog: the frontmatter
+/// `name`/`description` the prompt block lists, plus the package
+/// directory name (the `/skills/<package>/SKILL.md` path segment).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SkillRef {
+    pub name: String,
+    pub description: String,
+    pub package: String,
+}
+
+/// The staged skill set for one launch: the ro `/skills` mount plus the
+/// catalog the prompt block lists. `None` (no mount, no block) when the
+/// knob dir is missing or holds zero parseable packages — additive
+/// knowledge degrades silently, the same philosophy as the user
+/// AGENTS.md / mcp.json staging; a mount of a missing host dir would
+/// be fabricated empty by docker (the SIBLING PATH RULE trap).
+#[derive(Debug, Clone)]
+pub(crate) struct StagedSkills {
+    pub mount: Mount,
+    pub packages: Vec<SkillRef>,
+}
+
+/// Strip one layer of matching quotes from a frontmatter value.
+fn unquote(value: &str) -> String {
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2
+        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+    {
+        value[1..value.len() - 1].to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+/// The frontmatter `name`/`description` pair of one SKILL.md, or
+/// `None` when the file carries no `---`-delimited frontmatter with
+/// both values non-empty (the shape `skills/README.md` documents as
+/// required). Line-based on purpose: the package format is two flat
+/// keys, not a YAML document to validate — unknown keys and comments
+/// are skipped, a missing/unterminated frontmatter or an empty value
+/// degrades the whole package.
+fn skill_frontmatter(text: &str) -> Option<(String, String)> {
+    let mut lines = text.lines();
+    if lines.next()?.trim_end() != "---" {
+        return None;
+    }
+    let mut name: Option<String> = None;
+    let mut description: Option<String> = None;
+    let mut closed = false;
+    for line in lines {
+        if line.trim_end() == "---" {
+            closed = true;
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let value = unquote(value.trim());
+        match key.trim() {
+            "name" if !value.is_empty() => name = Some(value),
+            "description" if !value.is_empty() => description = Some(value),
+            _ => {}
+        }
+    }
+    if !closed {
+        return None;
+    }
+    Some((name?, description?))
+}
+
+/// Scan the staged-skills dir (env knob `FACTORY_SKILLS_DIR`, default
+/// the factory checkout's `skills/`): every `<dir>/*/SKILL.md` whose
+/// frontmatter yields a non-empty `name` + `description` is one
+/// package; unparseable dirs/packages are skipped silently (additive
+/// knowledge never fails a launch). `None` when the dir is missing or
+/// holds zero parseable packages. Packages sorted by name for
+/// determinism (the prompt catalog and the tests pin the order).
+pub(crate) fn staged_skills() -> Option<StagedSkills> {
+    let dir = env_or("FACTORY_SKILLS_DIR", "/home/factory/factory/skills");
+    let entries = std::fs::read_dir(&dir).ok()?;
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    let mut packages: Vec<SkillRef> = Vec::new();
+    for d in dirs {
+        let Some(pkg) = d.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(d.join("SKILL.md")) else {
+            continue;
+        };
+        let Some((name, description)) = skill_frontmatter(&text) else {
+            continue;
+        };
+        packages.push(SkillRef {
+            name,
+            description,
+            package: pkg.to_string(),
+        });
+    }
+    if packages.is_empty() {
+        return None;
+    }
+    packages.sort_by(|a, b| a.name.cmp(&b.name));
+    Some(StagedSkills {
+        mount: skills_mount(),
+        packages,
+    })
+}
+
+/// The orchestrator-owned prompt block listing the staged catalog
+/// (P3.10): what `/skills` is, one line per package (name,
+/// in-container path, description — omp's progressive-disclosure
+/// shape: catalog in the prompt, SKILL.md read on demand), and the
+/// mechanical bound that makes the set closed: the run pins
+/// `--no-skills`, so nothing outside this list — repo skill dirs, host
+/// `~/.omp/agent/skills`, `config.yml` — can be discovered or steer the
+/// run. `None`/empty catalog ⇒ no block ⇒ prompts byte-identical to
+/// the pre-staging shape.
+pub(crate) fn skills_prompt_block(packages: &[SkillRef]) -> Option<String> {
+    if packages.is_empty() {
+        return None;
+    }
+    let mut block = String::from(
+        "## Staged skill packages (orchestrator-owned)\n\n\
+         The directory `/skills` is mounted read-only and holds the factory's curated \
+         skill packages. Each package is a directory containing `SKILL.md`; when your \
+         work falls in a package's domain, read its SKILL.md before proceeding — it is \
+         on-demand reference material, not standing instruction.\n\n",
+    );
+    for p in packages {
+        block.push_str(&format!(
+            "- {} — {SKILLS_CONTAINER_PATH}/{}/SKILL.md — {}\n",
+            p.name, p.package, p.description
+        ));
+    }
+    block.push_str(
+        "\nThis list is the complete set of skill packages in this container. The task \
+         repo's and the host's skill directories are deliberately NOT discovered (the run \
+         pins `--no-skills`), so nothing outside this list can steer the run.\n\n",
+    );
+    Some(block)
 }
 
 /// One planner run: repo checkout read-only at /work, GitHub baseline +
@@ -805,11 +1010,17 @@ fn planner_launch(
     seq: u64,
     llm_endpoint: Option<&str>,
 ) -> Result<OmpLaunch, FlowError> {
+    let mut mounts = agent_mounts(traces_dir, task_id)?;
+    // P3.10 opt-in: the staged skills set rides planner launches too —
+    // planning reads the curated ops knowledge the same way.
+    if let Some(staged) = staged_skills() {
+        mounts.push(staged.mount);
+    }
     Ok(OmpLaunch {
         runner_image: cfg.runner_image.clone(),
         worktree: cfg.checkout.clone(),
         worktree_readonly: true,
-        mounts: agent_mounts(traces_dir, task_id)?,
+        mounts,
         env_assignments: agent_env(cfg.cargo),
         cache_volumes: cargo_caches(cfg, false),
         network: NetworkPolicy::GithubOnly,
@@ -818,6 +1029,9 @@ fn planner_launch(
             .chain(allowlisted_egress(cfg))
             .collect(),
         container_name: format!("factory-task{task_id}-planner-{seq}"),
+        // Gap P1.1: the registry `[repos.models]` chain for THIS role —
+        // empty vec = host default, no `--model` flag (today's shape).
+        models: cfg.model_chain_for_role("planner"),
     })
 }
 
@@ -831,6 +1045,11 @@ fn implementer_launch(
 ) -> Result<OmpLaunch, FlowError> {
     let mut mounts = agent_mounts(traces_dir, task_id)?;
     mounts.extend(checkout_store_mounts(cfg, task_id, true));
+    // P3.10 opt-in: the implementer writes code the curated packages
+    // describe (make gates, protected paths, staging conventions).
+    if let Some(staged) = staged_skills() {
+        mounts.push(staged.mount);
+    }
     // No credential (2026-12-11 audit): the implementer commits locally
     // on the task branch; the daemon pushes over the deploy key and
     // owns branch/PR/merge. A copied PAT in this container was pure
@@ -849,6 +1068,10 @@ fn implementer_launch(
         network: NetworkPolicy::GithubOnly,
         egress,
         container_name: format!("factory-task{task_id}-implementer-{seq}"),
+        // Gap P1.1: the registry chain for the implementer role; the
+        // CI-fix batch re-enters through `run_implementer_attempt`, so
+        // it inherits the chain for free.
+        models: cfg.model_chain_for_role("implementer"),
     })
 }
 
@@ -927,28 +1150,37 @@ fn agent_spec_env(cargo: bool) -> Vec<(String, String)> {
 /// or terminal states — those return `None`):
 ///
 /// * `Received|Planning|AwaitingAnswer|AwaitingPlanApproval` — the
-///   PLANNER identity: repo checkout read-only at `/work`, GitHub
-///   baseline + the one model-endpoint egress, no credential.
+///   PLANNER identity: repo checkout read-only at `/work`, the ro
+///   `/skills` staged-skills mount (P3.10), GitHub baseline + the one
+///   model-endpoint egress, no credential.
 /// * `Approved|Implementing` — the IMPLEMENTER identity: the same env,
 ///   cache volumes, network, and egress ([`implementer_launch`] shares
 ///   [`checkout_store_mounts`] / [`registry_egress`] with the real
 ///   launch, so the two cannot drift), worktree writable plus the
-///   checkout gitdir mounts, and NO credential of any kind
-///   (2026-12-11 audit: the daemon pushes over the deploy key).
+///   checkout gitdir mounts and the ro `/skills` staged-skills mount
+///   (P3.10), and NO credential of any kind (2026-12-11 audit: the
+///   daemon pushes over the deploy key).
 /// * `PrOpen|ChecksAndReview|AwaitingMerge` — the REVIEWER identity:
 ///   read-only worktree + read-only checkout and review-guide mounts,
-///   model egress, no credential. `review::reviewer_launch` is the
-///   ground truth for this row; both build their mounts from the SAME
-///   helpers ([`checkout_store_mounts`], [`review_guide_mount`]), so the
-///   preview and the launch cannot drift (M4-review nit 23).
+///   model egress, no credential. Reviewers do NOT opt into the
+///   staged-skills set this slice (their knowledge channel stays
+///   `review-guide`). `review::reviewer_launch` is the ground truth for
+///   this row; both build their mounts from the SAME helpers
+///   ([`checkout_store_mounts`], [`review_guide_mount`]), so the preview
+///   and the launch cannot drift (M4-review nit 23).
 ///
 /// Honest-preview caveats (the SHAPE is exact; these are not live facts):
 /// the `/agent` scratch + auth-file mounts derive from the traces-dir knob,
 /// which this preview never sees: they are plumbing, not policy, so the
-/// preview omits them; the audited fields (worktree, readonly, network,
-/// egress, caches, env) are the launch's. `command` is empty
-/// because the prompt and timeout are task content status does not have
-/// (`spec_violations` judges commands only at launch, never here).
+/// preview omits them; the staged-skills catalog is the same class of live
+/// fact — `skills_mount()` is the pure constructor, and whether the knob
+/// dir exists with parseable packages is judged at launch by
+/// [`staged_skills`] (a missing/malformed catalog degrades to no mount,
+/// so the preview may show a `/skills` bind the launch drops); the audited
+/// fields (worktree, readonly, network, egress, caches, env) are the
+/// launch's. `command` is empty because the prompt and timeout are task
+/// content status does not have (`spec_violations` judges commands only at
+/// launch, never here).
 pub fn effective_spec(
     cfg: &RepoConfig,
     llm_endpoint: Option<&str>,
@@ -967,7 +1199,7 @@ pub fn effective_spec(
             "planner".to_string(),
             cfg.checkout.clone(),
             true,
-            Vec::new(),
+            vec![skills_mount()],
             cargo_caches(cfg, false),
             llm_egress(llm_endpoint)
                 .into_iter()
@@ -977,11 +1209,13 @@ pub fn effective_spec(
         TaskState::Approved | TaskState::Implementing => {
             let mut egress = llm_egress(llm_endpoint).into_iter().collect::<Vec<_>>();
             egress.extend(registry_egress(cfg));
+            let mut mounts = checkout_store_mounts(cfg, task_id, true);
+            mounts.push(skills_mount());
             (
                 "implementer".to_string(),
                 worktree,
                 false,
-                checkout_store_mounts(cfg, task_id, true),
+                mounts,
                 cargo_caches(cfg, true),
                 egress,
             )
@@ -1471,6 +1705,10 @@ pub fn drive_implementation(
     // downstream and does not consult this number).
     let drift_note = repo_drift(store, &cfg.name)
         .and_then(|(drifted, total)| scope_discipline_note(cfg, drifted, total));
+    // P3.10: the staged-skills catalog rides the implementer prompt when
+    // the knob dir holds parseable packages; missing/malformed ⇒ no
+    // block ⇒ byte-identical prompt.
+    let skills_block = staged_skills().and_then(|staged| skills_prompt_block(&staged.packages));
     let impl_prompt = implementer_prompt(
         &base_prompt,
         &plan.hash,
@@ -1478,6 +1716,7 @@ pub fn drive_implementation(
         &prompt,
         &fix_packet,
         drift_note.as_deref(),
+        skills_block.as_deref(),
     );
     let verdict = match run_implementer_attempt(
         store,
@@ -1813,6 +2052,30 @@ pub fn drive_implementation(
         )?;
         finish_drive(&launched)?;
         return Ok(StepOutcome::Escalated);
+    }
+
+    // 5.7. Criterion evidence record (8A §3): the plan's bound criterion
+    // checks execute against the committed tree — after every gate that
+    // could still park the task (drift/protected/secret), so rows only
+    // ever exist for heads that actually ship — and immediately before
+    // the push, with head = head_before_push (the exact SHA the push
+    // carries). FAILING CHECKS CHANGE NOTHING: no state transition, no
+    // fix-batch feeding, no push refusal — instrument, not gate (8A §4
+    // M6 P2 precedent); reviewers and `factory status` consume the
+    // record, and `merge_ready` does not in this slice.
+    let criterion_checks = parse_criterion_checks(&plan.body);
+    if !criterion_checks.is_empty() {
+        run_criterion_checks(
+            cfg,
+            task_id,
+            &worktree,
+            &head_before_push,
+            &criterion_checks,
+            &parse_acceptance_criteria(&plan.body),
+            store,
+            &mut launched,
+            out,
+        )?;
     }
 
     // 6. Daemon-side push with the deploy key (mechanical master-guard
@@ -2548,6 +2811,214 @@ pub(crate) fn parse_acceptance_criteria(body: &str) -> Vec<String> {
     out
 }
 
+/// The bound criterion checks of an assembled/extended plan body (8A §3):
+/// the line-based twin of [`parse_acceptance_criteria`] — inside the
+/// `## Criterion checks` section, a `- ` line opens an entry (the
+/// criterion text) and a following `  check: ` line carries the command.
+/// A body without the section (or with zero valid entries) returns empty;
+/// the new `## ` heading terminates the criteria section, so
+/// [`parse_acceptance_criteria`] is unaffected either way.
+pub(crate) fn parse_criterion_checks(body: &str) -> Vec<CriterionCheck> {
+    let mut out = Vec::new();
+    let mut inside = false;
+    let mut pending: Option<String> = None;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed == "## Criterion checks" {
+            inside = true;
+        } else if trimmed.starts_with("## ") {
+            inside = false;
+            pending = None;
+        } else if inside {
+            if let Some(item) = trimmed.strip_prefix("- ") {
+                pending = Some(item.to_string());
+            } else if let Some(cmd) = line.strip_prefix("  check: ") {
+                if let Some(criterion) = pending.take() {
+                    out.push(CriterionCheck {
+                        criterion,
+                        command: cmd.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The execution-side binding validation (8A §3): a check whose trimmed
+/// `criterion` text matches no plan acceptance criterion, whose command is
+/// empty or multi-line, or whose criterion text is empty, is DROPPED with
+/// a reason — identical pattern to [`collect_visuals`]: the body keeps the
+/// approved words (never rewritten), the execution side judges binding,
+/// and drops never fail the drive. Bound entries carry the trimmed strings
+/// (the recorded row key and the `bash -c` command).
+fn split_bound_checks(
+    checks: &[CriterionCheck],
+    criteria: &[String],
+) -> (Vec<CriterionCheck>, Vec<(CriterionCheck, String)>) {
+    let mut bound = Vec::new();
+    let mut dropped = Vec::new();
+    for c in checks {
+        let criterion = c.criterion.trim();
+        let command = c.command.trim();
+        if command.is_empty() || c.command.contains('\n') {
+            dropped.push((c.clone(), "command is empty or multi-line".to_string()));
+        } else if criterion.is_empty() {
+            dropped.push((c.clone(), "criterion text is empty".to_string()));
+        } else if !criteria.iter().any(|p| p.trim() == criterion) {
+            dropped.push((
+                c.clone(),
+                "criterion text matches no acceptance criterion".to_string(),
+            ));
+        } else {
+            bound.push(CriterionCheck {
+                criterion: criterion.to_string(),
+                command: command.to_string(),
+            });
+        }
+    }
+    (bound, dropped)
+}
+
+/// Execute the plan's bound criterion checks against the committed tree
+/// (8A §3, criterion evidence record): each bound check runs in the repo's
+/// check sandbox — the exact registry-check enforcement surface (env
+/// allowlist, no credential, registry-only egress, argv timeout) — and
+/// the result is recorded per (task, head, criterion), latest wins, so a
+/// re-driven drive re-runs and overwrites (12A recovery; no new event, no
+/// migration). FAILING CHECKS CHANGE NOTHING: no state transition, no
+/// fix-batch feeding, no push refusal — instrument, not gate (8A §4 M6 P2
+/// precedent). Launch/exec errors record an `error` row and continue —
+/// evidence never kills the drive (by this point the registered checks
+/// have already proven the sandbox launches).
+#[allow(clippy::too_many_arguments)]
+fn run_criterion_checks(
+    cfg: &RepoConfig,
+    task_id: u64,
+    worktree: &Path,
+    head_sha: &str,
+    checks: &[CriterionCheck],
+    criteria: &[String],
+    store: &Store,
+    launched: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> Result<(), FlowError> {
+    let (bound, dropped) = split_bound_checks(checks, criteria);
+    for (check, reason) in &dropped {
+        writeln!(
+            out,
+            "task {task_id}: criterion check dropped — `{}`: {reason}",
+            display_stripped(&check.criterion)
+        )?;
+    }
+    // Container indices sit past the checks + ci_repro band; drives are
+    // sequential, so no name collision (the ci_repro path already reuses
+    // indices across phases).
+    let index_base = cfg.checks.len() + cfg.ci_repro.len();
+    for (i, check) in bound.iter().enumerate() {
+        let spec = check_spec(cfg, task_id, worktree, index_base + i, &check.command);
+        launched.push(spec.container_name.clone());
+        let exec = match DockerSandbox::run(&spec, None) {
+            Ok(exec) => exec,
+            Err(e) => {
+                writeln!(
+                    out,
+                    "task {task_id}: criterion check `{}` errored: {e}",
+                    display_stripped(&check.criterion)
+                )?;
+                store.record_criterion_check(
+                    task_id,
+                    head_sha,
+                    &CriterionResult {
+                        criterion: check.criterion.clone(),
+                        command: check.command.clone(),
+                        status: "error".into(),
+                        exit_code: None,
+                        output_tail: String::new(),
+                        ran_at: Utc::now().to_rfc3339(),
+                    },
+                )?;
+                continue;
+            }
+        };
+        let mut combined = exec.stdout.clone();
+        combined.push('\n');
+        combined.push_str(&exec.stderr);
+        let tail = tail_str(&combined, CHECK_TAIL_BYTES);
+        let status = criterion_status(exec.exit_code);
+        writeln!(
+            out,
+            "task {task_id}: criterion check `{}` {status} (exit {}) — `{}`",
+            display_stripped(&check.criterion),
+            exec.exit_code,
+            display_stripped(&check.command)
+        )?;
+        store.record_criterion_check(
+            task_id,
+            head_sha,
+            &CriterionResult {
+                criterion: check.criterion.clone(),
+                command: check.command.clone(),
+                status: status.to_string(),
+                exit_code: Some(exec.exit_code),
+                output_tail: tail,
+                ran_at: Utc::now().to_rfc3339(),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// The criterion-evidence block the reviewer prompt renders beside the
+/// acceptance criteria (8A §3): for each check the plan declares, the
+/// recorded result for THIS exact SHA — status + exit code + `ran_at` +
+/// output tail. A declared-but-unrecorded check for this SHA renders an
+/// explicit "no orchestrator record for this SHA" line: blindness is
+/// announced, never dressed as satisfaction (drift-warn precedent, 8A §4).
+/// No declared checks ⇒ empty string (the prompt stays byte-identical to
+/// the pre-feature shape).
+pub(crate) fn criterion_evidence_block(
+    store: &Store,
+    task_id: u64,
+    sha: &str,
+    plan_body: &str,
+) -> Result<String, FlowError> {
+    let declared = parse_criterion_checks(plan_body);
+    if declared.is_empty() {
+        return Ok(String::new());
+    }
+    let recorded = store.criterion_results(task_id, sha)?;
+    let mut s = String::new();
+    for c in &declared {
+        s.push_str(&format!("- {}\n", c.criterion));
+        s.push_str(&format!("  check: {}\n", c.command));
+        // The recorded row key is the trimmed criterion text (the binding
+        // validation trims both sides), so match trimmed.
+        match recorded.iter().find(|r| r.criterion == c.criterion.trim()) {
+            Some(r) => {
+                let exit = r
+                    .exit_code
+                    .map(|e| format!(" (exit {e})"))
+                    .unwrap_or_default();
+                s.push_str(&format!("  recorded: {}{exit}\n", r.status.to_uppercase()));
+                s.push_str(&format!("  ran_at: {}\n", r.ran_at));
+                if !r.output_tail.trim().is_empty() {
+                    s.push_str("  output tail:\n");
+                    for line in r.output_tail.trim_end().lines() {
+                        s.push_str("    ");
+                        s.push_str(line);
+                        s.push('\n');
+                    }
+                }
+            }
+            None => {
+                s.push_str("  recorded: no orchestrator record for this SHA\n");
+            }
+        }
+    }
+    Ok(s)
+}
+
 /// The approved plan binding the interactive half hands up: the hash the
 /// implementation must stay bound to (the body itself lives in the
 /// `plan_versions` row `drive_implementation` reads).
@@ -2582,6 +3053,11 @@ pub enum PlannerCycle {
         scope_paths: Vec<String>,
         acceptance_criteria: Vec<String>,
         protected_path_decls: Vec<String>,
+        /// The verdict's bound criterion checks (8A §3): they ride inside
+        /// the hash-bound body — the canonical carrier the execution side
+        /// parses back — this field mirrors the verdict for callers that
+        /// persist or re-assemble plan versions.
+        criterion_checks: Vec<CriterionCheck>,
     },
 }
 
@@ -2609,6 +3085,13 @@ pub fn planner_once(
         "{role_prompt}\n\n## Task\n\n{prompt}\n\n## Repo\n\nname: `{}`\nbase branch: `{}`",
         cfg.name, cfg.base_branch
     );
+    // P3.10: the orchestrator-owned staged-skills catalog rides after
+    // the Repo section; a missing/malformed catalog yields no block and
+    // the prompt stays byte-identical to the pre-staging shape.
+    if let Some(block) = staged_skills().and_then(|staged| skills_prompt_block(&staged.packages)) {
+        text.push_str("\n\n");
+        text.push_str(&block);
+    }
     if !transcript.is_empty() {
         text.push_str("\n\n## Clarification transcript\n");
         for (q, a) in transcript {
@@ -2665,12 +3148,20 @@ pub fn planner_once(
             let scope_paths = verdict.scope_paths.clone().unwrap_or_default();
             let protected = verdict.protected_path_decls.clone().unwrap_or_default();
             let criteria = verdict.acceptance_criteria.clone().unwrap_or_default();
+            let criterion_checks = verdict.criterion_checks.clone().unwrap_or_default();
             if scope_paths.is_empty() || criteria.is_empty() {
                 return Err(FlowError::Plan(
                     "plan verdict carries no scope_paths or acceptance_criteria".into(),
                 ));
             }
-            let body = assemble_plan_md(&title, &summary, &scope_paths, &protected, &criteria);
+            let body = assemble_plan_md(
+                &title,
+                &summary,
+                &scope_paths,
+                &protected,
+                &criteria,
+                &criterion_checks,
+            );
             let hash = hash_body(&body);
             Ok(PlannerCycle::Plan {
                 run_id: launch.container_name.clone(),
@@ -2680,6 +3171,7 @@ pub fn planner_once(
                 scope_paths,
                 acceptance_criteria: criteria,
                 protected_path_decls: protected,
+                criterion_checks,
             })
         }
         other => Err(FlowError::Plan(format!(
@@ -2805,6 +3297,10 @@ fn plan_and_approve(
                 scope_paths,
                 acceptance_criteria,
                 protected_path_decls,
+                // The bound checks ride inside the hash-bound body (the
+                // canonical carrier); the cycle field mirrors the verdict —
+                // nothing else in the interactive loop consumes them.
+                criterion_checks: _,
                 run_id,
             } => {
                 launched.push(run_id.clone());
@@ -2949,9 +3445,12 @@ fn scope_discipline_note(cfg: &RepoConfig, drifted: usize, total: usize) -> Opti
 }
 
 /// The implementer prompt assembly, extracted so the drift sentence's
-/// position is pinned by a test rather than asserted by eye: role text, then
-/// the optional drift rule, then the approved plan, the task, and the fix
-/// packet. Byte-identical to the pre-M6 format when no note is given.
+/// position is pinned by a test rather than asserted by eye: role text,
+/// then the optional staged-skills catalog block (P3.10), then the
+/// optional drift rule, then the approved plan, the task, and the fix
+/// packet. Byte-identical to the pre-M6 format when no note is given;
+/// the skills block sits between role text and drift rule so the drift
+/// sentence keeps its adjacency to the scope it governs.
 fn implementer_prompt(
     base_prompt: &str,
     plan_hash: &str,
@@ -2959,11 +3458,43 @@ fn implementer_prompt(
     task_prompt: &str,
     fix_packet: &str,
     drift_note: Option<&str>,
+    skills_note: Option<&str>,
 ) -> String {
     let note = drift_note.unwrap_or_default();
+    let skills = skills_note.unwrap_or_default();
     format!(
-        "{base_prompt}\n\n{note}## Approved plan (hash `{plan_hash}`)\n\n{plan_body}\n\n## Task\n\n{task_prompt}\n{fix_packet}"
+        "{base_prompt}\n\n{skills}{note}## Approved plan (hash `{plan_hash}`)\n\n{plan_body}\n\n## Task\n\n{task_prompt}\n{fix_packet}"
     )
+}
+
+/// Process-wide serialization for the env-override launch tests (the
+/// worker.rs nit-22 guard): `set_var`/`remove_var` are process-global
+/// and `agent_mounts` reads the `FACTORY_OMP_CONFIG`/`FACTORY_OMP_MODELS`
+/// overrides at call time. The flow's agent-mount tests AND the review
+/// crate's launch-chain test stage the SAME knobs, so they serialize on
+/// THIS lock (test-only, crate-shared: inside a private `mod tests` a
+/// `pub(crate)` item is unnameable from sibling modules). Poisoned lock =
+/// a holder panicked mid-mutation; every holder sets what it needs
+/// first, so proceed.
+#[cfg(test)]
+pub(crate) static MOUNTS_ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Env-fixture staging for the launch builders' `agent_mounts` step:
+/// 600-mode omp config sources (the exact shape that broke the old bind)
+/// under the env overrides the builders read. Shared by the flow's
+/// agent-mount tests and review's launch-chain test.
+#[cfg(test)]
+pub(crate) fn stage_omp_config_fixtures(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let cfg_src = dir.join("cfg-src.yml");
+    let models_src = dir.join("models-src.yml");
+    std::fs::write(&cfg_src, "providers: fixture\n").expect("cfg");
+    std::fs::write(&models_src, "models: fixture\n").expect("models");
+    std::fs::set_permissions(&cfg_src, std::fs::Permissions::from_mode(0o600)).expect("cfg mode");
+    std::fs::set_permissions(&models_src, std::fs::Permissions::from_mode(0o600))
+        .expect("models mode");
+    std::env::set_var("FACTORY_OMP_CONFIG", &cfg_src);
+    std::env::set_var("FACTORY_OMP_MODELS", &models_src);
 }
 
 #[cfg(test)]
@@ -3093,6 +3624,7 @@ mod tests {
             &scope,
             &protected,
             &criteria,
+            &[],
         );
         let b = assemble_plan_md(
             "Add the field",
@@ -3100,6 +3632,7 @@ mod tests {
             &scope,
             &protected,
             &criteria,
+            &[],
         );
         assert_eq!(hash_body(&a), hash_body(&b));
         assert_eq!(hash_body(&a).len(), 64);
@@ -3115,14 +3648,213 @@ mod tests {
                 "add a field",
                 &scope,
                 &protected,
-                &criteria
+                &criteria,
+                &[]
             ))
         );
         assert!(a.contains("add a field") && a.contains("src/api/**") && a.contains("Dockerfile"));
         assert!(a.contains("cargo test green"));
-        let no_protected = assemble_plan_md("Add the field", "x", &scope, &[], &criteria);
+        let no_protected = assemble_plan_md("Add the field", "x", &scope, &[], &criteria, &[]);
         assert!(no_protected.contains("- none"));
         assert_ne!(hash_body(&a), hash_body(&no_protected));
+    }
+
+    #[test]
+    fn assemble_plan_md_criterion_checks_ride_inside_the_hash() {
+        let scope = s(&["src/**"]);
+        let criteria = s(&["cargo test green", "grep finds the marker"]);
+        let checks = vec![factory_core::criterion::CriterionCheck {
+            criterion: "cargo test green".into(),
+            command: "cargo test --workspace".into(),
+        }];
+        let without = assemble_plan_md("T", "sum", &scope, &[], &criteria, &[]);
+        let with = assemble_plan_md("T", "sum", &scope, &[], &criteria, &checks);
+        // The section renders after the criteria: criterion + command,
+        // verbatim (the approval surface shows exactly what runs).
+        assert!(with.contains("## Criterion checks"));
+        assert!(with.contains("- cargo test green\n  check: cargo test --workspace\n"));
+        // Riding the hash changes the approval: same words, different
+        // hash — approving the plan approves the exact commands that run.
+        assert_ne!(hash_body(&without), hash_body(&with));
+        // Zero checks ⇒ byte-identical to the pre-change assembly.
+        assert_eq!(
+            without,
+            assemble_plan_md("T", "sum", &scope, &[], &criteria, &[])
+        );
+        // Malformed entries drop deterministically inside assembly: empty
+        // command, multi-line command, empty criterion ⇒ no section at
+        // all (the visuals precedent: invalid claims drop, never fail).
+        let malformed = vec![
+            factory_core::criterion::CriterionCheck {
+                criterion: "x".into(),
+                command: String::new(),
+            },
+            factory_core::criterion::CriterionCheck {
+                criterion: "y".into(),
+                command: "line1\nline2".into(),
+            },
+            factory_core::criterion::CriterionCheck {
+                criterion: "  ".into(),
+                command: "true".into(),
+            },
+        ];
+        assert_eq!(
+            assemble_plan_md("T", "sum", &scope, &[], &criteria, &malformed),
+            without
+        );
+        // The criteria parser still sees only the criteria section: the
+        // new `## ` heading terminates it.
+        assert_eq!(parse_acceptance_criteria(&with), criteria);
+        // Round-trip: the parser reads back exactly what assembly rendered.
+        assert_eq!(parse_criterion_checks(&with), checks);
+    }
+
+    #[test]
+    fn criterion_checks_survive_delta_bodies() {
+        let checks = vec![factory_core::criterion::CriterionCheck {
+            criterion: "green".into(),
+            command: "cargo test".into(),
+        }];
+        let body = assemble_plan_md("T", "sum", &s(&["src/**"]), &[], &s(&["green"]), &checks);
+        // Scope-drift and protected-path deltas append AFTER the body: the
+        // section survives intact — the approved commands ride every
+        // extension of the same plan.
+        let extended = extend_plan_md(&body, &s(&["extra/**"]));
+        assert_eq!(parse_criterion_checks(&extended), checks);
+        let prot = extend_plan_md_protected(&body, &s(&["Makefile"]), &s(&["Makefile"]));
+        assert_eq!(parse_criterion_checks(&prot), checks);
+        // The criteria parser is untouched by either.
+        assert_eq!(parse_acceptance_criteria(&extended), s(&["green"]));
+        assert_eq!(parse_acceptance_criteria(&prot), s(&["green"]));
+    }
+
+    #[test]
+    fn split_bound_checks_drops_unbound_and_malformed() {
+        let criteria = s(&["cargo test green"]);
+        let checks = vec![
+            // Bound: trimmed exact-text match; trimmed strings kept.
+            factory_core::criterion::CriterionCheck {
+                criterion: " cargo test green ".into(),
+                command: "cargo test --workspace".into(),
+            },
+            // Dropped: matches no acceptance criterion.
+            factory_core::criterion::CriterionCheck {
+                criterion: "not a criterion".into(),
+                command: "true".into(),
+            },
+            // Dropped: empty command.
+            factory_core::criterion::CriterionCheck {
+                criterion: "cargo test green".into(),
+                command: String::new(),
+            },
+            // Dropped: multi-line command.
+            factory_core::criterion::CriterionCheck {
+                criterion: "cargo test green".into(),
+                command: "a\nb".into(),
+            },
+            // Dropped: empty criterion text.
+            factory_core::criterion::CriterionCheck {
+                criterion: "   ".into(),
+                command: "true".into(),
+            },
+        ];
+        let (bound, dropped) = split_bound_checks(&checks, &criteria);
+        assert_eq!(
+            bound,
+            vec![factory_core::criterion::CriterionCheck {
+                criterion: "cargo test green".into(),
+                command: "cargo test --workspace".into(),
+            }]
+        );
+        assert_eq!(dropped.len(), 4);
+        // Every drop carries a reason (the warning line names it).
+        assert!(dropped.iter().all(|(_, reason)| !reason.is_empty()));
+    }
+
+    #[test]
+    fn criterion_evidence_block_renders_records_and_announces_blindness() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "factory-flow-criterion-{}-{}-{}.sqlite3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).expect("open");
+        let id = store.create_task("p", "r").expect("task");
+        let checks = vec![
+            factory_core::criterion::CriterionCheck {
+                criterion: "green".into(),
+                command: "cargo test".into(),
+            },
+            factory_core::criterion::CriterionCheck {
+                criterion: "marker".into(),
+                command: "grep -r marker src".into(),
+            },
+        ];
+        let body = assemble_plan_md(
+            "T",
+            "sum",
+            &s(&["src/**"]),
+            &[],
+            &s(&["green", "marker"]),
+            &checks,
+        );
+        // No declared checks ⇒ empty block (prompt byte-identical to before).
+        let plain = assemble_plan_md("T", "sum", &s(&["src/**"]), &[], &s(&["green"]), &[]);
+        assert_eq!(
+            criterion_evidence_block(&store, id, "sha1", &plain).unwrap(),
+            ""
+        );
+        // Declared but nothing recorded for this SHA ⇒ every check
+        // announces the blindness line — never dressed as satisfaction.
+        let block = criterion_evidence_block(&store, id, "sha1", &body).unwrap();
+        assert_eq!(
+            block.matches("no orchestrator record for this SHA").count(),
+            2
+        );
+        // Record one ⇒ it renders command/status/exit/tail; the other
+        // still announces.
+        store
+            .record_criterion_check(
+                id,
+                "sha1",
+                &factory_store::CriterionResult {
+                    criterion: "green".into(),
+                    command: "cargo test".into(),
+                    status: "pass".into(),
+                    exit_code: Some(0),
+                    output_tail: "test result: ok".into(),
+                    ran_at: "2026-12-16T00:00:00Z".into(),
+                },
+            )
+            .expect("record");
+        let block = criterion_evidence_block(&store, id, "sha1", &body).unwrap();
+        assert!(block.contains("- green\n  check: cargo test\n"), "{block}");
+        assert!(block.contains("recorded: PASS (exit 0)"), "{block}");
+        assert!(block.contains("ran_at: 2026-12-16T00:00:00Z"), "{block}");
+        assert!(block.contains("output tail:"), "{block}");
+        assert!(block.contains("test result: ok"), "{block}");
+        assert!(
+            block.contains("no orchestrator record for this SHA"),
+            "{block}"
+        );
+        // A different SHA has no rows ⇒ blindness again (SHA-bound).
+        let block2 = criterion_evidence_block(&store, id, "sha2", &body).unwrap();
+        assert_eq!(
+            block2
+                .matches("no orchestrator record for this SHA")
+                .count(),
+            2
+        );
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 
     #[test]
@@ -3133,7 +3865,14 @@ mod tests {
         // emphasis is approval-bound, not a log line (11A §3, 8A §4). The
         // patterns ride the body because the hash must bind what the CI
         // judge will read (finding 6).
-        let base = assemble_plan_md("T", "add a field", &s(&["src/api/**"]), &[], &s(&["green"]));
+        let base = assemble_plan_md(
+            "T",
+            "add a field",
+            &s(&["src/api/**"]),
+            &[],
+            &s(&["green"]),
+            &[],
+        );
         let paths = s(&["Makefile", ".github/workflows/ci.yml"]);
         let patterns = s(&["Makefile", ".github/workflows/**"]);
         let extended = extend_plan_md_protected(&base, &paths, &patterns);
@@ -3311,6 +4050,26 @@ worktrees_root = "/worktrees"
 required_checks = []
 reviewers = ["correctness"]
 registries = ["crates.io"]
+egress_allow = []
+secrets = []
+"#;
+
+    /// A minimal registry entry for the model-chain launch tests (gap
+    /// P1.1): no `[repos.models]` table — the tests append one.
+    const MODEL_CHAIN_REGISTRY: &str = r#"
+[[repos]]
+name = "chainrepo"
+github = { owner = "tester", repo = "ChainRepo" }
+checkout = "/src/ChainRepo"
+base_branch = "master"
+runner_image = "factory-runner-rust:local"
+checks = []
+protected_paths = []
+env_allowlist = ["PATH"]
+worktrees_root = "/worktrees"
+required_checks = []
+reviewers = ["correctness"]
+registries = []
 egress_allow = []
 secrets = []
 "#;
@@ -3514,7 +4273,7 @@ secrets = []
         seed_drift(&store, "tidy", 2, 2); // 1.00 ≥ its own declared 0.9
         seed_drift(&store, "clean", 0, 2); // 0.00 < the default 0.4
         let base = "ROLE TEXT";
-        let plain = implementer_prompt(base, "h1", "PLAN BODY", "TASK", "", None);
+        let plain = implementer_prompt(base, "h1", "PLAN BODY", "TASK", "", None, None);
         assert_eq!(
             plain, "ROLE TEXT\n\n## Approved plan (hash `h1`)\n\nPLAN BODY\n\n## Task\n\nTASK\n",
             "the no-note prompt is the pre-M6 format unchanged"
@@ -3534,7 +4293,8 @@ secrets = []
             let cfg = drift_repo(repo);
             let drift = repo_drift(&store, repo).expect("repo has tasks, so it has a rate");
             let note = scope_discipline_note(&cfg, drift.0, drift.1);
-            let prompt = implementer_prompt(base, "h1", "PLAN BODY", "TASK", "", note.as_deref());
+            let prompt =
+                implementer_prompt(base, "h1", "PLAN BODY", "TASK", "", note.as_deref(), None);
             if expect.is_empty() {
                 assert_eq!(
                     note,
@@ -4097,6 +4857,7 @@ secrets = []
             &s(&["src/**"]),
             &[],
             &s(&["green"]),
+            &[],
         );
         assert_eq!(plan_title(&body), "Add the dark-mode toggle");
         // No title heading at all (legacy `# Plan` body): first prose
@@ -4146,7 +4907,14 @@ secrets = []
         let dir = std::env::temp_dir().join(format!("factory-flow-{}-docs", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("tmp");
-        let plan_body = assemble_plan_md("T", "the summary", &s(&["src/**"]), &[], &s(&["green"]));
+        let plan_body = assemble_plan_md(
+            "T",
+            "the summary",
+            &s(&["src/**"]),
+            &[],
+            &s(&["green"]),
+            &[],
+        );
         let plan = PlanRow {
             id: 1,
             hash: "deadbeef".into(),
@@ -4277,11 +5045,6 @@ secrets = []
         assert_eq!(scope_drift(&scoped, &touched), Vec::<String>::new());
     }
 
-    /// Process-wide serialization for the env-override test below (the
-    /// worker.rs nit-22 guard): `set_var`/`remove_var` are process-global
-    /// and `agent_mounts` reads the overrides at call time.
-    static MOUNTS_ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn agent_mounts_stage_configs_and_carry_scratch_and_memory() {
         // Issue #38: the omp config files no longer bind-mount — a
@@ -4345,6 +5108,62 @@ secrets = []
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `FACTORY_OMP_STATE_DIR` decouples the per-task scratch (omp's
+    /// `agent.db` lives here — hot random I/O) from the traces directory
+    /// (append-only, cold-storage-friendly): compose points
+    /// `FACTORY_TRACES_DIR` at /mnt/coldStorage and pins the scratch to
+    /// the fast disk. The override must win over the historical
+    /// `traces_dir/../omp-state` derivation; unset keeps it (the
+    /// derivation the test above pins).
+    #[test]
+    fn agent_scratch_follows_omp_state_dir_override() {
+        let _guard = MOUNTS_ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("factory-flow-{}-scratchenv", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cfg_src = dir.join("cfg-src.yml");
+        let models_src = dir.join("models-src.yml");
+        std::fs::write(&cfg_src, "providers: fixture\n").expect("cfg");
+        std::fs::write(&models_src, "models: fixture\n").expect("models");
+        std::env::set_var("FACTORY_OMP_CONFIG", &cfg_src);
+        std::env::set_var("FACTORY_OMP_MODELS", &models_src);
+        std::env::set_var("FACTORY_OMP_MEMORIES", dir.join("memories"));
+        std::env::set_var("FACTORY_MCP_JSON", dir.join("absent-mcp.json"));
+        let state = dir.join("state");
+        std::env::set_var("FACTORY_OMP_STATE_DIR", &state);
+        let traces = dir.join("traces");
+        let mounts = agent_mounts(&traces, 7).expect("mounts");
+        // The scratch rides the override — NOT traces_dir/../omp-state.
+        let scratch = state.join("task-7");
+        assert!(
+            scratch.is_dir(),
+            "scratch exists under FACTORY_OMP_STATE_DIR"
+        );
+        assert!(
+            !dir.join("omp-state").exists(),
+            "the historical derivation is bypassed"
+        );
+        assert!(
+            scratch.join("config.yml").is_file(),
+            "configs stage into it"
+        );
+        let agent = mounts
+            .iter()
+            .find(|m| m.container.to_string_lossy() == "/agent")
+            .expect("agent mount");
+        assert_eq!(
+            agent.host, scratch,
+            "the /agent mount IS the override scratch"
+        );
+        std::env::remove_var("FACTORY_OMP_CONFIG");
+        std::env::remove_var("FACTORY_OMP_MODELS");
+        std::env::remove_var("FACTORY_OMP_MEMORIES");
+        std::env::remove_var("FACTORY_MCP_JSON");
+        std::env::remove_var("FACTORY_OMP_STATE_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn stage_omp_config_fails_the_launch_on_a_missing_source() {
         // The old bind shape turned a missing host config into docker
@@ -4360,6 +5179,57 @@ secrets = []
         let msg = err.to_string();
         assert!(msg.contains("nope.yml"), "message names the source: {msg}");
         assert!(msg.contains("config.yml"), "message names the stage: {msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn planner_and_implementer_launches_carry_the_registry_model_chain() {
+        // Gap P1.1: the launch builders resolve the failover chain from
+        // the registry `[repos.models]` table — planner and implementer
+        // each take their OWN role's chain (primary first, repo-wide
+        // fallback appended); a repo without the table carries the empty
+        // vec (host default, no `--model` flag), byte-identical to today.
+        let _guard = MOUNTS_ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("factory-flow-{}-modelchain", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        stage_omp_config_fixtures(&dir);
+        let traces = dir.join("traces");
+        let worktree = std::path::Path::new("/worktrees/chainrepo/7");
+
+        // With the table: each role's launch carries its own chain.
+        let with = format!(
+            "{MODEL_CHAIN_REGISTRY}\n[repos.models]\nplanner = \"m-plan\"\nimplementer = \"m-impl\"\nfallback = [\"m-fb\"]\n"
+        );
+        let repos = factory_core::repo::parse_registry(&with).expect("registry parses");
+        let cfg = factory_core::repo::find(&repos, "chainrepo").expect("entry");
+        let planner = planner_launch(cfg, &traces, 7, 1, None).expect("planner launch");
+        assert_eq!(
+            planner.models,
+            vec!["m-plan".to_string(), "m-fb".to_string()],
+            "the planner chain is its primary + the repo fallback"
+        );
+        let implementer =
+            implementer_launch(cfg, None, &traces, 7, worktree, 1).expect("implementer launch");
+        assert_eq!(
+            implementer.models,
+            vec!["m-impl".to_string(), "m-fb".to_string()],
+            "the implementer chain resolves independently of the planner's"
+        );
+
+        // Without the table: the empty vec — host default, no --model.
+        let repos =
+            factory_core::repo::parse_registry(MODEL_CHAIN_REGISTRY).expect("registry parses");
+        let cfg = factory_core::repo::find(&repos, "chainrepo").expect("entry");
+        let planner = planner_launch(cfg, &traces, 7, 1, None).expect("planner launch");
+        assert!(planner.models.is_empty());
+        let implementer =
+            implementer_launch(cfg, None, &traces, 7, worktree, 1).expect("implementer launch");
+        assert!(implementer.models.is_empty());
+
+        std::env::remove_var("FACTORY_OMP_CONFIG");
+        std::env::remove_var("FACTORY_OMP_MODELS");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4380,5 +5250,215 @@ secrets = []
             trilium_only_mcp_json(r#"{"mcpServers":{"github":{}}}"#),
             None
         );
+    }
+
+    #[test]
+    fn staged_skills_parses_packages_and_degrades() {
+        // Fixture catalog: two valid packages + one malformed SKILL.md.
+        // Additive knowledge degrades silently (the user AGENTS.md /
+        // mcp.json staging philosophy): malformed dirs are skipped, a
+        // missing dir or a zero-parseable dir yields None (no mount —
+        // docker would fabricate an empty host dir otherwise).
+        let _guard = MOUNTS_ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("factory-flow-{}-skills", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("alpha")).expect("mkdir alpha");
+        std::fs::write(
+            dir.join("alpha/SKILL.md"),
+            "---\nname: alpha-skill\ndescription: Alpha domain knowledge.\n---\n\n# Alpha\n",
+        )
+        .expect("write alpha");
+        std::fs::create_dir_all(dir.join("beta")).expect("mkdir beta");
+        std::fs::write(
+            dir.join("beta/SKILL.md"),
+            "---\nname: beta-skill\ndescription: \"Beta domain knowledge.\"\n---\n\n# Beta\n",
+        )
+        .expect("write beta");
+        std::fs::create_dir_all(dir.join("broken")).expect("mkdir broken");
+        std::fs::write(dir.join("broken/SKILL.md"), "no frontmatter at all\n")
+            .expect("write broken");
+        std::env::set_var("FACTORY_SKILLS_DIR", &dir);
+        let staged = staged_skills().expect("two valid packages stage");
+        assert_eq!(staged.packages.len(), 2, "{:?}", staged.packages);
+        // Sorted by name for determinism; the malformed package is gone.
+        assert_eq!(staged.packages[0].name, "alpha-skill");
+        assert_eq!(staged.packages[0].package, "alpha");
+        assert_eq!(staged.packages[0].description, "Alpha domain knowledge.");
+        assert_eq!(staged.packages[1].name, "beta-skill");
+        assert_eq!(staged.packages[1].package, "beta");
+        assert_eq!(staged.packages[1].description, "Beta domain knowledge.");
+        // The mount is the pinned ro skills bind at the fixture host.
+        assert!(staged.mount.skills && staged.mount.read_only && !staged.mount.repo_store);
+        assert_eq!(staged.mount.container, Path::new("/skills"));
+        assert_eq!(staged.mount.host, dir);
+        // Missing dir: None.
+        std::env::set_var("FACTORY_SKILLS_DIR", dir.join("missing"));
+        assert!(staged_skills().is_none(), "missing dir stages nothing");
+        // Dir with only malformed packages (name but no description): None.
+        let only_bad = dir.join("only-bad");
+        std::fs::create_dir_all(only_bad.join("x")).expect("mkdir x");
+        std::fs::write(only_bad.join("x/SKILL.md"), "---\nname: x\n---\n").expect("write x");
+        std::env::set_var("FACTORY_SKILLS_DIR", &only_bad);
+        assert!(
+            staged_skills().is_none(),
+            "zero parseable packages stage nothing"
+        );
+        std::env::remove_var("FACTORY_SKILLS_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn planner_and_implementer_launches_opt_in_to_the_skills_mount() {
+        // The per-role opt-in (P3.10): both launches carry the staged
+        // skills mount when the catalog parses; a missing catalog
+        // degrades to no mount, never a launch failure. The omp-config
+        // staging knobs ride fixtures too — `agent_mounts` fails the
+        // launch on a missing 600-mode source (issue #38).
+        let _guard = MOUNTS_ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("factory-flow-{}-skilllaunch", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("factory")).expect("mkdir");
+        std::fs::write(
+            dir.join("factory/SKILL.md"),
+            "---\nname: factory\ndescription: Factory ops knowledge.\n---\n",
+        )
+        .expect("write");
+        let cfg_src = dir.join("cfg-src.yml");
+        let models_src = dir.join("models-src.yml");
+        std::fs::write(&cfg_src, "providers: fixture\n").expect("cfg");
+        std::fs::write(&models_src, "models: fixture\n").expect("models");
+        std::env::set_var("FACTORY_OMP_CONFIG", &cfg_src);
+        std::env::set_var("FACTORY_OMP_MODELS", &models_src);
+        std::env::set_var("FACTORY_OMP_MEMORIES", dir.join("memories"));
+        std::env::set_var("FACTORY_SKILLS_DIR", &dir);
+        let cfg = drift_repo("drifty");
+        let traces = dir.join("traces");
+        let planner = planner_launch(&cfg, &traces, 5, 1, None).expect("planner launch");
+        let implementer = implementer_launch(&cfg, None, &traces, 5, Path::new("/wt/task-5"), 1)
+            .expect("implementer launch");
+        for launch in [&planner, &implementer] {
+            assert!(
+                launch.mounts.iter().any(|m| m.skills
+                    && m.read_only
+                    && m.container == Path::new("/skills")
+                    && m.host == dir),
+                "the staged skills mount rides the launch: {:?}",
+                launch.mounts
+            );
+        }
+        // Missing catalog: neither launch carries the mount.
+        std::env::set_var("FACTORY_SKILLS_DIR", dir.join("missing"));
+        let planner = planner_launch(&cfg, &traces, 5, 1, None).expect("planner launch");
+        let implementer = implementer_launch(&cfg, None, &traces, 5, Path::new("/wt/task-5"), 1)
+            .expect("implementer launch");
+        for launch in [&planner, &implementer] {
+            assert!(
+                !launch.mounts.iter().any(|m| m.skills),
+                "a missing catalog stages no mount: {:?}",
+                launch.mounts
+            );
+        }
+        std::env::remove_var("FACTORY_SKILLS_DIR");
+        std::env::remove_var("FACTORY_OMP_CONFIG");
+        std::env::remove_var("FACTORY_OMP_MODELS");
+        std::env::remove_var("FACTORY_OMP_MEMORIES");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skills_prompt_block_lists_packages_and_the_no_discovery_rule() {
+        let packages = vec![
+            SkillRef {
+                name: "alpha".into(),
+                description: "Alpha domain.".into(),
+                package: "alpha".into(),
+            },
+            SkillRef {
+                name: "factory".into(),
+                description: "Factory ops.".into(),
+                package: "factory".into(),
+            },
+        ];
+        let block = skills_prompt_block(&packages).expect("non-empty catalog blocks");
+        assert!(
+            block.contains("## Staged skill packages (orchestrator-owned)"),
+            "{block}"
+        );
+        // One line per package: name — in-container path — description.
+        assert!(
+            block.contains("- alpha — /skills/alpha/SKILL.md — Alpha domain."),
+            "{block}"
+        );
+        assert!(
+            block.contains("- factory — /skills/factory/SKILL.md — Factory ops."),
+            "{block}"
+        );
+        // The bound sentence: the list is the complete set, and the
+        // pinned --no-skills is what makes it closed.
+        assert!(
+            block.contains("complete set of skill packages in this container"),
+            "{block}"
+        );
+        assert!(block.contains("--no-skills"), "{block}");
+        assert!(
+            block.contains("nothing outside this list can steer the run"),
+            "{block}"
+        );
+        // Position in the implementer prompt: between role text and the
+        // approved plan (the drift rule keeps its adjacency to the plan).
+        let prompt = implementer_prompt("ROLE", "h", "BODY", "TASK", "", None, Some(&block));
+        assert!(
+            prompt.starts_with("ROLE\n\n## Staged skill packages"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.find("Staged skill packages").expect("block present")
+                < prompt.find("## Approved plan").expect("plan present"),
+            "the catalog reads before the plan it supports: {prompt}"
+        );
+        // The empty catalog is the no-block shape (byte-identical prompt).
+        assert!(skills_prompt_block(&[]).is_none());
+        let plain = implementer_prompt("ROLE", "h", "BODY", "TASK", "", None, None);
+        assert_eq!(
+            plain,
+            "ROLE\n\n## Approved plan (hash `h`)\n\nBODY\n\n## Task\n\nTASK\n"
+        );
+    }
+
+    #[test]
+    fn effective_spec_carries_skills_mount_for_planner_and_implementer_only() {
+        // PURE preview (no fs scan): planner + implementer identities
+        // carry the ro /skills bind; the reviewer identity does NOT
+        // (this slice opts reviewers out — their channel stays
+        // review-guide). Existence/catalog is a live fact the preview
+        // never sees (the documented honest-preview caveat).
+        let _guard = MOUNTS_ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("FACTORY_SKILLS_DIR", "/fixture/skills");
+        let cfg = drift_repo("drifty");
+        let planner = effective_spec(&cfg, None, 3, TaskState::Planning).expect("planner");
+        let implementer =
+            effective_spec(&cfg, None, 3, TaskState::Implementing).expect("implementer");
+        let reviewer = effective_spec(&cfg, None, 3, TaskState::ChecksAndReview).expect("reviewer");
+        for spec in [&planner, &implementer] {
+            assert!(
+                spec.mounts
+                    .iter()
+                    .any(|m| m.skills && m.read_only && m.container == Path::new("/skills")),
+                "the preview identity carries the staged bind: {:?}",
+                spec.mounts
+            );
+        }
+        assert!(
+            !reviewer.mounts.iter().any(|m| m.skills),
+            "reviewers stay out this slice: {:?}",
+            reviewer.mounts
+        );
+        // The review-guide mount is untouched for reviewers.
+        assert!(reviewer
+            .mounts
+            .iter()
+            .any(|m| m.container == Path::new("/review-guide") && m.read_only));
+        std::env::remove_var("FACTORY_SKILLS_DIR");
     }
 }

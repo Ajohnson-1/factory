@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="790" viewBox="0 0 1180 790" font-family="Helvetica, Arial, sans-serif">
+  <rect width="1180" height="790" fill="#f8fafc"/>
+  <text x="590" y="34" text-anchor="middle" font-size="20" font-weight="bold" fill="#0f172a">Mission-shape decision — keep the bounded shape (factory task 53, closes gap P2.5)</text>
+  <text x="590" y="56" text-anchor="middle" font-size="12" fill="#475569">Talk: Tížková (Factory.com), “What It Actually Takes to Build a Software Factory” · Decision 2026-12-15 · evidence: M4/M5 exit runs, task-41 (Trilium 3NTnU0lhLqki)</text>
+
+  <!-- column headers -->
+  <rect x="40" y="74" width="500" height="30" rx="4" fill="#b45309"/>
+  <text x="290" y="94" text-anchor="middle" font-size="14" font-weight="bold" fill="#ffffff">Talk’s mission shape</text>
+  <rect x="560" y="74" width="580" height="30" rx="4" fill="#15803d"/>
+  <text x="850" y="94" text-anchor="middle" font-size="14" font-weight="bold" fill="#ffffff">This factory — kept by design (where it lives)</text>
+
+  <!-- Row 1: orchestrator -->
+  <rect x="40" y="114" width="500" height="76" rx="4" fill="#fef3c7" stroke="#d97706"/>
+  <text x="52" y="136" font-size="13" fill="#0f172a"><tspan font-weight="bold">Orchestrator agent.</tspan> Agentic orchestrator decides</text>
+  <text x="52" y="154" font-size="13" fill="#0f172a">policy and drives the loop.</text>
+  <rect x="560" y="114" width="580" height="76" rx="4" fill="#dcfce7" stroke="#16a34a"/>
+  <text x="572" y="136" font-size="13" fill="#0f172a"><tspan font-weight="bold">Deterministic Rust.</tspan> apply() is pure; “Agents never call it” — 12A §1;</text>
+  <text x="572" y="154" font-size="13" fill="#0f172a">iron rule 2 (AGENTS.md:12-14); event-sourced, dedup-at-insert (12A §6).</text>
+  <text x="572" y="174" font-size="12" fill="#166534">M2 exit: docker rm -f mid-run resumes with exactly one PR (12A §5).</text>
+  <rect x="1052" y="128" width="76" height="24" rx="12" fill="#16a34a"/>
+  <text x="1090" y="144" text-anchor="middle" font-size="12" font-weight="bold" fill="#ffffff">KEEP</text>
+
+  <!-- Row 2: workers -->
+  <rect x="40" y="200" width="500" height="76" rx="4" fill="#fef3c7" stroke="#d97706"/>
+  <text x="52" y="222" font-size="13" fill="#0f172a"><tspan font-weight="bold">Chain of sequential workers</tspan> handing off partial</text>
+  <text x="52" y="240" font-size="13" fill="#0f172a">product, fresh context per handoff.</text>
+  <rect x="560" y="200" width="580" height="76" rx="4" fill="#dcfce7" stroke="#16a34a"/>
+  <text x="572" y="222" font-size="13" fill="#0f172a"><tspan font-weight="bold">One implementer per task.</tspan> Handoff already exists: worktree +</text>
+  <text x="572" y="240" font-size="13" fill="#0f172a">event log — fix batches, re-dispatch (flow.rs:1305, 1378; 12A §5 step 5).</text>
+  <text x="572" y="260" font-size="12" fill="#166534">Proven: M4 tasks 7/8/9 (4 drift parks, budget park); task-10 merged 2819b0c.</text>
+  <rect x="1052" y="214" width="76" height="24" rx="12" fill="#16a34a"/>
+  <text x="1090" y="230" text-anchor="middle" font-size="12" font-weight="bold" fill="#ffffff">KEEP</text>
+
+  <!-- Row 3: subagents -->
+  <rect x="40" y="286" width="500" height="76" rx="4" fill="#fef3c7" stroke="#d97706"/>
+  <text x="52" y="308" font-size="13" fill="#0f172a"><tspan font-weight="bold">Parallel subagents</tspan> inside a worker,</text>
+  <text x="52" y="326" font-size="13" fill="#0f172a">factory-managed fan-out.</text>
+  <rect x="560" y="286" width="580" height="76" rx="4" fill="#dcfce7" stroke="#16a34a"/>
+  <text x="572" y="308" font-size="13" fill="#0f172a"><tspan font-weight="bold">Pinned off.</tspan> --no-extensions (lib.rs:219). Fan-out requires the A6</text>
+  <text x="572" y="326" font-size="13" fill="#0f172a">budget/lease recursion first (cybernetic-factory-management §3).</text>
+  <text x="572" y="346" font-size="12" fill="#166534">Only in-worker parallelism: reviewers (verification, not production).</text>
+  <rect x="1052" y="300" width="76" height="24" rx="12" fill="#16a34a"/>
+  <text x="1090" y="316" text-anchor="middle" font-size="11" font-weight="bold" fill="#ffffff">KEEP OFF</text>
+
+  <!-- Row 4: duration -->
+  <rect x="40" y="372" width="500" height="76" rx="4" fill="#fef3c7" stroke="#d97706"/>
+  <text x="52" y="394" font-size="13" fill="#0f172a"><tspan font-weight="bold">Runs last hours to weeks,</tspan> autonomous,</text>
+  <text x="52" y="412" font-size="13" fill="#0f172a">light per-step supervision.</text>
+  <rect x="560" y="372" width="580" height="76" rx="4" fill="#dcfce7" stroke="#16a34a"/>
+  <text x="572" y="394" font-size="13" fill="#0f172a"><tspan font-weight="bold">Bounded loops + weeks-resumable.</tspan> MAX_PLAN_CYCLES=3</text>
+  <text x="572" y="412" font-size="13" fill="#0f172a">(flow.rs:36), MAX_REVIEW_ROUNDS=3 (state.rs:30, 8A §1); leases/parking (12A §3/§9).</text>
+  <text x="572" y="432" font-size="12" fill="#166534">Task-41 lesson: every failure class bounded or escalating (infra_fail_streak, worker.rs:676).</text>
+  <rect x="1052" y="386" width="76" height="24" rx="12" fill="#16a34a"/>
+  <text x="1090" y="402" text-anchor="middle" font-size="12" font-weight="bold" fill="#ffffff">KEEP</text>
+
+  <!-- Row 5: fresh context -->
+  <rect x="40" y="458" width="500" height="60" rx="4" fill="#fef3c7" stroke="#d97706"/>
+  <text x="52" y="480" font-size="13" fill="#0f172a"><tspan font-weight="bold">Fresh context per worker</tspan> (ephemeral runs).</text>
+  <rect x="560" y="458" width="580" height="60" rx="4" fill="#dcfce7" stroke="#16a34a"/>
+  <text x="572" y="480" font-size="13" fill="#0f172a"><tspan font-weight="bold">Matched.</tspan> Every run is ephemeral --no-session in a new</text>
+  <text x="572" y="498" font-size="13" fill="#0f172a">container (factory-agent/src/lib.rs:212, omp_argv).</text>
+  <rect x="1052" y="470" width="76" height="24" rx="12" fill="#0369a1"/>
+  <text x="1090" y="486" text-anchor="middle" font-size="11" font-weight="bold" fill="#ffffff">MATCHED</text>
+
+  <!-- Row 6: validators -->
+  <rect x="40" y="528" width="500" height="60" rx="4" fill="#fef3c7" stroke="#d97706"/>
+  <text x="52" y="550" font-size="13" fill="#0f172a"><tspan font-weight="bold">Two independent validators</tspan> per mission.</text>
+  <rect x="560" y="528" width="580" height="60" rx="4" fill="#dcfce7" stroke="#16a34a"/>
+  <text x="572" y="550" font-size="13" fill="#0f172a"><tspan font-weight="bold">Concurrent independent reviewers,</tspan> frozen SHA, one</text>
+  <text x="572" y="568" font-size="13" fill="#0f172a">thread each (review.rs:1140; 8A §1). SHA-bound verdicts.</text>
+  <rect x="1052" y="540" width="76" height="24" rx="12" fill="#0369a1"/>
+  <text x="1090" y="556" text-anchor="middle" font-size="11" font-weight="bold" fill="#ffffff">PRESENT</text>
+
+  <!-- falsification box -->
+  <rect x="40" y="608" width="1100" height="106" rx="6" fill="#fee2e2" stroke="#dc2626"/>
+  <text x="56" y="632" font-size="14" font-weight="bold" fill="#991b1b">Revisit if ANY of these is observed with evidence (falsification list):</text>
+  <text x="56" y="654" font-size="12.5" fill="#0f172a">1. Single-implementer bottleneck: a task fails/hand-split purely because one implementer run cannot complete the plan (not bug/budget/context cost).</text>
+  <text x="56" y="672" font-size="12.5" fill="#0f172a">2. Deterministic orchestration can’t express needed decomposition: repeated mid-run adaptive re-planning the fixed TaskState machine can’t represent.</text>
+  <text x="56" y="690" font-size="12.5" fill="#0f172a">3. Scope change to autonomous missions: owner directs long runs without per-plan human approval (governance anchor removed).</text>
+  <text x="56" y="708" font-size="12.5" fill="#0f172a">4. In-worker parallelism demonstrably needed — and the per-run budget/lease recursion (A6) designed first.   5. Caps too tight (raising a cap is a config decision, not a shape change).</text>
+
+  <!-- footer -->
+  <text x="40" y="742" font-size="12.5" fill="#334155">Full record: docs/mission-shape-decision.md · annotated gap item: research/software-factory-talk-gap-report-2026-12-14.md P2.5 · no prototype slice justified (keep-the-shape has no code surface).</text>
+  <text x="40" y="762" font-size="12.5" fill="#334155">Adopting the talk’s shape would violate iron rule 2 (agentic orchestrator) or add unbounded complexity (subagent budget/lease recursion) with no evidence any handled task needs it.</text>
+</svg>
