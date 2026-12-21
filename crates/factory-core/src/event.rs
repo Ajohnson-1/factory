@@ -162,6 +162,11 @@ pub enum FailureKind {
 pub enum EscalationReason {
     LoopCap,
     BudgetCap,
+    /// The results-based spend gate (12A §10, gap P1.2): cumulative spend
+    /// crossed the tier's large-spend token threshold with no PR open —
+    /// spend must produce a result, not loop. Parks at the next
+    /// implementer dispatch; resume without a result re-parks.
+    ResultsGate,
     SecurityFinding,
     ScopeDriftUnresolved,
     ReviewerDisagreement,

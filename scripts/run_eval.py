@@ -21,7 +21,13 @@ scan (tomllib), the runner image `factory-runner-rust:local` exists via a
 docker CLI subprocess probe (SKIP with a note when the CLI or socket is not
 there — the runner container itself has neither), scripts/check_pr_policy.py
 is present and parses, config/repos.toml parses and carries the keys every
-launch depends on, and eval/fixtures/ is self-consistent (pair + delegation).
+launch depends on, eval/fixtures/ is self-consistent (pair + delegation),
+and the agent-readiness degradation gate (step 6, gap P2.8):
+`factory:local readiness --check` against the committed eval/readiness.json
+baseline — a one-shot sibling through the mounted socket, the factory
+binary as the SINGLE scorer (no Python reimplementation). SKIP with a note
+when factory:local or the docker CLI/socket is absent, the same honest
+ladder as the runner-image probe; still no network, it runs the local image.
 
 cases mode: reuses the decision-model contract of scripts/judge_openjev.py
 (probed live 2026-12-08): POST {base}/systemone {model, state:{message,
@@ -63,7 +69,7 @@ import urllib.request
 
 from judge_openjev import resolve_api_key
 
-DEFAULT_BASE_URL = os.environ.get("OPENJEV_BASE_URL") or "http://192.168.0.126:8088/v1"
+DEFAULT_BASE_URL = os.environ.get("OPENJEV_BASE_URL") or "http://192.168.0.7:8088/v1"
 DEFAULT_MODEL = os.environ.get("OPENJEV_MODEL") or "OpenJev-Flash-9B-MLX"
 MODELS_TIMEOUT = 10.0
 EVALUATE_TIMEOUT = 120.0
@@ -350,6 +356,45 @@ def probe_docker_image(image):
                     % (image, proc.returncode, stderr.strip()))
 
 
+def probe_agent_readiness():
+    """Step 6 (gap P2.8): the agent-readiness degradation gate.
+
+    SINGLE SCORER: the factory:local binary's `readiness --check`, run as
+    a one-shot sibling through the mounted socket — no Python
+    reimplementation (two scorers drift apart; this repo's culture rejects
+    that). The sibling mounts the repo path-identically and is pointed
+    --config at the MOUNTED registry, so the gate judges the repo being
+    scanned, never the registry baked into the image.
+
+    Honest SKIP ladder, same as the runner-image probe: factory:local (or
+    the docker CLI/socket) absent -> SKIP with a note. The image is present
+    wherever the gate matters in production (it is the factory-eval
+    service's own image). Returns (status, note); status PASS/FAIL/SKIP.
+    """
+    status, note = probe_docker_image("factory:local")
+    if status != "PASS":
+        return (status, note)
+    config = os.path.join(REPO_ROOT, "config", "repos.toml")
+    cmd = [
+        "docker", "run", "--rm",
+        "-v", "%s:%s" % (REPO_ROOT, REPO_ROOT),
+        "factory:local", "readiness", "--check",
+        "--config", config,
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        return ("FAIL", "docker run factory:local readiness --check: %s" % err)
+    stdout = proc.stdout.decode("utf-8", "replace").strip()
+    if proc.returncode == 0:
+        tail = stdout.splitlines()[-1] if stdout else "no output"
+        return ("PASS", tail)
+    stderr = proc.stderr.decode("utf-8", "replace").strip()
+    detail = "\n".join(part for part in (stdout, stderr) if part)
+    return ("FAIL", "readiness --check exited %d: %s"
+                    % (proc.returncode, detail))
+
+
 def run_env():
     """Environment-drift scan; no network. FAIL = today's tools changed."""
     failures = 0
@@ -413,6 +458,14 @@ def run_env():
     print("env: %s fixtures-tree — delegation exit %d"
           % ("PASS" if fx == 0 else "FAIL", fx))
     failures += fx
+
+    # 6. agent-readiness degradation gate (gap P2.8): the factory binary's
+    #    own scorer, run as a one-shot sibling through the mounted socket —
+    #    single scorer, no Python reimplementation. SKIPs with the same
+    #    honest ladder as step 2 when factory:local or the docker CLI/socket
+    #    is absent (fresh dev machine; the runner image has no docker CLI).
+    status, note = probe_agent_readiness()
+    report(status, "agent-readiness", note)
 
     print("env: %d failure(s)" % failures)
     return 1 if failures else 0

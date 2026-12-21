@@ -13,6 +13,7 @@
 //! text. Spec assembly, argv, and the whole output-parse pipeline are pure
 //! functions so they are testable without docker, from captured streams.
 
+use factory_core::criterion::CriterionCheck;
 use factory_core::finding::{Finding, FindingClass, Severity};
 use factory_exec::{
     CacheVolume, DockerSandbox, EgressDest, ExecError, Mount, NetworkPolicy, TaskSpec,
@@ -203,9 +204,17 @@ pub struct OmpLaunch {
 /// `--offline` restricts omp auxiliary services to the active provider
 /// (safe default, not a firewall); `--no-rules`, `--no-context-files`,
 /// `--no-extensions`, `--no-skills`, `--no-lsp` pin the run to this
-/// prompt + tools only — no host or repo settings can steer a role;
-/// `--max-time` caps session wall time. The prompt is the trailing
-/// positional and needs no `--` separator (verified). This function is
+/// prompt + tools only — no host or repo settings can steer a role.
+/// The `--no-skills` pin STAYS with the staged `/skills` mount class
+/// (P3.10): the curated packages ride as prompt-referenced
+/// read-on-demand material (the orchestrator's catalog block lists
+/// them), never as harness-discovered skills — `/skills` sits outside
+/// every omp discovery root (the `/work` walk-up dirs, the `/tmp` HOME,
+/// the `/agent` agentDir), so no repo or host skill directory can join
+/// the set, and the bind is read-only, so the staged set cannot be
+/// rewritten for the next run. `--max-time` caps session wall time.
+/// The prompt is the trailing positional and needs no `--` separator
+/// (verified). This function is
 /// the single source for the argv shape; `build_spec` and the parsers
 /// must not depend on its specifics.
 pub fn omp_argv(prompt: &str, timeout_secs: u64, model: Option<&str>) -> Vec<String> {
@@ -854,6 +863,17 @@ pub struct PlannerVerdict {
     pub scope_paths: Option<Vec<String>>,
     pub protected_path_decls: Option<Vec<String>>,
     pub acceptance_criteria: Option<Vec<String>>,
+    /// Deterministic commands bound to acceptance criteria (8A §3,
+    /// criterion evidence record): each entry pairs a criterion (copied
+    /// verbatim — execution-side matching is trimmed exact text) with the
+    /// command the orchestrator executes against the pushed head in the
+    /// repo's check sandbox. The bindings ride inside the hash-bound plan
+    /// body, so plan approval approves exactly what runs. Absent = no
+    /// checks: a verdict without the field parses exactly as before.
+    /// Malformed entries (missing `criterion`/`command`) fail `parse_planner`
+    /// like any verdict shape error.
+    #[serde(default)]
+    pub criterion_checks: Option<Vec<CriterionCheck>>,
 }
 
 /// Parsed implementer verdict; `status` is `"done"` or `"blocked"`.
@@ -1050,6 +1070,7 @@ mod tests {
                 container: "/agent/config.yml".into(),
                 read_only: true,
                 repo_store: false,
+                skills: false,
             }],
             env_assignments: vec![("GIT_TERMINAL_PROMPT".into(), "0".into())],
             cache_volumes: vec![CacheVolume {
@@ -1147,6 +1168,7 @@ mod tests {
                 scope_paths: Some(vec!["src/**".into()]),
                 protected_path_decls: Some(vec!["Makefile".into()]),
                 acceptance_criteria: Some(vec!["cargo test green".into()]),
+                criterion_checks: None,
             }
         );
         // A verdict WITHOUT title still parses (None) — the orchestrator
@@ -1177,6 +1199,46 @@ mod tests {
         ));
         assert!(matches!(
             parse_planner("```json\n{\"tier\":\"tier1\"}\n```"),
+            Err(RuntimeError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn parse_planner_carries_criterion_checks() {
+        let text = "```json\n{\"status\":\"plan\",\"tier\":\"tier1\",\"summary\":\"s\",\
+            \"scope_paths\":[\"src/**\"],\"acceptance_criteria\":[\"cargo test green\"],\
+            \"criterion_checks\":[{\"criterion\":\"cargo test green\",\"command\":\"cargo test --workspace\"}]}\n```";
+        let v = parse_planner(text).unwrap();
+        assert_eq!(
+            v.criterion_checks,
+            Some(vec![factory_core::criterion::CriterionCheck {
+                criterion: "cargo test green".into(),
+                command: "cargo test --workspace".into(),
+            }])
+        );
+    }
+
+    #[test]
+    fn parse_planner_without_criterion_checks_is_none() {
+        // Backward compat: a verdict without the field parses exactly as
+        // before the field existed — the orchestrator executes zero checks.
+        let v = parse_planner(
+            "```json\n{\"status\":\"plan\",\"tier\":\"tier1\",\"summary\":\"s\",\
+             \"scope_paths\":[\"src/**\"],\"acceptance_criteria\":[\"green\"]}\n```",
+        )
+        .unwrap();
+        assert_eq!(v.criterion_checks, None);
+    }
+
+    #[test]
+    fn parse_planner_criterion_checks_malformed_fails() {
+        // An entry missing `command` is a verdict shape error like any
+        // other: the verdict contract is machine-checked, and the
+        // execution side never guesses a missing command.
+        assert!(matches!(
+            parse_planner(
+                "```json\n{\"status\":\"plan\",\"criterion_checks\":[{\"criterion\":\"x\"}]}\n```"
+            ),
             Err(RuntimeError::Parse(_))
         ));
     }
@@ -1508,6 +1570,34 @@ mod tests {
         assert_eq!(
             names,
             vec!["PATH", "HOME", "PI_CODING_AGENT_DIR", "GIT_TERMINAL_PROMPT"]
+        );
+        assert!(
+            factory_exec::spec_violations(&s).is_empty(),
+            "{:?}",
+            factory_exec::spec_violations(&s)
+        );
+    }
+
+    #[test]
+    fn build_spec_passes_skills_mount_through_and_the_gate_accepts_it() {
+        // P3.10: the staged-skills mount rides the launch recipe
+        // untouched through `build_spec`, and the launch gate accepts
+        // exactly the shape the flow builds (ro at /skills, skills
+        // class, no other class flag) — the mirror of
+        // `build_spec_passes_egress_through`.
+        let mut l = launch("factory-task9-planner-1", true);
+        l.mounts.push(Mount {
+            host: "/home/factory/factory/skills".into(),
+            container: factory_exec::SKILLS_CONTAINER_PATH.into(),
+            read_only: true,
+            repo_store: false,
+            skills: true,
+        });
+        let s = build_spec(&l, "go", 600);
+        assert!(
+            s.mounts.iter().any(|m| m.skills && m.read_only),
+            "the skills mount passes through: {:?}",
+            s.mounts
         );
         assert!(
             factory_exec::spec_violations(&s).is_empty(),
