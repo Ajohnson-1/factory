@@ -13,6 +13,7 @@ outcome labels (`state`, `outcome_regressions[]`) stay OUT of the judge input:
 they are the evaluation target (gap G1, 2026-12-14), never judge input; `state`
 appears in the report TSV only. One TSV line per task goes to stdout and to
 eval/judge-report-<utcstamp>.tsv.
+`--report PATH` overrides the report destination (scheduled tranche runs pass it).
 
 Instrument pinning (gap G6): every row pins the model id, the sha256 of the
 instrument text (RUBRIC_INSTRUCTIONS + QUESTIONS, computed at import — never
@@ -606,6 +607,10 @@ def main(argv=None, report_dir=None):
     ap = argparse.ArgumentParser(
         description="Judge a laya dataset export via the OpenJev decision model (operator-side, informational).")
     ap.add_argument("dataset", help="path to a `factory export laya` .jsonl file")
+    ap.add_argument("--report", default=None,
+                    help="write the report to PATH instead of the default "
+                         "eval/judge-report-<stamp>.tsv (output path only — "
+                         "the instrument itself is unchanged)")
     ap.add_argument("--base-url", default=os.environ.get("OPENJEV_BASE_URL") or DEFAULT_BASE_URL,
                     help="omlx /v1 base URL (default %(default)s)")
     ap.add_argument("--post-hoc", action="store_true",
@@ -647,11 +652,16 @@ def main(argv=None, report_dir=None):
     print(header)
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    if report_dir is None:
+    if report_dir is not None:
+        report_path = os.path.join(report_dir, "judge-report-%s.tsv" % stamp)
+    elif args.report:
+        report_path = args.report
+    else:
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        report_dir = os.path.join(repo_root, "eval")
-    report_path = os.path.join(report_dir, "judge-report-%s.tsv" % stamp)
-    os.makedirs(report_dir, exist_ok=True)
+        report_path = os.path.join(repo_root, "eval", "judge-report-%s.tsv" % stamp)
+    report_dir = os.path.dirname(report_path)
+    if report_dir:
+        os.makedirs(report_dir, exist_ok=True)
 
     rows_out = []
     flagged = []

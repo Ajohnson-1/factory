@@ -177,6 +177,7 @@ provisioning and day-2 ops: `docs/deploy-host.md`.
 ```bash
 make eval                                            # one-shot: fixtures · env · cases
 make judge                                           # newest eval/laya-*.jsonl through the OpenJev judge
+make prod-tranche ARGS='--fraction 0.1'              # G9: export the live corpus, sample a fraction, judge the sample
 make cli ARGS='export laya --out eval/laya-manual.jsonl'
 python3 scripts/error_analysis.py sample --n 100 --out eval/coding-sample.txt   # quarterly error analysis
 python3 scripts/error_analysis.py code --sample eval/coding-sample.txt --out eval/coding-2027Q1-tranche-01.jsonl
@@ -245,6 +246,15 @@ different measurements — never trend or diff across a pin change, re-judge
 instead. Instrument edits are deliberate: any change to the rubric text,
 questions, or eval bands bumps `RUBRIC_VERSION` with a dated line in the
 script's version-history comment, never silently.
+
+`make prod-tranche` (gap G9) exports the live laya corpus, samples a
+fraction of it through the FIXED judge, and appends one row per run to
+`eval/prod-tranche-summary.tsv` (plus a dated `eval/prod-report-<stamp>.tsv`
+— diff them over time to track failure-mode rates). Default fraction 5% —
+the midpoint of the course's 1-10% sampling band (override: `--fraction` /
+env `FACTORY_EVAL_SAMPLE_FRACTION`; out-of-band values warn but are
+respected); the weekly `factory-eval` loop runs the same tranche after the
+drift scan.
 
 ## 10. Reading `factory status`
 

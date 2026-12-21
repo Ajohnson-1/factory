@@ -14,7 +14,7 @@ CARGO := $(DOCKER) run --rm \
 	-v $(REGISTRY_VOL):/usr/local/cargo/registry \
 	--entrypoint cargo $(RUST_IMAGE)
 
-.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs egress-smoke judge eval alignment replay replay-harvest sync-trilium
+.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs egress-smoke judge eval prod-tranche alignment replay replay-harvest sync-trilium
 
 # M5 operator-side LLM judge: score an exported laya dataset through the live
 # OpenJev decision model (omlx /v1/systemone on 192.168.0.7:8088 — a host
@@ -87,6 +87,29 @@ eval:
 		-e OPENJEV_API_KEY=$${OPENJEV_API_KEY:-} \
 		--entrypoint python3 $(RUST_IMAGE) \
 		scripts/run_eval.py all
+
+# G9: the sampled production-traffic tranche — export the live laya corpus,
+# sample a fraction of it (default 5%: the midpoint of the course's 1-10%
+# band; widen with ARGS='--fraction 0.1' or env FACTORY_EVAL_SAMPLE_FRACTION),
+# run the FIXED OpenJev judge over the sample, and append
+# eval/prod-tranche-summary.tsv + a dated eval/prod-report-<stamp>.tsv.
+# Two steps: the export reads the daemon's shared SQLite volume
+# (`docker compose run factory`, the `cli` pattern — run from the repo
+# root, the path-identical mount assumption `make cli` shares), then the
+# tranche runs as one-shot python3 in the runner image, same shape as
+# judge/eval (repo mounted path-identically, host network for the LAN
+# model server, judge .env wildcard mount). The weekly `factory-eval`
+# compose loop runs the same tranche after the drift scan (compose.yaml).
+prod-tranche: image
+	$(DOCKER) compose run --rm factory export laya --out $(CURDIR)/eval/tranche-manual.jsonl
+	$(DOCKER) run --rm --network=host \
+		-v $(CURDIR):$(CURDIR) -w $(CURDIR) \
+		$(if $(wildcard /opt/discordmod/.env),-v /opt/discordmod/.env:/opt/discordmod/.env:ro,) \
+		-e OPENJEV_BASE_URL=$${OPENJEV_BASE_URL:-} \
+		-e OPENJEV_API_KEY=$${OPENJEV_API_KEY:-} \
+		-e FACTORY_EVAL_SAMPLE_FRACTION=$${FACTORY_EVAL_SAMPLE_FRACTION:-0.05} \
+		--entrypoint python3 $(RUST_IMAGE) \
+		scripts/prod_tranche.py --export $(CURDIR)/eval/tranche-manual.jsonl $(ARGS)
 
 # C-M11 reviewer replay scorer (gap G3): the pre-merge keep gate for
 # prompts/*.md changes. For ONE reviewer role, runs the OLD prompt (--old-ref,
