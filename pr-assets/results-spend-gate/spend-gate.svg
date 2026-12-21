@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 540" font-family="ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#8b949e"/>
+    </marker>
+  </defs>
+  <rect width="900" height="540" fill="#0d1117"/>
+  <text x="40" y="42" fill="#e6edf3" font-size="21" font-weight="700">Results-based spend gate (12A §10)</text>
+  <text x="40" y="68" fill="#8b949e" font-size="13.5">spend at/over the tier threshold with no PR open parks the task — require a result for large spend, rather than cap</text>
+
+  <!-- dispatch chain -->
+  <rect x="40" y="110" width="180" height="56" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="130" y="134" fill="#e6edf3" font-size="14.5" font-weight="600" text-anchor="middle">implementer</text>
+  <text x="130" y="153" fill="#8b949e" font-size="11" text-anchor="middle">dispatch (per attempt)</text>
+
+  <rect x="270" y="110" width="210" height="56" rx="8" fill="#161b22" stroke="#8b949e" stroke-dasharray="5 4"/>
+  <text x="375" y="134" fill="#e6edf3" font-size="14.5" font-weight="600" text-anchor="middle">budget_exhausted</text>
+  <text x="375" y="153" fill="#8b949e" font-size="11" text-anchor="middle">raw caps DORMANT — always None</text>
+
+  <rect x="530" y="110" width="160" height="56" rx="8" fill="#161b22" stroke="#58a6ff" stroke-width="2"/>
+  <text x="610" y="134" fill="#e6edf3" font-size="14.5" font-weight="600" text-anchor="middle">spend_gate</text>
+  <text x="610" y="153" fill="#8b949e" font-size="11" text-anchor="middle">usage ≥ threshold?</text>
+
+  <g stroke="#8b949e" stroke-width="1.5" fill="none" marker-end="url(#a)">
+    <path d="M220 138 H266"/>
+    <path d="M480 138 H526"/>
+    <path d="M610 166 V205 H165 V246"/>
+    <path d="M610 166 V205 H445 V246"/>
+    <path d="M610 166 V205 H730 V246"/>
+  </g>
+  <text x="497" y="130" fill="#8b949e" font-size="10.5" text-anchor="middle">None</text>
+
+  <!-- outcomes -->
+  <rect x="40" y="250" width="250" height="70" rx="8" fill="#161b22" stroke="#3fb950"/>
+  <text x="165" y="277" fill="#3fb950" font-size="13.5" font-weight="600" text-anchor="middle">below threshold</text>
+  <text x="165" y="298" fill="#8b949e" font-size="11" text-anchor="middle">launch — gate silent</text>
+
+  <rect x="320" y="250" width="250" height="70" rx="8" fill="#161b22" stroke="#3fb950"/>
+  <text x="445" y="272" fill="#3fb950" font-size="13.5" font-weight="600" text-anchor="middle">at/over + PR open</text>
+  <text x="445" y="292" fill="#8b949e" font-size="11" text-anchor="middle">launch — result exists (latest_head)</text>
+  <text x="445" y="308" fill="#8b949e" font-size="11" text-anchor="middle">done-task shape passes at any spend</text>
+
+  <rect x="600" y="250" width="260" height="70" rx="8" fill="#161b22" stroke="#f0883e" stroke-width="2"/>
+  <text x="730" y="272" fill="#f0883e" font-size="13.5" font-weight="600" text-anchor="middle">at/over + no PR</text>
+  <text x="730" y="292" fill="#e6edf3" font-size="11.5" text-anchor="middle">Escalated { ResultsGate } — parked</text>
+  <text x="730" y="308" fill="#8b949e" font-size="11" text-anchor="middle">results_gate packet · key …:{tail}</text>
+
+  <!-- facts strip -->
+  <rect x="40" y="368" width="820" height="128" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="60" y="396" fill="#e6edf3" font-size="12.5" font-weight="600">large_spend_tokens(tier) = the tier's token cap — one source, tuned numbers kept</text>
+  <text x="60" y="418" fill="#8b949e" font-size="12">Tier 1: 5,000,000 · Tier 2: 10,000,000 · Tier 3: 20,000,000 (default_budgets)</text>
+  <text x="60" y="444" fill="#e6edf3" font-size="12.5" font-weight="600">planner tokens count toward the gate</text>
+  <text x="60" y="466" fill="#8b949e" font-size="12">planner_once books role "planner" into agent_runs (since 7b0fc69) — usage() sums every role</text>
+  <text x="60" y="488" fill="#8b949e" font-size="12">resume without a result re-parks (never a silent spin) · abandon / takeover end it</text>
+</svg>

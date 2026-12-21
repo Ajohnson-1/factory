@@ -57,7 +57,7 @@ make cli ARGS='status'    # one-shot CLI against the daemon's shared SQLite volu
 # ARGS also takes `run "..." --repo discordmod` (plan Q&A + approval are interactive;
 # after approval the run exits and the daemon implements), `approve <task>`,
 # `escalate <task> [--abandon]`, `ack <task>` (ack pending security
-# escalations per 8A §5; resumes a task parked Escalated by them), `stop [--force]`. GITHUB_TOKEN (or
+# escalations per 8A §5; resumes a task parked Escalated by them), `stop [--force]`, `cleanup [--build-cache]` (the host-hygiene sweep of 12A §11 — the daemon runs it hourly on its own; the verb is the on-demand handle). GITHUB_TOKEN (or
 # /run/secrets/github_token) is needed for PR creation. Mounts: docker.sock,
 # DiscordMod checkout, worktrees root, factory-home volume (the event DB),
 # deploy key + known_hosts, omp config.
