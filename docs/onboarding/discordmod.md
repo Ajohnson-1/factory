@@ -202,7 +202,7 @@ controls, not just code.
 
 **Judge rides the same endpoint (M5):** the factory's operator-side dataset judge
 (`scripts/judge_openjev.py`, run via `make judge`) posts task-record digests to the
-live OpenJev decision model over omlx `/v1/systemone` (LAN host 192.168.0.126:8088 —
+live OpenJev decision model over omlx `/v1/systemone` (LAN host 192.168.0.7:8088 —
 a host fact like the notes above, §5/§7 item 7), so the judge takes `--base-url`
 instead of hardcoding topology, and its one-shot container runs with `--network=host`.
 The scores it writes (`eval/judge-report-*.tsv`) are operator-side and informational

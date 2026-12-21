@@ -16,7 +16,7 @@ engineering plan is `RewritePlan.md`, the system map is
 | Deploy keys | `~/.ssh/factory_github_deploy_*` + `known_hosts` (compose mounts, ro) |
 | Repo registry | `config/repos.toml` — repos, checks, protected paths, reviewers, deploy targets |
 | LLM endpoint | `FACTORY_LLM_API_BASE` / `_MODEL` / `_KEY` (host `.env`; omlx) |
-| OpenJev decision model | omlx `192.168.0.126:8088/v1` (`/v1/systemone`) — DiscordMod moderation provider + eval/judge; bearer key shared with sushi |
+| OpenJev decision model | omlx `192.168.0.7:8088/v1` (`/v1/systemone`) — DiscordMod moderation provider + eval/judge; bearer key shared with sushi |
 
 Host rule: only docker, git, and the omp binary exist on the host. Every cargo
 invocation is a `make` target that shells into a container.
@@ -178,11 +178,30 @@ provisioning and day-2 ops: `docs/deploy-host.md`.
 make eval                                            # one-shot: fixtures · env · cases
 make judge                                           # newest eval/laya-*.jsonl through the OpenJev judge
 make cli ARGS='export laya --out eval/laya-manual.jsonl'
+make replay ARGS='--role security'                   # C-M11 pre-merge gate for a prompts/*.md change
+make replay-harvest ARGS='--export eval/laya-manual.jsonl --dry'  # freeze past tasks into replay cases
 ```
 
 The compose `factory-eval` service reruns the scan weekly; dormant-control
 drills follow `docs/drills.md`; the quarterly regulator review is
-`docs/ops-quarterly.md`. Judge scoring is informational, never gating.
+`docs/ops-quarterly.md`. Judge scoring is informational, never gating. The
+judge also flags records whose minimum answer confidence falls below
+`--confidence-threshold` (default 0.5) into a `#`-comment spot-check section
+appended to the report, for human review; that routing is informational too —
+never gating.
+
+**C-M11 reviewer replay (the one gating eval).** Before keeping ANY
+`prompts/<role>.md` change, run the replay gate for the role whose prompt
+you touched: `make replay ARGS='--role security'` (or `--role correctness` /
+`--role maintainability`; omit `--role` to auto-detect the single changed
+reviewer prompt vs `master`). It replays the old and new prompt over the
+frozen cases in `eval/replay-cases.jsonl` and prints `gate: KEEP` (exit 0)
+or `gate: REJECT` (exit 1) — KEEP iff the new score did not drop AND the
+capability (blocking-finding) pass count did not fall. Pass
+`--min-score 0.9` for an absolute bar instead of the `baseline` default.
+Reviewer roles only — planner/implementer/qa edits exit 2. The gate is a
+pre-merge operator act, never a CI job. See `prompts/README.md` §Scoring
+hook and `scripts/replay_reviewers.py`.
 
 Human-alignment loop (gap G2 — does the judge agree with HUMANS?):
 

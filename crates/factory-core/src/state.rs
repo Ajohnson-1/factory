@@ -226,7 +226,13 @@ pub fn apply(task: &Task, event: &TaskEvent) -> Result<Task, TransitionError> {
         (TaskState::Implementing, ProtectedPathsUndeclared { .. }) => {
             t.state = TaskState::AwaitingPlanApproval
         }
-        (TaskState::Implementing, PrCreated { .. }) => t.state = TaskState::PrOpen,
+        // `PrCreated` from `Approved` is the watch ADOPTING a human-opened
+        // PR on a row that never drove an implementation (12A §10
+        // results-gate resolution); the edge is the `Implementing` one —
+        // the row watches the PR from here.
+        (TaskState::Implementing | TaskState::Approved, PrCreated { .. }) => {
+            t.state = TaskState::PrOpen
+        }
         // A fix/CI batch push re-enters the watch loop (12A PrUpdated row:
         // from `Implementing` the pushed head is watched again).
         (TaskState::Implementing, PrUpdated { .. }) => t.state = TaskState::PrOpen,
@@ -1134,5 +1140,111 @@ mod tests {
         let mut escalated = task(TaskState::Escalated);
         escalated.pre_escalation = Some(TaskState::Approved);
         check(&escalated);
+    }
+
+    #[test]
+    fn results_gate_parks_from_every_dispatch_state_and_resumes() {
+        // The results-based spend gate (12A §10) parks through
+        // `Escalated { ResultsGate }`. The park arm is already legal
+        // from all three dispatch states (Approved/Implementing/
+        // ChecksAndReview), so the gate needed NO state-machine
+        // change; this test pins that contract plus the resume
+        // round-trip.
+        let approved = through(
+            Task::new(),
+            &[
+                PlanningStarted {
+                    run_id: "r1".into(),
+                },
+                PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h1".into(),
+                    tier: RiskTier::Tier2,
+                },
+                PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+            ],
+        );
+        let implementing = through(
+            approved.clone(),
+            &[
+                WorktreeCreated { path: "/w".into() },
+                ImplementationStarted {
+                    run_id: "r2".into(),
+                },
+            ],
+        );
+        let checks = through(
+            implementing.clone(),
+            &[
+                PrCreated {
+                    pr_number: 7,
+                    head_sha: "sha1".into(),
+                },
+                CiStarted {
+                    head_sha: "sha1".into(),
+                },
+            ],
+        );
+        assert_eq!(approved.state, TaskState::Approved);
+        assert_eq!(implementing.state, TaskState::Implementing);
+        assert_eq!(checks.state, TaskState::ChecksAndReview);
+        for (origin, t) in [
+            (TaskState::Approved, approved),
+            (TaskState::Implementing, implementing),
+            (TaskState::ChecksAndReview, checks),
+        ] {
+            let parked = ev(
+                &t,
+                &Escalated {
+                    reason: EscalationReason::ResultsGate,
+                },
+            );
+            assert_eq!(parked.state, TaskState::Escalated, "park from {origin:?}");
+            assert_eq!(parked.pre_escalation, Some(origin));
+            let resumed = ev(&parked, &EscalationResume);
+            assert_eq!(resumed.state, origin, "resume returns to {origin:?}");
+            assert_eq!(resumed.pre_escalation, None);
+        }
+    }
+
+    #[test]
+    fn pr_created_adopts_a_human_opened_pr_from_approved() {
+        // The results-gate resolution (12A §10: "open the PR, then
+        // resume") needs the watch to RECORD a human-opened PR: the
+        // adoption append is `PrCreated` under the drive's canonical
+        // key, and a parked row sits `Approved` (it never drove an
+        // implementation) or `Implementing`. The `Implementing` edge
+        // pre-exists; from `Approved` the same edge applies — the row
+        // watches the PR from here (`pr_created_is_superseded` then
+        // treats the drive's own append as the watch's).
+        let approved = through(
+            Task::new(),
+            &[
+                PlanningStarted {
+                    run_id: "r1".into(),
+                },
+                PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h1".into(),
+                    tier: RiskTier::Tier2,
+                },
+                PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+            ],
+        );
+        assert_eq!(approved.state, TaskState::Approved);
+        let adopted = ev(
+            &approved,
+            &PrCreated {
+                pr_number: 42,
+                head_sha: "sha1".into(),
+            },
+        );
+        assert_eq!(adopted.state, TaskState::PrOpen);
     }
 }

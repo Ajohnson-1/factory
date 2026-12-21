@@ -134,6 +134,16 @@ enum Command {
     /// row, so the verb that makes it terminal owns the directory; the
     /// branch survives.
     Cancel { task: u64 },
+    /// One host-hygiene sweep (12A §11): the daemon runs this hourly on
+    /// its own; the verb is the on-demand handle. Removes stopped and
+    /// orphaned `factory-task*` containers and prunes dangling images;
+    /// tagged images and other stacks' containers are never touched.
+    Cleanup {
+        /// Also prune the docker build cache (`docker builder prune` —
+        /// the quarterly ops item; costs the next build its cache).
+        #[arg(long)]
+        build_cache: bool,
+    },
     /// Run the orchestrator worker loop (what the daemon container runs).
     Daemon,
     /// Run the Discord bridge (docs/specs/14A): the sidecar service that
@@ -855,6 +865,10 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
     // escalation packet on its task row, readable with
     // `factory status <task>`; the row itself stays `Merged` (the event
     // is a no-op self-loop), so the packet is the handle a human pulls.
+    // Gap 4: each observed regression also auto-creates ONE prioritized
+    // follow-up task per source (priority 1, origin-guarded — the loop
+    // guard); the follow-up is a plain `Received` task behind the human
+    // plan-approval gate.
     let (merged, regressed) = match store.outcome_stats() {
         Ok(s) => s,
         Err(e) => die(format!("cannot read outcome stats: {e}")),
@@ -868,7 +882,7 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
     };
     let _ = writeln!(
         out,
-        "outcome: {regressed}/{merged} merged tasks regressed (watched {watched_days}d; each carries an outcome_regression packet — the labels ride `factory export laya`; a Merged row is terminal and no verb reopens it)"
+        "outcome: {regressed}/{merged} merged tasks regressed (watched {watched_days}d; each regression auto-creates one prioritized follow-up task per source and carries an outcome_regression packet — the labels ride `factory export laya`; a Merged row is terminal and no verb reopens it)"
     );
     // M6 exit instrument: the weekly merge rate, the number the milestone is
     // judged on — read from `Merged` event timestamps (`merged_counts_since`),
@@ -1031,6 +1045,36 @@ fn print_gate(store: &Store, repos: &[RepoConfig], row: &TaskRow, sha: &str, out
         Err(e) => die(format!("task {}: {e}", row.id)),
     };
     let _ = writeln!(out, "    pending security acks: {acks}");
+    // Criterion evidence record (8A §3): the bound checks the orchestrator
+    // executed for this head. Rows present ⇒ one summary line plus one
+    // line per non-passing criterion; no rows ⇒ nothing (existing output
+    // untouched). Advisory only — `merge_ready` never consumes this record.
+    let criterion_rows = match store.criterion_results(row.id, sha) {
+        Ok(rows) => rows,
+        Err(e) => die(format!("task {}: {e}", row.id)),
+    };
+    if !criterion_rows.is_empty() {
+        let passed = criterion_rows.iter().filter(|r| r.status == "pass").count();
+        let _ = writeln!(
+            out,
+            "    criterion checks: {}/{} passed",
+            passed,
+            criterion_rows.len()
+        );
+        for r in criterion_rows.iter().filter(|r| r.status != "pass") {
+            let exit = r
+                .exit_code
+                .map(|e| format!(" (exit {e})"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "    criterion `{}`: {}{}",
+                stripped(&r.criterion),
+                r.status,
+                exit
+            );
+        }
+    }
     let Some(r) = &rollup else { return };
     // Approval binding is intact once Approved and drift cannot restore it:
     // drift moves the state back to AwaitingPlanApproval (contract §7 step
@@ -1331,6 +1375,28 @@ fn cmd_cancel(db: Option<PathBuf>, task: u64) {
     // repair for a half-cleaned leftover. Cleanup failure prints, never
     // re-dies — the event is already on the log.
     reap_worktree(&store, task, &load_registry(None));
+}
+
+/// `factory cleanup`: one housekeeping sweep on demand (12A §11) — the
+/// operator's handle for the daemon's hourly pass (post-crash, drills,
+/// before a disk-pressure scare). The rules are the daemon's exact rules
+/// (`factory-orchestrator::cleanup`): only the `factory-task*` namespace,
+/// removal only on mechanical proof of orphanhood, dangling images only.
+/// `--build-cache` adds `docker builder prune` — the quarterly ops item,
+/// opt-in because it costs the next build its cache. Per-action failures
+/// print and exit 1; the sweep itself is never all-or-nothing.
+fn cmd_cleanup(db: Option<PathBuf>, build_cache: bool) {
+    let store = open_store(db);
+    match factory_orchestrator::cleanup::sweep(&store, build_cache, &mut io::stdout()) {
+        Ok(report) => {
+            if !report.errors.is_empty() {
+                // The per-action errors already printed; the exit code
+                // says the sweep did not fully land.
+                std::process::exit(1);
+            }
+        }
+        Err(e) => die(format!("cleanup: {e}")),
+    }
 }
 
 /// The cancel path's cleanup: registry-driven (the repo entry names the
@@ -1759,6 +1825,7 @@ fn main() {
         Command::Takeover { task } => cmd_takeover(cli.db, task),
         Command::Resume { task } => cmd_resume(cli.db, task),
         Command::Cancel { task } => cmd_cancel(cli.db, task),
+        Command::Cleanup { build_cache } => cmd_cleanup(cli.db, build_cache),
         Command::Daemon => cmd_daemon(cli.db),
         Command::DiscordBridge { config } => cmd_discord_bridge(cli.db, config),
         Command::Deploy {
@@ -1990,6 +2057,116 @@ mod tests {
     }
 
     #[test]
+    fn print_gate_renders_criterion_summary_when_rows_exist() {
+        use factory_core::repo::GitHubRepo;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // Unique temp path: same convention as the gate-render test above.
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "factory-cli-criterion-test-{}-{n}.sqlite3",
+            std::process::id(),
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).expect("open temp store");
+
+        let cfg = RepoConfig {
+            name: "criterion-repo".into(),
+            github: GitHubRepo {
+                owner: "tester".into(),
+                repo: "CriterionRepo".into(),
+            },
+            checkout: "/repos/CriterionRepo".into(),
+            base_branch: "master".into(),
+            runner_image: "factory-runner-rust:local".into(),
+            cargo: true,
+            checks: vec!["cargo test --workspace".into()],
+            protected_paths: vec![],
+            env_allowlist: vec!["PATH".into()],
+            worktrees_root: "/worktrees".into(),
+            required_checks: vec![],
+            ci_repro: vec![],
+            reviewers: vec!["correctness".into()],
+            registries: vec!["crates.io".into()],
+            egress_allow: vec![],
+            secrets: vec![],
+            deploy_key: None,
+            is_factory: false,
+            outcome_watch_days: None,
+            verification_overhead_ratio_max: None,
+            drift_warn_threshold: None,
+            spot_audit_every: None,
+            deploy: None,
+        };
+        let repos = [cfg.clone()];
+        let sha = "abcdef0123456789abcdef0123456789abcdef01";
+        let id = store.create_task("criterion probe", &cfg.name).unwrap();
+        let row = TaskRow {
+            id,
+            repo: cfg.name.clone(),
+            state: TaskState::AwaitingMerge,
+            pr_url: None,
+            tier: Some("Tier1".into()),
+            lease_owner: None,
+            lease_expires_at: None,
+        };
+
+        // No rows ⇒ no criterion line at all (existing output untouched).
+        let mut buf = Vec::new();
+        print_gate(&store, &repos, &row, sha, &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(!text.contains("criterion checks"), "{text}");
+
+        // One pass + one fail ⇒ the summary line plus one line per
+        // non-passing criterion; passing rows get no detail line.
+        store
+            .record_criterion_check(
+                id,
+                sha,
+                &factory_store::CriterionResult {
+                    criterion: "cargo test green".into(),
+                    command: "cargo test --workspace".into(),
+                    status: "pass".into(),
+                    exit_code: Some(0),
+                    output_tail: String::new(),
+                    ran_at: "t".into(),
+                },
+            )
+            .unwrap();
+        store
+            .record_criterion_check(
+                id,
+                sha,
+                &factory_store::CriterionResult {
+                    criterion: "grep finds the marker".into(),
+                    command: "grep -r marker src".into(),
+                    status: "fail".into(),
+                    exit_code: Some(1),
+                    output_tail: "no match".into(),
+                    ran_at: "t".into(),
+                },
+            )
+            .unwrap();
+        let mut buf = Vec::new();
+        print_gate(&store, &repos, &row, sha, &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(text.contains("criterion checks: 1/2 passed"), "{text}");
+        assert!(
+            text.contains("criterion `grep finds the marker`: fail (exit 1)"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("criterion `cargo test green`"),
+            "passing rows get no detail line: {text}"
+        );
+
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
     fn takeover_and_resume_parse_task_numbers() {
         let t =
             <Cli as clap::Parser>::try_parse_from(["factory", "takeover", "42"]).expect("parses");
@@ -2009,6 +2186,19 @@ mod tests {
         assert!(matches!(c.cmd, Command::Cancel { task: 2 }));
         assert_eq!(c.db, Some(PathBuf::from("/y.sqlite3")));
         assert!(<Cli as clap::Parser>::try_parse_from(["factory", "cancel"]).is_err());
+    }
+
+    #[test]
+    fn cleanup_parses_with_optional_build_cache() {
+        let bare = <Cli as clap::Parser>::try_parse_from(["factory", "cleanup"]).expect("parses");
+        assert!(matches!(bare.cmd, Command::Cleanup { build_cache: false }));
+        let flagged =
+            <Cli as clap::Parser>::try_parse_from(["factory", "cleanup", "--build-cache"])
+                .expect("parses");
+        assert!(matches!(
+            flagged.cmd,
+            Command::Cleanup { build_cache: true }
+        ));
     }
 
     /// The `cmd_run` self-modification refusal, composed from the same
@@ -2257,6 +2447,16 @@ secrets = ["SPEC_REPO_TOKEN"]
             assert!(spec.worktree_readonly, "{state:?} mounts /work read-only");
             assert_eq!(spec.worktree, PathBuf::from("/src/SpecRepo"));
             assert_eq!(spec.container_name, "factory-task7-planner-0");
+            // P3.10: the planner identity carries the staged-skills
+            // bind (existence/catalog is a live fact the pure preview
+            // never sees — the documented honest-preview caveat).
+            assert!(
+                spec.mounts.iter().any(|m| m.skills
+                    && m.read_only
+                    && m.container == std::path::Path::new("/skills")),
+                "{state:?} planner identity carries the staged skills bind: {:?}",
+                spec.mounts
+            );
             assert_eq!(
                 spec.egress,
                 vec![EgressDest {
@@ -2292,6 +2492,14 @@ secrets = ["SPEC_REPO_TOKEN"]
                     spec.mounts
                 );
             }
+            // P3.10: the implementer identity carries the same bind.
+            assert!(
+                spec.mounts.iter().any(|m| m.skills
+                    && m.read_only
+                    && m.container == std::path::Path::new("/skills")),
+                "{state:?} implementer identity carries the staged skills bind: {:?}",
+                spec.mounts
+            );
             assert!(spec
                 .egress
                 .iter()
@@ -2320,6 +2528,14 @@ secrets = ["SPEC_REPO_TOKEN"]
             .mounts
             .iter()
             .any(|m| m.container == std::path::Path::new("/review-guide") && m.read_only));
+        // Reviewers do NOT opt into the staged set this slice: no
+        // /skills bind on the reviewer identity (their channel stays
+        // review-guide).
+        assert!(
+            !spec.mounts.iter().any(|m| m.skills),
+            "reviewer identity carries no skills mount: {:?}",
+            spec.mounts
+        );
         assert_eq!(
             spec.egress,
             vec![factory_exec::EgressDest {
@@ -2415,8 +2631,9 @@ secrets = ["SPEC_REPO_TOKEN"]
         // The M5 outcome aggregate under the table: nothing merged or
         // regressed in this store, and the fixture registry omits the
         // `outcome_watch_days` knob — the core getter answers the default.
+        // Gap 4: the line now names the auto follow-up actuator too.
         assert!(
-            text.contains("outcome: 0/0 merged tasks regressed (watched 7d; each carries an outcome_regression packet"),
+            text.contains("outcome: 0/0 merged tasks regressed (watched 7d; each regression auto-creates one prioritized follow-up task per source and carries an outcome_regression packet"),
             "outcome aggregate line missing: {text}"
         );
         // The A2 drift aggregate under the table: one task, nothing

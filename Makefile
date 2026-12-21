@@ -14,18 +14,18 @@ CARGO := $(DOCKER) run --rm \
 	-v $(REGISTRY_VOL):/usr/local/cargo/registry \
 	--entrypoint cargo $(RUST_IMAGE)
 
-.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs egress-smoke judge eval alignment sync-trilium
+.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs egress-smoke judge eval alignment replay replay-harvest sync-trilium
 
 # M5 operator-side LLM judge: score an exported laya dataset through the live
-# OpenJev decision model (omlx /v1/systemone on 192.168.0.126:8088 — a host
+# OpenJev decision model (omlx /v1/systemone on 192.168.0.7:8088 — a host
 # fact, see docs/onboarding/discordmod.md). One-shot python3 in the runner
 # image (python3 present — egress-smoke above), repo mounted path-identically,
 # host network so the LAN model server is reachable. Scoring is informational,
 # never gating. The bearer key rides OPENJEV_API_KEY; when unset the judge
 # falls back to PROVIDER_SUSHI_API_KEY in /opt/discordmod/.env (the same omlx
 # server serves both), so that file is mounted read-only when present.
-# ARGS='<file>.jsonl [--post-hoc --weights q,p,r]'; bare `make judge` judges
-# the newest eval/laya-*.jsonl export if present.
+# ARGS='<file>.jsonl [--confidence-threshold F] [--post-hoc --weights q,p,r]';
+# bare `make judge` judges the newest eval/laya-*.jsonl export if present.
 LAST_LAYA_EXPORT := $(shell ls -t eval/laya-*.jsonl 2>/dev/null | head -n1)
 judge:
 	@if [ -z "$(ARGS)$(LAST_LAYA_EXPORT)" ]; then \
@@ -85,6 +85,59 @@ eval:
 		--entrypoint python3 $(RUST_IMAGE) \
 		scripts/run_eval.py all
 
+# C-M11 reviewer replay scorer (gap G3): the pre-merge keep gate for
+# prompts/*.md changes. For ONE reviewer role, runs the OLD prompt (--old-ref,
+# default master) and the NEW prompt (working tree) over the same frozen
+# cases (eval/replay-cases.jsonl: inline diff + plan, no checkout needed),
+# and gates keeping the change: KEEP iff new overall >= floor AND capability
+# passes did not drop (the anti-mask hard rule — an aggregate cannot mask a
+# lost detection). --min-score FLOAT is an absolute bar; the default
+# 'baseline' is the legacy eval-run semantics (score dropped = don't keep).
+# Exit 0 KEEP / 1 REJECT / 2 infrastructure. The TSV report
+# (eval/replay-report-*.tsv, gitignored) pins the instrument (model, old/new
+# prompt blob SHAs, case-file hash, role, min_score, gate verdict).
+# NOT wired into CI: the gate is a pre-merge operator act (spawns cost
+# money); the weekly factory-eval scan stays the judge-drift canary.
+# Reviewer roles only — planner/implementer/qa changes exit 2 mechanically.
+# Model: the omlx reviewer-class endpoint (FACTORY_LLM_API_BASE /
+# FACTORY_LLM_MODEL env; the defaults are the compose.yaml facts), NOT the
+# OpenJev judge model. Bearer key rides FACTORY_LLM_API_KEY else the
+# /opt/discordmod/.env fallback (mounted ro when present), same as `judge`.
+# The two endpoint envs + the key pass through so a host override reaches
+# the container; unset ones fall back to the script's defaults inside.
+# ARGS='<score flags>'; e.g. `make replay ARGS='--role security'`.
+replay:
+	$(DOCKER) run --rm --network=host \
+		-v $(CURDIR):$(CURDIR) -w $(CURDIR) \
+		$(if $(wildcard /opt/discordmod/.env),-v /opt/discordmod/.env:/opt/discordmod/.env:ro,) \
+		-e FACTORY_LLM_API_BASE=$${FACTORY_LLM_API_BASE:-} \
+		-e FACTORY_LLM_MODEL=$${FACTORY_LLM_MODEL:-} \
+		-e FACTORY_LLM_API_KEY=$${FACTORY_LLM_API_KEY:-} \
+		-e OPENJEV_API_KEY=$${OPENJEV_API_KEY:-} \
+		-e OPENJEV_BASE_URL=$${OPENJEV_BASE_URL:-} \
+		--entrypoint python3 $(RUST_IMAGE) \
+		scripts/replay_reviewers.py $(ARGS)
+
+# C-M11 harvest: freeze past factory tasks into replay cases. Needs the
+# registry checkouts (compose.yaml binds ${HOME}/DiscordMod, ${HOME}/factory,
+# ${HOME}/discord-bot path-identically), so each is bind-mounted ro when
+# present (wildcard-guarded like the .env mount). Reads a `factory export
+# laya` file, freezes capability (blocking-finding) + known-good (clean
+# merge) cases with inline diffs, dedupes by id, and never clobbers a
+# curated:true row. ARGS='--export eval/laya-*.jsonl [--dry]'. The scorer
+# itself never needs a checkout; only harvest does.
+replay-harvest:
+	$(DOCKER) run --rm --network=host \
+		-v $(CURDIR):$(CURDIR) -w $(CURDIR) \
+		$(if $(wildcard /opt/discordmod/.env),-v /opt/discordmod/.env:/opt/discordmod/.env:ro,) \
+		$(if $(wildcard $(HOME)/DiscordMod),-v $(HOME)/DiscordMod:$(HOME)/DiscordMod:ro,) \
+		$(if $(wildcard $(HOME)/factory),-v $(HOME)/factory:$(HOME)/factory:ro,) \
+		$(if $(wildcard $(HOME)/discord-bot),-v $(HOME)/discord-bot:$(HOME)/discord-bot:ro,) \
+		-e OPENJEV_API_KEY=$${OPENJEV_API_KEY:-} \
+		-e OPENJEV_BASE_URL=$${OPENJEV_BASE_URL:-} \
+		--entrypoint python3 $(RUST_IMAGE) \
+		scripts/replay_reviewers.py harvest $(ARGS)
+
 build:
 	$(CARGO) build --workspace
 
@@ -128,7 +181,7 @@ runner-node:
 # The daemon: same compose service the host runs in production (sibling task
 # launches through the mounted socket; DB on the shared factory-home volume).
 daemon: image
-	mkdir -p $(HOME)/factory-worktrees $(HOME)/factory-traces
+	mkdir -p $(HOME)/factory-worktrees /mnt/coldStorage/factory-traces
 	docker compose up -d factory
 
 daemon-logs:
@@ -153,7 +206,7 @@ egress-smoke:
 # too. Only secrets the daemon itself reads (deploy key, GitHub token) hide
 # behind /run/secrets, never mounted into a task container (11A §2).
 cli: image
-	mkdir -p $(HOME)/factory-worktrees $(HOME)/factory-traces
+	mkdir -p $(HOME)/factory-worktrees /mnt/coldStorage/factory-traces
 	docker compose run --rm -e GITHUB_TOKEN factory $(ARGS)
 
 # Trilium upkeep (replaces the retired Obsidian sync-vault/push-vault,
