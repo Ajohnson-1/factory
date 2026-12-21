@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 620" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#444444"/>
+    </marker>
+  </defs>
+  <rect width="1040" height="620" fill="#ffffff"/>
+  <text x="520" y="36" text-anchor="middle" font-size="20" font-weight="bold" fill="#111111">G8 — process vs outcome: scripts/check_process.py</text>
+  <text x="520" y="60" text-anchor="middle" font-size="13" fill="#555555">outcome stays the judge/store axis; the state selects presence rules only, never a verdict</text>
+
+  <rect x="30" y="110" width="270" height="76" rx="8" fill="#eef4ff" stroke="#3b6fd4"/>
+  <text x="165" y="138" text-anchor="middle" font-size="14" font-weight="bold" fill="#1a3c8f">factory export laya</text>
+  <text x="165" y="158" text-anchor="middle" font-size="12" fill="#333333">events[] · runs[] · state</text>
+  <text x="165" y="174" text-anchor="middle" font-size="12" fill="#333333">(Recorded envelopes, via judge_openjev)</text>
+
+  <rect x="30" y="216" width="270" height="76" rx="8" fill="#eef4ff" stroke="#3b6fd4"/>
+  <text x="165" y="244" text-anchor="middle" font-size="14" font-weight="bold" fill="#1a3c8f">trace corpus (optional)</text>
+  <text x="165" y="264" text-anchor="middle" font-size="12" fill="#333333">--traces-dir, basename-matched</text>
+  <text x="165" y="280" text-anchor="middle" font-size="12" fill="#333333">exports ship paths only (12A §2)</text>
+
+  <rect x="390" y="160" width="260" height="100" rx="8" fill="#fff7e6" stroke="#d4830a"/>
+  <text x="520" y="196" text-anchor="middle" font-size="15" font-weight="bold" fill="#7a4a00">scripts/check_process.py</text>
+  <text x="520" y="218" text-anchor="middle" font-size="12" fill="#333333">rules g8-process-rules-v1</text>
+  <text x="520" y="236" text-anchor="middle" font-size="12" fill="#333333">mode: trajectory | traces | all</text>
+
+  <line x1="300" y1="148" x2="388" y2="190" stroke="#444444" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="300" y1="254" x2="388" y2="230" stroke="#444444" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <rect x="730" y="110" width="290" height="88" rx="8" fill="#edf9ee" stroke="#2e9e4f"/>
+  <text x="875" y="136" text-anchor="middle" font-size="14" font-weight="bold" fill="#1c6b35">trajectory T1–T24</text>
+  <text x="875" y="156" text-anchor="middle" font-size="12" fill="#333333">genesis · order · presence · consumption</text>
+  <text x="875" y="172" text-anchor="middle" font-size="12" fill="#333333">per-record PASS/FAIL · SKIP presence in-flight</text>
+  <text x="875" y="188" text-anchor="middle" font-size="12" fill="#333333">corpus pin: 10/10 legacy records PASS</text>
+
+  <rect x="730" y="228" width="290" height="88" rx="8" fill="#edf9ee" stroke="#2e9e4f"/>
+  <text x="875" y="254" text-anchor="middle" font-size="14" font-weight="bold" fill="#1c6b35">traces A1–A8</text>
+  <text x="875" y="274" text-anchor="middle" font-size="12" fill="#333333">invented tool · wrong args · forbidden call</text>
+  <text x="875" y="290" text-anchor="middle" font-size="12" fill="#333333">runtime rejection · A5–A8 soft flags</text>
+  <text x="875" y="306" text-anchor="middle" font-size="12" fill="#333333">per-run PASS / FAIL / SKIP (pr-agent = N/A)</text>
+
+  <line x1="650" y1="185" x2="728" y2="158" stroke="#444444" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="650" y1="235" x2="728" y2="266" stroke="#444444" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <rect x="300" y="400" width="440" height="80" rx="8" fill="#f5f0ff" stroke="#7a5fd4"/>
+  <text x="520" y="428" text-anchor="middle" font-size="14" font-weight="bold" fill="#4a3596">stdout + exit 0 / 1 / 2</text>
+  <text x="520" y="448" text-anchor="middle" font-size="12" fill="#333333">optional --report TSV: rules_version pinned per row</text>
+  <text x="520" y="464" text-anchor="middle" font-size="12" fill="#333333">verdicts never condition on merge/regression outcome</text>
+
+  <line x1="820" y1="198" x2="640" y2="398" stroke="#444444" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="820" y1="316" x2="660" y2="398" stroke="#444444" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <rect x="300" y="524" width="440" height="64" rx="8" fill="#f2f2f2" stroke="#999999" stroke-dasharray="6 4"/>
+  <text x="520" y="550" text-anchor="middle" font-size="13" font-weight="bold" fill="#555555">judge_openjev.py — outcome axis (untouched)</text>
+  <text x="520" y="570" text-anchor="middle" font-size="12" fill="#555555">eval/judge-report-*.tsv · no data path between the two</text>
+</svg>
