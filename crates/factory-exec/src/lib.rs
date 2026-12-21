@@ -31,6 +31,12 @@ use std::process::{Command, Stdio};
 /// daemon installs before every networked launch (11A §2 Network row).
 pub mod egress;
 
+/// Host-hygiene sweep (12A §11): the docker-state enumeration, the pure
+/// removal plan, and the removal/prune executor. The liveness verdict on
+/// a RUNNING task container is the caller's (only the store knows which
+/// tasks are alive); this crate stays docker-only.
+pub mod cleanup;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NetworkPolicy {
@@ -108,6 +114,12 @@ pub struct Mount {
     /// that sits under a forbidden root like `/home`. Orchestrator-set;
     /// agents never construct launch specs.
     pub repo_store: bool,
+    /// A staged factory-curated skill package set (P3.10): the read-only
+    /// bind class that carries `skills/` packages into opted-in task
+    /// containers at [`SKILLS_CONTAINER_PATH`]. Mutually exclusive with
+    /// `repo_store`; the mount-class rules in `spec_violations` pin
+    /// read-only + the pinned container path + single-mount-per-spec.
+    pub skills: bool,
 }
 
 /// Named docker volume for toolchain caches (cargo registry, npm cache). A
@@ -189,6 +201,14 @@ pub const FORBIDDEN_CONTAINER_PATHS: &[&str] = &[
     "/var/run/docker.sock",
     "/var/lib/factory",
 ];
+
+/// The one container path the staged-skills mount class may use
+/// (P3.10): `/skills` sits OUTSIDE every omp skill-discovery root (the
+/// `/work` walk-up dirs, the `/tmp` HOME, the `/agent` agentDir), so the
+/// staged set stays read-on-demand prompt-referenced packages even if
+/// the `--no-skills` pin were ever revisited. `spec_violations` pins
+/// `skills: true` mounts to exactly this path.
+pub const SKILLS_CONTAINER_PATH: &str = "/skills";
 
 /// Credential-shaped env NAME, tokenized on non-alphanumerics: any name
 /// segment in the credential vocabulary flags the assignment.
@@ -389,6 +409,30 @@ pub fn spec_violations(spec: &TaskSpec) -> Vec<String> {
             ));
         }
         let c = m.container.to_string_lossy().into_owned();
+        // Skills-class mount (P3.10 staging): the staged set is curated
+        // factory knowledge — a writable mount would let an agent rewrite
+        // it for the NEXT run. Judged before the repo_store branch so
+        // the mutual-exclusion rule fires for both class flags.
+        if m.skills {
+            if m.repo_store {
+                violations.push(format!(
+                    "mount {} is both repo_store and skills; the classes are mutually exclusive",
+                    m.host.display()
+                ));
+            }
+            if !m.read_only {
+                violations.push(format!(
+                    "skills mount {} is writable; the staged skill set must stay read-only",
+                    m.host.display()
+                ));
+            }
+            if m.container != Path::new(SKILLS_CONTAINER_PATH) {
+                violations.push(format!(
+                    "skills mount container {} is not {SKILLS_CONTAINER_PATH}; the staged set has one pinned path",
+                    m.container.display()
+                ));
+            }
+        }
         if m.repo_store {
             // The gitdir pointer in the worktree resolves by absolute
             // host path: a repo-store mount anywhere other than its own
@@ -420,6 +464,15 @@ pub fn spec_violations(spec: &TaskSpec) -> Vec<String> {
         {
             violations.push(format!("mount {c} is under forbidden path {bad}"));
         }
+    }
+    // At most one skills mount per spec: the staged set is a single
+    // directory bind — a second skills mount is a second source the
+    // prompt catalog does not know about (single-source property).
+    let skills_mounts = spec.mounts.iter().filter(|m| m.skills).count();
+    if skills_mounts > 1 {
+        violations.push(format!(
+            "{skills_mounts} skills mounts; the staged skill set is exactly one mount"
+        ));
     }
     for v in &spec.cache_volumes {
         if !valid_cache_volume_name(&v.name) {
@@ -836,6 +889,18 @@ mod tests {
             container: container.into(),
             read_only: false,
             repo_store: false,
+            skills: false,
+        }
+    }
+    /// The skills-class mount shape the gate accepts: ro at the pinned
+    /// container path, neither other class flag set.
+    fn skills(host: &str) -> Mount {
+        Mount {
+            host: host.into(),
+            container: SKILLS_CONTAINER_PATH.into(),
+            read_only: true,
+            repo_store: false,
+            skills: true,
         }
     }
 
@@ -863,6 +928,7 @@ mod tests {
                 container: "/home/factory/DiscordMod".into(),
                 read_only: true,
                 repo_store: true,
+                skills: false,
             }],
             vec![],
         );
@@ -877,6 +943,7 @@ mod tests {
                 container: "/home/factory/DiscordMod".into(),
                 read_only: false,
                 repo_store: true,
+                skills: false,
             }],
             vec![],
         );
@@ -908,6 +975,7 @@ mod tests {
                     container: host.into(),
                     read_only: false,
                     repo_store: true,
+                    skills: false,
                 }],
                 vec![],
             );
@@ -928,6 +996,7 @@ mod tests {
                 container: "/repo".into(),
                 read_only: true,
                 repo_store: true,
+                skills: false,
             }],
             vec![],
         );
@@ -952,6 +1021,7 @@ mod tests {
                     container: "/run/secrets/deploy_key".into(),
                     read_only: true,
                     repo_store: false,
+                    skills: false,
                 },
             ],
             vec!["PATH".into()],
@@ -1106,6 +1176,7 @@ mod tests {
             container: "/agent".into(),
             read_only: false,
             repo_store: false,
+            skills: false,
         });
         let v = spec_violations(&s);
         // Two volume-name violations (relative worktree + relative mount
@@ -1245,6 +1316,73 @@ mod tests {
     }
 
     #[test]
+    fn skills_mount_class_requires_readonly_and_pinned_path() {
+        // The clean shape: ro at /skills, no other class flag.
+        let clean = spec(vec![skills("/home/factory/factory/skills")], vec![]);
+        assert!(
+            spec_violations(&clean).is_empty(),
+            "{:?}",
+            spec_violations(&clean)
+        );
+        // Writable: an agent could rewrite the staged set for the NEXT
+        // run — refuse.
+        let mut writable = skills("/h/skills");
+        writable.read_only = false;
+        let v = spec_violations(&spec(vec![writable], vec![]));
+        assert!(
+            v.iter()
+                .any(|x| x.contains("writable") && x.contains("skills")),
+            "{v:?}"
+        );
+        // Any other container path: the staged set has one pinned path.
+        for bad in ["/agent/skills", "/skills/extra", "/opt/skills"] {
+            let mut off = skills("/h/skills");
+            off.container = bad.into();
+            let v = spec_violations(&spec(vec![off], vec![]));
+            assert!(
+                v.iter()
+                    .any(|x| x.contains("skills mount container") && x.contains("not /skills")),
+                "{bad}: {v:?}"
+            );
+        }
+        // repo_store + skills combo: mutually exclusive classes.
+        let mut combo = skills("/h/skills");
+        combo.repo_store = true;
+        combo.container = "/h/skills".into(); // also satisfy the repo-store path rule
+        let v = spec_violations(&spec(vec![combo], vec![]));
+        assert!(v.iter().any(|x| x.contains("mutually exclusive")), "{v:?}");
+        // Two skills mounts: the staged set is exactly one bind.
+        let v = spec_violations(&spec(vec![skills("/h/a"), skills("/h/b")], vec![]));
+        assert!(
+            v.iter()
+                .any(|x| x.contains("skills mounts") && x.contains("exactly one")),
+            "{v:?}"
+        );
+        // The generic rules still judge skills mounts: a relative host
+        // path is a docker volume name, not a bind.
+        let rel = Mount {
+            host: "factory-skills".into(),
+            ..skills("/placeholder")
+        };
+        let v = spec_violations(&spec(vec![rel], vec![]));
+        assert!(v.iter().any(|x| x.contains("volume name")), "{v:?}");
+    }
+
+    #[test]
+    fn docker_args_renders_the_skills_mount_readonly() {
+        // The pure argv mapping carries the staged set as a plain ro
+        // bind — no new docker flag, `:ro` from the existing rendering.
+        let s = spec(vec![skills("/home/factory/factory/skills")], vec![]);
+        assert!(spec_violations(&s).is_empty(), "{:?}", spec_violations(&s));
+        let args = docker_args(&s);
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "-v" && w[1] == "/home/factory/factory/skills:/skills:ro"),
+            "{args:?}"
+        );
+    }
+
+    #[test]
     fn sensitive_host_paths_are_violations() {
         // Host-side twin (2026-12-11 audit): the old gate judged only
         // the container destination, so credentials mounted at `/x`
@@ -1263,6 +1401,7 @@ mod tests {
                     container: "/x".into(),
                     read_only: true,
                     repo_store: false,
+                    skills: false,
                 }],
                 vec![],
             );
@@ -1279,6 +1418,7 @@ mod tests {
                 container: "/home/factory/.ssh/checkout".into(),
                 read_only: false,
                 repo_store: true,
+                skills: false,
             }],
             vec![],
         );
@@ -1384,12 +1524,14 @@ mod tests {
                     container: base.into(),
                     read_only: true,
                     repo_store: true,
+                    skills: false,
                 },
                 Mount {
                     host: objects.clone().into(),
                     container: objects.into(),
                     read_only: false,
                     repo_store: true,
+                    skills: false,
                 },
             ],
             vec!["PATH".into()],
@@ -1432,12 +1574,14 @@ mod tests {
                     container: base.into(),
                     read_only: true,
                     repo_store: true,
+                    skills: false,
                 },
                 Mount {
                     host: objects.clone().into(),
                     container: objects.into(),
                     read_only: false,
                     repo_store: true,
+                    skills: false,
                 },
             ],
             vec!["PATH".into()],
@@ -1489,6 +1633,7 @@ mod tests {
                 container: "/x".into(),
                 read_only: true,
                 repo_store: false,
+                skills: false,
             }],
             vec![],
         );

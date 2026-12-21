@@ -19,12 +19,22 @@ services:
       - NET_ADMIN
     environment:
       FACTORY_DB: /var/lib/factory/factory.sqlite3
-      FACTORY_TRACES_DIR: /home/factory/factory-traces
+      # Traces go to the cold pool by default (2026-12-18): append-only,
+      # never read back mid-run, and the main disk is finite — the raw
+      # stream is redacted into the DB before insert anyway (11A §6), so
+      # the DB (agent_runs.trace_path) stays the eval corpus, on the
+      # factory-home volume as always.
+      FACTORY_TRACES_DIR: /mnt/coldStorage/factory-traces
+      # Per-task omp scratch stays on the fast disk: agent.db is hot
+      # random I/O and must NOT follow traces onto the slow ZFS pool.
+      # Unset would derive it as traces_dir/../omp-state (the historical
+      # shape) — the override decouples the two.
+      FACTORY_OMP_STATE_DIR: /home/factory/omp-state
       # PR-Agent advisory reviewer (M3 §10): posts review + inline
       # suggestions on every factory PR via the local LLM endpoint;
       # never feeds merge_ready.
       FACTORY_PR_AGENT: "true"
-      FACTORY_LLM_API_BASE: http://192.168.0.126:8088/v1
+      FACTORY_LLM_API_BASE: http://192.168.0.7:8088/v1
       FACTORY_LLM_MODEL: Qwen4-35B-A3B-8bit
       # The local omlx server rejects keyless calls (401) on every route:
       # the key rides FACTORY_LLM_API_KEY (host .env, interpolation-only)
@@ -57,8 +67,12 @@ services:
       # inside it for discord-bot tasks.
       - ${HOME}/discord-bot:${HOME}/discord-bot
       - ${HOME}/factory-worktrees:${HOME}/factory-worktrees
-      - ${HOME}/factory-traces:${HOME}/factory-traces
-      # Per-task omp scratch (`traces_dir/../omp-state/task-N`): the daemon
+      # Traces land on the cold pool (FACTORY_TRACES_DIR above); a
+      # path-identical bind like every sibling-launch path (file-header
+      # rule): the daemon resolves sibling -v sources on the HOST.
+      - /mnt/coldStorage/factory-traces:/mnt/coldStorage/factory-traces
+      # Per-task omp scratch (`FACTORY_OMP_STATE_DIR/task-N` — pinned to
+      # the fast disk above, deliberately NOT derived from traces_dir): the daemon
       # stages the omp config + Trilium mcp.json into it (issue #38's
       # staging) and task containers mount it rw at /agent — sibling
       # launches resolve the mount source on the HOST, so the scratch must

@@ -83,7 +83,7 @@ commentary, no tool calls, no tool-call markup.
 A plan:
 
 ```json
-{"status":"plan","tier":"tier1|tier2|tier3","title":"<one-line PR title>","summary":"<full plan markdown>","scope_paths":["glob/pattern/**"],"protected_path_decls":["glob/pattern"],"acceptance_criteria":["observable check","..."]}
+{"status":"plan","tier":"tier1|tier2|tier3","title":"<one-line PR title>","summary":"<full plan markdown>","scope_paths":["glob/pattern/**"],"protected_path_decls":["glob/pattern"],"acceptance_criteria":["observable check","..."],"criterion_checks":[{"criterion":"<verbatim acceptance criterion>","command":"<deterministic command>"}]}
 ```
 
 or an ask:
@@ -104,6 +104,20 @@ or an ask:
   message's list) this plan touches; empty array if none.
 - `acceptance_criteria` — observable, checkable criteria the implementer
   must satisfy.
+- `criterion_checks` — optional. Binds deterministic commands to
+  acceptance criteria: each entry pairs a `criterion` (copied VERBATIM
+  from `acceptance_criteria` — matching is trimmed exact text, and
+  unbound entries are dropped with a warning at execution) with a
+  `command` the orchestrator executes against the committed tree in the
+  repo's check sandbox (no credential, registry-only egress, bounded
+  timeout) after all gates, recording pass/fail + exit code + output
+  tail per head. The bindings ride inside the hash-bound plan body, so
+  approving the plan approves exactly the commands that run — a human
+  sees them pre-implementation. Bind a command ONLY to a criterion a
+  deterministic command can verify (tests, `grep`, CLI invocations,
+  `test -f` — observable assertions expressed as commands); criteria
+  that cannot be command-verified stay prose without a check. Never
+  duplicate criterion text.
 - `tier` — review-scrutiny level: `tier1` mechanical (docs, comments,
   trivial single-file edits, no behavior change); `tier2` normal feature
   or fix work in ordinary code; **any touched protected path ⇒ `tier3`**,

@@ -16,7 +16,7 @@ engineering plan is `RewritePlan.md`, the system map is
 | Deploy keys | `~/.ssh/factory_github_deploy_*` + `known_hosts` (compose mounts, ro) |
 | Repo registry | `config/repos.toml` — repos, checks, protected paths, reviewers, deploy targets |
 | LLM endpoint | `FACTORY_LLM_API_BASE` / `_MODEL` / `_KEY` (host `.env`; omlx) |
-| OpenJev decision model | omlx `192.168.0.126:8088/v1` (`/v1/systemone`) — DiscordMod moderation provider + eval/judge; bearer key shared with sushi |
+| OpenJev decision model | omlx `192.168.0.7:8088/v1` (`/v1/systemone`) — DiscordMod moderation provider + eval/judge; bearer key shared with sushi |
 
 Host rule: only docker, git, and the omp binary exist on the host. Every cargo
 invocation is a `make` target that shells into a container.
@@ -179,11 +179,73 @@ make eval                                            # one-shot: fixtures · env
 make judge                                           # newest eval/laya-*.jsonl through the OpenJev judge
 make prod-tranche ARGS='--fraction 0.1'              # G9: export the live corpus, sample a fraction, judge the sample
 make cli ARGS='export laya --out eval/laya-manual.jsonl'
+python3 scripts/error_analysis.py sample --n 100 --out eval/coding-sample.txt   # quarterly error analysis
+python3 scripts/error_analysis.py code --sample eval/coding-sample.txt --out eval/coding-2027Q1-tranche-01.jsonl
+python3 scripts/error_analysis.py report --tranche eval/coding-2026Q4-tranche-01.jsonl
+make replay ARGS='--role security'                   # C-M11 pre-merge gate for a prompts/*.md change
+make replay-harvest ARGS='--export eval/laya-manual.jsonl --dry'  # freeze past tasks into replay cases
 ```
 
 The compose `factory-eval` service reruns the scan weekly; dormant-control
 drills follow `docs/drills.md`; the quarterly regulator review is
-`docs/ops-quarterly.md`. Judge scoring is informational, never gating.
+`docs/ops-quarterly.md`. Judge scoring is informational, never gating. The
+quarterly error-analysis routine (`docs/error-analysis.md`) samples and
+codes exports with `scripts/error_analysis.py` and makes fixed failures
+addable to `eval/cases.jsonl`, where the weekly scan scores them.
+
+The judge also flags records whose minimum answer confidence falls below
+`--confidence-threshold` (default 0.5) into a `#`-comment spot-check section
+appended to the report, for human review; that routing is informational too —
+never gating.
+
+**C-M11 reviewer replay (the one gating eval).** Before keeping ANY
+`prompts/<role>.md` change, run the replay gate for the role whose prompt
+you touched: `make replay ARGS='--role security'` (or `--role correctness` /
+`--role maintainability`; omit `--role` to auto-detect the single changed
+reviewer prompt vs `master`). It replays the old and new prompt over the
+frozen cases in `eval/replay-cases.jsonl` and prints `gate: KEEP` (exit 0)
+or `gate: REJECT` (exit 1) — KEEP iff the new score did not drop AND the
+capability (blocking-finding) pass count did not fall. Pass
+`--min-score 0.9` for an absolute bar instead of the `baseline` default.
+Reviewer roles only — planner/implementer/qa edits exit 2. The gate is a
+pre-merge operator act, never a CI job. See `prompts/README.md` §Scoring
+hook and `scripts/replay_reviewers.py`.
+
+Human-alignment loop (gap G2 — does the judge agree with HUMANS?):
+
+```bash
+make cli ARGS='export laya --out eval/laya-refresh.jsonl'  # refresh the corpus (as it grows)
+make alignment ARGS='eval/laya-refresh.jsonl seed'         # machine ground truth from outcome_regressions
+make alignment ARGS='eval/laya-refresh.jsonl pack'         # worksheet + inbox TSV (eval/alignment/packets/)
+# … a human fills PASS/FAIL per failure mode in the inbox (blank = skip) …
+make alignment ARGS='ingest eval/alignment/packets/inbox-<sha>.tsv --labeler jane'
+make alignment ARGS='seed eval/laya-refresh.jsonl'         # re-seed after refresh (idempotent)
+make alignment ARGS='kappa'                                 # Cohen's kappa on the double-labeled subset
+make alignment ARGS='eval/laya-refresh.jsonl report'        # judge TPR/TNR/precision/recall, test split
+make alignment ARGS='eval/laya-refresh.jsonl report --split all --human-only'
+make alignment ARGS='eval/laya-refresh.jsonl findings'      # reviewer FP-rate tranche (precision side)
+```
+
+The loop, its label-file format, the no-self-labeling rule (judge output is
+never a label source), κ thresholds, the split salt, and the exact human
+backlog live in `eval/alignment/README.md`; the binary PASS/FAIL cuts and
+worked examples in `eval/alignment/RUBRIC.md`. `report` runs the live
+judge (same fail-soft ladder as `judge`: exit 2 pre-flight when the
+endpoint or key is missing) and pins model + questions/labels sha256 +
+rubric version in every header. Alignment metrics are informational, never
+gating — but the rubric's gating rule binds: question/rubric changes bump
+the version and must be re-scored against the same label set before merge.
+
+Every judge score pins its instrument (gap G6). Judge reports
+(`eval/judge-report-*.tsv`) carry `model`, `instructions_sha` (sha256 over
+the rubric text + questions, computed at import — never stored), and
+`rubric_version` columns; every `make eval` cases line prints the same
+three pins, plus one instrument header line per run. **Cross-version rule:**
+scores from different `model` / `instructions_sha` / `rubric_version` are
+different measurements — never trend or diff across a pin change, re-judge
+instead. Instrument edits are deliberate: any change to the rubric text,
+questions, or eval bands bumps `RUBRIC_VERSION` with a dated line in the
+script's version-history comment, never silently.
 
 `make prod-tranche` (gap G9) exports the live laya corpus, samples a
 fraction of it through the FIXED judge, and appends one row per run to

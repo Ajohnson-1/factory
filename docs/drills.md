@@ -75,6 +75,17 @@ docker run --rm -v "$PWD":/src:ro --entrypoint sh factory:local -c \
 #    prints each task's escalation packet (the ## 1/2/3 blocks) too, so the
 #    packet path is verifiable live without mutating anything.
 docker compose run --rm factory status
+# 8. agent-readiness degradation gate (gap P2.8): the control `make eval`'s
+#    env scan runs weekly. Mount the repo path-identically and point
+#    --config at the MOUNTED registry — the image bakes its own copy at
+#    /opt/factory/config/repos.toml, and without --config the fact root
+#    resolves there (no docs/, images/, eval/ under it) and every repo
+#    reads DEGRADED. The mounted registry + baseline are the truth.
+docker run --rm -v "$PWD":"$PWD" factory:local \
+  readiness --check --config "$PWD/config/repos.toml"
+  # -> "readiness: 3 repo(s) at or above the pinned baseline"  rc=0
+  #    (rc=1 names DEGRADED/UNPINNED/STALE — a registry or doc change
+  #     demands a re-pin: `factory readiness`, then commit it)
 ```
 
 Expected outputs above were captured verbatim (2026-12-03, factory:local on

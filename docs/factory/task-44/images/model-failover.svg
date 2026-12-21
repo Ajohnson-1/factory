@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 600" font-family="ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#8b949e"/>
+    </marker>
+    <marker id="o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#f0883e"/>
+    </marker>
+  </defs>
+  <rect width="920" height="600" fill="#0d1117"/>
+  <text x="40" y="44" fill="#e6edf3" font-size="21" font-weight="700">Per-role model selection + provider failover (gap P1.1)</text>
+  <text x="40" y="70" fill="#8b949e" font-size="13.5">registry [repos.models] -> per-role chain -> omp --model=&lt;primary&gt;; provider-class failures advance the chain</text>
+
+  <!-- registry -->
+  <rect x="40" y="100" width="260" height="118" rx="8" fill="#161b22" stroke="#f0883e" stroke-width="2"/>
+  <text x="56" y="126" fill="#f0883e" font-size="13" font-weight="600" font-family="ui-monospace,monospace">[repos.models]</text>
+  <text x="56" y="148" fill="#e6edf3" font-size="12" font-family="ui-monospace,monospace">planner     = "m-plan"</text>
+  <text x="56" y="166" fill="#e6edf3" font-size="12" font-family="ui-monospace,monospace">implementer = "m-impl"</text>
+  <text x="56" y="184" fill="#8b949e" font-size="12" font-family="ui-monospace,monospace">correctness / security / maint. ...</text>
+  <text x="56" y="204" fill="#e6edf3" font-size="12" font-family="ui-monospace,monospace">fallback = ["m-fb1", "m-fb2"]</text>
+
+  <!-- chain resolution -->
+  <rect x="360" y="100" width="230" height="118" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="475" y="126" fill="#e6edf3" font-size="13" font-weight="600" text-anchor="middle">model_chain_for_role(role)</text>
+  <text x="475" y="148" fill="#8b949e" font-size="11.5" text-anchor="middle">[primary] + fallback, deduped,</text>
+  <text x="475" y="165" fill="#8b949e" font-size="11.5" text-anchor="middle">primary first</text>
+  <text x="475" y="188" fill="#8b949e" font-size="11.5" text-anchor="middle">NO primary -> EMPTY even with</text>
+  <text x="475" y="205" fill="#8b949e" font-size="11.5" text-anchor="middle">fallback: host default, no retry</text>
+
+  <!-- launch -->
+  <rect x="650" y="100" width="230" height="118" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="765" y="126" fill="#e6edf3" font-size="13" font-weight="600" text-anchor="middle">OmpLaunch.models</text>
+  <text x="765" y="148" fill="#8b949e" font-size="11.5" text-anchor="middle">flow resolves (planner_launch,</text>
+  <text x="765" y="165" fill="#8b949e" font-size="11.5" text-anchor="middle">implementer_launch, reviewer_launch)</text>
+  <text x="765" y="188" fill="#8b949e" font-size="11.5" text-anchor="middle">adapter only consumes;</text>
+  <text x="765" y="205" fill="#8b949e" font-size="11.5" text-anchor="middle">empty = today's byte-identical argv</text>
+
+  <g stroke="#8b949e" stroke-width="1.5" fill="none" marker-end="url(#a)">
+    <path d="M300 159 H356"/>
+    <path d="M590 159 H646"/>
+    <path d="M765 218 V252 H485 V286"/>
+  </g>
+
+  <!-- failover loop -->
+  <text x="40" y="272" fill="#e6edf3" font-size="15" font-weight="700">failover policy — drive_model_chain (factory-agent)</text>
+
+  <rect x="360" y="290" width="250" height="72" rx="8" fill="#161b22" stroke="#f0883e" stroke-width="2"/>
+  <text x="485" y="316" fill="#e6edf3" font-size="13" font-weight="600" text-anchor="middle">attempt i: omp --model=chain[i]</text>
+  <text x="485" y="336" fill="#8b949e" font-size="11" text-anchor="middle">single-arg flag form; container name</text>
+  <text x="485" y="351" fill="#8b949e" font-size="11" text-anchor="middle">-m&lt;i&gt; from attempt 2 (trace stem)</text>
+
+  <!-- outcomes -->
+  <rect x="670" y="272" width="210" height="58" rx="8" fill="#161b22" stroke="#3fb950" stroke-width="2"/>
+  <text x="775" y="295" fill="#3fb950" font-size="12" font-weight="600" text-anchor="middle">Completed / Interrupted</text>
+  <text x="775" y="314" fill="#8b949e" font-size="11" text-anchor="middle">chain ends — result returned</text>
+
+  <rect x="670" y="344" width="210" height="58" rx="8" fill="#161b22" stroke="#d29922" stroke-width="2"/>
+  <text x="775" y="367" fill="#d29922" font-size="12" font-weight="600" text-anchor="middle">Parse — exit 0 gated stream</text>
+  <text x="775" y="386" fill="#8b949e" font-size="11" text-anchor="middle">chain ends — Err (flow retries)</text>
+
+  <rect x="360" y="404" width="250" height="58" rx="8" fill="#161b22" stroke="#f85149" stroke-width="2"/>
+  <text x="485" y="427" fill="#f85149" font-size="12" font-weight="600" text-anchor="middle">non-zero exit / launch error</text>
+  <text x="485" y="446" fill="#8b949e" font-size="11" text-anchor="middle">provider-class — advance the chain</text>
+
+  <g stroke="#8b949e" stroke-width="1.5" fill="none">
+    <path d="M610 308 H666" marker-end="url(#a)"/>
+    <path d="M610 330 H640 V373 H666" marker-end="url(#a)"/>
+    <path d="M485 362 V400" marker-end="url(#a)"/>
+  </g>
+
+  <!-- decision + exhaustion -->
+  <rect x="60" y="404" width="230" height="58" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="175" y="427" fill="#e6edf3" font-size="13" font-weight="600" text-anchor="middle">more models in chain?</text>
+  <text x="175" y="446" fill="#8b949e" font-size="11" text-anchor="middle">declared order, one attempt each</text>
+
+  <g stroke="#8b949e" stroke-width="1.5" fill="none">
+    <path d="M360 433 H294" marker-end="url(#a)"/>
+    <path d="M175 404 V326 H356" marker-end="url(#o)"/>
+  </g>
+  <text x="185" y="330" fill="#f0883e" font-size="11.5" font-weight="600">yes — next model</text>
+
+  <rect x="60" y="500" width="550" height="58" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="335" y="523" fill="#e6edf3" font-size="12.5" font-weight="600" text-anchor="middle">exhausted: last attempt's class decides</text>
+  <text x="335" y="542" fill="#8b949e" font-size="11" text-anchor="middle">non-zero exit -> last Failed result (usage SUMMED across attempts) · launch error -> Err naming tried models</text>
+
+  <g stroke="#8b949e" stroke-width="1.5" fill="none">
+    <path d="M175 462 V496" marker-end="url(#a)"/>
+  </g>
+  <text x="185" y="484" fill="#8b949e" font-size="11.5">no</text>
+
+  <text x="40" y="586" fill="#8b949e" font-size="11.5">usage sums into the run row (12A §10) — failed attempts count · dark default: no [repos.models] table -> empty chains, byte-identical launches · egress bound: one RuntimeLlm destination per launch</text>
+</svg>

@@ -14,6 +14,12 @@ finding in that area must carry. The Review stage applies them per
   the Board contract in `docs/factory.md` still owns the tag set and
   gate logic. The cadence pointer lives in `docs/factory.md`'s "Review
   ground truth (per-area docs)" section.
+- **Judgment vs. mechanical contract:** `rubric.md` owns the finding-label
+  judgment layer — what earns each class/severity, edge rules, examples,
+  ignore-lists, versions; `docs/specs/8A-verification-contracts.md` §2 +
+  `factory-core::finding` own the mechanical contract (enums, dedup,
+  `blocks()`, routing); the security trigger list stays in 8A §5 +
+  `prompts/security.md`.
 
 ## Path → area map
 
@@ -23,9 +29,14 @@ finding in that area must carry. The Review stage applies them per
 | deploy/SSH | `deploy-ssh.md` | `scripts/deploy.js`, `scripts/verify-deploy.js`, `scripts/prod-watch.js`, `scripts/lib/deploy-`, `scripts/deploy-host-logs.sh`, `scripts/provision-deploy-host.sh`, `Dockerfile`, `docker-compose.yml`, `config/`, `docs/deploy-host.md` |
 | Trello/Discord I/O | `trello-discord-io.md` | `scripts/lib/trello.js`, `scripts/factory.js`, `scripts/factory-daemon.js`, `scripts/lib/factory-ask.js`, `scripts/lib/factory-done-ping.js`, `scripts/lib/factory-comment-resume.js`, `index.js`, `service/interactionAdapter.js`, `service/ai/requestLog.js`, `service/resilience.js`, `service/ai/multiBotRouting.js` |
 | maintainability | `maintainability.md` | `*` (every touched path — the maintainability reviewer's scoring guide) |
+| finding-classification rubric | `rubric.md` | every finding — class + severity selection (all reviewers; cross-cutting, not an area doc) |
 
 Paths matching no row are judged on the general rules in
 `docs/factory-prompts/reviewer.md` alone.
+
+The rubric row is not an area row: `no area doc matched` still refers to
+the area rows above only — `rubric.md` applies to every finding in every
+round, whatever the path map matched.
 
 ## Spot-check ritual
 

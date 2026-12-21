@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 520" font-family="ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#8b949e"/>
+    </marker>
+  </defs>
+  <rect width="880" height="520" fill="#0d1117"/>
+  <text x="40" y="46" fill="#e6edf3" font-size="21" font-weight="700">Error analysis — standing quarterly routine (gap G4)</text>
+  <text x="40" y="72" fill="#8b949e" font-size="13.5">sample → machine code → human open/axial coding → frequency×harm ranking → fixed failures become permanent eval cases</text>
+
+  <!-- row 1 -->
+  <rect x="40" y="100" width="185" height="62" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="132" y="127" fill="#e6edf3" font-size="15" font-weight="600" text-anchor="middle">factory export laya</text>
+  <text x="132" y="147" fill="#8b949e" font-size="11" text-anchor="middle">eval/laya-*.jsonl · record = (stem, task_id)</text>
+
+  <rect x="245" y="100" width="185" height="62" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="337" y="127" fill="#e6edf3" font-size="15" font-weight="600" text-anchor="middle">sample</text>
+  <text x="337" y="147" fill="#8b949e" font-size="11" text-anchor="middle">seeded, deterministic · ~100-trace floor</text>
+
+  <rect x="450" y="100" width="185" height="62" rx="8" fill="#161b22" stroke="#f0883e" stroke-width="2"/>
+  <text x="542" y="127" fill="#e6edf3" font-size="15" font-weight="600" text-anchor="middle">code — machine pass</text>
+  <text x="542" y="147" fill="#f0883e" font-size="11" text-anchor="middle">enum · packet · FailureKind · 13A · signals</text>
+
+  <rect x="655" y="100" width="185" height="62" rx="8" fill="#161b22" stroke="#f0883e" stroke-width="2"/>
+  <text x="747" y="127" fill="#e6edf3" font-size="15" font-weight="600" text-anchor="middle">human coding</text>
+  <text x="747" y="147" fill="#8b949e" font-size="11" text-anchor="middle">open → axial · harm overrides</text>
+
+  <g stroke="#8b949e" stroke-width="1.5" fill="none" marker-end="url(#a)">
+    <path d="M225 131 H245"/>
+    <path d="M430 131 H450"/>
+    <path d="M635 131 H655"/>
+    <path d="M747 162 V196 Q747 210 733 210 H146 Q132 210 132 224 V250"/>
+  </g>
+  <text x="440" y="204" fill="#8b949e" font-size="11" text-anchor="middle">re-run regenerates machine section, preserves human sections</text>
+
+  <!-- row 2 -->
+  <rect x="40" y="250" width="185" height="62" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="132" y="277" fill="#e6edf3" font-size="15" font-weight="600" text-anchor="middle">report</text>
+  <text x="132" y="297" fill="#8b949e" font-size="11" text-anchor="middle">frequency×harm · rank = occ × mean_harm</text>
+
+  <rect x="245" y="250" width="185" height="62" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="337" y="277" fill="#e6edf3" font-size="15" font-weight="600" text-anchor="middle">prioritize</text>
+  <text x="337" y="297" fill="#8b949e" font-size="11" text-anchor="middle">M7: data → prompt → tools → model</text>
+
+  <rect x="450" y="250" width="185" height="62" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="542" y="277" fill="#e6edf3" font-size="15" font-weight="600" text-anchor="middle">resolution: "fixed"</text>
+  <text x="542" y="297" fill="#8b949e" font-size="11" text-anchor="middle">operator knowledge → add-cases</text>
+
+  <rect x="655" y="250" width="185" height="62" rx="8" fill="#161b22" stroke="#3fb950" stroke-width="2"/>
+  <text x="747" y="277" fill="#e6edf3" font-size="15" font-weight="600" text-anchor="middle">eval/cases.jsonl</text>
+  <text x="747" y="297" fill="#3fb950" font-size="11" text-anchor="middle">TRACE:* · own band → scored, never SKIP</text>
+
+  <g stroke="#8b949e" stroke-width="1.5" fill="none" marker-end="url(#a)">
+    <path d="M225 281 H245"/>
+    <path d="M430 281 H450"/>
+    <path d="M635 281 H655"/>
+    <path d="M747 312 V398"/>
+  </g>
+
+  <rect x="245" y="398" width="595" height="62" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="542" y="425" fill="#e6edf3" font-size="15" font-weight="600" text-anchor="middle">weekly make eval (compose factory-eval)</text>
+  <text x="542" y="445" fill="#8b949e" font-size="11" text-anchor="middle">run_eval.py untouched — emitted cases carry expected_band</text>
+
+  <path d="M245 429 H38 Q24 429 24 415 V145 Q24 131 40 131" stroke="#8b949e" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+  <text x="10" y="300" fill="#8b949e" font-size="11" text-anchor="middle" transform="rotate(-90 10 300)">standing: quarterly + incident clusters</text>
+
+  <text x="40" y="496" fill="#8b949e" font-size="12">docs/error-analysis.md — procedure · taxonomy crosswalk (EscalationReason vs packet reasons vs FailureKind vs 13A §7) · harm rubric H0–H3</text>
+</svg>
