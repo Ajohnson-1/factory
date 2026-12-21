@@ -22,6 +22,8 @@ images/runner-rust/.omp-binary
 # not outputs. tranche-*.jsonl also covers the tranche's <stem>.sampled.jsonl.)
 eval/laya-m5-*.jsonl
 eval/judge-report-*.tsv
+eval/cases-report-*.json
+eval/judge-report-*.json
 eval/tranche-*.jsonl
 eval/prod-report-*.tsv
 eval/prod-tranche-summary.tsv
