@@ -54,6 +54,99 @@ def _load_judge():
 
 judge = _load_judge()
 
+RECORD = {
+    "task_id": "g1-fixture",
+    "repo": "fixture/repo",
+    "prompt": "Do the thing and prove it works.",
+    "tier": "tier3",
+    "state": "Merged",
+    "events": [
+        {"seq": 1, "event": {"type": "scope_drift_detected", "detail": "G1-LEAK-MARKER drift"}},
+        {"seq": 2, "event": {"type": "task_escalated", "detail": "G1-LEAK-MARKER escalation"}},
+    ],
+    "plan_versions": [{"version": 1}],
+    "runs": [{"run_id": "r1"}],
+    "findings": [{"finding": {"severity": "major"}}],
+    "verdicts": [{"reviewer": "r", "approved": True}],
+    "escalations": [{"reason": "budget_cap"}],
+    "outcome_regressions": [
+        {"summary": "G1-LEAK-MARKER: shipped behavior regressed X", "severity": "major"},
+    ],
+}
+
+EVIDENCE_KEYS = (
+    "task_id", "repo", "prompt", "tier",
+    "scope_drift_event_count", "escalation_event_count",
+    "escalation_count", "findings_by_severity", "verdicts_summary",
+    "plan_version_count", "run_count",
+)
+
+
+class DigestLabelLeakage(unittest.TestCase):
+    def test_digest_carries_no_label_fields(self):
+        digest = judge.build_digest(RECORD)
+        self.assertNotIn("outcome_regressions", digest)
+        self.assertNotIn("final_state", digest)
+        for key in EVIDENCE_KEYS:
+            self.assertIn(key, digest)
+        # The digest still does its job: counts derive from events[].
+        self.assertEqual(digest["scope_drift_event_count"], 1)
+        self.assertEqual(digest["escalation_event_count"], 1)
+        self.assertEqual(digest["escalation_count"], 1)
+        self.assertEqual(digest["findings_by_severity"], {"major": 1})
+        self.assertEqual(digest["verdicts_summary"], {"approved": 1})
+        self.assertEqual(digest["plan_version_count"], 1)
+        self.assertEqual(digest["run_count"], 1)
+
+
+class PayloadLabelLeakage(unittest.TestCase):
+    def test_judge_payload_has_no_label_signals(self):
+        payload = judge.build_payload("m", judge.build_digest(RECORD))
+        blob = json.dumps(payload)
+        low = blob.lower()
+        self.assertNotIn("outcome_regressions", blob)
+        self.assertNotIn("final_state", blob)
+        self.assertNotIn("G1-LEAK-MARKER", blob)
+        self.assertNotIn("Merged", blob)  # the record's state value
+        self.assertNotIn("ground-truth", low)
+        self.assertNotIn("ground truth", low)
+
+    def test_digest_never_sees_weights(self):
+        # Post-hoc contract (M3 §3): weights/rank_score are applied after
+        # runs, never inside them — the wire payload carries neither.
+        payload = judge.build_payload("m", judge.build_digest(RECORD))
+        low = json.dumps(payload).lower()
+        for token in ("weights", "post_hoc", "rank_score"):
+            self.assertNotIn(token, low)
+
+
+class QuestionInstrumentShape(unittest.TestCase):
+    def test_regression_risk_instruction_has_no_ground_truth_wording(self):
+        question = judge.QUESTIONS["regression_risk"]
+        instructions = question["instructions"].lower()
+        self.assertNotIn("outcome_regressions", instructions)
+        self.assertNotIn("ground-truth", instructions)
+        self.assertNotIn("ground truth", instructions)
+        self.assertEqual(question["type"], "score")
+        self.assertIs(question["criteria"], judge.RISK_CRITERIA)
+        # Instrument shape pin: four questions, fixed types and criteria sizes.
+        self.assertEqual(
+            {name: (q["type"], len(q["criteria"]))
+             for name, q in judge.QUESTIONS.items()},
+            {
+                "quality": ("score", 5),
+                "plan_accuracy": ("score", 5),
+                "regression_risk": ("score", 5),
+                "verdict": ("choice", 3),
+            },
+        )
+
+
+class ReportOutputKeepsTarget(unittest.TestCase):
+    def test_report_output_keeps_state_target(self):
+        # The label stays an evaluation target in the report output: the TSV
+        # keeps its `state` column (schema otherwise unchanged).
+        self.assertIn("state", judge.TSV_COLUMNS)
 # Canned systemone answers; confidence values chosen so the arithmetic below
 # is checkable by hand: min_conf = 0.09 (verdict) for LOW, 0.94 for HIGH,
 # absent for NO_CONF.
