@@ -2398,6 +2398,7 @@ mod tests {
             drift_warn_threshold: None,
             spot_audit_every: None,
             deploy: None,
+            models: None,
         };
         let repos = [cfg.clone()];
         let sha = "0123456789abcdef0123456789abcdef01234567";

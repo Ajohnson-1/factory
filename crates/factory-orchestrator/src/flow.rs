@@ -1029,6 +1029,9 @@ fn planner_launch(
             .chain(allowlisted_egress(cfg))
             .collect(),
         container_name: format!("factory-task{task_id}-planner-{seq}"),
+        // Gap P1.1: the registry `[repos.models]` chain for THIS role —
+        // empty vec = host default, no `--model` flag (today's shape).
+        models: cfg.model_chain_for_role("planner"),
     })
 }
 
@@ -1065,6 +1068,10 @@ fn implementer_launch(
         network: NetworkPolicy::GithubOnly,
         egress,
         container_name: format!("factory-task{task_id}-implementer-{seq}"),
+        // Gap P1.1: the registry chain for the implementer role; the
+        // CI-fix batch re-enters through `run_implementer_attempt`, so
+        // it inherits the chain for free.
+        models: cfg.model_chain_for_role("implementer"),
     })
 }
 
@@ -3460,6 +3467,36 @@ fn implementer_prompt(
     )
 }
 
+/// Process-wide serialization for the env-override launch tests (the
+/// worker.rs nit-22 guard): `set_var`/`remove_var` are process-global
+/// and `agent_mounts` reads the `FACTORY_OMP_CONFIG`/`FACTORY_OMP_MODELS`
+/// overrides at call time. The flow's agent-mount tests AND the review
+/// crate's launch-chain test stage the SAME knobs, so they serialize on
+/// THIS lock (test-only, crate-shared: inside a private `mod tests` a
+/// `pub(crate)` item is unnameable from sibling modules). Poisoned lock =
+/// a holder panicked mid-mutation; every holder sets what it needs
+/// first, so proceed.
+#[cfg(test)]
+pub(crate) static MOUNTS_ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Env-fixture staging for the launch builders' `agent_mounts` step:
+/// 600-mode omp config sources (the exact shape that broke the old bind)
+/// under the env overrides the builders read. Shared by the flow's
+/// agent-mount tests and review's launch-chain test.
+#[cfg(test)]
+pub(crate) fn stage_omp_config_fixtures(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let cfg_src = dir.join("cfg-src.yml");
+    let models_src = dir.join("models-src.yml");
+    std::fs::write(&cfg_src, "providers: fixture\n").expect("cfg");
+    std::fs::write(&models_src, "models: fixture\n").expect("models");
+    std::fs::set_permissions(&cfg_src, std::fs::Permissions::from_mode(0o600)).expect("cfg mode");
+    std::fs::set_permissions(&models_src, std::fs::Permissions::from_mode(0o600))
+        .expect("models mode");
+    std::env::set_var("FACTORY_OMP_CONFIG", &cfg_src);
+    std::env::set_var("FACTORY_OMP_MODELS", &models_src);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4013,6 +4050,26 @@ worktrees_root = "/worktrees"
 required_checks = []
 reviewers = ["correctness"]
 registries = ["crates.io"]
+egress_allow = []
+secrets = []
+"#;
+
+    /// A minimal registry entry for the model-chain launch tests (gap
+    /// P1.1): no `[repos.models]` table — the tests append one.
+    const MODEL_CHAIN_REGISTRY: &str = r#"
+[[repos]]
+name = "chainrepo"
+github = { owner = "tester", repo = "ChainRepo" }
+checkout = "/src/ChainRepo"
+base_branch = "master"
+runner_image = "factory-runner-rust:local"
+checks = []
+protected_paths = []
+env_allowlist = ["PATH"]
+worktrees_root = "/worktrees"
+required_checks = []
+reviewers = ["correctness"]
+registries = []
 egress_allow = []
 secrets = []
 "#;
@@ -4988,11 +5045,6 @@ secrets = []
         assert_eq!(scope_drift(&scoped, &touched), Vec::<String>::new());
     }
 
-    /// Process-wide serialization for the env-override test below (the
-    /// worker.rs nit-22 guard): `set_var`/`remove_var` are process-global
-    /// and `agent_mounts` reads the overrides at call time.
-    static MOUNTS_ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn agent_mounts_stage_configs_and_carry_scratch_and_memory() {
         // Issue #38: the omp config files no longer bind-mount — a
@@ -5127,6 +5179,57 @@ secrets = []
         let msg = err.to_string();
         assert!(msg.contains("nope.yml"), "message names the source: {msg}");
         assert!(msg.contains("config.yml"), "message names the stage: {msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn planner_and_implementer_launches_carry_the_registry_model_chain() {
+        // Gap P1.1: the launch builders resolve the failover chain from
+        // the registry `[repos.models]` table — planner and implementer
+        // each take their OWN role's chain (primary first, repo-wide
+        // fallback appended); a repo without the table carries the empty
+        // vec (host default, no `--model` flag), byte-identical to today.
+        let _guard = MOUNTS_ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("factory-flow-{}-modelchain", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        stage_omp_config_fixtures(&dir);
+        let traces = dir.join("traces");
+        let worktree = std::path::Path::new("/worktrees/chainrepo/7");
+
+        // With the table: each role's launch carries its own chain.
+        let with = format!(
+            "{MODEL_CHAIN_REGISTRY}\n[repos.models]\nplanner = \"m-plan\"\nimplementer = \"m-impl\"\nfallback = [\"m-fb\"]\n"
+        );
+        let repos = factory_core::repo::parse_registry(&with).expect("registry parses");
+        let cfg = factory_core::repo::find(&repos, "chainrepo").expect("entry");
+        let planner = planner_launch(cfg, &traces, 7, 1, None).expect("planner launch");
+        assert_eq!(
+            planner.models,
+            vec!["m-plan".to_string(), "m-fb".to_string()],
+            "the planner chain is its primary + the repo fallback"
+        );
+        let implementer =
+            implementer_launch(cfg, None, &traces, 7, worktree, 1).expect("implementer launch");
+        assert_eq!(
+            implementer.models,
+            vec!["m-impl".to_string(), "m-fb".to_string()],
+            "the implementer chain resolves independently of the planner's"
+        );
+
+        // Without the table: the empty vec — host default, no --model.
+        let repos =
+            factory_core::repo::parse_registry(MODEL_CHAIN_REGISTRY).expect("registry parses");
+        let cfg = factory_core::repo::find(&repos, "chainrepo").expect("entry");
+        let planner = planner_launch(cfg, &traces, 7, 1, None).expect("planner launch");
+        assert!(planner.models.is_empty());
+        let implementer =
+            implementer_launch(cfg, None, &traces, 7, worktree, 1).expect("implementer launch");
+        assert!(implementer.models.is_empty());
+
+        std::env::remove_var("FACTORY_OMP_CONFIG");
+        std::env::remove_var("FACTORY_OMP_MODELS");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
