@@ -23,7 +23,7 @@ says something different, this document wins.
 | Correctness review | [correctness.md](correctness.md) | active (M3) |
 | Security review | [security.md](security.md) | active (M3) |
 | Maintainability review | [maintainability.md](maintainability.md) | active (M5) |
-| Test/QA | [qa.md](qa.md) | legacy-unused (board-era; no M3 role) |
+| User-testing | [user-testing.md](user-testing.md) | active (P1.3 slice; discordmod opt-in) |
 
 All active prompts speak the same contract: inputs are the spawn message
 plus the repo mounted at `/work` (reviewers: read-only, checked out at

@@ -1501,6 +1501,7 @@ impl Store {
     /// | role string                                | bucket         | production site |
     /// |---|---|---|
     /// | `correctness` / `security` / `maintainability` | verification | reviewer names flow into `start_run(task_id, run_id, attempt, &name)` (factory-orchestrator review.rs `dispatch_round`), names validated against `AgentRole::from_name` (factory-agent lib.rs) |
+    /// | `user-testing`                                 | verification | black-box user-testing validator (P1.3 slice): a reviewer name in the registry `reviewers` list, dispatched through the SAME `start_run(task_id, run_id, attempt, &name)` as the other reviewers (review.rs `dispatch_round` via `role_launch_and_prompt`) |
     /// | `pr-agent`                                   | verification | advisory PR-review pass, `start_run(task_id, run_id, 1, "pr-agent")` (review.rs) |
     /// | `reviewer`                                   | verification | fallback identity when the registry's `reviewers` list is EMPTY: the watch arm dispatches `cfg.reviewers.first().unwrap_or("reviewer")` (flow.rs), so an unreviewable repo's poll-launched role string is this literal — SQL classifies it, the table owed the row (round-1 finding D3) |
     /// | `planner`                                    | verification | planning/re-plan identity: `run_id factory-task<id>-planner-<seq>` + spec role `"planner"` (flow.rs planning loop / `effective_spec`) — re-plans are what drift burns |
@@ -1516,12 +1517,12 @@ impl Store {
     pub fn overhead_stats(&self) -> Result<Vec<(String, i64, i64)>, StoreError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT t.tier, \
+             "SELECT t.tier, \
              SUM(CASE WHEN r.role IN \
-               ('planner','correctness','security','maintainability','reviewer','pr-agent') \
+               ('planner','correctness','security','maintainability','user-testing','reviewer','pr-agent') \
                THEN COALESCE(r.tokens, 0) ELSE 0 END), \
              SUM(CASE WHEN r.role IN \
-               ('planner','correctness','security','maintainability','reviewer','pr-agent') \
+               ('planner','correctness','security','maintainability','user-testing','reviewer','pr-agent') \
                THEN 0 ELSE COALESCE(r.tokens, 0) END) \
              FROM agent_runs r JOIN tasks t ON t.id = r.task_id \
              WHERE t.tier IS NOT NULL \
@@ -5297,6 +5298,7 @@ CREATE TABLE IF NOT EXISTS agent_runs (
         finish("correctness", Some(300));
         finish("security", Some(200));
         finish("maintainability", Some(100));
+        finish("user-testing", Some(75));
         finish("pr-agent", Some(50));
         finish("implementer", Some(500));
         finish("implementer-fix", Some(25)); // unknown role -> implementation
@@ -5357,7 +5359,7 @@ CREATE TABLE IF NOT EXISTS agent_runs (
                 // implementation side once `PlanGenerated` projects the tier.
                 (
                     "Tier2".to_string(),
-                    400 + 300 + 200 + 100 + 50,
+                    400 + 300 + 200 + 100 + 75 + 50,
                     999 + 500 + 25
                 ),
                 ("Tier3".to_string(), 0, 700),

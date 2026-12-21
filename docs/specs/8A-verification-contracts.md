@@ -231,9 +231,12 @@ data deletion, protected paths).
 Tier gates (v0 §9, mechanically checked per §3/§5): Tier 1 = deterministic checks + one agent reviewer;
 Tier 2 = full plan + all reviewers; Tier 3 = full plan with explicit rollback + all reviewers + §5 acknowledgment +
 human merge after reading the diff. The reviewer set per repo is registry data (`config/repos.toml`); the reviewer
-domains are `correctness` | `security` | `maintainability` (M5 P1: the maintainability reviewer joins the set —
-Tier 1 runs only the registry's first domain, Tier 2/3 run all of them); `required` means "must have approved this
-exact SHA" inside `reviewers_approved_head`.
+domains are `correctness` | `security` | `maintainability` | `user-testing` (M5 P1: the maintainability reviewer
+joins the set; P1.3: the user-testing validator joins as a registry opt-in per entry — discordmod first — builds
+the app at the frozen head and drives its real interface without reading source, and the §3 unavailable-reviewer
+semantics apply to it like every other domain: a missing verdict is not an approval). Tier 1 runs only the
+registry's first domain, Tier 2/3 run all of them); `required` means "must have approved this exact SHA"
+inside `reviewers_approved_head`.
 
 ## 7. Human comments in the round budget
 

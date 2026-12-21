@@ -620,7 +620,10 @@ fn target_cache(repo: &str) -> CacheVolume {
 /// The cargo cache volumes for a repo, gated on its `cargo` flag: a
 /// non-cargo repo (e.g. node) gets none — the caches belong to the rust
 /// toolchain the flag marks, and mounting them elsewhere is pointless.
-fn cargo_caches(cfg: &RepoConfig, with_target: bool) -> Vec<CacheVolume> {
+/// The user-testing validator (P1.3) rides this with the target volume:
+/// its builds write only to `/tmp/omp-target`, never to the read-only
+/// worktree. Single source (M4-review nit 23) — no re-inlined volumes.
+pub(crate) fn cargo_caches(cfg: &RepoConfig, with_target: bool) -> Vec<CacheVolume> {
     if !cfg.cargo {
         return Vec::new();
     }
@@ -728,8 +731,10 @@ pub(crate) fn llm_egress(llm_endpoint: Option<&str>) -> Option<EgressDest> {
 /// reach exactly the `registries` hosts; `egress_allow` is the same
 /// file-declared channel for anything else a repo's builds need — both are
 /// `config/repos.toml` policy changes, auditable by source tag; deduped so
-/// a host listed twice yields one rule).
-fn registry_egress(cfg: &RepoConfig) -> Vec<EgressDest> {
+/// a host listed twice yields one rule). The user-testing validator (P1.3)
+/// rides the FULL list — it builds the app in-container, so its fetches are
+/// the implementer's fetches, not the reviewers' read-only ones.
+pub(crate) fn registry_egress(cfg: &RepoConfig) -> Vec<EgressDest> {
     let mut entries: Vec<EgressDest> = cfg
         .registries
         .iter()

@@ -33,6 +33,12 @@ pub enum AgentRole {
     CorrectnessReviewer,
     SecurityReviewer,
     MaintainabilityReviewer,
+    /// Black-box user-testing validator (P1.3 slice): builds the app at the
+    /// frozen head SHA, starts it, and drives its real interface WITHOUT
+    /// reading source, checking behavior against the plan's acceptance
+    /// criteria. Registry opt-in per repo (`config/repos.toml` `reviewers`);
+    /// discordmod first.
+    UserTester,
 }
 
 impl AgentRole {
@@ -46,6 +52,7 @@ impl AgentRole {
             "correctness" => Some(AgentRole::CorrectnessReviewer),
             "security" => Some(AgentRole::SecurityReviewer),
             "maintainability" => Some(AgentRole::MaintainabilityReviewer),
+            "user-testing" => Some(AgentRole::UserTester),
             _ => None,
         }
     }
@@ -58,6 +65,7 @@ impl AgentRole {
             AgentRole::CorrectnessReviewer => "correctness.md",
             AgentRole::SecurityReviewer => "security.md",
             AgentRole::MaintainabilityReviewer => "maintainability.md",
+            AgentRole::UserTester => "user-testing.md",
         }
     }
 }
@@ -1401,6 +1409,29 @@ mod tests {
     }
 
     #[test]
+    fn parse_reviewer_user_testing_honest_block_accepted() {
+        // P1.3: the user-testing validator's honest-block path files a
+        // `human_question` finding (app cannot be built/started in-container)
+        // against the SAME shared vocabulary; it parses, binds to the
+        // reviewer name, and never blocks by class alone.
+        let text = "```json\n{\"status\":\"changes\",\"findings\":[\
+            {\"file\":\"app\",\"line\":0,\"severity\":\"minor\",\
+            \"class\":\"human_question\",\"rationale\":\"backend refuses to \
+            start without DISCORD_BOT_TOKEN; no credential may enter the \
+            container\"}]}\n```";
+        let v = parse_reviewer(text, "user-testing", FROZEN_SHA).unwrap();
+        let rows = reviewer_findings(&v, "user-testing", FROZEN_SHA);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].class,
+            factory_core::finding::FindingClass::HumanQuestion
+        );
+        assert_eq!(rows[0].reviewer, "user-testing");
+        assert_eq!(rows[0].line, 0, "whole-app scope");
+        assert!(!rows[0].blocks(), "class alone never blocks (8A §2)");
+    }
+
+    #[test]
     fn parse_reviewer_sha_mismatch_rejected() {
         // absent echo is allowed (lenient); a present one MUST match the
         // frozen round SHA (8A §1.4)
@@ -1473,6 +1504,10 @@ mod tests {
             AgentRole::from_name("maintainability"),
             Some(AgentRole::MaintainabilityReviewer)
         );
+        assert_eq!(
+            AgentRole::from_name("user-testing"),
+            Some(AgentRole::UserTester)
+        );
         assert_eq!(AgentRole::from_name("qa"), None);
         assert_eq!(AgentRole::Planner.prompt_file(), "planner.md");
         assert_eq!(AgentRole::Implementer.prompt_file(), "implementer.md");
@@ -1485,6 +1520,7 @@ mod tests {
             AgentRole::MaintainabilityReviewer.prompt_file(),
             "maintainability.md"
         );
+        assert_eq!(AgentRole::UserTester.prompt_file(), "user-testing.md");
     }
 
     #[test]
