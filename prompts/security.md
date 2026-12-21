@@ -98,6 +98,13 @@ acknowledgment clears.
 - `false_positive` — reserved for the human's after-the-fact override;
   do not file findings with it yourself.
 
+The judgment layer for every class and severity is
+`/review-guide/rubric.md`: apply the entry for the label you are picking
+— definition, PASS/FAIL criteria, edge-case rules, ignore-list — and
+name the entries applied in your `summary`. The trigger list stays in
+`docs/specs/8A-verification-contracts.md` §5; the rubric does not
+restate it.
+
 `escalate` status means **the gate must see a human**: a trigger fired
 whose disposition is not yours to decide (live secret exposure, new
 egress on a protected path, dependency you cannot vet). File the

@@ -5,12 +5,22 @@ Input: one `factory export laya --out <f>.jsonl` file — one JSON object per
 line with keys task_id, repo, prompt, tier, state, events[], plan_versions[],
 runs[], findings[], verdicts[], escalations[], outcome_regressions[].
 
-For each task record, build ONE judge input (task digest: prompt, tier, final
-state, outcome_regressions as the ground-truth label, scope-drift/escalation
-event counts derived from events[], findings+verdicts severity summary, plan
-version count) and send it to the live OpenJev decision model over the omlx
-`/v1/systemone` endpoint. One TSV line per task goes to stdout and to
+For each task record, build ONE judge input (task digest: prompt, tier,
+scope-drift/escalation event counts derived from events[], escalation count,
+findings+verdicts severity summary, plan version count, run count) and send it
+to the live OpenJev decision model over the omlx `/v1/systemone` endpoint. The
+outcome labels (`state`, `outcome_regressions[]`) stay OUT of the judge input:
+they are the evaluation target (gap G1, 2026-12-14), never judge input; `state`
+appears in the report TSV only. One TSV line per task goes to stdout and to
 eval/judge-report-<utcstamp>.tsv.
+`--report PATH` overrides the report destination (scheduled tranche runs pass it).
+
+Instrument pinning (gap G6): every row pins the model id, the sha256 of the
+instrument text (RUBRIC_INSTRUCTIONS + QUESTIONS, computed at import — never
+stored), and RUBRIC_VERSION. Any instrument edit bumps RUBRIC_VERSION with a
+dated line in the version-history comment, never silently: scores from
+different pins are different measurements and are never compared
+(docs/usage-examples.md §9).
 
 Decision-model contract (probed live 2026-12-08, POST /v1/systemone):
 
@@ -35,6 +45,27 @@ inside them. `--post-hoc` adds a `rank_score` column = weighted mean of the
 scored fields with `--weights q,p,r` (default equal); the judge input itself
 NEVER sees the weights, so re-weighting a dataset never requires re-judging
 it. Scoring is informational and never gates a factory run.
+
+Confidence routing (gap G10, report-only): every systemone answer carries a
+confidence; parse_answers keeps all four (the verdict answer's confidence
+included, not just the score fields') and their minimum as `min_conf`.
+`--confidence-threshold FLOAT` (default DEFAULT_CONF_THRESHOLD = 0.5,
+validated to [0, 1]) flags records whose min_conf < tau into a spot-check
+section appended to the report file after the TSV body: every section line is
+`# `-prefixed, so `grep -v '^#'` on the report still recovers strict TSV. The
+section lists each flagged record (task_id/repo/state/verdict/min_conf/scores/
+outcome label) plus a flag summary (count, tau, outcome-label breakdown) and
+flag precision = regressed / (regressed + clean) among flagged, or "not
+measurable" when no flagged record carries a label. The outcome labels are
+POST-MERGE SENSING, not human verdicts: the laya export has no human-label
+field today, so a label derives from outcome_regressions (the post-merge
+7-day watch) plus the terminal Merged state — a record merged inside the watch
+window counts as clean prematurely, which is why the raw counts are printed
+for auditing. On the 2026-12-08 sample (per-field confidences clustered
+0.00-0.50 and 0.94-0.99) tau=0.5 flags 10/10 records: that is the judge's
+real confidence profile, and tau is the knob the operator turns after seeing
+flag rates. Routing for human review only — flags never gate a factory run,
+never escalate a task, never change an exit code.
 
 Fail-soft: endpoint unreachable (or the decision model not served) -> clear
 error, exit 2, before any /systemone request. A single missing or malformed
@@ -61,6 +92,7 @@ reached).
 """
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -70,7 +102,7 @@ from datetime import datetime, timezone
 
 from eval_stats import DEFAULT_REPEATS, flip_rate, repeat_count
 
-DEFAULT_BASE_URL = "http://192.168.0.126:8088/v1"
+DEFAULT_BASE_URL = "http://192.168.0.7:8088/v1"
 DEFAULT_MODEL = "OpenJev-Flash-9B-MLX"
 DEPLOY_ENV_PATH = "/opt/discordmod/.env"
 MODELS_TIMEOUT = 10.0
@@ -78,6 +110,18 @@ EVALUATE_TIMEOUT = 120.0
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EVAL_DIR = os.path.join(REPO_ROOT, "eval")
+
+def instrument_sha(*parts):
+    """sha256 over the canonical JSON of the instrument parts.
+
+    Derived from the instrument text itself — never stored — so a silent
+    reword can never keep the sha. run_eval.py reuses it.
+    """
+    blob = json.dumps(list(parts), sort_keys=True, ensure_ascii=False,
+                      separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+DEFAULT_CONF_THRESHOLD = 0.5
 
 # FIXED judge framing — never reword casually: it is part of the instrument.
 RUBRIC_INSTRUCTIONS = (
@@ -131,10 +175,7 @@ QUESTIONS = {
     },
     "regression_risk": {
         "type": "score",
-        "instructions": (
-            "How much did the shipped result regress behavior? outcome_regressions "
-            "in the record is the ground-truth label."
-        ),
+        "instructions": "How much did the shipped result regress behavior?",
         "criteria": RISK_CRITERIA,
     },
     "verdict": {
@@ -144,13 +185,25 @@ QUESTIONS = {
     },
 }
 
+# Instrument versioning (gap G6): every score pins model + instrument sha +
+# this version. Bump DELIBERATELY: any edit to RUBRIC_INSTRUCTIONS, QUESTIONS,
+# or the criteria lists is an instrument change — bump RUBRIC_VERSION and add
+# a dated line below. Never bump silently: scores from different versions are
+# different measurements and are never compared (docs/usage-examples.md §9).
+#   v1-2026-12-16  first pinned version (G6). Reports before this date
+#                 (2026-12-03 laya-era, 2026-12-08 openjev) predate pinning
+#                 and carry no instrument identity.
+RUBRIC_VERSION = "v1-2026-12-16"
+INSTRUCTIONS_SHA = instrument_sha(RUBRIC_INSTRUCTIONS, QUESTIONS)
+
 SCORE_FIELDS = (("quality", QUALITY_CRITERIA),
                 ("plan_accuracy", PLAN_CRITERIA),
                 ("regression_risk", RISK_CRITERIA))
 
 TSV_COLUMNS = [
-    "task_id", "repo", "tier", "state", "quality",
-    "plan_accuracy", "regression_risk", "verdict", "rationale",
+    "task_id", "repo", "tier", "state", "model", "instructions_sha",
+    "rubric_version", "quality", "plan_accuracy", "regression_risk",
+    "verdict", "min_conf", "flagged", "rationale",
 ]
 
 # G7 stability block: appended AFTER the fixed columns (and after the
@@ -222,15 +275,15 @@ def summarize_verdicts(verdicts):
 
 
 def build_digest(record):
-    """Fixed record digest: one per task; weights NEVER appear here."""
+    """Fixed record digest: one per task; weights NEVER appear here, and
+    neither do the outcome labels (state, outcome_regressions) — they are the
+    evaluation target (gap G1), never judge input."""
     drift, escalations_from_events = derive_event_counts(record)
     return {
         "task_id": record.get("task_id"),
         "repo": record.get("repo"),
         "prompt": record.get("prompt"),
         "tier": record.get("tier"),
-        "final_state": record.get("state"),
-        "outcome_regressions": record.get("outcome_regressions") or [],
         "scope_drift_event_count": drift,
         "escalation_event_count": escalations_from_events,
         "escalation_count": len(record.get("escalations") or []),
@@ -321,12 +374,19 @@ def answer_confidence(answer):
 
 def parse_answers(answers):
     """systemone answers -> dict(quality, plan_accuracy, regression_risk,
-    verdict, rationale).
+    verdict, rationale, confidences, min_conf).
 
     Typed contract: each field comes from its own answer; a missing or
     malformed answer blanks that field (fail-soft) and is noted in the
     rationale. No thresholds, no fallback ladder — the questions ARE the
     rubric. The rationale is a deterministic summary, never generated text.
+
+    Confidence (G10): confidences maps the four answer names to their clamped
+    floats (or None when missing/malformed) — the verdict answer's confidence
+    is extracted too, not just the score fields'. min_conf is the minimum of
+    the present values (None when none are): the judge is routed on its least
+    confident answer, because single-field uncertainty is exactly what a
+    spot-check queue exists to catch and a mean would hide it.
     """
     if not isinstance(answers, dict):
         answers = {}
@@ -349,10 +409,16 @@ def parse_answers(answers):
     else:
         notes.append("verdict: answer missing or malformed")
 
+    confidences = {name: answer_confidence(answers.get(name))
+                   for name, _ in SCORE_FIELDS}
+    confidences["verdict"] = answer_confidence(answers.get("verdict"))
+    present = [c for c in confidences.values() if c is not None]
+    min_conf = min(present) if present else None
+
     parts = []
     for name, _ in SCORE_FIELDS:
         value = values[name]
-        confidence = answer_confidence(answers.get(name))
+        confidence = confidences[name]
         parts.append("%s=%s/10%s" % (
             name,
             fmt(value) if value is not None else "?",
@@ -369,11 +435,16 @@ def parse_answers(answers):
         "regression_risk": fmt(values["regression_risk"]),
         "verdict": verdict,
         "rationale": rationale,
+        "confidences": confidences,
+        "min_conf": min_conf,
     }
 
 
-def evaluate_record(base_url, model, api_key, digest):
-    payload = {
+def build_payload(model, digest):
+    """The exact systemone payload the judge POSTs: the digest as the state
+    message, the fixed rubric framing, the four fixed questions. Weights never
+    enter here (post-hoc design, M3 §3: applied AFTER runs, never inside)."""
+    return {
         "model": model,
         "state": {
             "message": json.dumps(digest, ensure_ascii=False, indent=1),
@@ -382,6 +453,10 @@ def evaluate_record(base_url, model, api_key, digest):
         },
         "questions": QUESTIONS,
     }
+
+
+def evaluate_record(base_url, model, api_key, digest):
+    payload = build_payload(model, digest)
     url = base_url.rstrip("/") + "/systemone"
     reply_json, raw_text = http_post_json(url, payload, EVALUATE_TIMEOUT, api_key)
     if not isinstance(reply_json, dict) or not isinstance(reply_json.get("answers"), dict):
@@ -402,6 +477,20 @@ def parse_weights(spec):
     return weights
 
 
+def parse_confidence_threshold(spec):
+    """--confidence-threshold validator: a float in [0, 1]; anything else is
+    an argparse error (exit 2), same contract as parse_weights."""
+    try:
+        value = float(spec)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(
+            "--confidence-threshold expects a float in [0, 1] (got %r)" % (spec,))
+    if not (0.0 <= value <= 1.0):
+        raise argparse.ArgumentTypeError(
+            "--confidence-threshold must be within [0, 1] (got %s)" % spec)
+    return value
+
+
 def rank_score(row, weights):
     """Weighted mean over the fields that carry a score; renormalized."""
     pairs = []
@@ -414,8 +503,108 @@ def rank_score(row, weights):
     return "%.4g" % (sum(v * w for v, w in pairs) / total_w)
 
 
+def flag_state(min_conf, tau):
+    """Spot-check flag for one record: 'yes' when min_conf < tau (strict),
+    'no' when min_conf >= tau, '?' when no confidence is available (failed
+    judge call or all-malformed confidences). Missing confidence never
+    silently reads as confident — '?' is the same fail-soft convention as the
+    blank score cells."""
+    if min_conf is None:
+        return "?"
+    return "yes" if min_conf < tau else "no"
+
+
+def record_outcome_label(record):
+    """Outcome label for flag-precision tracking.
+
+    NOT a human verdict: the laya export carries no human-label field today,
+    so the label derives from the only label-like data the export has —
+    outcome_regressions (OutcomeRegression events from the post-merge 7-day
+    watch, which the regression_risk question already calls the ground-truth
+    label) plus the terminal Merged state. Caveats: (a) a record merged inside
+    the watch window counts as clean prematurely; (b) the raw counts
+    (regressed/clean/unlabeled) are printed in the spot-check section so any
+    reader can audit the precision denominator. When the export gains a
+    human-label field, the section reads it from the same record dict.
+    """
+    if record.get("outcome_regressions"):
+        return "regressed"
+    if record.get("state") == "Merged":
+        return "clean"
+    return "unlabeled"
+
+
+def build_spot_check_section(flagged, total, tau):
+    """The `#`-prefixed spot-check section (G10) appended to the report file
+    after the TSV body, separated by a blank line.
+
+    `flagged`: (record, row) pairs, one per flagged record (flag_state ==
+    'yes'); `total`: records judged; `tau`: the confidence threshold. Every
+    line starts with '# ' so `grep -v '^#'` recovers strict TSV. Flag
+    precision is reported only where labels exist: a denominator of 0 degrades
+    to the 'not measurable' line. Routing for human review only — never gates
+    a factory run, never escalates a task.
+    """
+    tau_s = "%g" % tau
+    lines = [
+        "# --- spot-check: low-confidence records for human review "
+        "(min_conf < %s) ---" % tau_s,
+        "# routing for human review only — informational; never gates a "
+        "factory run, never escalates a task.",
+        "# task_id\trepo\tstate\tverdict\tmin_conf\tquality\tplan_accuracy\t"
+        "regression_risk\toutcome_label",
+    ]
+    counts = {"regressed": 0, "clean": 0, "unlabeled": 0}
+    for record, row in flagged:
+        label = record_outcome_label(record)
+        counts[label] += 1
+        # every section line carries the '# ' prefix (data rows too, not
+        # just the header rows) so `grep -v '^#'` recovers strict TSV
+        lines.append("# " + "\t".join(tsv_cell(v) for v in (
+            row["task_id"], row["repo"], row["state"], row["verdict"],
+            row["min_conf"], row["quality"], row["plan_accuracy"],
+            row["regression_risk"], label)))
+    lines.append(
+        "# flag summary: %d/%d records flagged (tau=%s); flagged outcome labels: "
+        "%d regressed, %d clean, %d unlabeled"
+        % (len(flagged), total, tau_s,
+           counts["regressed"], counts["clean"], counts["unlabeled"]))
+    denominator = counts["regressed"] + counts["clean"]
+    if denominator:
+        lines.append(
+            "# flag precision (regressed / (regressed + clean) among flagged): %.3g"
+            % (counts["regressed"] / denominator))
+    else:
+        lines.append(
+            "# flag precision: not measurable (0 flagged records carry an outcome label)")
+    return lines
+
+
 def tsv_cell(value):
     return str(value).replace("\t", " ").replace("\r", " ").replace("\n", " ")
+
+
+def tsv_row(record, score, columns, model, post_hoc=False, weights=(1.0, 1.0, 1.0)):
+    """Assemble ONE report line; the instrument columns pin every row.
+
+    Fail-soft rows (empty score fields, endpoint died mid-run) still carry
+    model/instructions_sha/rubric_version: a blank score is a measurement of
+    *this* instrument too. rank_score stays appended last under --post-hoc
+    (weights applied AFTER runs, M3 §3).
+    """
+    row = {
+        "task_id": record.get("task_id", ""),
+        "repo": record.get("repo", ""),
+        "tier": record.get("tier", ""),
+        "state": record.get("state", ""),
+        "model": model,
+        "instructions_sha": INSTRUCTIONS_SHA,
+        "rubric_version": RUBRIC_VERSION,
+    }
+    row.update(score)
+    if post_hoc:
+        row["rank_score"] = rank_score(row, weights)
+    return "\t".join(tsv_cell(row[c]) for c in columns)
 
 
 def read_records(path):
@@ -433,10 +622,16 @@ def read_records(path):
     return records
 
 
-def main(argv=None):
+def main(argv=None, report_dir=None):
+    # report_dir: test seam (scripts/test_judge_openjev.py points it at a
+    # temp dir); default None keeps today's <repo_root>/eval behavior.
     ap = argparse.ArgumentParser(
         description="Judge a laya dataset export via the OpenJev decision model (operator-side, informational).")
     ap.add_argument("dataset", help="path to a `factory export laya` .jsonl file")
+    ap.add_argument("--report", default=None,
+                    help="write the report to PATH instead of the default "
+                         "eval/judge-report-<stamp>.tsv (output path only — "
+                         "the instrument itself is unchanged)")
     ap.add_argument("--base-url", default=os.environ.get("OPENJEV_BASE_URL") or DEFAULT_BASE_URL,
                     help="omlx /v1 base URL (default %(default)s)")
     ap.add_argument("--post-hoc", action="store_true",
@@ -446,9 +641,16 @@ def main(argv=None):
     ap.add_argument("--repeats", type=repeat_count, default=DEFAULT_REPEATS,
                     help="repeat-scoring runs per record (3-5 is the measurement "
                          "band; default %(default)s)")
+    ap.add_argument("--confidence-threshold", type=parse_confidence_threshold,
+                    default=DEFAULT_CONF_THRESHOLD, metavar="FLOAT",
+                    help="flag records whose minimum answer confidence falls "
+                         "below this into the report's spot-check section "
+                         "(default %(default)s; report routing for human "
+                         "review only, never gating)")
     args = ap.parse_args(argv)
     # parse_weights returned a list when given, keep default tuple otherwise
     weights = args.weights if isinstance(args.weights, list) else [1.0, 1.0, 1.0]
+    tau = args.confidence_threshold
 
     model = os.environ.get("OPENJEV_MODEL", DEFAULT_MODEL)
     api_key = resolve_api_key()
@@ -460,10 +662,12 @@ def main(argv=None):
         if model not in served:
             raise ValueError("model %r is not served (available: %s)"
                              % (model, ", ".join(sorted(i for i in served if i)) or "?"))
-        print("judge: decision model %s up at %s" % (model, args.base_url), file=sys.stderr)
+        print("judge: decision model %s up at %s (rubric %s, instructions_sha %s)"
+              % (model, args.base_url, RUBRIC_VERSION, INSTRUCTIONS_SHA),
+              file=sys.stderr)
     except (urllib.error.URLError, OSError, ValueError) as err:
         print("error: OpenJev endpoint unreachable at %s/models: %s\n"
-              "       check the omlx server (192.168.0.126:8088) and OPENJEV_API_KEY, "
+              "       check the omlx server (192.168.0.7:8088) and OPENJEV_API_KEY, "
               "or pass --base-url" % (args.base_url, err), file=sys.stderr)
         return 2
 
@@ -478,11 +682,19 @@ def main(argv=None):
     print(header)
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    os.makedirs(EVAL_DIR, exist_ok=True)
-    report_path = os.path.join(EVAL_DIR, "judge-report-%s.tsv" % stamp)
-    sidecar_path = os.path.join(EVAL_DIR, "judge-report-%s.json" % stamp)
+    if report_dir is not None:
+        report_path = os.path.join(report_dir, "judge-report-%s.tsv" % stamp)
+    elif args.report:
+        report_path = args.report
+    else:
+        report_path = os.path.join(EVAL_DIR, "judge-report-%s.tsv" % stamp)
+    report_dir = os.path.dirname(report_path)
+    if report_dir:
+        os.makedirs(report_dir, exist_ok=True)
+    sidecar_path = os.path.join(report_dir, "judge-report-%s.json" % stamp)
 
     rows_out = []
+    flagged = []
     sidecar_records = []
     unstable = 0
     failed_runs = 0
@@ -510,7 +722,8 @@ def main(argv=None):
             # note in the rationale.
             note = next(run["error"] for run in runs if "error" in run)
             score = {"quality": "", "plan_accuracy": "", "regression_risk": "",
-                     "verdict": "", "rationale": "[judge request failed: %s]" % note}
+                     "verdict": "", "rationale": "[judge request failed: %s]" % note,
+                     "confidences": {}, "min_conf": None}
         else:
             score = first
         # G7 stability: verdict flip rate over the successful runs (a
@@ -524,12 +737,14 @@ def main(argv=None):
             values = [float(run["score"][field]) for run in ok_runs
                       if run["score"].get(field, "") != ""]
             return "%g" % (max(values) - min(values)) if values else ""
-
         row = {
             "task_id": record.get("task_id", ""),
             "repo": record.get("repo", ""),
             "tier": record.get("tier", ""),
             "state": record.get("state", ""),
+            "model": model,
+            "instructions_sha": INSTRUCTIONS_SHA,
+            "rubric_version": RUBRIC_VERSION,
         }
         row.update(score)
         row["repeats"] = args.repeats
@@ -537,9 +752,14 @@ def main(argv=None):
         row["quality_span"] = span("quality")
         row["plan_accuracy_span"] = span("plan_accuracy")
         row["regression_risk_span"] = span("regression_risk")
+        min_conf = score["min_conf"]
+        row["min_conf"] = "" if min_conf is None else ("%g" % min_conf)
+        row["flagged"] = flag_state(min_conf, tau)
         if args.post_hoc:
             row["rank_score"] = rank_score(row, weights)
         rows_out.append("\t".join(tsv_cell(row[c]) for c in columns))
+        if row["flagged"] == "yes":
+            flagged.append((record, row))
 
         if flips is not None:
             flip_values.append(flips)
@@ -555,13 +775,18 @@ def main(argv=None):
     body = "\n".join(rows_out)
     if body:
         print(body)
+    section = build_spot_check_section(flagged, len(rows_out), tau)
     with open(report_path, "w", encoding="utf-8") as fh:
         fh.write(header + "\n")
         for line in rows_out:
             fh.write(line + "\n")
+        if rows_out:
+            fh.write("\n")
+        for line in section:
+            fh.write(line + "\n")
     sidecar = {
         "schema": 1,
-        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H%M%SZ"),
         "model": model,
         "base_url": args.base_url,
         "repeats": args.repeats,
@@ -572,9 +797,10 @@ def main(argv=None):
         json.dump(sidecar, fh, indent=1)
         fh.write("\n")
     mean_flip = sum(flip_values) / len(flip_values) if flip_values else 0.0
-    print("judge: %d task(s) -> %s; %d verdict-unstable, mean flip %.2f; "
-          "%d failed run(s)"
-          % (len(rows_out), report_path, unstable, mean_flip, failed_runs),
+    print("judge: %d task(s) rubric %s -> %s (%d flagged low-conf, tau=%s); "
+          "%d verdict-unstable, mean flip %.2f; %d failed run(s)"
+          % (len(rows_out), RUBRIC_VERSION, report_path, len(flagged), "%g" % tau,
+             unstable, mean_flip, failed_runs),
           file=sys.stderr)
     return 0
 

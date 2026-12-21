@@ -82,6 +82,11 @@ open.** Everything else merges through:
 - `false_positive` — reserved for the human's after-the-fact override;
   do not file findings with it yourself.
 
+The judgment layer for every class and severity is
+`/review-guide/rubric.md`: apply the entry for the label you are picking
+— definition, PASS/FAIL criteria, edge-case rules, ignore-list — and
+name the entries applied in your `summary`.
+
 `escalate` status means you refuse to decide at this tier: a
 decision beyond the plan's authority, or scope you cannot judge. Prefer
 `changes` + findings when the defect is real but describable.

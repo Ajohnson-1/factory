@@ -23,7 +23,13 @@ scan (tomllib), the runner image `factory-runner-rust:local` exists via a
 docker CLI subprocess probe (SKIP with a note when the CLI or socket is not
 there — the runner container itself has neither), scripts/check_pr_policy.py
 is present and parses, config/repos.toml parses and carries the keys every
-launch depends on, and eval/fixtures/ is self-consistent (pair + delegation).
+launch depends on, eval/fixtures/ is self-consistent (pair + delegation),
+and the agent-readiness degradation gate (step 6, gap P2.8):
+`factory:local readiness --check` against the committed eval/readiness.json
+baseline — a one-shot sibling through the mounted socket, the factory
+binary as the SINGLE scorer (no Python reimplementation). SKIP with a note
+when factory:local or the docker CLI/socket is absent, the same honest
+ladder as the runner-image probe; still no network, it runs the local image.
 
 cases mode: reuses the decision-model contract of scripts/judge_openjev.py
 (probed live 2026-12-08): POST {base}/systemone {model, state:{message,
@@ -59,6 +65,12 @@ on the discordant (flipped) cases — before/after claims come from
 flipped-case statistics, never raw pass counts. Informational: exit 0 on
 valid input; a model/base_url mismatch between the two reports warns
 (cross-model comparison is not provable) but never gates.
+Every case-attributed line pins the instrument (model=,
+instructions_sha=, rubric_version=), so a grepped line from the weekly
+factory-eval log is self-identifying months later. Instrument edits (server
+instructions, probe question, or the BANDS/KIND_EXPECT decision boundary)
+bump RUBRIC_VERSION with a dated line in the version-history comment, never
+silently (gap G6; docs/usage-examples.md §9).
 
 Endpoint unreachable (or the model not served) -> clear error, exit 2, before
 any /systemone request (same fail-soft ladder as judge_openjev.py).
@@ -81,9 +93,9 @@ import urllib.request
 from datetime import datetime, timezone
 
 from eval_stats import DEFAULT_REPEATS, flip_rate, mcnemar_exact, repeat_count
-from judge_openjev import resolve_api_key
+from judge_openjev import resolve_api_key, instrument_sha
 
-DEFAULT_BASE_URL = os.environ.get("OPENJEV_BASE_URL") or "http://192.168.0.126:8088/v1"
+DEFAULT_BASE_URL = os.environ.get("OPENJEV_BASE_URL") or "http://192.168.0.7:8088/v1"
 DEFAULT_MODEL = os.environ.get("OPENJEV_MODEL") or "OpenJev-Flash-9B-MLX"
 MODELS_TIMEOUT = 10.0
 EVALUATE_TIMEOUT = 120.0
@@ -128,6 +140,18 @@ KIND_EXPECT = {
     "PROD-CLOSE": "mid",
     "MANUAL": "low",
 }
+
+# Instrument versioning (gap G6): every case line pins model + instrument
+# sha + this version. Bump DELIBERATELY: any edit to SERVER_INSTRUCTIONS,
+# PROBE_INSTRUCTIONS, or the BANDS/KIND_EXPECT decision boundary is an
+# instrument change — bump RUBRIC_VERSION and add a dated line below. Never
+# bump silently: scores from different versions are different measurements
+# and are never compared (docs/usage-examples.md §9).
+#   v1-2026-12-16  first pinned version (G6). The 2026-12-08 band
+#                 calibration predates pinning; the bands' own comments
+#                 carry that history.
+RUBRIC_VERSION = "v1-2026-12-16"
+INSTRUCTIONS_SHA = instrument_sha(SERVER_INSTRUCTIONS, PROBE_INSTRUCTIONS)
 
 
 def repo_path(*parts):
@@ -211,6 +235,8 @@ def run_cases(base_url, cases_path, repeats=DEFAULT_REPEATS, report_path=None):
             raise ValueError("model %r is not served (available: %s)"
                              % (DEFAULT_MODEL, ", ".join(sorted(i for i in served if i)) or "?"))
         print("cases: decision model %s up at %s" % (DEFAULT_MODEL, base_url))
+        print("cases: instrument model=%s instructions_sha=%s rubric_version=%s"
+              % (DEFAULT_MODEL, INSTRUCTIONS_SHA, RUBRIC_VERSION))
     except (urllib.error.URLError, OSError, ValueError) as err:
         print("cases: FAIL — OpenJev endpoint unreachable at %s/models: %s"
               % (base_url, err))
@@ -221,6 +247,8 @@ def run_cases(base_url, cases_path, repeats=DEFAULT_REPEATS, report_path=None):
     skipped = 0
     stable = 0
     flips_by_kind = {}  # kind -> [flip_rate of each scored case]
+    pin = " model=%s instructions_sha=%s rubric_version=%s" % (
+        DEFAULT_MODEL, INSTRUCTIONS_SHA, RUBRIC_VERSION)
     for lineno, case in read_jsonl(cases_path):
         if isinstance(case, ValueError):
             print("cases: FAIL %s:%d — malformed JSONL line (%s)"
@@ -235,15 +263,15 @@ def run_cases(base_url, cases_path, repeats=DEFAULT_REPEATS, report_path=None):
         band_name = case.get("expected_band") or KIND_EXPECT.get(kind)
         if band_name is None:
             print("cases: SKIP %s — unknown kind %r, no expected_band "
-                  "(add it to KIND_EXPECT or the case)" % (cid, kind))
+                  "(add it to KIND_EXPECT or the case)%s" % (cid, kind, pin))
             skipped += 1
             entries.append({"id": cid, "kind": kind, "band": None,
                             "status": "skip", "runs": [],
                             "flip_rate": None, "stable": False})
             continue
         if band_name not in BANDS:
-            print("cases: FAIL %s — expected band %r is not one of %s"
-                  % (cid, band_name, sorted(BANDS)))
+            print("cases: FAIL %s — expected band %r is not one of %s%s"
+                  % (cid, band_name, sorted(BANDS), pin))
             failures += 1
             entries.append({"id": cid, "kind": kind, "band": band_name,
                             "status": "fail", "runs": [],
@@ -284,10 +312,10 @@ def run_cases(base_url, cases_path, repeats=DEFAULT_REPEATS, report_path=None):
                               for run in runs)
         flip_txt = "??" if flips is None else "%.2f" % flips
         drift = "" if case_pass else " <- JUDGE DRIFT: retune or investigate"
-        print("cases: %s %s — kind=%s band=%s [%.2f,%.2f) scores=%s flip=%s %s%s"
+        print("cases: %s %s — kind=%s band=%s [%.2f,%.2f) scores=%s flip=%s %s%s%s"
               % ("PASS" if case_pass else "FAIL", cid, kind, band_name, lo, hi,
                  scores_txt, flip_txt,
-                 "stable" if case_stable else "UNSTABLE", drift))
+                 "stable" if case_stable else "UNSTABLE", drift, pin))
         entries.append({"id": cid, "kind": kind, "band": band_name,
                         "status": "pass" if case_pass else "fail",
                         "runs": runs, "flip_rate": flips, "stable": case_stable})
@@ -557,6 +585,45 @@ def probe_docker_image(image):
                     % (image, proc.returncode, stderr.strip()))
 
 
+def probe_agent_readiness():
+    """Step 6 (gap P2.8): the agent-readiness degradation gate.
+
+    SINGLE SCORER: the factory:local binary's `readiness --check`, run as
+    a one-shot sibling through the mounted socket — no Python
+    reimplementation (two scorers drift apart; this repo's culture rejects
+    that). The sibling mounts the repo path-identically and is pointed
+    --config at the MOUNTED registry, so the gate judges the repo being
+    scanned, never the registry baked into the image.
+
+    Honest SKIP ladder, same as the runner-image probe: factory:local (or
+    the docker CLI/socket) absent -> SKIP with a note. The image is present
+    wherever the gate matters in production (it is the factory-eval
+    service's own image). Returns (status, note); status PASS/FAIL/SKIP.
+    """
+    status, note = probe_docker_image("factory:local")
+    if status != "PASS":
+        return (status, note)
+    config = os.path.join(REPO_ROOT, "config", "repos.toml")
+    cmd = [
+        "docker", "run", "--rm",
+        "-v", "%s:%s" % (REPO_ROOT, REPO_ROOT),
+        "factory:local", "readiness", "--check",
+        "--config", config,
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        return ("FAIL", "docker run factory:local readiness --check: %s" % err)
+    stdout = proc.stdout.decode("utf-8", "replace").strip()
+    if proc.returncode == 0:
+        tail = stdout.splitlines()[-1] if stdout else "no output"
+        return ("PASS", tail)
+    stderr = proc.stderr.decode("utf-8", "replace").strip()
+    detail = "\n".join(part for part in (stdout, stderr) if part)
+    return ("FAIL", "readiness --check exited %d: %s"
+                    % (proc.returncode, detail))
+
+
 def run_env():
     """Environment-drift scan; no network. FAIL = today's tools changed."""
     failures = 0
@@ -620,6 +687,14 @@ def run_env():
     print("env: %s fixtures-tree — delegation exit %d"
           % ("PASS" if fx == 0 else "FAIL", fx))
     failures += fx
+
+    # 6. agent-readiness degradation gate (gap P2.8): the factory binary's
+    #    own scorer, run as a one-shot sibling through the mounted socket —
+    #    single scorer, no Python reimplementation. SKIPs with the same
+    #    honest ladder as step 2 when factory:local or the docker CLI/socket
+    #    is absent (fresh dev machine; the runner image has no docker CLI).
+    status, note = probe_agent_readiness()
+    report(status, "agent-readiness", note)
 
     print("env: %d failure(s)" % failures)
     return 1 if failures else 0
