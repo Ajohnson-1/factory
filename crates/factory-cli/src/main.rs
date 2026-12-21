@@ -2444,6 +2444,16 @@ secrets = ["SPEC_REPO_TOKEN"]
             assert!(spec.worktree_readonly, "{state:?} mounts /work read-only");
             assert_eq!(spec.worktree, PathBuf::from("/src/SpecRepo"));
             assert_eq!(spec.container_name, "factory-task7-planner-0");
+            // P3.10: the planner identity carries the staged-skills
+            // bind (existence/catalog is a live fact the pure preview
+            // never sees — the documented honest-preview caveat).
+            assert!(
+                spec.mounts.iter().any(|m| m.skills
+                    && m.read_only
+                    && m.container == std::path::Path::new("/skills")),
+                "{state:?} planner identity carries the staged skills bind: {:?}",
+                spec.mounts
+            );
             assert_eq!(
                 spec.egress,
                 vec![EgressDest {
@@ -2479,6 +2489,14 @@ secrets = ["SPEC_REPO_TOKEN"]
                     spec.mounts
                 );
             }
+            // P3.10: the implementer identity carries the same bind.
+            assert!(
+                spec.mounts.iter().any(|m| m.skills
+                    && m.read_only
+                    && m.container == std::path::Path::new("/skills")),
+                "{state:?} implementer identity carries the staged skills bind: {:?}",
+                spec.mounts
+            );
             assert!(spec
                 .egress
                 .iter()
@@ -2507,6 +2525,14 @@ secrets = ["SPEC_REPO_TOKEN"]
             .mounts
             .iter()
             .any(|m| m.container == std::path::Path::new("/review-guide") && m.read_only));
+        // Reviewers do NOT opt into the staged set this slice: no
+        // /skills bind on the reviewer identity (their channel stays
+        // review-guide).
+        assert!(
+            !spec.mounts.iter().any(|m| m.skills),
+            "reviewer identity carries no skills mount: {:?}",
+            spec.mounts
+        );
         assert_eq!(
             spec.egress,
             vec![factory_exec::EgressDest {
