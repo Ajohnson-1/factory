@@ -1,0 +1,32 @@
+{
+  "pinned_at": "2026-12-16T08:54:17Z",
+  "repos": {
+    "discord-bot": {
+      "axes": {
+        "checks": true,
+        "docs": false,
+        "required_checks": true,
+        "runner": true
+      },
+      "points": 3
+    },
+    "discordmod": {
+      "axes": {
+        "checks": true,
+        "docs": true,
+        "required_checks": true,
+        "runner": true
+      },
+      "points": 4
+    },
+    "factory": {
+      "axes": {
+        "checks": true,
+        "docs": false,
+        "required_checks": true,
+        "runner": true
+      },
+      "points": 3
+    }
+  }
+}

@@ -26,8 +26,12 @@ use crate::DDL_TASK_EVENTS;
 /// counters (`add_pr_update` / `add_ci_rerun`); `ready_posted_sha` and
 /// `escalation_commented_id` are the M3 PR-comment dedup markers; `tier` is
 /// set at `PlanGenerated` (a reviewer raise or a human `set_tier` overwrite
-/// it later). The `task_events` DDL is stored verbatim —
-/// `DDL_TASK_EVENTS` is the append-only contract.
+/// it later); `priority` orders the claim walk (higher claimed first, FIFO
+/// by id within equal priority); `origin_task_id` marks an auto follow-up
+/// (the outcome-regression loop, 12A §2) and its partial UNIQUE index keeps
+/// at most ONE auto follow-up per source task — the loop guard. The
+/// `task_events` DDL is stored verbatim — `DDL_TASK_EVENTS` is the
+/// append-only contract.
 const DDL_TASKS: &str = "
 CREATE TABLE IF NOT EXISTS tasks (
     id               INTEGER PRIMARY KEY,
@@ -47,8 +51,17 @@ CREATE TABLE IF NOT EXISTS tasks (
     ci_reruns        INTEGER NOT NULL DEFAULT 0,
     ready_posted_sha TEXT,
     escalation_commented_id INTEGER,
-    created_at       TEXT    NOT NULL
+    created_at       TEXT    NOT NULL,
+    priority         INTEGER NOT NULL DEFAULT 0,
+    origin_task_id   INTEGER
 );";
+// NOTE: the `tasks.origin_task_id` partial UNIQUE index (the outcome
+// follow-up loop guard) is deliberately NOT in this batch. `Store::open`
+// runs `DDL_TASKS` BEFORE `migrate_tasks`, so on a pre-change DB the
+// `origin_task_id` column does not exist yet and an index statement here
+// would fail. `migrate_tasks` creates the index idempotently after the
+// `ALTER TABLE`s land — fresh DBs included (they match the DDL and the
+// `IF NOT EXISTS` makes the index creation a no-op on re-open).
 
 const DDL_PLAN_VERSIONS: &str = "
 CREATE TABLE IF NOT EXISTS plan_versions (
@@ -110,6 +123,22 @@ CREATE TABLE IF NOT EXISTS check_states (
     status TEXT NOT NULL, conclusion TEXT, details_url TEXT, observed_at TEXT NOT NULL,
     PRIMARY KEY (task_id, head_sha, name));";
 
+/// Criterion-check results (8A §3, criterion evidence record): the bound
+/// checks the orchestrator executed, per (task, head, criterion).
+/// Latest-wins upsert — a re-driven drive re-runs and overwrites (the
+/// `check_states` pattern). An observation, never a merge predicate:
+/// `merge_ready` does not consume this record in this slice.
+const DDL_CRITERION_CHECKS: &str = "
+CREATE TABLE IF NOT EXISTS criterion_checks (
+    task_id     INTEGER NOT NULL,
+    head_sha    TEXT    NOT NULL,
+    criterion   TEXT    NOT NULL,
+    command     TEXT    NOT NULL,
+    status      TEXT    NOT NULL,
+    exit_code   INTEGER,
+    output_tail TEXT    NOT NULL DEFAULT '',
+    ran_at      TEXT    NOT NULL,
+    PRIMARY KEY (task_id, head_sha, criterion));";
 /// Reviewer findings, SHA-bound and deduplicated by site: three reviewers
 /// filing the same defect at the same file+line+class on the same head
 /// collapse to one row (8A §2). `severity`/`class` carry the serde
@@ -180,11 +209,12 @@ CREATE TABLE IF NOT EXISTS task_answers (
     at         TEXT    NOT NULL
 );";
 
-/// M3 columns added to the M2 `tasks` shape. Fresh DBs get them from
-/// `DDL_TASKS`; production DBs (created before this change) get them via
-/// idempotent `ALTER TABLE` in `Store::open` (12A: a restart must never
+/// Columns added to the M2 `tasks` shape (M3 budget markers, then the
+/// outcome-follow-up `priority` / `origin_task_id`). Fresh DBs get them
+/// from `DDL_TASKS`; production DBs (created before this change) get them
+/// via idempotent `ALTER TABLE` in `Store::open` (12A: a restart must never
 /// strand an existing task over a schema bump).
-const TASK_ADDED_COLUMNS: [(&str, &str); 3] = [
+const TASK_ADDED_COLUMNS: [(&str, &str); 5] = [
     (
         "ci_reruns",
         "ALTER TABLE tasks ADD COLUMN ci_reruns INTEGER NOT NULL DEFAULT 0",
@@ -196,6 +226,14 @@ const TASK_ADDED_COLUMNS: [(&str, &str); 3] = [
     (
         "escalation_commented_id",
         "ALTER TABLE tasks ADD COLUMN escalation_commented_id INTEGER",
+    ),
+    (
+        "priority",
+        "ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "origin_task_id",
+        "ALTER TABLE tasks ADD COLUMN origin_task_id INTEGER",
     ),
 ];
 
@@ -326,6 +364,20 @@ pub struct CheckObservation {
     pub details_url: Option<String>,
 }
 
+/// One recorded criterion-check result for one head (8A §3, criterion
+/// evidence record): the row the reviewer prompt and `factory status`
+/// consume. `status` is `pass`/`fail`/`error`; `exit_code` is `None` for
+/// launch/exec errors (no exit code exists there). `ran_at` is stamped by
+/// the caller that ran the check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CriterionResult {
+    pub criterion: String,
+    pub command: String,
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub output_tail: String,
+    pub ran_at: String,
+}
 /// A required check that completed without success; `url` is the
 /// details-URL to click (CI-fix packet content, 8A §3).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -377,7 +429,7 @@ impl Store {
              PRAGMA busy_timeout=5000;",
         )?;
         conn.execute_batch(&format!(
-"{DDL_TASKS}{DDL_TASK_EVENTS}{DDL_PLAN_VERSIONS}{DDL_APPROVALS}{DDL_AGENT_RUNS}{DDL_ESCALATIONS}{DDL_DAEMON_CONTROL}{DDL_CHECK_STATES}{DDL_FINDINGS}{DDL_REVIEW_VERDICTS}{DDL_SECURITY_ESCALATIONS}{DDL_NOTIFICATIONS}{DDL_TASK_ANSWERS}"
+"{DDL_TASKS}{DDL_TASK_EVENTS}{DDL_PLAN_VERSIONS}{DDL_APPROVALS}{DDL_AGENT_RUNS}{DDL_ESCALATIONS}{DDL_DAEMON_CONTROL}{DDL_CHECK_STATES}{DDL_CRITERION_CHECKS}{DDL_FINDINGS}{DDL_REVIEW_VERDICTS}{DDL_SECURITY_ESCALATIONS}{DDL_NOTIFICATIONS}{DDL_TASK_ANSWERS}"
         ))?;
         migrate_tasks(&conn)?;
         migrate_plan_versions(&conn)?;
@@ -421,6 +473,61 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(id)
+    }
+
+    /// Auto follow-up creation (the outcome-regression loop, 12A §2): a
+    /// genesis-shaped `Received` row at `priority = 1` (claimed before the
+    /// priority-0 backlog) plus its seed `TaskCreated` event in ONE
+    /// transaction. The loop guard is the partial UNIQUE index on
+    /// `origin_task_id`: a second follow-up for the same source collides
+    /// at insert, rolls the transaction back, and returns `Ok(None)` with
+    /// nothing written — duplicates die at insert (12A §6 discipline), not
+    /// at handling time. `dedup_key` is the caller's deterministic
+    /// `followup:{source_task}:{observed_sha}` (event identity, 12A §6);
+    /// the guard is the origin, not the key.
+    pub fn create_followup_task(
+        &self,
+        prompt: &str,
+        repo: &str,
+        origin_task_id: u64,
+        dedup_key: &str,
+    ) -> Result<Option<u64>, StoreError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let now = Utc::now().to_rfc3339();
+        let inserted = tx.execute(
+            "INSERT INTO tasks (prompt, repo, state, priority, origin_task_id, created_at) \
+             VALUES (?1, ?2, ?3, 1, ?4, ?5)",
+            params![
+                prompt,
+                repo,
+                enc(&TaskState::Received)?,
+                origin_task_id as i64,
+                now
+            ],
+        );
+        match inserted {
+            Ok(_) => {}
+            // The loop guard: this source task already has its one
+            // auto follow-up — the observation is history, not new work.
+            Err(e) if is_unique_collision(&e) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        let id = tx.last_insert_rowid().max(0) as u64;
+        tx.execute(
+            "INSERT INTO task_events (task_id, dedup_key, at, event) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                id as i64,
+                dedup_key,
+                now,
+                serde_json::to_string(&TaskEvent::TaskCreated {
+                    prompt: prompt.to_string(),
+                    repo: repo.to_string(),
+                })?,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(Some(id))
     }
 
     /// The transactional core: UNIQUE dedup insert first (collision ⇒
@@ -512,17 +619,49 @@ impl Store {
     }
 
     /// Tasks the daemon may still act on: every non-terminal state.
+    /// Claim order is `priority DESC, id`: auto follow-ups (priority 1)
+    /// are claimed before the priority-0 backlog, and within equal
+    /// priority the walk stays FIFO by id (the owner's 2026-12-10
+    /// "finish in-flight first" decision is untouched — ordering only
+    /// allocates leftover claim-cap credit at the claim boundary).
     pub fn open_tasks(&self) -> Result<Vec<u64>, StoreError> {
         let conn = self.conn()?;
         let names: Vec<String> = TERMINAL_NAMES.iter().map(enc).collect::<Result<_, _>>()?;
         let mut stmt = conn.prepare(&format!(
-            "SELECT id FROM tasks WHERE state NOT IN ('{}') ORDER BY id",
+            "SELECT id FROM tasks WHERE state NOT IN ('{}') ORDER BY priority DESC, id",
             names.join("','")
         ))?;
         let ids = stmt
             .query_map(params![], |row| row.get::<_, i64>(0))?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(ids.into_iter().map(|id| id.max(0) as u64).collect())
+    }
+
+    /// Open-PR projection for a repo's PR cap (backpressure): tasks whose
+    /// PR is recorded (`pr_number` set) and not confirmed merged/cancelled/
+    /// rejected, PLUS tasks currently `Implementing` (their PR is in flight,
+    /// `pr_number` not yet set). Counting in-flight implementations is what
+    /// makes the cap a true ceiling — without them, N launches under the cap
+    /// would each open a PR and overshoot it. Merged/cancelled/rejected PRs
+    /// have drained and drop out of the count.
+    pub fn open_pr_count(&self, repo: &str) -> Result<u64, StoreError> {
+        let conn = self.conn()?;
+        let terminal = TERMINAL_NAMES
+            .iter()
+            .map(enc)
+            .collect::<Result<Vec<_>, _>>()?
+            .join("','");
+        let implementing = enc(&TaskState::Implementing)?;
+        let n: i64 = conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM tasks WHERE repo = ?1 \
+                 AND (state = '{implementing}' \
+                      OR (pr_number IS NOT NULL AND state NOT IN ('{terminal}')))"
+            ),
+            params![repo],
+            |row| row.get(0),
+        )?;
+        Ok(n.max(0) as u64)
     }
 
     /// Every task for `factory status`.
@@ -1096,6 +1235,77 @@ impl Store {
             .collect()
     }
 
+    /// Like [`Store::findings_all`] but each row also carries its
+    /// `reclassified_by` stamp: `(id, head_sha, finding, reclassified_by)`.
+    /// `Finding` itself has no reclassification field and a reclassification
+    /// overwrites `class` in place, so WITHOUT this column an export cannot
+    /// tell a human FP reclassification (8A §2 — a human label) from a
+    /// reviewer-self-filed `false_positive` (no human acted). The alignment
+    /// seed reads this method; `findings_all` keeps its signature so the TUI
+    /// (protected) is untouched.
+    // The 4-tuple is the plan's shape (id, head, finding, stamp); the
+    // named-struct alternative would churn the export reader for one
+    // consumer. Targeted allow — the repo carries no blanket one.
+    #[allow(clippy::type_complexity)]
+    pub fn findings_all_with_reclass(
+        &self,
+        task_id: u64,
+    ) -> Result<Vec<(i64, String, Finding, Option<String>)>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, head_sha, reviewer, file, line, severity, class, rationale, \
+             suggested_fix, reclassified_by FROM findings WHERE task_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map(params![task_id as i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(
+                |(
+                    id,
+                    head_sha,
+                    reviewer,
+                    file,
+                    line,
+                    severity,
+                    class,
+                    rationale,
+                    suggested_fix,
+                    reclassified_by,
+                )| {
+                    Ok((
+                        id,
+                        head_sha.clone(),
+                        Finding {
+                            reviewer,
+                            head_sha,
+                            file,
+                            line: line.max(0) as u32,
+                            severity: dec(&severity)?,
+                            class: dec(&class)?,
+                            rationale,
+                            suggested_fix,
+                        },
+                        reclassified_by,
+                    ))
+                },
+            )
+            .collect()
+    }
+
     /// Every reviewer verdict for a task, insertion order:
     /// `(reviewer, head_sha, approved)`.
     pub fn verdicts_for(&self, task_id: u64) -> Result<Vec<(String, String, bool)>, StoreError> {
@@ -1367,6 +1577,72 @@ impl Store {
         }
         rollup.green = rollup.failed.is_empty() && !rollup.pending;
         Ok(rollup)
+    }
+
+    // ---- Criterion evidence record (8A §3) ----
+
+    /// Record one bound criterion check's result for one head: UPSERT keyed
+    /// (task, head, criterion), latest wins — a re-driven drive re-runs the
+    /// checks and overwrites, never duplicates (the `record_check_states`
+    /// pattern; 12A recovery). Duplicate criterion text collapses to one row
+    /// (the PK); planner guidance already forbids duplicates.
+    pub fn record_criterion_check(
+        &self,
+        task_id: u64,
+        head_sha: &str,
+        result: &CriterionResult,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO criterion_checks \
+             (task_id, head_sha, criterion, command, status, exit_code, output_tail, ran_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+             ON CONFLICT(task_id, head_sha, criterion) DO UPDATE SET \
+             command = excluded.command, status = excluded.status, \
+             exit_code = excluded.exit_code, output_tail = excluded.output_tail, \
+             ran_at = excluded.ran_at",
+            params![
+                task_id as i64,
+                head_sha,
+                result.criterion,
+                result.command,
+                result.status,
+                result.exit_code,
+                result.output_tail,
+                result.ran_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The recorded criterion checks for one head, in recording order
+    /// (insertion order — the drive's execution order; upserts keep the
+    /// original row position). Consumed by the reviewer prompt and
+    /// `factory status`; `merge_ready` does not consume this record in
+    /// this slice (8A §3).
+    pub fn criterion_results(
+        &self,
+        task_id: u64,
+        head_sha: &str,
+    ) -> Result<Vec<CriterionResult>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT criterion, command, status, exit_code, output_tail, ran_at \
+             FROM criterion_checks WHERE task_id = ?1 AND head_sha = ?2 ORDER BY rowid",
+        )?;
+        let rows = stmt
+            .query_map(params![task_id as i64, head_sha], |row| {
+                Ok(CriterionResult {
+                    criterion: row.get(0)?,
+                    command: row.get(1)?,
+                    status: row.get(2)?,
+                    exit_code: row.get(3)?,
+                    output_tail: row.get(4)?,
+                    ran_at: row.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     // ---- M3: reviewer findings (8A §2) ----
@@ -2368,13 +2644,21 @@ fn is_unique_collision(e: &rusqlite::Error) -> bool {
     )
 }
 
-/// Bring an M2-shaped `tasks` table up to the M3 columns, idempotently:
+/// Bring an M2-shaped `tasks` table up to date, idempotently:
 /// `PRAGMA table_info(tasks)` says what exists, everything in
-/// `TASK_ADDED_COLUMNS` that is missing gets its `ALTER TABLE`. Fresh DBs
-/// match the DDL and migrate zero columns; the production DB keeps every
-/// existing row (`ALTER TABLE ADD COLUMN` backfills the declared default).
+/// `TASK_ADDED_COLUMNS` that is missing gets its `ALTER TABLE`; the
+/// outcome-follow-up loop guard (`tasks.origin_task_id` partial UNIQUE
+/// index) is then created if absent. Fresh DBs match the DDL and migrate
+/// zero columns; the production DB keeps every existing row (`ALTER TABLE
+/// ADD COLUMN` backfills the declared default). Old DBs carry zero non-NULL
+/// `origin_task_id` values, so the partial index builds cleanly.
 fn migrate_tasks(conn: &Connection) -> Result<(), StoreError> {
-    migrate_columns(conn, "tasks", &TASK_ADDED_COLUMNS)
+    migrate_columns(conn, "tasks", &TASK_ADDED_COLUMNS)?;
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS tasks_origin_task_id_uq \
+         ON tasks(origin_task_id) WHERE origin_task_id IS NOT NULL",
+    )?;
+    Ok(())
 }
 
 /// Same idempotent `ADD COLUMN` pattern for the `plan_versions` table (M4:
@@ -3406,6 +3690,61 @@ mod tests {
     }
 
     #[test]
+    fn criterion_checks_record_latest_wins_and_filter() {
+        let db = TempDb::new("criterion");
+        let store = db.open();
+        let id = store.create_task("p", "r").unwrap();
+        let other = store.create_task("p2", "r").unwrap();
+        // No rows ⇒ empty.
+        assert!(store.criterion_results(id, "sha1").unwrap().is_empty());
+        let pass = CriterionResult {
+            criterion: "cargo test green".into(),
+            command: "cargo test --workspace".into(),
+            status: "pass".into(),
+            exit_code: Some(0),
+            output_tail: "test result: ok".into(),
+            ran_at: "t1".into(),
+        };
+        store.record_criterion_check(id, "sha1", &pass).unwrap();
+        let rows = store.criterion_results(id, "sha1").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, "pass");
+        assert_eq!(rows[0].exit_code, Some(0));
+        assert_eq!(rows[0].ran_at, "t1");
+        // Re-record the same (task, head, criterion): latest wins, one row
+        // (the re-driven drive overwrites, never duplicates — 12A replay).
+        let fail = CriterionResult {
+            status: "fail".into(),
+            exit_code: Some(1),
+            output_tail: "red".into(),
+            ran_at: "t2".into(),
+            ..pass.clone()
+        };
+        store.record_criterion_check(id, "sha1", &fail).unwrap();
+        let rows = store.criterion_results(id, "sha1").unwrap();
+        assert_eq!(rows.len(), 1, "re-record collapses to one row");
+        assert_eq!(rows[0].status, "fail");
+        assert_eq!(rows[0].ran_at, "t2");
+        // Error rows carry no exit code.
+        let err = CriterionResult {
+            criterion: "launch failed".into(),
+            command: "true".into(),
+            status: "error".into(),
+            exit_code: None,
+            output_tail: String::new(),
+            ran_at: "t3".into(),
+        };
+        store.record_criterion_check(id, "sha1", &err).unwrap();
+        // Filters by task + head.
+        store.record_criterion_check(other, "sha1", &pass).unwrap();
+        store.record_criterion_check(id, "sha2", &pass).unwrap();
+        assert_eq!(store.criterion_results(id, "sha1").unwrap().len(), 2);
+        assert_eq!(store.criterion_results(other, "sha1").unwrap().len(), 1);
+        assert_eq!(store.criterion_results(id, "sha2").unwrap().len(), 1);
+        assert!(store.criterion_results(other, "sha2").unwrap().is_empty());
+    }
+
+    #[test]
     fn findings_dedupe_by_site_and_sha() {
         let db = TempDb::new("finding-dedupe");
         let store = db.open();
@@ -4060,7 +4399,13 @@ CREATE TABLE IF NOT EXISTS plan_versions (
                 .collect::<Result<_, _>>()
                 .unwrap()
         };
-        for wanted in ["ci_reruns", "ready_posted_sha", "escalation_commented_id"] {
+        for wanted in [
+            "ci_reruns",
+            "ready_posted_sha",
+            "escalation_commented_id",
+            "priority",
+            "origin_task_id",
+        ] {
             assert!(cols.iter().any(|c| c == wanted), "{wanted} migrated");
         }
         // The M4 plan_versions column migrates the same way: the old plan
@@ -4084,6 +4429,52 @@ CREATE TABLE IF NOT EXISTS plan_versions (
         assert_eq!(store.usage(1).unwrap().ci_reruns, 1);
         store.set_ready_posted(1, "aaa").unwrap();
         assert_eq!(store.ready_posted_sha(1).unwrap().as_deref(), Some("aaa"));
+        // The outcome-follow-up columns backfill and the loop-guard index
+        // builds: the old row is priority 0, origin NULL, and the partial
+        // UNIQUE index on `origin_task_id` exists.
+        assert_eq!(
+            followup_columns(&store, 1),
+            (0, None),
+            "priority backfilled 0, origin NULL"
+        );
+        let index: Option<String> = {
+            let conn = store.conn().unwrap();
+            conn.query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'tasks_origin_task_id_uq'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap()
+        };
+        assert_eq!(
+            index.as_deref(),
+            Some("tasks_origin_task_id_uq"),
+            "loop-guard index built on the migrated shape"
+        );
+        // Follow-ups work on the migrated DB: two different origins both
+        // land; the second call for one origin returns None.
+        let f1 = store
+            .create_followup_task("first", "r", 1, "followup:1:aaa")
+            .unwrap()
+            .expect("first follow-up lands on the migrated DB");
+        let f2 = store
+            .create_followup_task("second", "r", 2, "followup:2:bbb")
+            .unwrap()
+            .expect("a different origin is a different guard slot");
+        assert_ne!(f1, f2);
+        assert_eq!(
+            store
+                .create_followup_task("third", "r", 1, "followup:1:ccc")
+                .unwrap(),
+            None,
+            "the loop guard holds on the migrated shape"
+        );
+        assert_eq!(
+            followup_columns(&store, f1),
+            (1, Some(1)),
+            "priority + origin stored post-migration"
+        );
         // New tasks on the migrated DB work like on a fresh one.
         let fresh = store.create_task("p", "r").unwrap();
         assert!(store
@@ -4314,6 +4705,113 @@ CREATE TABLE IF NOT EXISTS plan_versions (
         assert!(store.verify_projection(a).unwrap());
     }
 
+    /// The stored `priority` / `origin_task_id` of one task row — the two
+    /// follow-up columns are store-internal facts, not `TaskRow` fields
+    /// (`factory status` never renders them).
+    fn followup_columns(store: &Store, id: u64) -> (i64, Option<i64>) {
+        let conn = store.conn().unwrap();
+        conn.query_row(
+            "SELECT priority, origin_task_id FROM tasks WHERE id = ?1",
+            params![id as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    /// Auto follow-up creation (the outcome-regression loop): a genesis
+    /// `Received` row at priority 1 with the origin recorded, the seed
+    /// `TaskCreated` event under the caller's dedup key, and the partial
+    /// UNIQUE loop guard — a second call for the same origin (even under a
+    /// DIFFERENT dedup key: the guard is the origin, not the event key)
+    /// returns `None` with nothing written. A different origin is a
+    /// different guard slot and lands.
+    #[test]
+    fn followup_task_is_one_per_source_at_priority_one() {
+        let db = TempDb::new("followup");
+        let store = db.open();
+        let source = store.create_task("shipped thing", "r").unwrap();
+        let sha = "b".repeat(40);
+        let key = format!("followup:{source}:{sha}");
+        let f = store
+            .create_followup_task("investigate the regression", "r", source, &key)
+            .unwrap()
+            .expect("first follow-up lands");
+        assert_eq!(
+            store.project(f).unwrap().state,
+            TaskState::Received,
+            "the follow-up parks at the human-gated genesis state"
+        );
+        assert_eq!(
+            followup_columns(&store, f),
+            (1, Some(source as i64)),
+            "priority 1 (claimed before the backlog), origin recorded"
+        );
+        let log = store.replay(f).unwrap();
+        assert_eq!(log.len(), 1, "one seed event, exactly like genesis");
+        assert_eq!(log[0].dedup_key, key, "the caller's dedup key rides");
+        match &log[0].event {
+            TaskCreated { prompt, repo } => {
+                assert_eq!(prompt, "investigate the regression");
+                assert_eq!(repo, "r");
+            }
+            other => panic!("expected TaskCreated, got {other:?}"),
+        }
+        assert!(store.verify_projection(f).unwrap(), "replay == projection");
+        // The loop guard: same origin, different dedup key — the guard is
+        // the origin, not the key.
+        assert_eq!(
+            store
+                .create_followup_task("again", "r", source, &format!("followup:{source}:other"))
+                .unwrap(),
+            None,
+            "the second follow-up for one source dies at insert"
+        );
+        let rows: i64 = {
+            let conn = store.conn().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM tasks WHERE origin_task_id = ?1",
+                params![source as i64],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(rows, 1, "exactly ONE row carries the origin");
+        // A different source is a different guard slot.
+        let other_source = store.create_task("another thing", "r").unwrap();
+        assert!(
+            store
+                .create_followup_task(
+                    "its own follow-up",
+                    "r",
+                    other_source,
+                    &format!("followup:{other_source}:{sha}")
+                )
+                .unwrap()
+                .is_some(),
+            "the guard is per source, not global"
+        );
+    }
+
+    /// Claim order: `priority DESC, id` — a priority-1 follow-up precedes
+    /// OLDER priority-0 rows, and within equal priority the walk stays
+    /// FIFO by id (the pinned claim-cap invariant).
+    #[test]
+    fn open_tasks_orders_followups_before_the_backlog() {
+        let db = TempDb::new("followup-order");
+        let store = db.open();
+        let a = store.create_task("backlog one", "r").unwrap();
+        let b = store.create_task("backlog two", "r").unwrap();
+        let f = store
+            .create_followup_task("regression follow-up", "r", a, &format!("followup:{a}:x"))
+            .unwrap()
+            .expect("lands");
+        assert_eq!(
+            store.open_tasks().unwrap(),
+            vec![f, a, b],
+            "the follow-up claims first; equal priority stays id-ordered"
+        );
+    }
+
     /// Drive a task to `Implementing` with the same legal prefix as
     /// [`open_pr`], stopping before the PR — the state `ScopeDriftDetected`
     /// is legal from (state.rs), and `PlanGenerated` projects the tier.
@@ -4456,6 +4954,59 @@ CREATE TABLE IF NOT EXISTS plan_versions (
             ],
             "widening the window adds the aged merges and nothing else"
         );
+    }
+
+    /// The PR-cap projection counts, per repo: tasks whose PR is recorded
+    /// and not yet drained (`pr_number` set, state non-terminal) plus tasks
+    /// currently `Implementing` (PR in flight). Merged/cancelled/rejected
+    /// drop out; another repo's tasks never mix in.
+    #[test]
+    fn open_pr_count_projects_open_and_inflight_per_repo() {
+        let db = TempDb::new("open-pr-count");
+        let store = db.open();
+        assert_eq!(store.open_pr_count("factory").unwrap(), 0, "empty board");
+        // Implementing: PR in flight, pr_number not set yet — still counted
+        // (this is what keeps the cap a true ceiling under simultaneous launches).
+        let inflight = store.create_task("in flight", "factory").unwrap();
+        to_implementing(&store, inflight, RiskTier::Tier2);
+        assert_eq!(store.open_pr_count("factory").unwrap(), 1);
+        // Open PR: PrCreated records pr_number and moves the row off
+        // Implementing into a non-terminal PR state.
+        let open = store.create_task("open pr", "factory").unwrap();
+        to_implementing(&store, open, RiskTier::Tier2);
+        assert!(store
+            .record(
+                open,
+                &TaskEvent::PrCreated {
+                    pr_number: 42,
+                    head_sha: "sha-open".to_string(),
+                },
+                "pr-open",
+            )
+            .unwrap());
+        assert_eq!(
+            store.open_pr_count("factory").unwrap(),
+            2,
+            "in-flight + open PR"
+        );
+        // Merged drains out of the count.
+        let merged = store.create_task("merged", "factory").unwrap();
+        to_merged(&store, merged, RiskTier::Tier2);
+        assert_eq!(
+            store.open_pr_count("factory").unwrap(),
+            2,
+            "merged drops out"
+        );
+        // Another repo never mixes in.
+        let other = store.create_task("other repo", "discordmod").unwrap();
+        to_implementing(&store, other, RiskTier::Tier2);
+        assert_eq!(store.open_pr_count("discordmod").unwrap(), 1);
+        assert_eq!(
+            store.open_pr_count("factory").unwrap(),
+            2,
+            "factory unaffected"
+        );
+        assert_eq!(store.open_pr_count("nosuchrepo").unwrap(), 0);
     }
 
     /// Drift rate reads zero for a clean repo (the honest `0/t` row),
@@ -4766,5 +5317,63 @@ CREATE TABLE IF NOT EXISTS plan_versions (
         assert!(store.findings_all(other).unwrap().is_empty());
         assert!(store.verdicts_for(other).unwrap().is_empty());
         assert!(store.escalations_for(other).unwrap().is_empty());
+    }
+
+    /// The alignment export prerequisite: `findings_all_with_reclass`
+    /// round-trips the human reclassification stamp. `Finding` carries no
+    /// reclassification field and reclassifying overwrites `class` in place,
+    /// so without this column an export cannot tell a human FP reclassification
+    /// (8A §2 — a human label) from a reviewer-self-filed false positive.
+    #[test]
+    fn findings_all_with_reclass_roundtrips_the_actor_stamp() {
+        let db = TempDb::new("reclass-exports");
+        let store = db.open();
+        let id = store.create_task("p", "r").unwrap();
+        open_pr(&store, id, "sha1");
+        assert!(store
+            .insert_finding(
+                id,
+                "rev-1",
+                &finding_at(
+                    "src/a.rs",
+                    3,
+                    Severity::Blocking,
+                    FindingClass::BlockingDefect
+                ),
+            )
+            .unwrap());
+        assert!(store
+            .insert_finding(
+                id,
+                "rev-2",
+                &finding_at(
+                    "src/b.rs",
+                    9,
+                    Severity::Minor,
+                    FindingClass::NonBlockingSuggestion
+                ),
+            )
+            .unwrap());
+        // No reclassification yet: every row stamps None.
+        let found = store.findings_all_with_reclass(id).unwrap();
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|(_, _, _, reclass)| reclass.is_none()));
+        // Reclassify the second row to false_positive as a human actor.
+        let second_id = found[1].0;
+        assert!(store
+            .reclassify_finding(second_id, FindingClass::FalsePositive, "stirmmy")
+            .unwrap());
+        let found = store.findings_all_with_reclass(id).unwrap();
+        assert!(found[0].3.is_none(), "untouched row still stamps None");
+        assert_eq!(
+            found[1].3.as_deref(),
+            Some("stirmmy"),
+            "the human actor round-trips"
+        );
+        assert_eq!(found[1].2.class, FindingClass::FalsePositive);
+        // The legacy reader is unchanged: same rows, no stamp column.
+        let plain = store.findings_all(id).unwrap();
+        assert_eq!(plain.len(), 2);
+        assert_eq!(plain[1].2.class, FindingClass::FalsePositive);
     }
 }

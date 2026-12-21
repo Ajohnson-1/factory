@@ -176,6 +176,12 @@ pub struct RepoConfig {
     /// byte-compatible.
     #[serde(default)]
     pub deploy: Option<DeployCfg>,
+    /// Per-role model selection (gap P1.1): the optional
+    /// `[repos.models]` sub-table. `None` = today's behavior — every
+    /// role runs the host default with no `--model` flag. `#[serde(default)]`
+    /// keeps pre-M6 registry files byte-compatible.
+    #[serde(default)]
+    pub models: Option<ModelCfg>,
 }
 
 fn default_cargo() -> bool {
@@ -220,6 +226,44 @@ pub struct DeployCfg {
     /// expanded CLI-side).
     #[serde(default)]
     pub key_path: Option<String>,
+}
+
+/// The optional `[repos.models]` sub-table (gap P1.1): per-role model
+/// selection, keyed by the `AgentRole::from_name` wire names
+/// (`planner` / `implementer` / `correctness` / `security` /
+/// `maintainability`) — factory-core carries the strings verbatim (it
+/// never depends on factory-agent, the same rule as the deploy driver
+/// name). Every key is optional: a table can pin one role and leave the
+/// rest on the host default. `fallback` is the repo-wide ordered
+/// provider-failover chain; it only ARMS for a role that pins an
+/// explicit primary ([`RepoConfig::model_chain_for_role`]). No
+/// parse-time validation of the model strings: the daemon never reads
+/// `models.yml` (the container gets a staged copy), so a typo'd model
+/// fails at RUNTIME with omp's `Model ... not found` (exit 1) — that is
+/// the failover trigger, recorded in the per-attempt trace, not a parse
+/// error. Strict like the rest of the registry: an invented key inside
+/// the table is a parse failure, never a silently dropped pin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelCfg {
+    #[serde(default)]
+    pub planner: Option<String>,
+    #[serde(default)]
+    pub implementer: Option<String>,
+    #[serde(default)]
+    pub correctness: Option<String>,
+    #[serde(default)]
+    pub security: Option<String>,
+    #[serde(default)]
+    pub maintainability: Option<String>,
+    /// Ordered provider-failover chain, repo-wide: appended after a
+    /// role's explicit primary. Every value must be reachable through
+    /// the repo's declared `registries`/`egress_allow` + the one model
+    /// endpoint — the one-`RuntimeLlm`-egress rule (11A §2/§3) bounds
+    /// failover to models served by the declared egress; documented in
+    /// `config/repos.toml`, not mechanically enforced here.
+    #[serde(default)]
+    pub fallback: Vec<String>,
 }
 
 /// The post-merge outcome-watch window when the registry omits
@@ -316,6 +360,44 @@ impl RepoConfig {
         self.spot_audit_every.unwrap_or(DEFAULT_SPOT_AUDIT_EVERY)
     }
 
+    /// The role's pinned primary model, by wire name (the five
+    /// `AgentRole::from_name` names). Unknown name -> `None`; the
+    /// registry loader already rejects invented keys via
+    /// `deny_unknown_fields`, so this never sees a typo'd pin.
+    pub fn model_for_role(&self, role: &str) -> Option<&str> {
+        let models = self.models.as_ref()?;
+        match role {
+            "planner" => models.planner.as_deref(),
+            "implementer" => models.implementer.as_deref(),
+            "correctness" => models.correctness.as_deref(),
+            "security" => models.security.as_deref(),
+            "maintainability" => models.maintainability.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The failover chain for a role: `[primary] + fallback`, deduped,
+    /// primary first — WHEN the role pins an explicit primary. NO
+    /// primary -> EMPTY, even when `fallback` is set: failover is
+    /// insurance for an explicit model commitment; a role without a pin
+    /// runs the host default with no `--model` and no failover, exactly
+    /// as today. Unknown role -> empty.
+    pub fn model_chain_for_role(&self, role: &str) -> Vec<String> {
+        let Some(models) = self.models.as_ref() else {
+            return Vec::new();
+        };
+        let Some(primary) = self.model_for_role(role) else {
+            return Vec::new();
+        };
+        let mut chain = vec![primary.to_string()];
+        for model in &models.fallback {
+            if !chain.contains(model) {
+                chain.push(model.clone());
+            }
+        }
+        chain
+    }
+
     /// The PR-body pre-merge checklist (round-2 item 10): the repo's own
     /// gate names, never a hardcoded list from another repo. The
     /// `required_checks` display names are the gates GitHub actually
@@ -365,12 +447,25 @@ pub struct Settings {
     /// pre-C5 registries byte-compatible.
     #[serde(default)]
     pub max_parallel_tasks: Option<u64>,
+    /// Per-repo open-PR ceiling (backpressure): once a repo's open-PR
+    /// projection reaches this count, the daemon launches no NEW
+    /// implementation work for that repo until the count drains below it.
+    /// Review/merge/planning of existing rows run untouched, so the backlog
+    /// keeps clearing. `#[serde(default)]`: absence answers with
+    /// [`DEFAULT_PR_CAP`], keeping pre-cap registries byte-compatible.
+    #[serde(default)]
+    pub pr_cap: Option<u64>,
 }
 
 /// The claim cap per tick when the registry omits `max_parallel_tasks`
 /// (C5): one task per tick — the conservative floor. A daemon that wants
 /// more throughput raises the knob; the default never oversubscribes.
 pub const DEFAULT_MAX_PARALLEL_TASKS: u64 = 1;
+
+/// The per-repo open-PR ceiling when the registry omits `pr_cap`: five
+/// open PRs — enough parallel work in flight, few enough that the review
+/// and merge backlog stays human-scale.
+pub const DEFAULT_PR_CAP: u64 = 5;
 
 impl Settings {
     /// The claim cap per tick: the registry's `max_parallel_tasks` when
@@ -379,6 +474,12 @@ impl Settings {
     pub fn max_parallel_tasks(&self) -> u64 {
         self.max_parallel_tasks
             .unwrap_or(DEFAULT_MAX_PARALLEL_TASKS)
+    }
+
+    /// The per-repo open-PR ceiling: the registry's `pr_cap` when present,
+    /// [`DEFAULT_PR_CAP`] when absent.
+    pub fn pr_cap(&self) -> u64 {
+        self.pr_cap.unwrap_or(DEFAULT_PR_CAP)
     }
 }
 
@@ -432,6 +533,7 @@ pub fn load_settings(text: &str) -> Settings {
         .unwrap_or(Settings {
             self_modification: false,
             max_parallel_tasks: None,
+            pr_cap: None,
         })
 }
 
@@ -561,6 +663,7 @@ secrets = ["DISCORD_BOT_TOKEN", "DISCORD_LOGIN_CLIENT_SECRET", "PROVIDER_OPENAI_
             drift_warn_threshold: None,
             spot_audit_every: None,
             deploy: None,
+            models: None,
         }
     }
 
@@ -769,6 +872,7 @@ secrets = ["DISCORD_BOT_TOKEN", "DISCORD_LOGIN_CLIENT_SECRET", "PROVIDER_OPENAI_
         let closed = Settings {
             self_modification: false,
             max_parallel_tasks: None,
+            pr_cap: None,
         };
         assert!(schedulable(&closed, cfg).is_err());
         assert!(schedulable(&closed, dm).is_ok());
@@ -1087,14 +1191,34 @@ secrets = ["DISCORD_BOT_TOKEN", "DISCORD_LOGIN_CLIENT_SECRET", "PROVIDER_OPENAI_
     }
 
     #[test]
+    fn pr_cap_defaults_to_five_and_parses_explicit() {
+        // Absence is the default ceiling (backpressure on by default):
+        // the getter answers 5. A present key is the cap itself. A malformed
+        // `[settings]` still reads every gate closed AND the cap at its
+        // default — a broken table never disables the cap.
+        let s = load_settings("[settings]\nself_modification = true\n");
+        assert_eq!(s.pr_cap, None);
+        assert_eq!(s.pr_cap(), DEFAULT_PR_CAP);
+        assert_eq!(DEFAULT_PR_CAP, 5, "the operator-set ceiling is five");
+        let s = load_settings("[settings]\nself_modification = true\npr_cap = 3\n");
+        assert_eq!(s.pr_cap, Some(3));
+        assert_eq!(s.pr_cap(), 3);
+        let s = load_settings("[settings]\nself_modification = \"yes\"\npr_cap = 3\n");
+        assert!(!s.self_modification, "malformed gate still reads closed");
+        assert_eq!(s.pr_cap(), DEFAULT_PR_CAP);
+    }
+
+    #[test]
     fn schedulable_refuses_self_modification_while_flagged_off() {
         let closed = Settings {
             self_modification: false,
             max_parallel_tasks: None,
+            pr_cap: None,
         };
         let open = Settings {
             self_modification: true,
             max_parallel_tasks: None,
+            pr_cap: None,
         };
         let mut cfg = example();
         // Non-factory repos schedule regardless of the gate.
@@ -1127,6 +1251,112 @@ secrets = ["DISCORD_BOT_TOKEN", "DISCORD_LOGIN_CLIENT_SECRET", "PROVIDER_OPENAI_
         assert_eq!(
             repo.ssh_url(),
             "ssh://git@github.com/Ajohnson-1/DiscordMod.git"
+        );
+    }
+
+    #[test]
+    fn models_subtable_absent_partial_and_full_parse() {
+        // Gap P1.1: `[repos.models]` is OPTIONAL — absence is today's
+        // behavior (no role pins a model), so a pre-M6 registry file
+        // parses byte-identically.
+        let repos = parse_registry(EXAMPLE).expect("registry parses");
+        assert_eq!(repos[0].models, None);
+        // Partial: a subset of the role keys + fallback (inline form,
+        // the `[repos.deploy]` precedent).
+        let text = EXAMPLE.replace(
+            "egress_allow = []\n",
+            "egress_allow = []\nmodels = { planner = \"openai/gpt-5.2\", fallback = [\"sushi/backup-model\"] }\n",
+        );
+        assert_ne!(text, EXAMPLE, "fixture replacement applied");
+        let repos = parse_registry(&text).expect("partial models table parses");
+        let m = repos[0].models.as_ref().expect("models table present");
+        assert_eq!(m.planner.as_deref(), Some("openai/gpt-5.2"));
+        assert_eq!(m.implementer, None, "unpinned role keys fall through");
+        assert_eq!(m.fallback, vec!["sushi/backup-model".to_string()]);
+        // Full: the header form the registry file documents — all five
+        // role keys + fallback, appended after the entry's last key.
+        let text = format!(
+            "{EXAMPLE}\n[repos.models]\nplanner = \"m-planner\"\nimplementer = \"m-impl\"\ncorrectness = \"m-corr\"\nsecurity = \"m-sec\"\nmaintainability = \"m-maint\"\nfallback = [\"m-fb1\", \"m-fb2\"]\n"
+        );
+        let repos = parse_registry(&text).expect("full models table parses");
+        let m = repos[0].models.as_ref().expect("models table present");
+        assert_eq!(m.planner.as_deref(), Some("m-planner"));
+        assert_eq!(m.implementer.as_deref(), Some("m-impl"));
+        assert_eq!(m.correctness.as_deref(), Some("m-corr"));
+        assert_eq!(m.security.as_deref(), Some("m-sec"));
+        assert_eq!(m.maintainability.as_deref(), Some("m-maint"));
+        assert_eq!(m.fallback, vec!["m-fb1".to_string(), "m-fb2".to_string()]);
+        // Every key is optional: an empty table is the all-default shape.
+        let text = format!("{EXAMPLE}\n[repos.models]\n");
+        let repos = parse_registry(&text).expect("empty models table parses");
+        let m = repos[0].models.as_ref().expect("models table present");
+        assert_eq!(m.planner, None);
+        assert!(m.fallback.is_empty());
+    }
+
+    #[test]
+    fn models_table_rejects_invented_keys() {
+        // Strict like the rest of the registry: a typo'd role key (or an
+        // invented one) fails the load, never a silently dropped pin.
+        let text = format!("{EXAMPLE}\n[repos.models]\nplannerz = \"m\"\n");
+        let err = parse_registry(&text).expect_err("invented models key must fail");
+        assert!(err.to_string().contains("plannerz"), "{err}");
+    }
+
+    #[test]
+    fn model_chain_for_role_matrix() {
+        // The policy: primary present -> [primary, *fallback] deduped,
+        // primary first; NO primary -> empty even when fallback is set
+        // (failover is insurance for an explicit model commitment, never
+        // a silent host-default retry); unknown role -> empty.
+        let full = format!(
+            "{EXAMPLE}\n[repos.models]\nplanner = \"m1\"\nfallback = [\"m2\", \"m1\", \"m3\"]\n"
+        );
+        let repos = parse_registry(&full).expect("registry parses");
+        let cfg = &repos[0];
+        assert_eq!(
+            cfg.model_chain_for_role("planner"),
+            vec!["m1".to_string(), "m2".to_string(), "m3".to_string()],
+            "primary first, fallback deduped (the repeated m1 drops)"
+        );
+        // Fallback WITHOUT a primary never arms: the role runs the host
+        // default with no `--model` and no chain — exactly today.
+        let fb_only = format!("{EXAMPLE}\n[repos.models]\nfallback = [\"m2\"]\n");
+        let repos = parse_registry(&fb_only).expect("registry parses");
+        assert!(repos[0].model_chain_for_role("planner").is_empty());
+        // A pinned role's chain is the chain; an UNPINNED role stays
+        // empty even with fallback set (per-role lookup).
+        assert!(cfg.model_chain_for_role("implementer").is_empty());
+        // An unknown role name (not one of the five wire names) is empty
+        // even against a table that pins others.
+        assert!(cfg.model_chain_for_role("qa").is_empty());
+        // No models table at all: every role is empty.
+        let repos = parse_registry(EXAMPLE).expect("registry parses");
+        assert!(repos[0].model_chain_for_role("planner").is_empty());
+        // model_for_role: wire-name lookup, unknown -> None.
+        assert_eq!(cfg.model_for_role("planner"), Some("m1"));
+        assert_eq!(cfg.model_for_role("implementer"), None);
+        assert_eq!(cfg.model_for_role("qa"), None);
+        let repos = parse_registry(EXAMPLE).expect("registry parses");
+        assert_eq!(repos[0].model_for_role("planner"), None, "no table, no pin");
+    }
+
+    #[test]
+    fn models_table_roundtrips_through_toml() {
+        // A registry carrying the table serializes and re-parses to the
+        // same config (the field joins every existing roundtrip contract).
+        let text =
+            format!("{EXAMPLE}\n[repos.models]\nsecurity = \"m-sec\"\nfallback = [\"m-fb\"]\n");
+        let repos = parse_registry(&text).expect("registry parses");
+        let out = toml::to_string(&Registry {
+            repos: repos.clone(),
+            settings: None,
+        })
+        .expect("registry serializes");
+        assert_eq!(
+            parse_registry(&out).expect("registry re-parses"),
+            repos,
+            "the models table survives the roundtrip"
         );
     }
 }
