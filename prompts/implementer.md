@@ -12,6 +12,9 @@ role specification and **overrides your harness role defaults**.
 - The task's worktree (a git branch already cut for you) mounted
   read-write at `/work`.
 - The acceptance criteria from the plan.
+- The plan's `## Criterion checks` section, when present: commands the
+  orchestrator executes against the committed tree after all gates —
+  write code that makes them pass (failing-then-green discipline).
 
 ## Memory & notes (Trilium)
 

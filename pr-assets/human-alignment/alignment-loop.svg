@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="640" viewBox="0 0 980 640" font-family="DejaVu Sans, Arial, sans-serif">
+  <rect width="980" height="640" fill="#fbfcfd"/>
+  <text x="24" y="34" font-size="19" font-weight="bold" fill="#1a2733">G2 — human alignment set for the OpenJev judge (task 47)</text>
+  <text x="24" y="56" font-size="12.5" fill="#4a5a6a">binary PASS/FAIL per failure mode · machine ground truth from the outcome sensor · human labels via the pack inbox · no judge self-labeling</text>
+
+  <!-- export -->
+  <rect x="24" y="86" width="200" height="86" rx="8" fill="#e8f0fe" stroke="#4285f4"/>
+  <text x="124" y="112" font-size="13" font-weight="bold" text-anchor="middle" fill="#1a2733">factory export laya</text>
+  <text x="124" y="132" font-size="11.5" text-anchor="middle" fill="#37474f">operator refresh, corpus grows</text>
+  <text x="124" y="150" font-size="11.5" text-anchor="middle" fill="#37474f">eval/laya-x.jsonl — 10 tasks</text>
+
+  <!-- seed -->
+  <rect x="290" y="86" width="230" height="86" rx="8" fill="#e6f4ea" stroke="#34a853"/>
+  <text x="405" y="108" font-size="13" font-weight="bold" text-anchor="middle" fill="#1a2733">seed &lt;export&gt; (idempotent)</text>
+  <text x="405" y="128" font-size="11.5" text-anchor="middle" fill="#37474f">Merged + outcome_regressions → FAIL</text>
+  <text x="405" y="146" font-size="11.5" text-anchor="middle" fill="#37474f">Merged clean + window elapsed → PASS</text>
+  <text x="405" y="164" font-size="11.5" text-anchor="middle" fill="#37474f">window open → provisional PASS</text>
+
+  <!-- pack -->
+  <rect x="290" y="212" width="230" height="86" rx="8" fill="#fef7e0" stroke="#fbbc04"/>
+  <text x="405" y="234" font-size="13" font-weight="bold" text-anchor="middle" fill="#1a2733">pack &lt;export&gt; [--target 100]</text>
+  <text x="405" y="254" font-size="11.5" text-anchor="middle" fill="#37474f">worksheet per task (prompt, plans, runs,</text>
+  <text x="405" y="272" font-size="11.5" text-anchor="middle" fill="#37474f">findings, verdicts, regressions, traces)</text>
+  <text x="405" y="290" font-size="11.5" text-anchor="middle" fill="#37474f">+ inbox TSV: task × question, label blank</text>
+
+  <!-- human -->
+  <rect x="586" y="212" width="180" height="86" rx="8" fill="#fce8e6" stroke="#ea4335"/>
+  <text x="676" y="240" font-size="13" font-weight="bold" text-anchor="middle" fill="#1a2733">HUMAN labels</text>
+  <text x="676" y="260" font-size="11.5" text-anchor="middle" fill="#37474f">quality · plan_accuracy:</text>
+  <text x="676" y="278" font-size="11.5" text-anchor="middle" fill="#37474f">100% human backlog</text>
+
+  <!-- ingest -->
+  <rect x="586" y="338" width="180" height="66" rx="8" fill="#fce8e6" stroke="#ea4335"/>
+  <text x="676" y="362" font-size="13" font-weight="bold" text-anchor="middle" fill="#1a2733">ingest --labeler</text>
+  <text x="676" y="382" font-size="11.5" text-anchor="middle" fill="#37474f">explicit identity, append-only</text>
+
+  <!-- labels.jsonl -->
+  <rect x="290" y="338" width="230" height="120" rx="8" fill="#f3e8fd" stroke="#a142f4"/>
+  <text x="405" y="362" font-size="13" font-weight="bold" text-anchor="middle" fill="#1a2733">eval/alignment/labels.jsonl</text>
+  <text x="405" y="382" font-size="11.5" text-anchor="middle" fill="#37474f">effective = latest human, else machine</text>
+  <text x="405" y="402" font-size="11.5" text-anchor="middle" fill="#1a2733">committed tranche: 4 machine rows</text>
+  <text x="405" y="420" font-size="11.5" text-anchor="middle" fill="#37474f">task 7 FAIL (observed_sha 443a2b7…)</text>
+  <text x="405" y="438" font-size="11.5" text-anchor="middle" fill="#37474f">tasks 1 · 3 · 9 PASS (windows elapsed)</text>
+
+  <!-- kappa -->
+  <rect x="586" y="444" width="180" height="66" rx="8" fill="#e8f0fe" stroke="#4285f4"/>
+  <text x="676" y="468" font-size="13" font-weight="bold" text-anchor="middle" fill="#1a2733">kappa</text>
+  <text x="676" y="488" font-size="11.5" text-anchor="middle" fill="#37474f">Cohen's κ, human rows only</text>
+
+  <!-- report -->
+  <rect x="290" y="498" width="476" height="86" rx="8" fill="#e8f0fe" stroke="#4285f4"/>
+  <text x="528" y="520" font-size="13" font-weight="bold" text-anchor="middle" fill="#1a2733">report &lt;export&gt; [--split test] [--human-only] — live judge, binary PASS/FAIL choice questions</text>
+  <text x="528" y="540" font-size="11.5" text-anchor="middle" fill="#37474f">per question: 2×2 counts · TPR · TNR · precision · recall · F1 · Wilson 95% CI · n · provenance mix · n/a · small-n warning</text>
+  <text x="528" y="558" font-size="11.5" text-anchor="middle" fill="#37474f">header pins: model · questions/instructions/labels sha256 · rubric v1 · exit 2 pre-flight fail-soft</text>
+  <text x="528" y="576" font-size="11.5" text-anchor="middle" fill="#b3261e">caveat printed: build_digest still leaks outcome_regressions + final_state until G1 lands</text>
+
+  <!-- findings -->
+  <rect x="24" y="212" width="200" height="86" rx="8" fill="#e6f4ea" stroke="#34a853"/>
+  <text x="124" y="238" font-size="13" font-weight="bold" text-anchor="middle" fill="#1a2733">findings &lt;export&gt;</text>
+  <text x="124" y="258" font-size="11.5" text-anchor="middle" fill="#37474f">per-reviewer FP rate</text>
+  <text x="124" y="276" font-size="11.5" text-anchor="middle" fill="#37474f">reclassified_by → human rows;</text>
+  <text x="124" y="294" font-size="11.5" text-anchor="middle" fill="#37474f">self-filed FP excluded + counted</text>
+
+  <!-- split note -->
+  <rect x="24" y="338" width="200" height="120" rx="8" fill="#ffffff" stroke="#9aa7b2" stroke-dasharray="4 3"/>
+  <text x="124" y="362" font-size="12" font-weight="bold" text-anchor="middle" fill="#1a2733">split (versioned salt)</text>
+  <text x="124" y="382" font-size="11" text-anchor="middle" fill="#37474f">md5("alignment-v1:id")%10&lt;7</text>
+  <text x="124" y="400" font-size="11" text-anchor="middle" fill="#37474f">→ 70/30 dev/test,</text>
+  <text x="124" y="418" font-size="11" text-anchor="middle" fill="#37474f">same split everywhere;</text>
+  <text x="124" y="436" font-size="11" text-anchor="middle" fill="#37474f">re-split = deliberate bump</text>
+
+  <!-- backlog note -->
+  <rect x="24" y="498" width="200" height="86" rx="8" fill="#ffffff" stroke="#9aa7b2" stroke-dasharray="4 3"/>
+  <text x="124" y="520" font-size="12" font-weight="bold" text-anchor="middle" fill="#1a2733">human backlog</text>
+  <text x="124" y="538" font-size="10.5" text-anchor="middle" fill="#37474f">quality/plan_accuracy: 100% human</text>
+  <text x="124" y="554" font-size="10.5" text-anchor="middle" fill="#37474f">κ: ~20 tasks × 3 questions</text>
+  <text x="124" y="570" font-size="10.5" text-anchor="middle" fill="#37474f">recall side: N-1 replay (G3/G11)</text>
+
+  <!-- arrows -->
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#5f6b76"/>
+    </marker>
+  </defs>
+  <line x1="224" y1="129" x2="288" y2="129" stroke="#5f6b76" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <polyline points="224,150 256,150 256,255 286,255" fill="none" stroke="#5f6b76" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="124" y1="172" x2="124" y2="208" stroke="#5f6b76" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <polyline points="290,160 240,160 240,398 286,398" fill="none" stroke="#5f6b76" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="520" y1="255" x2="584" y2="255" stroke="#5f6b76" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="676" y1="298" x2="676" y2="336" stroke="#5f6b76" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="586" y1="371" x2="522" y2="371" stroke="#5f6b76" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="460" y1="458" x2="584" y2="472" stroke="#5f6b76" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="405" y1="458" x2="405" y2="496" stroke="#5f6b76" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <text x="24" y="618" font-size="11.5" fill="#4a5a6a">no-self-labeling: judge output is never a label source — human rows enter only via ingest (explicit labeler) or reclassification stamps (8A §2); report/kappa only read labels.jsonl.</text>
+</svg>

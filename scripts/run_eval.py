@@ -69,7 +69,7 @@ import urllib.request
 
 from judge_openjev import resolve_api_key
 
-DEFAULT_BASE_URL = os.environ.get("OPENJEV_BASE_URL") or "http://192.168.0.126:8088/v1"
+DEFAULT_BASE_URL = os.environ.get("OPENJEV_BASE_URL") or "http://192.168.0.7:8088/v1"
 DEFAULT_MODEL = os.environ.get("OPENJEV_MODEL") or "OpenJev-Flash-9B-MLX"
 MODELS_TIMEOUT = 10.0
 EVALUATE_TIMEOUT = 120.0
