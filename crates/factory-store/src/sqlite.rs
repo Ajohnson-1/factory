@@ -26,8 +26,12 @@ use crate::DDL_TASK_EVENTS;
 /// counters (`add_pr_update` / `add_ci_rerun`); `ready_posted_sha` and
 /// `escalation_commented_id` are the M3 PR-comment dedup markers; `tier` is
 /// set at `PlanGenerated` (a reviewer raise or a human `set_tier` overwrite
-/// it later). The `task_events` DDL is stored verbatim —
-/// `DDL_TASK_EVENTS` is the append-only contract.
+/// it later); `priority` orders the claim walk (higher claimed first, FIFO
+/// by id within equal priority); `origin_task_id` marks an auto follow-up
+/// (the outcome-regression loop, 12A §2) and its partial UNIQUE index keeps
+/// at most ONE auto follow-up per source task — the loop guard. The
+/// `task_events` DDL is stored verbatim — `DDL_TASK_EVENTS` is the
+/// append-only contract.
 const DDL_TASKS: &str = "
 CREATE TABLE IF NOT EXISTS tasks (
     id               INTEGER PRIMARY KEY,
@@ -47,8 +51,17 @@ CREATE TABLE IF NOT EXISTS tasks (
     ci_reruns        INTEGER NOT NULL DEFAULT 0,
     ready_posted_sha TEXT,
     escalation_commented_id INTEGER,
-    created_at       TEXT    NOT NULL
+    created_at       TEXT    NOT NULL,
+    priority         INTEGER NOT NULL DEFAULT 0,
+    origin_task_id   INTEGER
 );";
+// NOTE: the `tasks.origin_task_id` partial UNIQUE index (the outcome
+// follow-up loop guard) is deliberately NOT in this batch. `Store::open`
+// runs `DDL_TASKS` BEFORE `migrate_tasks`, so on a pre-change DB the
+// `origin_task_id` column does not exist yet and an index statement here
+// would fail. `migrate_tasks` creates the index idempotently after the
+// `ALTER TABLE`s land — fresh DBs included (they match the DDL and the
+// `IF NOT EXISTS` makes the index creation a no-op on re-open).
 
 const DDL_PLAN_VERSIONS: &str = "
 CREATE TABLE IF NOT EXISTS plan_versions (
@@ -180,11 +193,12 @@ CREATE TABLE IF NOT EXISTS task_answers (
     at         TEXT    NOT NULL
 );";
 
-/// M3 columns added to the M2 `tasks` shape. Fresh DBs get them from
-/// `DDL_TASKS`; production DBs (created before this change) get them via
-/// idempotent `ALTER TABLE` in `Store::open` (12A: a restart must never
+/// Columns added to the M2 `tasks` shape (M3 budget markers, then the
+/// outcome-follow-up `priority` / `origin_task_id`). Fresh DBs get them
+/// from `DDL_TASKS`; production DBs (created before this change) get them
+/// via idempotent `ALTER TABLE` in `Store::open` (12A: a restart must never
 /// strand an existing task over a schema bump).
-const TASK_ADDED_COLUMNS: [(&str, &str); 3] = [
+const TASK_ADDED_COLUMNS: [(&str, &str); 5] = [
     (
         "ci_reruns",
         "ALTER TABLE tasks ADD COLUMN ci_reruns INTEGER NOT NULL DEFAULT 0",
@@ -196,6 +210,14 @@ const TASK_ADDED_COLUMNS: [(&str, &str); 3] = [
     (
         "escalation_commented_id",
         "ALTER TABLE tasks ADD COLUMN escalation_commented_id INTEGER",
+    ),
+    (
+        "priority",
+        "ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "origin_task_id",
+        "ALTER TABLE tasks ADD COLUMN origin_task_id INTEGER",
     ),
 ];
 
@@ -423,6 +445,61 @@ impl Store {
         Ok(id)
     }
 
+    /// Auto follow-up creation (the outcome-regression loop, 12A §2): a
+    /// genesis-shaped `Received` row at `priority = 1` (claimed before the
+    /// priority-0 backlog) plus its seed `TaskCreated` event in ONE
+    /// transaction. The loop guard is the partial UNIQUE index on
+    /// `origin_task_id`: a second follow-up for the same source collides
+    /// at insert, rolls the transaction back, and returns `Ok(None)` with
+    /// nothing written — duplicates die at insert (12A §6 discipline), not
+    /// at handling time. `dedup_key` is the caller's deterministic
+    /// `followup:{source_task}:{observed_sha}` (event identity, 12A §6);
+    /// the guard is the origin, not the key.
+    pub fn create_followup_task(
+        &self,
+        prompt: &str,
+        repo: &str,
+        origin_task_id: u64,
+        dedup_key: &str,
+    ) -> Result<Option<u64>, StoreError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let now = Utc::now().to_rfc3339();
+        let inserted = tx.execute(
+            "INSERT INTO tasks (prompt, repo, state, priority, origin_task_id, created_at) \
+             VALUES (?1, ?2, ?3, 1, ?4, ?5)",
+            params![
+                prompt,
+                repo,
+                enc(&TaskState::Received)?,
+                origin_task_id as i64,
+                now
+            ],
+        );
+        match inserted {
+            Ok(_) => {}
+            // The loop guard: this source task already has its one
+            // auto follow-up — the observation is history, not new work.
+            Err(e) if is_unique_collision(&e) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        let id = tx.last_insert_rowid().max(0) as u64;
+        tx.execute(
+            "INSERT INTO task_events (task_id, dedup_key, at, event) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                id as i64,
+                dedup_key,
+                now,
+                serde_json::to_string(&TaskEvent::TaskCreated {
+                    prompt: prompt.to_string(),
+                    repo: repo.to_string(),
+                })?,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(Some(id))
+    }
+
     /// The transactional core: UNIQUE dedup insert first (collision ⇒
     /// `Ok(false)`, nothing written, projection untouched), then
     /// `state::apply` — a `Transition` error rolls the event back too —
@@ -512,11 +589,16 @@ impl Store {
     }
 
     /// Tasks the daemon may still act on: every non-terminal state.
+    /// Claim order is `priority DESC, id`: auto follow-ups (priority 1)
+    /// are claimed before the priority-0 backlog, and within equal
+    /// priority the walk stays FIFO by id (the owner's 2026-12-10
+    /// "finish in-flight first" decision is untouched — ordering only
+    /// allocates leftover claim-cap credit at the claim boundary).
     pub fn open_tasks(&self) -> Result<Vec<u64>, StoreError> {
         let conn = self.conn()?;
         let names: Vec<String> = TERMINAL_NAMES.iter().map(enc).collect::<Result<_, _>>()?;
         let mut stmt = conn.prepare(&format!(
-            "SELECT id FROM tasks WHERE state NOT IN ('{}') ORDER BY id",
+            "SELECT id FROM tasks WHERE state NOT IN ('{}') ORDER BY priority DESC, id",
             names.join("','")
         ))?;
         let ids = stmt
@@ -2395,13 +2477,21 @@ fn is_unique_collision(e: &rusqlite::Error) -> bool {
     )
 }
 
-/// Bring an M2-shaped `tasks` table up to the M3 columns, idempotently:
+/// Bring an M2-shaped `tasks` table up to date, idempotently:
 /// `PRAGMA table_info(tasks)` says what exists, everything in
-/// `TASK_ADDED_COLUMNS` that is missing gets its `ALTER TABLE`. Fresh DBs
-/// match the DDL and migrate zero columns; the production DB keeps every
-/// existing row (`ALTER TABLE ADD COLUMN` backfills the declared default).
+/// `TASK_ADDED_COLUMNS` that is missing gets its `ALTER TABLE`; the
+/// outcome-follow-up loop guard (`tasks.origin_task_id` partial UNIQUE
+/// index) is then created if absent. Fresh DBs match the DDL and migrate
+/// zero columns; the production DB keeps every existing row (`ALTER TABLE
+/// ADD COLUMN` backfills the declared default). Old DBs carry zero non-NULL
+/// `origin_task_id` values, so the partial index builds cleanly.
 fn migrate_tasks(conn: &Connection) -> Result<(), StoreError> {
-    migrate_columns(conn, "tasks", &TASK_ADDED_COLUMNS)
+    migrate_columns(conn, "tasks", &TASK_ADDED_COLUMNS)?;
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS tasks_origin_task_id_uq \
+         ON tasks(origin_task_id) WHERE origin_task_id IS NOT NULL",
+    )?;
+    Ok(())
 }
 
 /// Same idempotent `ADD COLUMN` pattern for the `plan_versions` table (M4:
@@ -4087,7 +4177,13 @@ CREATE TABLE IF NOT EXISTS plan_versions (
                 .collect::<Result<_, _>>()
                 .unwrap()
         };
-        for wanted in ["ci_reruns", "ready_posted_sha", "escalation_commented_id"] {
+        for wanted in [
+            "ci_reruns",
+            "ready_posted_sha",
+            "escalation_commented_id",
+            "priority",
+            "origin_task_id",
+        ] {
             assert!(cols.iter().any(|c| c == wanted), "{wanted} migrated");
         }
         // The M4 plan_versions column migrates the same way: the old plan
@@ -4111,6 +4207,52 @@ CREATE TABLE IF NOT EXISTS plan_versions (
         assert_eq!(store.usage(1).unwrap().ci_reruns, 1);
         store.set_ready_posted(1, "aaa").unwrap();
         assert_eq!(store.ready_posted_sha(1).unwrap().as_deref(), Some("aaa"));
+        // The outcome-follow-up columns backfill and the loop-guard index
+        // builds: the old row is priority 0, origin NULL, and the partial
+        // UNIQUE index on `origin_task_id` exists.
+        assert_eq!(
+            followup_columns(&store, 1),
+            (0, None),
+            "priority backfilled 0, origin NULL"
+        );
+        let index: Option<String> = {
+            let conn = store.conn().unwrap();
+            conn.query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'tasks_origin_task_id_uq'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap()
+        };
+        assert_eq!(
+            index.as_deref(),
+            Some("tasks_origin_task_id_uq"),
+            "loop-guard index built on the migrated shape"
+        );
+        // Follow-ups work on the migrated DB: two different origins both
+        // land; the second call for one origin returns None.
+        let f1 = store
+            .create_followup_task("first", "r", 1, "followup:1:aaa")
+            .unwrap()
+            .expect("first follow-up lands on the migrated DB");
+        let f2 = store
+            .create_followup_task("second", "r", 2, "followup:2:bbb")
+            .unwrap()
+            .expect("a different origin is a different guard slot");
+        assert_ne!(f1, f2);
+        assert_eq!(
+            store
+                .create_followup_task("third", "r", 1, "followup:1:ccc")
+                .unwrap(),
+            None,
+            "the loop guard holds on the migrated shape"
+        );
+        assert_eq!(
+            followup_columns(&store, f1),
+            (1, Some(1)),
+            "priority + origin stored post-migration"
+        );
         // New tasks on the migrated DB work like on a fresh one.
         let fresh = store.create_task("p", "r").unwrap();
         assert!(store
@@ -4339,6 +4481,113 @@ CREATE TABLE IF NOT EXISTS plan_versions (
             "distinct tasks counted; the open task is neither"
         );
         assert!(store.verify_projection(a).unwrap());
+    }
+
+    /// The stored `priority` / `origin_task_id` of one task row — the two
+    /// follow-up columns are store-internal facts, not `TaskRow` fields
+    /// (`factory status` never renders them).
+    fn followup_columns(store: &Store, id: u64) -> (i64, Option<i64>) {
+        let conn = store.conn().unwrap();
+        conn.query_row(
+            "SELECT priority, origin_task_id FROM tasks WHERE id = ?1",
+            params![id as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    /// Auto follow-up creation (the outcome-regression loop): a genesis
+    /// `Received` row at priority 1 with the origin recorded, the seed
+    /// `TaskCreated` event under the caller's dedup key, and the partial
+    /// UNIQUE loop guard — a second call for the same origin (even under a
+    /// DIFFERENT dedup key: the guard is the origin, not the event key)
+    /// returns `None` with nothing written. A different origin is a
+    /// different guard slot and lands.
+    #[test]
+    fn followup_task_is_one_per_source_at_priority_one() {
+        let db = TempDb::new("followup");
+        let store = db.open();
+        let source = store.create_task("shipped thing", "r").unwrap();
+        let sha = "b".repeat(40);
+        let key = format!("followup:{source}:{sha}");
+        let f = store
+            .create_followup_task("investigate the regression", "r", source, &key)
+            .unwrap()
+            .expect("first follow-up lands");
+        assert_eq!(
+            store.project(f).unwrap().state,
+            TaskState::Received,
+            "the follow-up parks at the human-gated genesis state"
+        );
+        assert_eq!(
+            followup_columns(&store, f),
+            (1, Some(source as i64)),
+            "priority 1 (claimed before the backlog), origin recorded"
+        );
+        let log = store.replay(f).unwrap();
+        assert_eq!(log.len(), 1, "one seed event, exactly like genesis");
+        assert_eq!(log[0].dedup_key, key, "the caller's dedup key rides");
+        match &log[0].event {
+            TaskCreated { prompt, repo } => {
+                assert_eq!(prompt, "investigate the regression");
+                assert_eq!(repo, "r");
+            }
+            other => panic!("expected TaskCreated, got {other:?}"),
+        }
+        assert!(store.verify_projection(f).unwrap(), "replay == projection");
+        // The loop guard: same origin, different dedup key — the guard is
+        // the origin, not the key.
+        assert_eq!(
+            store
+                .create_followup_task("again", "r", source, &format!("followup:{source}:other"))
+                .unwrap(),
+            None,
+            "the second follow-up for one source dies at insert"
+        );
+        let rows: i64 = {
+            let conn = store.conn().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM tasks WHERE origin_task_id = ?1",
+                params![source as i64],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(rows, 1, "exactly ONE row carries the origin");
+        // A different source is a different guard slot.
+        let other_source = store.create_task("another thing", "r").unwrap();
+        assert!(
+            store
+                .create_followup_task(
+                    "its own follow-up",
+                    "r",
+                    other_source,
+                    &format!("followup:{other_source}:{sha}")
+                )
+                .unwrap()
+                .is_some(),
+            "the guard is per source, not global"
+        );
+    }
+
+    /// Claim order: `priority DESC, id` — a priority-1 follow-up precedes
+    /// OLDER priority-0 rows, and within equal priority the walk stays
+    /// FIFO by id (the pinned claim-cap invariant).
+    #[test]
+    fn open_tasks_orders_followups_before_the_backlog() {
+        let db = TempDb::new("followup-order");
+        let store = db.open();
+        let a = store.create_task("backlog one", "r").unwrap();
+        let b = store.create_task("backlog two", "r").unwrap();
+        let f = store
+            .create_followup_task("regression follow-up", "r", a, &format!("followup:{a}:x"))
+            .unwrap()
+            .expect("lands");
+        assert_eq!(
+            store.open_tasks().unwrap(),
+            vec![f, a, b],
+            "the follow-up claims first; equal priority stays id-ordered"
+        );
     }
 
     /// Drive a task to `Implementing` with the same legal prefix as
