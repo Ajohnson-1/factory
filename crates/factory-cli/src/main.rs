@@ -1045,6 +1045,36 @@ fn print_gate(store: &Store, repos: &[RepoConfig], row: &TaskRow, sha: &str, out
         Err(e) => die(format!("task {}: {e}", row.id)),
     };
     let _ = writeln!(out, "    pending security acks: {acks}");
+    // Criterion evidence record (8A §3): the bound checks the orchestrator
+    // executed for this head. Rows present ⇒ one summary line plus one
+    // line per non-passing criterion; no rows ⇒ nothing (existing output
+    // untouched). Advisory only — `merge_ready` never consumes this record.
+    let criterion_rows = match store.criterion_results(row.id, sha) {
+        Ok(rows) => rows,
+        Err(e) => die(format!("task {}: {e}", row.id)),
+    };
+    if !criterion_rows.is_empty() {
+        let passed = criterion_rows.iter().filter(|r| r.status == "pass").count();
+        let _ = writeln!(
+            out,
+            "    criterion checks: {}/{} passed",
+            passed,
+            criterion_rows.len()
+        );
+        for r in criterion_rows.iter().filter(|r| r.status != "pass") {
+            let exit = r
+                .exit_code
+                .map(|e| format!(" (exit {e})"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "    criterion `{}`: {}{}",
+                stripped(&r.criterion),
+                r.status,
+                exit
+            );
+        }
+    }
     let Some(r) = &rollup else { return };
     // Approval binding is intact once Approved and drift cannot restore it:
     // drift moves the state back to AwaitingPlanApproval (contract §7 step
@@ -2016,6 +2046,116 @@ mod tests {
         assert!(
             text.contains("reviewers_approved_head"),
             "tier2 render: {text}"
+        );
+
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn print_gate_renders_criterion_summary_when_rows_exist() {
+        use factory_core::repo::GitHubRepo;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // Unique temp path: same convention as the gate-render test above.
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "factory-cli-criterion-test-{}-{n}.sqlite3",
+            std::process::id(),
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).expect("open temp store");
+
+        let cfg = RepoConfig {
+            name: "criterion-repo".into(),
+            github: GitHubRepo {
+                owner: "tester".into(),
+                repo: "CriterionRepo".into(),
+            },
+            checkout: "/repos/CriterionRepo".into(),
+            base_branch: "master".into(),
+            runner_image: "factory-runner-rust:local".into(),
+            cargo: true,
+            checks: vec!["cargo test --workspace".into()],
+            protected_paths: vec![],
+            env_allowlist: vec!["PATH".into()],
+            worktrees_root: "/worktrees".into(),
+            required_checks: vec![],
+            ci_repro: vec![],
+            reviewers: vec!["correctness".into()],
+            registries: vec!["crates.io".into()],
+            egress_allow: vec![],
+            secrets: vec![],
+            deploy_key: None,
+            is_factory: false,
+            outcome_watch_days: None,
+            verification_overhead_ratio_max: None,
+            drift_warn_threshold: None,
+            spot_audit_every: None,
+            deploy: None,
+        };
+        let repos = [cfg.clone()];
+        let sha = "abcdef0123456789abcdef0123456789abcdef01";
+        let id = store.create_task("criterion probe", &cfg.name).unwrap();
+        let row = TaskRow {
+            id,
+            repo: cfg.name.clone(),
+            state: TaskState::AwaitingMerge,
+            pr_url: None,
+            tier: Some("Tier1".into()),
+            lease_owner: None,
+            lease_expires_at: None,
+        };
+
+        // No rows ⇒ no criterion line at all (existing output untouched).
+        let mut buf = Vec::new();
+        print_gate(&store, &repos, &row, sha, &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(!text.contains("criterion checks"), "{text}");
+
+        // One pass + one fail ⇒ the summary line plus one line per
+        // non-passing criterion; passing rows get no detail line.
+        store
+            .record_criterion_check(
+                id,
+                sha,
+                &factory_store::CriterionResult {
+                    criterion: "cargo test green".into(),
+                    command: "cargo test --workspace".into(),
+                    status: "pass".into(),
+                    exit_code: Some(0),
+                    output_tail: String::new(),
+                    ran_at: "t".into(),
+                },
+            )
+            .unwrap();
+        store
+            .record_criterion_check(
+                id,
+                sha,
+                &factory_store::CriterionResult {
+                    criterion: "grep finds the marker".into(),
+                    command: "grep -r marker src".into(),
+                    status: "fail".into(),
+                    exit_code: Some(1),
+                    output_tail: "no match".into(),
+                    ran_at: "t".into(),
+                },
+            )
+            .unwrap();
+        let mut buf = Vec::new();
+        print_gate(&store, &repos, &row, sha, &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(text.contains("criterion checks: 1/2 passed"), "{text}");
+        assert!(
+            text.contains("criterion `grep finds the marker`: fail (exit 1)"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("criterion `cargo test green`"),
+            "passing rows get no detail line: {text}"
         );
 
         for suffix in ["", "-wal", "-shm"] {

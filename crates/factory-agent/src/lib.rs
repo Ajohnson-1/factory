@@ -13,6 +13,7 @@
 //! text. Spec assembly, argv, and the whole output-parse pipeline are pure
 //! functions so they are testable without docker, from captured streams.
 
+use factory_core::criterion::CriterionCheck;
 use factory_core::finding::{Finding, FindingClass, Severity};
 use factory_exec::{
     CacheVolume, DockerSandbox, EgressDest, ExecError, Mount, NetworkPolicy, TaskSpec,
@@ -682,6 +683,17 @@ pub struct PlannerVerdict {
     pub scope_paths: Option<Vec<String>>,
     pub protected_path_decls: Option<Vec<String>>,
     pub acceptance_criteria: Option<Vec<String>>,
+    /// Deterministic commands bound to acceptance criteria (8A §3,
+    /// criterion evidence record): each entry pairs a criterion (copied
+    /// verbatim — execution-side matching is trimmed exact text) with the
+    /// command the orchestrator executes against the pushed head in the
+    /// repo's check sandbox. The bindings ride inside the hash-bound plan
+    /// body, so plan approval approves exactly what runs. Absent = no
+    /// checks: a verdict without the field parses exactly as before.
+    /// Malformed entries (missing `criterion`/`command`) fail `parse_planner`
+    /// like any verdict shape error.
+    #[serde(default)]
+    pub criterion_checks: Option<Vec<CriterionCheck>>,
 }
 
 /// Parsed implementer verdict; `status` is `"done"` or `"blocked"`.
@@ -974,6 +986,7 @@ mod tests {
                 scope_paths: Some(vec!["src/**".into()]),
                 protected_path_decls: Some(vec!["Makefile".into()]),
                 acceptance_criteria: Some(vec!["cargo test green".into()]),
+                criterion_checks: None,
             }
         );
         // A verdict WITHOUT title still parses (None) — the orchestrator
@@ -1004,6 +1017,46 @@ mod tests {
         ));
         assert!(matches!(
             parse_planner("```json\n{\"tier\":\"tier1\"}\n```"),
+            Err(RuntimeError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn parse_planner_carries_criterion_checks() {
+        let text = "```json\n{\"status\":\"plan\",\"tier\":\"tier1\",\"summary\":\"s\",\
+            \"scope_paths\":[\"src/**\"],\"acceptance_criteria\":[\"cargo test green\"],\
+            \"criterion_checks\":[{\"criterion\":\"cargo test green\",\"command\":\"cargo test --workspace\"}]}\n```";
+        let v = parse_planner(text).unwrap();
+        assert_eq!(
+            v.criterion_checks,
+            Some(vec![factory_core::criterion::CriterionCheck {
+                criterion: "cargo test green".into(),
+                command: "cargo test --workspace".into(),
+            }])
+        );
+    }
+
+    #[test]
+    fn parse_planner_without_criterion_checks_is_none() {
+        // Backward compat: a verdict without the field parses exactly as
+        // before the field existed — the orchestrator executes zero checks.
+        let v = parse_planner(
+            "```json\n{\"status\":\"plan\",\"tier\":\"tier1\",\"summary\":\"s\",\
+             \"scope_paths\":[\"src/**\"],\"acceptance_criteria\":[\"green\"]}\n```",
+        )
+        .unwrap();
+        assert_eq!(v.criterion_checks, None);
+    }
+
+    #[test]
+    fn parse_planner_criterion_checks_malformed_fails() {
+        // An entry missing `command` is a verdict shape error like any
+        // other: the verdict contract is machine-checked, and the
+        // execution side never guesses a missing command.
+        assert!(matches!(
+            parse_planner(
+                "```json\n{\"status\":\"plan\",\"criterion_checks\":[{\"criterion\":\"x\"}]}\n```"
+            ),
             Err(RuntimeError::Parse(_))
         ));
     }

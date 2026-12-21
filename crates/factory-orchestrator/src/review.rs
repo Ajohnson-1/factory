@@ -33,8 +33,8 @@ use factory_verify::{consolidate, readiness, security_triggers, SecurityTrigger}
 
 use crate::flow::{
     agent_env, agent_mounts, allowlisted_egress, budget_exhausted, checkout_store_mounts,
-    escalate_budget, finding_line, llm_egress, parse_acceptance_criteria, read_prompt_file,
-    review_guide_mount, AGENT_TIMEOUT_SECS,
+    criterion_evidence_block, escalate_budget, finding_line, llm_egress, parse_acceptance_criteria,
+    read_prompt_file, review_guide_mount, AGENT_TIMEOUT_SECS,
 };
 use crate::flow::{Deps, FlowError, StepOutcome};
 use crate::worker::escalation_summary;
@@ -1153,6 +1153,11 @@ fn dispatch_round(
         roles: pending.iter().map(|(n, _)| n.clone()).collect(),
     };
     writeln!(out, "task {task_id}: {step:?}")?;
+    // Criterion evidence record (8A §3): the orchestrator-executed bound
+    // checks for this exact SHA, rendered beside the acceptance criteria;
+    // computed once per round (empty when the plan declares none — the
+    // prompt stays byte-identical to the pre-feature shape).
+    let criterion_evidence = criterion_evidence_block(store, task_id, sha, &plan.body)?;
     for (name, role) in pending {
         let attempt = store.next_attempt(task_id, &name)?;
         let run_id = format!("factory-task{task_id}-{name}-{attempt}");
@@ -1166,7 +1171,7 @@ fn dispatch_round(
             attempt,
             llm_endpoint,
         )?;
-        let prompt = reviewer_prompt(cfg, prompts_dir, role, plan, sha, tier)?;
+        let prompt = reviewer_prompt(cfg, prompts_dir, role, plan, sha, tier, &criterion_evidence)?;
         let store = store.clone();
         let traces = traces_dir.to_path_buf();
         let sha = sha.to_string();
@@ -1536,7 +1541,16 @@ pub fn spot_audit_pass(
         attempt,
         llm_endpoint,
     )?;
-    let prompt = reviewer_prompt(cfg, prompts_dir, role, &plan, sha, tier)?;
+    let criterion_evidence = criterion_evidence_block(store, task_id, sha, &plan.body)?;
+    let prompt = reviewer_prompt(
+        cfg,
+        prompts_dir,
+        role,
+        &plan,
+        sha,
+        tier,
+        &criterion_evidence,
+    )?;
     let interrupt_detail = serde_json::to_string(&InterruptReason::ProcessExit { code: None })?;
     let failure_detail = serde_json::to_string(&FailureKind::Agent)?;
     // Trace-redaction inventory: the repo's declared secret NAMES against
@@ -1632,7 +1646,10 @@ fn reviewer_launch(
 /// Role prompt + the orchestrator-owned constraint block: frozen sha,
 /// base branch, diff instruction, plan body/hash + acceptance criteria,
 /// tier, and the review-guide mount (contract §7 step 4). Constraints are
-/// handed over; authority never is.
+/// handed over; authority never is. `criterion_evidence` is the 8A §3
+/// criterion-evidence block for this exact SHA (empty when the plan
+/// declares no bound checks — the prompt then stays byte-identical to the
+/// pre-feature shape).
 fn reviewer_prompt(
     cfg: &RepoConfig,
     prompts_dir: &std::path::Path,
@@ -1640,6 +1657,7 @@ fn reviewer_prompt(
     plan: &PlanRow,
     sha: &str,
     tier: RiskTier,
+    criterion_evidence: &str,
 ) -> Result<String, FlowError> {
     let base = read_prompt_file(prompts_dir, role.prompt_file())?;
     let mut s = String::from("\n\n## Round constraints (orchestrator-owned)\n");
@@ -1666,6 +1684,13 @@ fn reviewer_prompt(
         for c in &criteria {
             s.push_str(&format!("- {c}\n"));
         }
+    }
+    // Criterion evidence record (8A §3): recorded results for this exact
+    // SHA, beside the criteria they verify. Empty block ⇒ nothing
+    // appended ⇒ the prompt is byte-identical to the pre-feature shape.
+    if !criterion_evidence.is_empty() {
+        s.push_str("\n## Criterion checks (orchestrator-executed evidence)\n");
+        s.push_str(criterion_evidence);
     }
     Ok(format!("{base}{s}"))
 }
@@ -3577,5 +3602,82 @@ secrets = []
             "the maintainability approval for THIS sha flips merge_ready"
         );
         tri_clean(&path);
+    }
+
+    #[test]
+    fn reviewer_prompt_criterion_evidence_is_appended_and_empty_is_byte_identical() {
+        use factory_core::repo::parse_registry;
+        let repos = parse_registry(TRI_REVIEWER_REGISTRY).expect("registry parses");
+        let cfg = repos.iter().find(|r| r.name == "demo").expect("demo entry");
+        // Temp role-prompt file: the base is the file content verbatim.
+        let dir = std::env::temp_dir().join(format!(
+            "factory-review-prompt-{}-criterion",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        std::fs::write(dir.join("correctness.md"), "ROLE TEXT\n").expect("role file");
+
+        // Hand-built body: exactly what `assemble_plan_md` emits with zero
+        // criterion checks, plus the plan row the prompt binds.
+        let body = "# T\n\n## Plan\n\nsum\n\n## Scope\n\n- `src/**`\n\n\
+                    ## Protected paths declared\n\n- none\n\n\
+                    ## Acceptance criteria\n\n- green\n";
+        let plan = PlanRow {
+            id: 1,
+            hash: "deadbeef".into(),
+            body: body.into(),
+            tier: "Tier2".into(),
+            scope_paths: vec![],
+            protected_path_decls: vec![],
+        };
+        let prompt = reviewer_prompt(
+            cfg,
+            &dir,
+            AgentRole::CorrectnessReviewer,
+            &plan,
+            "sha123",
+            RiskTier::Tier2,
+            "",
+        )
+        .expect("prompt");
+        // Byte-identical to the pre-feature prompt: base + the
+        // orchestrator constraint block + the plan + the criteria, and
+        // nothing else. This pin IS the backward-compat guarantee: a plan
+        // without declared checks produces today's prompt, byte for byte.
+        let expected = format!(
+            // The base file ends `\n`; the constraint block starts `\n\n` —
+            // three newlines between them is the exact pre-feature shape.
+            "ROLE TEXT\n\n\n## Round constraints (orchestrator-owned)\n\
+             - frozen head SHA: `sha123` — `/work` is checked out at exactly this commit.\n\
+             - judge `git diff master...sha123` plus full-file reads of every touched file.\n\
+             - the verdict MUST echo `head_sha` = `sha123`; a verdict citing anything else is discarded (8A §1.4).\n\
+             - `/work` is READ-ONLY: review changes nothing, commits nothing.\n\
+             - the review guide is mounted read-only at `/review-guide`; apply its README path map and name the docs applied, or write `no area doc matched` in the summary.\n\
+             - tier: `Tier2`.\n\
+             \n## Approved plan (hash `deadbeef`)\n\n{body}\n\
+             \n## Acceptance criteria\n\n- green\n"
+        );
+        assert_eq!(prompt, expected);
+
+        // With evidence, the section appends after everything else,
+        // verbatim: the relation pins placement without re-pinning the
+        // base bytes a second time.
+        let evidence = "- green\n  check: cargo test\n  recorded: PASS (exit 0)\n";
+        let with = reviewer_prompt(
+            cfg,
+            &dir,
+            AgentRole::CorrectnessReviewer,
+            &plan,
+            "sha123",
+            RiskTier::Tier2,
+            evidence,
+        )
+        .expect("prompt with evidence");
+        assert_eq!(
+            with,
+            format!("{prompt}\n## Criterion checks (orchestrator-executed evidence)\n{evidence}")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
