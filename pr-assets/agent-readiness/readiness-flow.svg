@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="640" viewBox="0 0 980 640" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#444"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="980" height="640" fill="#ffffff"/>
+  <text x="490" y="34" text-anchor="middle" font-size="20" font-weight="bold" fill="#111">Agent-readiness score (gap P2.8): compute · pin · surface · drift-gate</text>
+
+  <!-- sources -->
+  <rect x="40" y="70" width="270" height="86" rx="8" fill="#eef4ff" stroke="#3b6fd4"/>
+  <text x="175" y="96" text-anchor="middle" font-size="14" font-weight="bold" fill="#1b3c78">config/repos.toml</text>
+  <text x="175" y="118" text-anchor="middle" font-size="12" fill="#333">registry: checks, required_checks,</text>
+  <text x="175" y="136" text-anchor="middle" font-size="12" fill="#333">runner_image, is_factory</text>
+
+  <rect x="670" y="70" width="270" height="86" rx="8" fill="#eef4ff" stroke="#3b6fd4"/>
+  <text x="805" y="96" text-anchor="middle" font-size="14" font-weight="bold" fill="#1b3c78">repo facts (IO, caller-gathered)</text>
+  <text x="805" y="118" text-anchor="middle" font-size="12" fill="#333">docs/onboarding/&lt;name&gt;.md</text>
+  <text x="805" y="136" text-anchor="middle" font-size="12" fill="#333">images/runner-*/Dockerfile</text>
+
+  <!-- scorer -->
+  <rect x="300" y="210" width="380" height="96" rx="8" fill="#fff3e0" stroke="#e08a1e"/>
+  <text x="490" y="238" text-anchor="middle" font-size="15" font-weight="bold" fill="#8a5200">factory-core agent_readiness::score</text>
+  <text x="490" y="262" text-anchor="middle" font-size="12" fill="#333">4 axes: checks · required_checks · runner · docs</text>
+  <text x="490" y="282" text-anchor="middle" font-size="12" fill="#333">points = count of true axes (0..=4) — one pure scorer</text>
+
+  <line x1="175" y1="156" x2="410" y2="210" stroke="#444" marker-end="url(#arrow)"/>
+  <line x1="805" y1="156" x2="570" y2="210" stroke="#444" marker-end="url(#arrow)"/>
+
+  <!-- surfaces -->
+  <rect x="40" y="372" width="260" height="96" rx="8" fill="#e9f7ef" stroke="#2e9e5b"/>
+  <text x="170" y="398" text-anchor="middle" font-size="14" font-weight="bold" fill="#1c6b3c">factory readiness</text>
+  <text x="170" y="420" text-anchor="middle" font-size="12" fill="#333">pin: table + diff vs baseline</text>
+  <text x="170" y="438" text-anchor="middle" font-size="12" fill="#333">writes eval/readiness.json</text>
+  <text x="170" y="456" text-anchor="middle" font-size="11" fill="#666">(deliberate human act, then commit)</text>
+
+  <rect x="360" y="372" width="260" height="96" rx="8" fill="#fdeaea" stroke="#d05050"/>
+  <text x="490" y="398" text-anchor="middle" font-size="14" font-weight="bold" fill="#9c2b2b">factory readiness --check</text>
+  <text x="490" y="420" text-anchor="middle" font-size="12" fill="#333">gate: DEGRADED / UNPINNED /</text>
+  <text x="490" y="438" text-anchor="middle" font-size="12" fill="#333">STALE -&gt; exit 1; IMPROVED ok</text>
+  <text x="490" y="456" text-anchor="middle" font-size="11" fill="#666">read-only</text>
+
+  <rect x="680" y="372" width="260" height="96" rx="8" fill="#f0eefb" stroke="#7a5fd0"/>
+  <text x="810" y="398" text-anchor="middle" font-size="14" font-weight="bold" fill="#4a3799">factory status</text>
+  <text x="810" y="420" text-anchor="middle" font-size="12" fill="#333">readiness: &lt;repo&gt; n/4</text>
+  <text x="810" y="438" text-anchor="middle" font-size="12" fill="#333">(pinned m/4) DEGRADED</text>
+  <text x="810" y="456" text-anchor="middle" font-size="11" fill="#666">display-only, never fails</text>
+
+  <line x1="410" y1="306" x2="200" y2="372" stroke="#444" marker-end="url(#arrow)"/>
+  <line x1="490" y1="306" x2="490" y2="372" stroke="#444" marker-end="url(#arrow)"/>
+  <line x1="570" y1="306" x2="780" y2="372" stroke="#444" marker-end="url(#arrow)"/>
+
+  <!-- baseline -->
+  <rect x="40" y="520" width="260" height="70" rx="8" fill="#fdf6d8" stroke="#c9a227"/>
+  <text x="170" y="548" text-anchor="middle" font-size="14" font-weight="bold" fill="#7a6410">eval/readiness.json</text>
+  <text x="170" y="570" text-anchor="middle" font-size="12" fill="#333">committed pinned baseline (trend = git history)</text>
+
+  <line x1="170" y1="468" x2="170" y2="520" stroke="#444" marker-end="url(#arrow)"/>
+  <line x1="300" y1="540" x2="420" y2="468" stroke="#444" marker-end="url(#arrow)"/>
+
+  <!-- eval wiring -->
+  <rect x="360" y="520" width="580" height="70" rx="8" fill="#f5f5f5" stroke="#888"/>
+  <text x="650" y="546" text-anchor="middle" font-size="13" font-weight="bold" fill="#333">make eval — env step 6: docker run --rm -v $PWD:$PWD factory:local readiness --check</text>
+  <text x="650" y="568" text-anchor="middle" font-size="12" fill="#333">single scorer through the factory binary — no Python reimplementation; SKIPs honestly</text>
+  <text x="650" y="584" text-anchor="middle" font-size="12" fill="#333">when factory:local / docker socket is absent</text>
+  <line x1="490" y1="468" x2="560" y2="520" stroke="#444" marker-end="url(#arrow)"/>
+</svg>
