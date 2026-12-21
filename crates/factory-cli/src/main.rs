@@ -2499,6 +2499,7 @@ mod tests {
             drift_warn_threshold: None,
             spot_audit_every: None,
             deploy: None,
+            models: None,
         };
         let repos = [cfg.clone()];
         let sha = "abcdef0123456789abcdef0123456789abcdef01";
@@ -3678,6 +3679,24 @@ secrets = ["SPEC_REPO_TOKEN"]
                 "exp:plan",
             )
             .expect("record");
+        // G12: a finished run's wall clock rides the export as a JSON
+        // number; a run never finished as null (unknown, never zero).
+        store
+            .start_run(id, "factory-task1-implementer-1", 1, "implementer")
+            .expect("start run");
+        store
+            .finish_run(
+                "factory-task1-implementer-1",
+                factory_store::RunStatusName::Completed,
+                None,
+                None,
+                Some(10),
+                Some(1),
+            )
+            .expect("finish run");
+        store
+            .start_run(id, "factory-task1-implementer-2", 2, "implementer")
+            .expect("start unfinished run");
         // G2 alignment export contract: findings ship with the human
         // reclassification stamp. Insert two, reclassify one to
         // false_positive; the export must carry the actor (and null for
@@ -3759,6 +3778,18 @@ secrets = ["SPEC_REPO_TOKEN"]
                 lines[0]
             );
         }
+        let runs0 = lines[0]["runs"].as_array().expect("runs array");
+        assert_eq!(runs0.len(), 2, "finished AND running rows export");
+        assert!(
+            runs0[0]["duration_secs"].is_number(),
+            "finished run carries its wall clock: {}",
+            runs0[0]
+        );
+        assert!(
+            runs0[1]["duration_secs"].is_null(),
+            "unfinished run's duration is null, never 0: {}",
+            runs0[1]
+        );
         // G2: the reclassification stamp ships — null on the untouched
         // row, the human actor on the reclassified one, with `class`
         // overwritten in place (the seed reads exactly this key).
