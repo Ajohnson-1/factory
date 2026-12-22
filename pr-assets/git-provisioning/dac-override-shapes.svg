@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 470" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+  <rect x="0" y="0" width="780" height="470" fill="#0d1117"/>
+  <text x="390" y="34" fill="#c9d1d9" font-size="19" font-weight="700" text-anchor="middle">Git-provisioning wall — task 74 fix</text>
+  <text x="390" y="54" fill="#8b949e" font-size="12.5" text-anchor="middle">CAP_DAC_OVERRIDE retained on the implementer launch shape only</text>
+
+  <!-- implementer panel -->
+  <rect x="24" y="70" width="356" height="226" rx="8" fill="#161b22" stroke="#3fb950" stroke-width="1.5"/>
+  <text x="44" y="98" fill="#3fb950" font-size="14.5" font-weight="700">Implementer shape</text>
+  <text x="44" y="116" fill="#8b949e" font-size="11.5" font-family="ui-monospace,monospace">worktree_readonly = false</text>
+  <line x1="44" y1="126" x2="360" y2="126" stroke="#30363d"/>
+  <text x="44" y="150" fill="#c9d1d9" font-size="12.5" font-family="ui-monospace,monospace">--cap-drop ALL  --cap-add DAC_OVERRIDE</text>
+  <text x="44" y="176" fill="#c9d1d9" font-size="12.5" font-family="ui-monospace,monospace">CapEff = 0x2</text>
+  <text x="44" y="206" fill="#3fb950" font-size="13">/work  WRITABLE  ✓</text>
+  <text x="44" y="232" fill="#3fb950" font-size="13">git add + commit  exit 0  ✓</text>
+  <text x="44" y="266" fill="#8b949e" font-size="11.5">agent commits its own work in</text>
+  <text x="44" y="282" fill="#8b949e" font-size="11.5">its userns-owned worktree</text>
+
+  <!-- readonly panel -->
+  <rect x="400" y="70" width="356" height="226" rx="8" fill="#161b22" stroke="#f85149" stroke-width="1.5"/>
+  <text x="420" y="98" fill="#f85149" font-size="14.5" font-weight="700">Planner / reviewer shape</text>
+  <text x="420" y="116" fill="#8b949e" font-size="11.5" font-family="ui-monospace,monospace">worktree_readonly = true</text>
+  <line x1="420" y1="126" x2="736" y2="126" stroke="#30363d"/>
+  <text x="420" y="150" fill="#c9d1d9" font-size="12.5" font-family="ui-monospace,monospace">--cap-drop ALL   (no cap-add)</text>
+  <text x="420" y="176" fill="#c9d1d9" font-size="12.5" font-family="ui-monospace,monospace">CapEff = 0x0</text>
+  <text x="420" y="206" fill="#f85149" font-size="13">/work  DENIED  ✗   (the wall)</text>
+  <text x="420" y="232" fill="#f85149" font-size="13">git commit  exit 128  ✗</text>
+  <text x="420" y="266" fill="#8b949e" font-size="11.5">never writes the worktree —</text>
+  <text x="420" y="282" fill="#8b949e" font-size="11.5">keeps the full capability drop</text>
+
+  <!-- invariants band -->
+  <rect x="24" y="316" width="732" height="132" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="44" y="344" fill="#58a6ff" font-size="14" font-weight="700">Invariants preserved — scripts/git_provisioning_probe.sh (6/6 PASS)</text>
+  <line x1="44" y1="354" x2="736" y2="354" stroke="#30363d"/>
+  <text x="44" y="378" fill="#c9d1d9" font-size="12.5">:ro mounts stay :ro — MS_RDONLY is enforced at the mount layer, a capability does not override it</text>
+  <text x="44" y="402" fill="#c9d1d9" font-size="12.5">hardlink .git/config → RW subtree: BLOCKED — protected_hardlinks keys off ownership/CAP_FOWNER,</text>
+  <text x="60" y="420" fill="#c9d1d9" font-size="12.5">which DAC_OVERRIDE does not grant, so the RO git base cannot be rewritten through a hardlink</text>
+  <text x="44" y="442" fill="#c9d1d9" font-size="12.5">negative control (no --cap-add) still hits the wall — the cap, not the shape, grants the fix</text>
+</svg>

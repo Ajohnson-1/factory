@@ -66,6 +66,17 @@ any agent's or reviewer's verdict, and `factory-verify` rejects a policy-violati
   only skill content in a container is the daemon-chosen bind plus its orchestrator-owned prompt block.
 - Exactly one container per task at a time; the container is **removed on terminal state**. Cancellation keeps the
   worktree (human may want the diff) and deletes the container (12A §8).
+- **Capability shape (task 74, 2026-12-22):** every launch drops the full default capability set
+  (`--cap-drop ALL`) and refuses setuid escalation (`no-new-privileges`). The one exception is the
+  **implementer shape** (writable worktree, `worktree_readonly == false`): it additionally retains
+  `CAP_DAC_OVERRIDE` (`--cap-add DAC_OVERRIDE`), because the worktree is owned by the host checkout uid while the
+  container runs under userns-remap (container uid 0 ↔ host uid 100000+) with CapEff=0 — without the cap the kernel
+  DAC-denies every write and the implementer cannot `git commit` its own work (the git-provisioning wall). The cap
+  relaxes uid checks only *within* the mount set the spec already declares: `:ro` mounts keep their `:ro` suffix
+  (MS_RDONLY is enforced at the mount layer; a capability does not override it) and unmounted host paths stay
+  unreachable. Planner/reviewer/diagnosis launches (`worktree_readonly == true`) never write the worktree and keep
+  the full drop. `scripts/git_provisioning_probe.sh` is the host-side probe (CapEff diagnostic, in-container
+  `git commit`, `:ro`-write denial, hardlink block, no-cap negative control).
 - Reviewer containers get `NetworkPolicy::None` or `GithubOnly` per role (reviewers need the repo content only —
   the worktree at the frozen SHA is already mounted); implementers get `GithubOnly`.
 - **Deviation (M4 as landed):** every agent role — reviewers included — runs against a **remote model endpoint**
@@ -144,7 +155,16 @@ and the scoped per-`[[repos]]`-entry selection are pinned by `scripts/test_check
   (nlink > 1) or is hardlinkable by container root under
   `protected_hardlinks` (owner euid 0, or the applicable permission
   class grants euid 0 read+write — `--cap-drop ALL` removes
-  CAP_FOWNER). Operator fix: chown the config to a non-root user
+  CAP_FOWNER). **Capability-aware (task 74, 2026-12-22):** the
+  implementer shape retains `CAP_DAC_OVERRIDE` (§3), which grants
+  read+write access to every mounted path but *not* `CAP_FOWNER`;
+  `protected_hardlinks` keys off ownership/CAP_FOWNER rather than mere
+  r+w access, so DAC_OVERRIDE does not re-open the write-through
+  hardlink path. The guard's mode-bit pre-check stays sound and the
+  kernel stays the runtime backstop — verified empirically (the config
+  hardlink into an RW subtree stays blocked and `:ro` writes stay
+  denied; `scripts/git_provisioning_probe.sh`). Operator fix: chown
+  the config to a non-root user
   without other-write (e.g. mode 0640). Daemon git additionally
   validates `GIT_DIR`/`GIT_COMMON_DIR` against the registry checkout
   threaded through `factory-git` (a rewritten `commondir` fails
