@@ -76,6 +76,13 @@ jobs:
           # its sibling base registry (/tmp/base_repos.toml) automatically.
           python3 /tmp/judge_base.py
       - name: cargo fmt + clippy + test — CI reproduces locally
+        # The pinned slim base ships no git, but the local gate runs on
+        # factory-runner-rust:local — this exact base plus git,
+        # ca-certificates, ripgrep, and python3 (images/runner-rust/Dockerfile).
+        # Git-dependent tests (confirm_fixture in factory-orchestrator builds a
+        # bare remote, clone, and worktree) pass locally but failed here on every
+        # PR touching these five crates. Install the runner's tooling so CI truly
+        # reproduces the local gate instead of drifting from it.
         run: |
           docker run --rm -v "$PWD":/work -w /work rust:1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc \
-            bash -c "cargo test -p factory-exec -p factory-verify -p factory-core -p factory-orchestrator -p factory-cli"
+            bash -c "apt-get update && apt-get install -y --no-install-recommends git ca-certificates ripgrep python3 && cargo test -p factory-exec -p factory-verify -p factory-core -p factory-orchestrator -p factory-cli"
