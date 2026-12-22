@@ -13,7 +13,7 @@ pub mod gateway;
 
 pub use bridge::{run_bridge, Bridge};
 pub use client::DiscordClient;
-pub use config::BridgeConfig;
+pub use config::{BridgeConfig, Permission};
 
 #[derive(Debug, thiserror::Error)]
 pub enum BridgeError {

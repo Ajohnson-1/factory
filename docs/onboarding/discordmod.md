@@ -202,10 +202,13 @@ controls, not just code.
 
 **Judge rides the same endpoint (M5):** the factory's operator-side dataset judge
 (`scripts/judge_openjev.py`, run via `make judge`) posts task-record digests to the
-live OpenJev decision model over omlx `/v1/systemone` (LAN host 192.168.0.126:8088 —
+live OpenJev decision model over omlx `/v1/systemone` (LAN host 192.168.0.7:8088 —
 a host fact like the notes above, §5/§7 item 7), so the judge takes `--base-url`
 instead of hardcoding topology, and its one-shot container runs with `--network=host`.
 The scores it writes (`eval/judge-report-*.tsv`) are operator-side and informational
 only: they never gate a factory run. The laya-era judge (`scripts/judge_laya.py`,
 fallback risk×10 mapping) was retired 2026-12-08; typed score/choice questions
-replaced it.
+replaced it. Every report pins the instrument — `model`,
+`instructions_sha` (sha256 of the rubric text + questions), and
+`rubric_version` columns — so scores are never compared across silent
+instrument changes; comparisons across different pins are invalid (gap G6).
