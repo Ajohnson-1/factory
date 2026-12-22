@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 680" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#444444"/>
+    </marker>
+  </defs>
+  <rect width="1040" height="680" fill="#ffffff"/>
+  <text x="520" y="34" text-anchor="middle" font-size="20" font-weight="bold" fill="#111111">G9 — sampled production-traffic judging tranche</text>
+  <text x="520" y="58" text-anchor="middle" font-size="13" fill="#555555">the weekly factory-eval loop exports the live corpus, samples a fraction (default 5%, course 1-10% band), judges the sample through the FIXED instrument</text>
+
+  <!-- row 1: loop -> scan -> export -> sample -->
+  <rect x="30" y="110" width="210" height="96" rx="8" fill="#f2f2f2" stroke="#888888"/>
+  <text x="135" y="136" text-anchor="middle" font-size="14" font-weight="bold" fill="#333333">compose factory-eval</text>
+  <text x="135" y="156" text-anchor="middle" font-size="11" fill="#333333">weekly loop · set +e</text>
+  <text x="135" y="172" text-anchor="middle" font-size="11" fill="#333333">sleep 604800 · bash -c</text>
+  <text x="135" y="188" text-anchor="middle" font-size="11" fill="#333333">factory:local image</text>
+
+  <rect x="290" y="110" width="210" height="96" rx="8" fill="#eef4ff" stroke="#3b6fd4"/>
+  <text x="395" y="136" text-anchor="middle" font-size="14" font-weight="bold" fill="#1a3c8f">drift scan</text>
+  <text x="395" y="156" text-anchor="middle" font-size="11" fill="#333333">run_eval.py all</text>
+  <text x="395" y="172" text-anchor="middle" font-size="11" fill="#333333">(byte-identical block,</text>
+  <text x="395" y="188" text-anchor="middle" font-size="11" fill="#333333">unchanged this task)</text>
+
+  <rect x="550" y="110" width="210" height="96" rx="8" fill="#eef4ff" stroke="#3b6fd4"/>
+  <text x="655" y="136" text-anchor="middle" font-size="14" font-weight="bold" fill="#1a3c8f">factory export laya</text>
+  <text x="655" y="156" text-anchor="middle" font-size="11" fill="#333333">live event DB via</text>
+  <text x="655" y="172" text-anchor="middle" font-size="11" fill="#333333">factory-home volume</text>
+  <text x="655" y="188" text-anchor="middle" font-size="11" fill="#333333">eval/tranche-&lt;stamp&gt;.jsonl</text>
+
+  <rect x="810" y="110" width="210" height="96" rx="8" fill="#eef4ff" stroke="#3b6fd4"/>
+  <text x="915" y="136" text-anchor="middle" font-size="14" font-weight="bold" fill="#1a3c8f">prod_tranche.py</text>
+  <text x="915" y="156" text-anchor="middle" font-size="11" fill="#333333">seeded sample, sorted ids</text>
+  <text x="915" y="172" text-anchor="middle" font-size="11" fill="#333333">k = max(1, ceil(f·N))</text>
+  <text x="915" y="188" text-anchor="middle" font-size="11" fill="#333333">f default 0.05 · &lt;stem&gt;.sampled.jsonl</text>
+
+  <line x1="240" y1="158" x2="286" y2="158" stroke="#444444" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="500" y1="158" x2="546" y2="158" stroke="#444444" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="523" y="148" text-anchor="middle" font-size="10" fill="#666666">PASS or FAIL</text>
+  <line x1="760" y1="158" x2="806" y2="158" stroke="#444444" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="783" y="148" text-anchor="middle" font-size="10" fill="#666666">rc=0</text>
+
+  <!-- row 2: judge -> artifacts -> logs (snake, right to left) -->
+  <line x1="915" y1="206" x2="915" y2="322" stroke="#444444" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="925" y="270" font-size="10" fill="#666666">k tasks</text>
+
+  <rect x="810" y="326" width="210" height="96" rx="8" fill="#fff7e6" stroke="#d4830a"/>
+  <text x="915" y="352" text-anchor="middle" font-size="14" font-weight="bold" fill="#7a4a00">judge_openjev.py</text>
+  <text x="915" y="372" text-anchor="middle" font-size="11" fill="#333333">SUBPROCESS — run, never</text>
+  <text x="915" y="388" text-anchor="middle" font-size="11" fill="#333333">reimplemented · FIXED</text>
+  <text x="915" y="404" text-anchor="middle" font-size="11" fill="#333333">instrument (pinned) · --report</text>
+
+  <rect x="550" y="326" width="210" height="96" rx="8" fill="#edf9ee" stroke="#2e9e4f"/>
+  <text x="655" y="352" text-anchor="middle" font-size="14" font-weight="bold" fill="#1c6b35">artifacts</text>
+  <text x="655" y="372" text-anchor="middle" font-size="11" fill="#333333">eval/prod-report-&lt;stamp&gt;.tsv</text>
+  <text x="655" y="388" text-anchor="middle" font-size="11" fill="#333333">eval/prod-tranche-summary.tsv</text>
+  <text x="655" y="404" text-anchor="middle" font-size="11" fill="#333333">append-only · one row per tranche</text>
+
+  <rect x="290" y="326" width="210" height="96" rx="8" fill="#edf9ee" stroke="#2e9e4f"/>
+  <text x="395" y="352" text-anchor="middle" font-size="14" font-weight="bold" fill="#1c6b35">docker compose logs</text>
+  <text x="395" y="372" text-anchor="middle" font-size="11" fill="#333333">prod-tranche: summary line</text>
+  <text x="395" y="388" text-anchor="middle" font-size="11" fill="#333333">tranche PASS /</text>
+  <text x="395" y="404" text-anchor="middle" font-size="11" fill="#333333">FACTORY-PROD-TRANCHE FAIL</text>
+
+  <line x1="810" y1="374" x2="764" y2="374" stroke="#444444" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="787" y="364" text-anchor="middle" font-size="10" fill="#666666">rc=0</text>
+  <line x1="550" y1="374" x2="504" y2="374" stroke="#444444" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- row 3: fail-soft + edges -->
+  <rect x="30" y="470" width="990" height="120" rx="8" fill="#fafafa" stroke="#999999" stroke-dasharray="6 4"/>
+  <text x="525" y="496" text-anchor="middle" font-size="13" font-weight="bold" fill="#555555">fail-soft &amp; edges — the loop never dies (set +e above)</text>
+  <text x="525" y="520" text-anchor="middle" font-size="11" fill="#444444">scan FAIL → FACTORY-EVAL FAIL marker, loop continues · export rc≠0 → FACTORY-PROD-TRANCHE FAIL (DB unreadable / image stale)</text>
+  <text x="525" y="540" text-anchor="middle" font-size="11" fill="#444444">judge rc≠0 (endpoint down) → exit code propagated, no summary row · fraction ≤0 or &gt;1 → exit 2 before any judge call · out-of-band fraction warns, respected</text>
+  <text x="525" y="560" text-anchor="middle" font-size="11" fill="#444444">N=0 (fresh deploy) → no judge call, zero summary row, “nothing to judge” line, exit 0 · same-day re-runs reproduce the sample (seed = day + fraction)</text>
+
+  <text x="520" y="630" text-anchor="middle" font-size="12" fill="#777777">scripts/prod_tranche.py · scripts/judge_openjev.py --report (output path only) · compose.yaml factory-eval · make prod-tranche · tests: scripts/test_prod_tranche.py</text>
+  <text x="520" y="652" text-anchor="middle" font-size="11" fill="#999999">course anchor M6: sample 1-10% of traffic for judges, humans read flagged + random — the summary TSV is the diff-over-time failure-mode surface</text>
+</svg>

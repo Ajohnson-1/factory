@@ -103,6 +103,49 @@ Stale-input cases, each with its determined outcome:
 | `PlanApproved` for plan version `v`, then head moved outside declared scope | `plan_approved_for_head=false` (§4) | **false** |
 | Tier 3 task, security findings posted, human was *shown* them but never acknowledged | `pending_security_escalations ≥ 1` | **false** (§5) |
 
+Criterion satisfaction is recorded beside this predicate but never consumes
+it — the orchestrator-executed evidence record is described in *Criterion
+evidence record* below; `MergeReadiness` carries no criterion input.
+
+### Criterion evidence record
+
+Acceptance criteria are prose judged by reviewers (§1 step 3); this record
+binds the machine-checkable subset to commands the orchestrator itself
+executes, closing the gap without touching the predicate above.
+
+- **Binding** — the planner may carry `criterion_checks` in its verdict
+  (`factory_core::criterion::CriterionCheck`): an acceptance criterion
+  copied verbatim + one deterministic command. A verdict without the field
+  parses exactly as before; a malformed entry (missing `criterion`/`command`)
+  fails the verdict parse like any shape error.
+- **Approval coverage** — bindings render into the hash-bound plan body
+  (`## Criterion checks` section, `assemble_plan_md`): approving a plan
+  version approves the exact commands that run (the same carrier logic as
+  the protected-path decls, §4). Zero valid entries ⇒ no section ⇒ the body
+  is byte-identical to the no-checks assembly.
+- **Execution** — after every deterministic gate (scope drift §4, protected
+  paths 11A §3, pre-push secrets) and immediately before the push,
+  `drive_implementation` runs each bound check in the repo's check sandbox
+  (env allowlist, no credential, registry-only egress, `CHECK_TIMEOUT_SECS`
+  argv bound) against the pre-push head — the exact SHA the push carries.
+- **Record** — results store per `(task, head, criterion)`
+  (`criterion_checks` table, `factory-store`): `pass`/`fail`/`error` + exit
+  code + output tail + `ran_at`; latest-wins upsert, re-run on every drive
+  (12A replay idempotent — an observation, not an event; no migration).
+- **Binding validation** — a check whose trimmed criterion text matches no
+  acceptance criterion, or whose command is empty/multi-line, is dropped
+  with a warning: the body keeps the approved words; the execution side
+  judges binding (the visuals-claims pattern).
+- **Consumers** — reviewer prompts render the record for the exact SHA
+  under review; a declared-but-unrecorded check renders an explicit "no
+  orchestrator record for this SHA" line (blindness is announced, never
+  dressed as satisfaction). `factory status` prints the per-head summary.
+- **`merge_ready` does not consume this record in this slice.** Gating merge
+  on criterion satisfaction is a deferred human policy decision (what does
+  satisfaction mean for prose criteria without commands?). Failing or
+  unbound checks change no state: no escalation, no push refusal, no
+  fix-batch feeding — instrument, not gate (§4 M6 P2 precedent).
+
 ## 4. Scope drift
 
 The approved plan is `PlanVersion { id, task_id, hash, body_markdown, tier, scope_paths, protected_path_decls,
@@ -188,9 +231,12 @@ data deletion, protected paths).
 Tier gates (v0 §9, mechanically checked per §3/§5): Tier 1 = deterministic checks + one agent reviewer;
 Tier 2 = full plan + all reviewers; Tier 3 = full plan with explicit rollback + all reviewers + §5 acknowledgment +
 human merge after reading the diff. The reviewer set per repo is registry data (`config/repos.toml`); the reviewer
-domains are `correctness` | `security` | `maintainability` (M5 P1: the maintainability reviewer joins the set —
-Tier 1 runs only the registry's first domain, Tier 2/3 run all of them); `required` means "must have approved this
-exact SHA" inside `reviewers_approved_head`.
+domains are `correctness` | `security` | `maintainability` | `user-testing` (M5 P1: the maintainability reviewer
+joins the set; P1.3: the user-testing validator joins as a registry opt-in per entry — discordmod first — builds
+the app at the frozen head and drives its real interface without reading source, and the §3 unavailable-reviewer
+semantics apply to it like every other domain: a missing verdict is not an approval). Tier 1 runs only the
+registry's first domain, Tier 2/3 run all of them); `required` means "must have approved this exact SHA"
+inside `reviewers_approved_head`.
 
 ## 7. Human comments in the round budget
 

@@ -16,6 +16,7 @@
 //! - budgets checked on every usage-bearing event; exhaustion spends the
 //!   reserved cleanup budget to post the escalation summary, never more.
 
+pub mod cleanup;
 pub mod flow;
 pub mod review;
 pub mod worker;
