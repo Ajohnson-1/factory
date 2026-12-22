@@ -122,13 +122,24 @@ pub enum TaskEvent {
     },
     /// Post-merge outcome sensing (docs/specs/12A §2, M5 P2): a revert,
     /// follow-up fix, or CI regression on the PR's touched files, observed
-    /// within the repo's `outcome_watch_days` window. The only event legal
-    /// on a terminal state: a no-op self-transition from `Merged` — it
-    /// feeds the Laya outcome labels and never un-closes the task.
-    /// Dedup: [`outcome_dedup_key`], one observation per observed SHA.
+    /// within the repo's `outcome_watch_days` window. One of the two
+    /// Merged-only no-ops (with [`FollowUpProposed`]): a no-op
+    /// self-transition from `Merged` — it feeds the Laya outcome labels and
+    /// never un-closes the task. Dedup: [`outcome_dedup_key`], one
+    /// observation per observed SHA.
     OutcomeRegression {
         observed_sha: String,
         summary: String,
+    },
+    /// The outcome loop's actuator record (gap 11's first closed loop): a
+    /// human ran `factory followup` on this regressed task and the drafted
+    /// proposal became task `followup_task_id`. Like `OutcomeRegression`, a
+    /// Merged-only no-op self-transition — the regressed row stays terminal,
+    /// never un-closed; the follow-up rides as its own task through the
+    /// existing pipeline. Dedup `followup:{task_id}` (one proposal per
+    /// regressed task), enforced by the existing UNIQUE(dedup_key) index.
+    FollowUpProposed {
+        followup_task_id: u64,
     },
     /// Legal from every non-terminal state.
     CancelRequested,
@@ -222,5 +233,17 @@ mod tests {
     #[test]
     fn outcome_dedup_key_is_task_scoped_per_observed_sha() {
         assert_eq!(outcome_dedup_key(42, "cafe1234"), "outcome:42:cafe1234");
+    }
+
+    #[test]
+    fn follow_up_proposed_serde_roundtrip() {
+        let e = TaskEvent::FollowUpProposed {
+            followup_task_id: 99,
+        };
+        let json = serde_json::to_value(&e).expect("serializes");
+        assert_eq!(json["type"], "follow_up_proposed");
+        assert_eq!(json["followup_task_id"], 99);
+        let back: TaskEvent = serde_json::from_value(json).expect("deserializes");
+        assert_eq!(back, e);
     }
 }

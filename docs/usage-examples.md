@@ -266,7 +266,12 @@ named `waiting:` fields of the `merge_ready` predicate.
 Footer aggregates:
 
 - `outcome:` merged tasks with a post-merge regression label (7-day watch;
-  `Merged` is terminal — labels ride `factory export laya`, no verb reopens them)
+  `Merged` is terminal — labels ride `factory export laya`, no verb reopens
+  them). The loop closes through the follow-up verbs: `factory followups`
+  lists regressed-but-unproposed tasks with the drafted prompt;
+  `factory followup <task>` commits that draft as a new task in the same repo
+  (the daemon plans it; plan approval and the merge gate still apply) and
+  records `FollowUpProposed` on the regressed row
 - `drift:` per-repo planner scope-drift rate — the lever is tightening scope
   **at the first approve** (the `DRIFT-WARN` line prints beside the approval
   once the daemon runs a post-M6-P2 image)
