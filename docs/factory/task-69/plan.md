@@ -1,4 +1,4 @@
-<!-- factory task 69 · plan-hash e0f94af7671be591439a3cef7dff3320dba113ec9b4ae86b3b6b1960cb3a994a · tier Tier3 -->
+<!-- factory task 69 · plan-hash 1fb14ccd969389f6293ca71a32a037925c3f67335174027d48f00949a8e572e6 · tier Tier3 -->
 
 # Add yolo-mode plan auto-approval and silent Discord packets
 
@@ -112,4 +112,10 @@ Trilium context applied: omp-memory raw_memories.md (2026-12-16 session — yolo
 - config/repos.toml ships [settings] yolo_mode = true with the owner-directive comment; no security-ack or human-merge path is modified.
 - crates/factory-discord/src/diagram.rs header carries no authoring-process NOTE and reads (14A §3).
 - PR body contains a `Protected paths:` marker followed by all five declared patterns: config/repos.toml, docs/specs/**, crates/factory-core/**, crates/factory-orchestrator/**, crates/factory-store/** (required by scripts/check_pr_policy.py).
+
+## Scope extension (approved drift)
+
+- `crates/factory-store/src/settings.rs`
+- `pr-assets/yolo-packets/yolo-packets.svg`
+- `skills/factory/SKILL.md`
 
