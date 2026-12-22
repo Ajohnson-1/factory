@@ -621,17 +621,42 @@ pub fn docker_args(spec: &TaskSpec) -> Vec<String> {
         "--rm".into(),
         "--cap-drop".into(),
         "ALL".into(),
-        "--security-opt".into(),
-        "no-new-privileges:true".into(),
-        "--memory".into(),
-        "8g".into(),
-        "--cpus".into(),
-        "4".into(),
-        "--pids-limit".into(),
-        "1024".into(),
-        "--name".into(),
-        spec.container_name.clone(),
     ];
+    // Implementer shape (writable worktree; task 74 / 2026-12-22): the
+    // agent must be able to `git commit` inside its own worktree, but the
+    // worktree is owned by the host checkout uid while the container runs
+    // under userns-remap with CapEff=0, so the kernel DAC-denies every
+    // write (the git-provisioning wall). Retaining CAP_DAC_OVERRIDE
+    // restores write access to the mount set the spec already declares;
+    // it relaxes uid checks WITHIN those mounts and nothing else — :ro
+    // mounts keep their :ro suffix (MS_RDONLY is enforced at the mount
+    // layer; capabilities do not override it) and unmounted host paths
+    // stay unreachable. The hardlink guard below is unaffected:
+    // protected_hardlinks keys off ownership/CAP_FOWNER, which
+    // DAC_OVERRIDE does not grant (verified empirically 2026-12-22:
+    // /work writable, :ro writes denied, config hardlink blocked).
+    // Planner/reviewer/diagnosis launches (worktree_readonly) keep the
+    // full drop — they never write the worktree.
+    if !spec.worktree_readonly {
+        args.push("--cap-add".into());
+        args.push("DAC_OVERRIDE".into());
+    }
+    args.extend(
+        [
+            "--security-opt",
+            "no-new-privileges:true",
+            "--memory",
+            "8g",
+            "--cpus",
+            "4",
+            "--pids-limit",
+            "1024",
+            "--name",
+        ]
+        .into_iter()
+        .map(String::from),
+    );
+    args.push(spec.container_name.clone());
     args.push("-v".into());
     args.push(format!(
         "{}:/work{}",
@@ -1039,6 +1064,8 @@ mod tests {
                 "--rm",
                 "--cap-drop",
                 "ALL",
+                "--cap-add",
+                "DAC_OVERRIDE",
                 "--security-opt",
                 "no-new-privileges:true",
                 "--memory",
@@ -1112,6 +1139,70 @@ mod tests {
         assert!(args
             .windows(2)
             .any(|w| w[0] == "-v" && w[1] == "/worktrees/discordmod/1:/work:ro"));
+    }
+
+    #[test]
+    fn implementer_shape_retains_dac_override() {
+        // Task 74 / 2026-12-22: the writable-worktree (implementer) launch
+        // keeps CAP_DAC_OVERRIDE so the agent can `git commit` inside its
+        // own worktree under userns-remap (the git-provisioning wall),
+        // while the full drop is still emitted for everything else.
+        let mut s = spec(vec![], vec![]);
+        s.worktree_readonly = false;
+        let args = docker_args(&s);
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--cap-add" && w[1] == "DAC_OVERRIDE"),
+            "implementer shape must retain DAC_OVERRIDE: {args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--cap-drop" && w[1] == "ALL"),
+            "the full drop is still emitted: {args:?}"
+        );
+    }
+
+    #[test]
+    fn readonly_shape_drops_dac_override() {
+        // Planner/reviewer/diagnosis launches (worktree_readonly) never
+        // write the worktree, so they keep the full capability drop.
+        let mut s = spec(vec![], vec![]);
+        s.worktree_readonly = true;
+        let args = docker_args(&s);
+        assert!(
+            !args.windows(2).any(|w| w[0] == "--cap-add"),
+            "readonly shape must not carry any --cap-add: {args:?}"
+        );
+    }
+
+    #[test]
+    fn cap_add_leaves_readonly_mount_suffixes_untouched() {
+        // The capability predicate must not disturb mount flags: a :ro
+        // mount keeps its :ro suffix even when --cap-add DAC_OVERRIDE is
+        // emitted for the same spec (MS_RDONLY is enforced at the mount
+        // layer, not by capabilities).
+        let mut s = spec(
+            vec![Mount {
+                host: "/h/checkout".into(),
+                container: "/base".into(),
+                read_only: true,
+                repo_store: false,
+                skills: false,
+            }],
+            vec![],
+        );
+        s.worktree_readonly = false;
+        let args = docker_args(&s);
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--cap-add" && w[1] == "DAC_OVERRIDE"),
+            "implementer shape retains the cap: {args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "-v" && w[1] == "/h/checkout:/base:ro"),
+            "the :ro mount keeps its suffix under the cap: {args:?}"
+        );
     }
 
     #[test]
