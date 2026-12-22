@@ -51,7 +51,7 @@ is not lost.
 
 Endpoint facts (compose.yaml): the reviewer-class model is the omlx server
 (`FACTORY_LLM_API_BASE` / `FACTORY_LLM_MODEL` env, defaults
-http://192.168.0.126:8088/v1 + Qwen4-35B-A3B-8bit), an OpenAI
+http://192.168.0.7:8088/v1 + Qwen4-35B-A3B-8bit), an OpenAI
 chat-completions endpoint. The OpenJev decision model is NOT used — it is
 the judge's instrument (gap G1/G2), not the reviewer role. The bearer key
 rides FACTORY_LLM_API_KEY, else judge_openjev.resolve_api_key() (the
@@ -95,7 +95,7 @@ CASES_PATH = os.path.join(REPO_ROOT, "eval", "replay-cases.jsonl")
 REGISTRY_PATH = os.path.join(REPO_ROOT, "config", "repos.toml")
 REPORT_DIR = os.path.join(REPO_ROOT, "eval")
 
-DEFAULT_BASE_URL = os.environ.get("FACTORY_LLM_API_BASE") or "http://192.168.0.126:8088/v1"
+DEFAULT_BASE_URL = os.environ.get("FACTORY_LLM_API_BASE") or "http://192.168.0.7:8088/v1"
 DEFAULT_MODEL = os.environ.get("FACTORY_LLM_MODEL") or "Qwen4-35B-A3B-8bit"
 MODELS_TIMEOUT = 10.0
 DEFAULT_TIMEOUT = 300.0

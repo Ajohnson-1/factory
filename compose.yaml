@@ -235,7 +235,7 @@ services:
   # sleep): `make eval` + the G9 tranche, with the recipes inlined because
   # the factory:local image ships the docker CLI but no `make` binary; both
   # run as one-shot siblings in the runner image (python3), host network so
-  # the OpenJev decision model on the LAN omlx server (192.168.0.126:8088)
+  # the OpenJev decision model on the LAN omlx server (192.168.0.7:8088)
   # is reached. set +e + the loud FAIL markers: a scan or tranche FAIL must
   # NOT kill the loop, but must be greppable in `docker compose logs
   # factory-eval`. The tranche exports the live corpus through the

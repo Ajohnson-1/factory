@@ -1075,7 +1075,7 @@ def cmd_report(args):
               file=sys.stderr)
     except (urllib.error.URLError, OSError, ValueError) as err:
         print("error: OpenJev endpoint unreachable at %s/models: %s\n"
-              "       check the omlx server (192.168.0.126:8088) and "
+              "       check the omlx server (192.168.0.7:8088) and "
               "OPENJEV_API_KEY, or pass --base-url" % (args.base_url, err),
               file=sys.stderr)
         return 2
