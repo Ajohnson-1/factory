@@ -34,7 +34,9 @@ CREATE TABLE IF NOT EXISTS task_events (
 - `TaskState` (the only states that exist): `Received, Planning, AwaitingAnswer, AwaitingPlanApproval, Approved,
   Implementing, PrOpen, ChecksAndReview, AwaitingMerge, Escalated, HumanTakeover, Merged, Cancelled, Rejected`.
   Terminal per `TaskState::is_terminal()`: `Merged | Cancelled | Rejected` — `apply` rejects every event in a
-  terminal state (`TransitionError::Terminal`); follow-up work is a new task.
+  terminal state (`TransitionError::Terminal`), with one documented exception pair: the two Merged-only no-ops
+  `OutcomeRegression` and `FollowUpProposed` (§2) stay legal from `Merged` and never un-close the row;
+  follow-up work is a new task.
 
 ## 2. Event vocabulary
 
@@ -69,7 +71,8 @@ One line of operational semantics each; the state effect is exactly what `apply`
 | `HumanTakeover` | First-class takeover (8A §7, §9 below); legal from `Planning`/`AwaitingAnswer`/`Implementing`/`ChecksAndReview`/`AwaitingMerge`; origin saved in `pre_takeover`. |
 | `AgentResume` | Hand back after takeover: `HumanTakeover → pre_takeover`; the new head SHA (if the human pushed) starts the next verification round (8A §1). |
 | `Merged { sha }` | Human merged; `AwaitingMerge → Merged` (terminal); token revoked (11A §5), container removed. |
-| `OutcomeRegression { observed_sha, summary }` | Post-merge outcome sensing (M5): a revert / follow-up fix / CI regression on the PR's touched files, observed within the repo's `outcome_watch_days` window (registry knob, default 7). The only event legal from a terminal state: a **no-op self-transition from `Merged`** — state unchanged, the task stays closed, never un-closed; illegal everywhere else. Feeds the Laya outcome labels (§1 exports the log). Dedup key `outcome:{task_id}:{observed_sha}` (§6). **Loop closing (gap 4):** every observation ALSO auto-creates one prioritized follow-up task for its source — `tasks.priority = 1`, `tasks.origin_task_id = source`, the partial UNIQUE index on `origin_task_id` keeping **at most ONE auto follow-up per source** (a second observation on the same source appends its event + packet as before but creates no task). The follow-up is a genesis `Received` row — the human plan-approval gate is its proposal state; its seed event rides the dedup key `followup:{source_task}:{observed_sha}` (§6, §7). |
+| `OutcomeRegression { observed_sha, summary }` | Post-merge outcome sensing (M5): a revert / follow-up fix / CI regression on the PR's touched files, observed within the repo's `outcome_watch_days` window (registry knob, default 7). One of the two Merged-only no-ops (with `FollowUpProposed`): a **no-op self-transition from `Merged`** — state unchanged, the task stays closed, never un-closed; illegal everywhere else. Feeds the Laya outcome labels (§1 exports the log). Dedup key `outcome:{task_id}:{observed_sha}` (§6). **Loop closing (gap 4):** every observation ALSO auto-creates one prioritized follow-up task for its source — `tasks.priority = 1`, `tasks.origin_task_id = source`, the partial UNIQUE index on `origin_task_id` keeping **at most ONE auto follow-up per source** (a second observation on the same source appends its event + packet as before but creates no task). The follow-up is a genesis `Received` row — the human plan-approval gate is its proposal state; its seed event rides the dedup key `followup:{source_task}:{observed_sha}` (§6, §7). |
+| `FollowUpProposed { followup_task_id }` | The outcome loop's actuator record (gap 11): a human ran `factory followup` on this regressed task — the drafted proposal became task `followup_task_id`. One of the two Merged-only no-ops: a **no-op self-transition from `Merged`** — state unchanged, the regressed row stays closed; the follow-up rides as its own task through the existing pipeline (the daemon plans its `Received` row; plan approval and the merge gate stand). Dedup key `followup:{task_id}` — one proposal per regressed task (§6). |
 | `CancelRequested` | Legal from **every** non-terminal state ⇒ `Cancelled` (terminal), bookkeeping fields cleared (§8). |
 
 Invalid combinations (e.g. `PlanApproved` while `Implementing`) return `TransitionError::Invalid` and are recorded
@@ -184,7 +187,11 @@ task_id, dedup_key, ... }` row shape pins this). Webhook redeliveries, retried p
 half-processed crash all produce the same deterministic `dedup_key` for the same external observation; the second
 insert is ignored and the handler never runs twice. Consequence: side effects (§7) are dispatched only on the
 insert that actually appended, and `apply` never sees the same transition twice. Event handling is therefore
-idempotent without any handler keeping its own "seen" set.
+idempotent without any handler keeping its own "seen" set. Factory-side
+deterministic keys follow the same discipline: `outcome:{task_id}:{observed_sha}` (one observation per
+observed SHA), `followup:{task_id}` (one follow-up proposal per regressed task), and the task-pinned
+`takeover:{task_id}` / `resume:{task_id}` / `cancel:{task_id}` human verbs — a redelivered observation or a
+double verb invocation records once.
 
 The auto follow-up task's genesis event rides the deterministic key `followup:{source_task}:{observed_sha}`
 (§2); the dedup that actually guards the side effect is the partial UNIQUE index on `tasks.origin_task_id` — a

@@ -35,7 +35,7 @@ use crate::flow::{
     agent_env, agent_mounts, allowlisted_egress, budget_exhausted, cargo_caches,
     checkout_store_mounts, criterion_evidence_block, escalate_budget, finding_line, llm_egress,
     parse_acceptance_criteria, read_prompt_file, registry_egress, review_guide_mount,
-    AGENT_TIMEOUT_SECS,
+    stage_tool_disclosure, AGENT_TIMEOUT_SECS,
 };
 use crate::flow::{Deps, FlowError, StepOutcome};
 use crate::worker::escalation_summary;
@@ -1163,7 +1163,7 @@ fn dispatch_round(
         let attempt = store.next_attempt(task_id, &name)?;
         let run_id = format!("factory-task{task_id}-{name}-{attempt}");
         store.start_run(task_id, &run_id, attempt, &name)?;
-        let (launch, prompt) = role_launch_and_prompt(
+        let (mut launch, prompt) = role_launch_and_prompt(
             cfg,
             prompts_dir,
             traces_dir,
@@ -1178,6 +1178,9 @@ fn dispatch_round(
             &criterion_evidence,
             llm_endpoint,
         )?;
+        // Progressive tool disclosure (gap 7): stage the pinned overlay
+        // + block for this reviewer; catalog missing = None = baseline.
+        launch.tool_disclosure = stage_tool_disclosure(prompts_dir, traces_dir, task_id);
         let store = store.clone();
         let traces = traces_dir.to_path_buf();
         let sha = sha.to_string();
@@ -1539,7 +1542,7 @@ pub fn spot_audit_pass(
     });
     let tier = crate::flow::plan_tier(&plan);
     let criterion_evidence = criterion_evidence_block(store, task_id, sha, &plan.body)?;
-    let (launch, prompt) = role_launch_and_prompt(
+    let (mut launch, prompt) = role_launch_and_prompt(
         cfg,
         prompts_dir,
         traces_dir,
@@ -1554,6 +1557,9 @@ pub fn spot_audit_pass(
         &criterion_evidence,
         llm_endpoint,
     )?;
+    // Progressive tool disclosure (gap 7): stage the pinned overlay +
+    // block for this spot-audit reviewer; catalog missing = None.
+    launch.tool_disclosure = stage_tool_disclosure(prompts_dir, traces_dir, task_id);
     let interrupt_detail = serde_json::to_string(&InterruptReason::ProcessExit { code: None })?;
     let failure_detail = serde_json::to_string(&FailureKind::Agent)?;
     // Trace-redaction inventory: the repo's declared secret NAMES against
@@ -1643,6 +1649,9 @@ fn reviewer_launch(
         // No credential crosses into a reviewer container: read-only
         // identity, and no role carries one any more (11A §5).
         container_name: format!("factory-task{task_id}-{role_name}-{attempt}"),
+        // Set by the launch call sites (gap 7): `dispatch_round` and the
+        // spot audit stage the disclosure block + overlay; None = baseline.
+        tool_disclosure: None,
         // Gap P1.1: the registry chain for THIS reviewer role (the wire
         // name from the `reviewers` list); empty vec = host default.
         models: cfg.model_chain_for_role(role_name),
@@ -1740,6 +1749,9 @@ fn user_tester_launch(
             .chain(registry_egress(cfg))
             .collect(),
         container_name: format!("factory-task{task_id}-{role_name}-{attempt}"),
+        // Gap 7 disclosure stays off for the black-box role: no
+        // user-test dispatch stages a block (None = baseline).
+        tool_disclosure: None,
         // #48: registry model chain for this role (empty = host default).
         models: cfg.model_chain_for_role(role_name),
     })
@@ -1829,7 +1841,8 @@ fn role_launch_and_prompt(
                 attempt,
                 llm_endpoint,
             )?;
-            let prompt = reviewer_prompt(cfg, prompts_dir, role, plan, sha, tier, criterion_evidence)?;
+            let prompt =
+                reviewer_prompt(cfg, prompts_dir, role, plan, sha, tier, criterion_evidence)?;
             Ok((launch, prompt))
         }
     }
