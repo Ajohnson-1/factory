@@ -23,7 +23,7 @@ says something different, this document wins.
 | Correctness review | [correctness.md](correctness.md) | active (M3) |
 | Security review | [security.md](security.md) | active (M3) |
 | Maintainability review | [maintainability.md](maintainability.md) | active (M5) |
-| Test/QA | [qa.md](qa.md) | legacy-unused (board-era; no M3 role) |
+| User-testing | [user-testing.md](user-testing.md) | active (P1.3 slice; discordmod opt-in) |
 
 All active prompts speak the same contract: inputs are the spawn message
 plus the repo mounted at `/work` (reviewers: read-only, checked out at
@@ -50,6 +50,9 @@ checklist is `docs/specs/8A-verification-contracts.md` §5, embedded in
   evidence rules, and prohibitions**.
 - `crates/factory-agent/src/lib.rs` tests pin the verdict parsing in
   sync with the prompts' output contracts.
+- The class/severity judgment layer (definitions, PASS/FAIL, edge rules,
+  examples, ignore-lists, versions) is `review-guide/rubric.md`, mounted
+  at `/review-guide` for every reviewer run.
 
 ## Roles with no prompt file
 
@@ -58,10 +61,39 @@ orchestrator-run container commands (`factory-exec` + the repo's
 `checks`) — there is no LLM role to prompt, so they have no role prompt
 document here.
 
-## Scoring hook (C-M11)
+## Scoring hook (C-M11) — built
 
-These files are the unit of prompt change for re-scoring: diffing a
-prompt file identifies exactly which role's behavior changed, so the
-C-M11 scorer can re-score that role's tasks against the new prompt
-version. (C-M11 itself is out of scope here — this tree only establishes
-the artifacts and the spawn wiring.)
+These files are the unit of prompt change for re-scoring: diffing a prompt
+file identifies exactly which role's behavior changed, so the C-M11 scorer
+re-scores that role against the new prompt version. It is now built:
+
+- **Scorer:** `scripts/replay_reviewers.py` (run it via `make replay`).
+  For one reviewer role it replays the OLD prompt (`--old-ref`, default
+  `master`) and the NEW prompt (working tree) over the same frozen cases —
+  inline diff + plan, no checkout — through the omlx reviewer-class endpoint
+  (`FACTORY_LLM_API_BASE` / `FACTORY_LLM_MODEL`), and scores both sides
+  against the historically recorded reviewer outcome.
+- **Gate (`make replay ARGS='--role security'`):** KEEP iff
+  `new_overall >= floor` **and** capability passes did not drop (the
+  anti-mask hard rule — an aggregate cannot mask a lost detection).
+  `--min-score FLOAT` is an absolute bar; the default `baseline` is the
+  legacy `eval-run` semantics (score dropped = don't keep). Exit 0 KEEP /
+  1 REJECT / 2 infrastructure. The TSV report (`eval/replay-report-*.tsv`,
+  gitignored) pins the instrument: model, old/new prompt blob SHAs,
+  case-file hash, role, min_score, gate verdict.
+- **Reviewer roles only.** `--role` resolves mechanically from the prompt
+  diff (`auto`); planner / implementer / qa changes, nothing changed, or
+  several reviewer prompts changed all exit 2. Implementer replay is not
+  attempted (the plan's `spot_audit_pass` remains the high-fidelity
+  in-pipeline path).
+- **Cases:** `eval/replay-cases.jsonl` (committed, curated sign-off — only
+  `curated: true` cases are scored). Two groups: **capability** (a past
+  blocking-finding round — the reviewer must re-file it) and **known-good**
+  (a clean merge — the reviewer must NOT over-flag). Extend from full store
+  history with `make replay-harvest ARGS='--export eval/laya-*.jsonl'`.
+- **Not in CI:** the gate is a pre-merge operator act (spawns cost money);
+  the weekly `factory-eval` scan stays the judge-drift canary.
+
+Bounded fidelity: replay calls the role prompt without the omp container
+(no worktree tools, no Trilium) — an identical handicap for old and new, so
+the DELTA is fair; absolute capability claims are bounded by this.

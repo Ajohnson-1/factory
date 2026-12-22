@@ -50,7 +50,14 @@ required_checks = [
 ci_repro = [
   { name = "floorplan matches the code (AGENT.MD §10)", command = "python3 scripts/check_floorplan.py" },
 ]
-reviewers = ["correctness", "security", "maintainability"]
+# P1.3 opt-in: `user-testing` LAST — the black-box user-testing validator
+# (builds the app at the frozen head, drives its real interface without
+# reading source) joins the required set at Tier 2/3; Tier 1's truncate
+# keeps correctness-first. Opt-out = drop the name from this list (a
+# registry edit; 8A §3 unavailable-reviewer semantics then never demand
+# its verdict). Other repos stay on the three code-review domains until
+# their app shape is container-drivable.
+reviewers = ["correctness", "security", "maintainability", "user-testing"]
 # M5 P2: post-merge outcome watch window, days (12A §2); `0` opts a repo out.
 outcome_watch_days = 7
 # The M6 P2 scope-drift sensor (docs/specs/8A §4): at or above this rate the
@@ -183,6 +190,44 @@ driver = "self"
 dir = "/home/factory/factory"
 repo_url = "git@github.com:Ajohnson-1/factory.git"
 base_branch = "master"
+
+# Per-role model selection (gap P1.1) — the optional `[repos.models]`
+# sub-table. UNCOMMENT and edit to pin one; the mechanism ships dark: no
+# entry in this file pins a model, so every role runs the host default
+# (byte-identical launches). Role keys are the five `AgentRole::from_name`
+# wire names, every key optional; an invented key inside the table fails
+# the registry load (strict `deny_unknown_fields`), never a dropped pin:
+#
+# [repos.models]
+# planner = "openai/gpt-5.2"   # any subset of the five:
+# implementer = "..."          # planner / implementer / correctness /
+# correctness = "..."          # security / maintainability
+# security = "..."
+# maintainability = "..."
+# fallback = ["...", "..."]    # ordered provider-failover chain, repo-wide
+#
+# Semantics (factory-core `model_chain_for_role` + factory-agent
+# `drive_model_chain`):
+# - A role's chain is [its primary] + `fallback`, deduped, primary
+#   first. A role WITHOUT an explicit primary runs the host default with
+#   no `--model` flag and NO failover — `fallback` alone never arms a
+#   host-default role: failover is insurance for an explicit model
+#   commitment.
+# - Failover advances only on provider-class failures (launch error,
+#   non-zero omp exit — including `Model ... not found`); a completed or
+#   gated/timeout run ends the chain and stays with the flow's existing
+#   retry machinery. Usage sums across attempts into the run row.
+# - EGRESS BOUND: each launch carries exactly one `RuntimeLlm`
+#   destination (the daemon-config model endpoint), so fallback values
+#   must be models reachable through this repo's declared `registries` /
+#   `egress_allow` + that endpoint. Cross-provider failover needs a
+#   human registry egress change FIRST. Not mechanically enforced —
+#   verify before pinning.
+#
+# No parse-time model validation: the daemon never reads `models.yml`
+# (the container gets a staged copy), so a typo'd model fails at runtime
+# with omp's `Model ... not found` (exit 1) — the failover trigger,
+# recorded in the per-attempt trace, not a startup error.
 
 # discord-bot: the Discord bot app (Node 22, jest + node --test gates; no
 # GitHub CI workflows — the `checks` below ARE the gate). Added 2026-12-09

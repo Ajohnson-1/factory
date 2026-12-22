@@ -613,6 +613,7 @@ mod tests {
             tool_calls: Some(10),
             started_at: "2026-12-08T00:00:00Z".to_string(),
             finished_at: None,
+            duration_secs: None,
         };
         DetailData {
             task_id: 41,
@@ -673,6 +674,7 @@ mod tests {
             usage: Some(Usage {
                 tokens: 999,
                 wall_clock_secs: 60,
+                run_wall_clock_secs: 50,
                 agent_invocations: 2,
                 tool_calls: 10,
                 ci_reruns: 0,
@@ -1019,6 +1021,7 @@ mod tests {
                 tool_calls: Some(1),
                 started_at: "2026-12-08T00:00:00Z".to_string(),
                 finished_at: Some("2026-12-08T00:01:00Z".to_string()),
+                duration_secs: Some(60),
             })
             .collect();
         DetailData {

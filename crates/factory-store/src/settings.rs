@@ -1102,6 +1102,10 @@ fn seed_settings_from_rows(conn: &rusqlite::Connection) -> Result<RegistrySettin
     Ok(RegistrySettings {
         self_modification: self_modification.unwrap_or(false),
         max_parallel_tasks,
+        // pr_cap (the PR-ceiling knob) is not a settings-store key: the
+        // daemon reads it from the baked registry (worker's throttle);
+        // the boot-snapshot view omits it until the store models it.
+        pr_cap: None,
     })
 }
 
