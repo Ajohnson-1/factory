@@ -24,4 +24,5 @@ factory-deploy = { path = "../factory-deploy" }
 factory-tui = { path = "../factory-tui" }
 factory-discord = { path = "../factory-discord" }
 factory-foreman = { path = "../factory-foreman" }
+factory-web = { path = "../factory-web" }
 tokio = { version = "1", features = ["rt-multi-thread"] }

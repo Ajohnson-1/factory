@@ -207,23 +207,72 @@ services:
       - ${HOME}/discord-bot:${HOME}/discord-bot:ro
       - ${HOME}/factory-worktrees:${HOME}/factory-worktrees:ro
 
-  # M5 S4 standing capacity (cybernetic plan A5): the scheduled eval + drift
-  # scan, on the same host-docker pattern as the daemon — a container that
-  # talks to dockerd through the mounted socket. Weekly loop: `make eval`,
-  # with the recipe inlined because the factory:local image ships the docker
-  # CLI but no `make` binary; the scan itself runs as a one-shot sibling in
-  # the runner image (python3), host network so the OpenJev decision model
-  # on the LAN omlx server (192.168.0.126:8088) is reached. set +e + the
-  # loud FAIL marker: a scan FAIL must NOT kill the loop, but must be
-  # greppable in `docker compose logs factory-eval`. No PAT: every scan mode
-  # is local-files + model endpoint + socket only; the judge's bearer key
-  # rides a read-only /opt/discordmod/.env mount when present (11A §2).
-  # Drill schedule in docs/drills.md.
+  # Web interface (docs/web-ui.md, plans/web-ui-spec-2026-12-16): dashboards,
+  # task actions, settings editing — one Rust HTTP service off the same image.
+  # Q9: port 4380 is compose-network-internal only — NO `ports:` entry, so
+  # LAN-direct access is impossible by construction; Caddy is the only entry
+  # point (Q4: TLS + auth terminate there, the identity header names the
+  # actor). The DB volume is mounted path-identically to the daemon (task
+  # containers are siblings — mounts resolve on the host); the factory
+  # checkout rides read-only for the judge-report block. Settings are
+  # DB-persisted and the daemon materializes them at boot (Q3) — this
+  # service never writes config/repos.toml, prompts/, or compose.yaml.
+  factory-web:
+    image: factory:local
+    restart: unless-stopped
+    command: ["web"]
+    expose: ["4380"]            # network-internal only; NO ports: entry
+    environment:
+      FACTORY_DB: /var/lib/factory/factory.sqlite3
+    volumes:
+      - factory-home:/var/lib/factory
+      - ${HOME}/factory:${HOME}/factory:ro
+
+  # M5 S4 standing capacity (cybernetic plan A5) + G9 production tranche:
+  # the scheduled eval + drift scan AND the sampled production-traffic
+  # tranche, on the same host-docker pattern as the daemon — a container
+  # that talks to dockerd through the mounted socket. Weekly loop (604800 s
+  # sleep): `make eval` + the G9 tranche, with the recipes inlined because
+  # the factory:local image ships the docker CLI but no `make` binary; both
+  # run as one-shot siblings in the runner image (python3), host network so
+  # the OpenJev decision model on the LAN omlx server (192.168.0.126:8088)
+  # is reached. set +e + the loud FAIL markers: a scan or tranche FAIL must
+  # NOT kill the loop, but must be greppable in `docker compose logs
+  # factory-eval`. The tranche exports the live corpus through the
+  # factory-home volume (the export reads the event DB — the same
+  # store-open path `make cli` uses: Store::open is idempotent DDL +
+  # additive migrations with WAL busy_timeout, safe beside the daemon's
+  # writes; the export only reads) and judges a seeded fraction of it
+  # through the FIXED instrument (scripts/prod_tranche.py ->
+  # scripts/judge_openjev.py). No PAT: every scan mode is local-files +
+  # model endpoint + socket only. Scrub residual (accepted): this container
+  # mounts no GitHub token, so the export's token-content scrub pass is a
+  # no-op here — the same honest floor as the CLI's documented no-registry
+  # case; the name-keyed scrub stays armed via the baked-in
+  # /opt/factory/config/repos.toml registry. The judge's bearer key rides
+  # the OPENJEV_* environment passthrough below (host .env interpolation
+  # only, the factory service's FACTORY_LLM_API_KEY pattern): the
+  # /opt/discordmod/.env file guard in the loop can never fire from inside
+  # this container — the file lives on the host, unmounted — and even a
+  # fired guard would expand empty host-side ($judge_env without $$ is
+  # host-interpolated at compose render time); with the passthrough, the
+  # scan's and the tranche's nested runs both authenticate via their
+  # -e OPENJEV_API_KEY=$${...} flags. Drill schedule in docs/drills.md.
   factory-eval:
     image: factory:local
     restart: unless-stopped
     network_mode: host
     entrypoint: ["/bin/bash", "-c"]
+    environment:
+      # G9: host .env interpolation only (same pattern as the factory
+      # service's FACTORY_LLM_API_KEY). The nested runner runs read these
+      # from the container env; the scheduled judge authenticates through
+      # them (the /opt/discordmod/.env file guard in the loop can never
+      # fire from inside this container — the file lives on the host,
+      # unmounted).
+      OPENJEV_BASE_URL: ${OPENJEV_BASE_URL:-}
+      OPENJEV_API_KEY: ${OPENJEV_API_KEY:-}
+      FACTORY_EVAL_SAMPLE_FRACTION: ${FACTORY_EVAL_SAMPLE_FRACTION:-0.05}
     # command is ONE list element: bash -c takes argv[1] as the script and
     # a block scalar would be split on whitespace into argv words.
     command:
@@ -250,6 +299,32 @@ services:
           else
             echo "FACTORY-EVAL FAIL $$(date -u +%FT%TZ): scan exited $$rc — JUDGE drift, API-shape break, or env drift; see docs/drills.md and the lines above" >&2
           fi
+          # == production tranche (gap G9): export the live corpus, sample a
+          # fraction, judge the sample through the FIXED instrument, emit a
+          # dated report + summary row. A tranche FAIL must NOT kill the loop
+          # (set +e above), same discipline as the scan.
+          tranche_stamp=$$(date -u +%Y%m%dT%H%M%SZ)
+          tranche_export=${HOME}/factory/eval/tranche-$${tranche_stamp}.jsonl
+          factory export laya --out "$$tranche_export"
+          erc=$$?
+          if [ $$erc -eq 0 ]; then
+            docker run --rm --network=host \
+              -v ${HOME}/factory:${HOME}/factory \
+              -e OPENJEV_BASE_URL=$${OPENJEV_BASE_URL:-} \
+              -e OPENJEV_API_KEY=$${OPENJEV_API_KEY:-} \
+              -e FACTORY_EVAL_SAMPLE_FRACTION=$${FACTORY_EVAL_SAMPLE_FRACTION:-0.05} \
+              --entrypoint python3 factory-runner-rust:local \
+              ${HOME}/factory/scripts/prod_tranche.py \
+              --export "$$tranche_export" --stamp "$$tranche_stamp"
+            trc=$$?
+            if [ $$trc -eq 0 ]; then
+              echo "factory-eval: tranche PASS $$(date -u +%FT%TZ)"
+            else
+              echo "FACTORY-PROD-TRANCHE FAIL $$(date -u +%FT%TZ): tranche exited $$trc — judge down, export unreadable, or report write failed; see docs/drills.md and the lines above" >&2
+            fi
+          else
+            echo "FACTORY-PROD-TRANCHE FAIL $$(date -u +%FT%TZ): export laya exited $$erc — DB unreadable or factory:local image stale; see docs/drills.md" >&2
+          fi
           # Weekly (round-1 finding 13: this sleep was 86400 — DAILY — while
           # the comment above, Makefile's `make eval` note, and the plan's
           # Decisions log all documented WEEKLY; the loop is now what the
@@ -259,5 +334,10 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${HOME}/factory:${HOME}/factory
+      # G9: the tranche's `factory export laya` reads the live event DB
+      # from the shared volume — the same store-open path `make cli` uses
+      # (idempotent DDL + additive migrations, WAL busy_timeout safe
+      # beside the daemon's writes). The export only reads.
+      - factory-home:/var/lib/factory
 volumes:
   factory-home:

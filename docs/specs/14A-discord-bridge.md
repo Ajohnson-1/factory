@@ -73,13 +73,36 @@ AND allowlisted user ID. Unauthorized replies are silently ignored;
 unauthorized clicks get an ephemeral refusal. Authorized actions
 append through the store's own paths with actor `discord:<user id>`:
 
-| Inbound | Store effect |
-|---|---|
-| thread reply on `AwaitingAnswer` | `record_task_answer` + `Answered` |
-| Approve button | `approve_plan` — only if the click's `plan_version_id` is still latest (stale clicks refused, ephemeral note) |
-| Reject button | `PlanRejected` (same stale guard) |
-| Resume / Abandon | `EscalationResume` / `EscalationAbandon` |
-| Ack | `ack_security_and_resume` (shared with CLI semantics) |
+| Inbound | Permission | Store effect |
+|---|---|---|
+| thread reply on `AwaitingAnswer` | `answer` | `record_task_answer` + `Answered` |
+| thread reply on a waiting plan (change notes) | `answer` | `ChangesRequested` (§9) |
+| Approve button | `approve` | `approve_plan` — only if the click's `plan_version_id` is still latest (stale clicks refused, ephemeral note) |
+| Reject button | `approve` | `PlanRejected` (same stale guard) |
+| Resume / Abandon | `escalate` | `EscalationResume` / `EscalationAbandon` |
+| Open-PR button (ResultsGate park, 15A §5.2) | `escalate` | `PrOpenConfirmed` — the daemon pushes the committed work and opens the PR |
+| Ack | `ack` | `ack_security_and_resume` (shared with CLI semantics) |
+| `/status` | `status` | none — ephemeral embed |
+| `/run` | `run` | `create_task` |
+
+Per-person permission matrix (gap 12): `authorized` is MEMBERSHIP; the
+optional `[permissions]` config table is the narrowing on top of it. An
+allowlisted user with no entry keeps the full set (byte-compatible with
+every pre-matrix config); an entry lists the exact permissions that
+user keeps — an empty list keeps none. A refused action gets an
+explicit note (ephemeral for interactions, in-thread for replies) and
+appends NOTHING: no event, no answer, no task, no resolution change —
+a refusal is a note, never an event, exactly like a stale-click
+refusal. Only non-members stay silent (unchanged: no probing oracle).
+A `[permissions]` key outside the allowlist, or an unknown permission
+spelling, fails `BridgeConfig::load` (`BridgeError::Config`): the
+bridge refuses to boot rather than run with dead policy. Permissions
+are global per person; per-repo/per-task scoping is the named next
+step if a second human appears. The CLI half stays audit-only by
+design (`factory_store::actor_id` records every human action): a check
+inside the CLI binary would be bypassable below the host boundary
+(docker.sock = host root), so enforcement lives at the bridge surface
+only.
 
 Gateway replays are deduped in-memory (512 ids) and again by store
 dedup keys. Thread replies on non-answer episodes get a buttons hint;
@@ -102,7 +125,14 @@ task's current projection (plan rows also compare plan version).
   Never in `repos.toml`, never in task containers; agents receive no
   Discord egress and cannot post as the bridge.
 - Allowlist + guild + per-repo channels live in the bridge config.
-  A Discord reply is privilege-equivalent to the CLI verbs.
+  Allowlist = membership: an allowlisted reply is privilege-equivalent
+  to the CLI verbs. The optional `[permissions]` table narrows that
+  equivalence per person (§5): status/run/answer/approve/escalate/ack;
+  absent entry = full set, so every pre-matrix config behaves
+  identically. Both stay daemon-side secret files — the authorization
+  data never moves into `repos.toml` or agent reach (§11A §2). Config
+  is read once at boot: a permission edit needs a sidecar restart
+  (`docker compose --profile discord up -d factory-discord`).
 - The bridge never writes task state directly: all writes are store
   events through the same append paths as the CLI; `state::apply`
   remains the only transition function.

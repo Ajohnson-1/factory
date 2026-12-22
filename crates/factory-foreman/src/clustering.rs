@@ -444,6 +444,7 @@ pub fn process_candidate(
             Usage {
                 tokens: 0,
                 wall_clock_secs: 0,
+                run_wall_clock_secs: 0,
                 agent_invocations: 0,
                 tool_calls: 0,
                 ci_reruns: 0,
@@ -633,6 +634,7 @@ pub mod testkit {
         Usage {
             tokens,
             wall_clock_secs: 1,
+            run_wall_clock_secs: 1,
             agent_invocations: 1,
             tool_calls: 0,
             ci_reruns: 0,

@@ -398,11 +398,12 @@ pub fn diagnosis_spec(
             container: "/agent".into(),
             read_only: false,
             repo_store: false,
+            skills: false,
         }],
         cache_volumes: vec![],
         container_name: run_id.to_string(),
         worktree_readonly: true,
-        command: factory_agent::omp_argv(prompt, timeout_secs),
+        command: factory_agent::omp_argv(prompt, timeout_secs, None, None),
         env_assignments,
         // No credential rides env or a file mount: the diagnosis carries
         // no GitHub credential at all (15A §8: no token by default).
@@ -716,6 +717,7 @@ pub(crate) fn to_budget_usage(run: &factory_agent::RunUsage, wall: std::time::Du
     Usage {
         tokens: run.tokens,
         wall_clock_secs: wall.as_secs(),
+        run_wall_clock_secs: wall.as_secs(),
         agent_invocations: 1,
         tool_calls: run.tool_calls,
         ci_reruns: 0,
@@ -796,7 +798,7 @@ mod tests {
         // omp argv, same shape as omp_argv with --max-time capped.
         assert_eq!(
             spec.command,
-            factory_agent::omp_argv("the prompt", DEFAULT_DIAG_TIMEOUT_SECS)
+            factory_agent::omp_argv("the prompt", DEFAULT_DIAG_TIMEOUT_SECS, None, None)
         );
         assert!(spec.command.iter().any(|a| a == "--max-time"));
         assert!(spec

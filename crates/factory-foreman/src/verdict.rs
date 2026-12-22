@@ -183,7 +183,7 @@ impl DiagnosisRecord {
 /// the recorded row.
 pub fn usage_row_json(usage: &Usage) -> String {
     serde_json::to_string(usage).unwrap_or_else(|_| {
-        "{\"tokens\":0,\"wall_clock_secs\":0,\"agent_invocations\":0,\"tool_calls\":0,\"ci_reruns\":0,\"pr_updates\":0,\"review_rounds\":0,\"dollars_cents\":0}".to_string()
+        "{\"tokens\":0,\"wall_clock_secs\":0,\"run_wall_clock_secs\":0,\"agent_invocations\":0,\"tool_calls\":0,\"ci_reruns\":0,\"pr_updates\":0,\"review_rounds\":0,\"dollars_cents\":0}".to_string()
     })
 }
 
@@ -359,6 +359,7 @@ mod tests {
         let usage = Usage {
             tokens: 42,
             wall_clock_secs: 7,
+            run_wall_clock_secs: 7,
             agent_invocations: 1,
             tool_calls: 3,
             ci_reruns: 0,

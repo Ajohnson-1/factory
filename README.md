@@ -35,8 +35,10 @@ and deterministic verification — humans approve plans and merge PRs.
 | `crates/factory-verify` | Deterministic checks, review aggregation, `merge_ready` |
 | `crates/factory-cli` | The `factory` binary: run/approve/answer/status/stop/takeover/daemon |
 | `crates/factory-discord` | Discord bridge sidecar: outbox drain, gateway, REST (14A) |
+| `crates/factory-web` | Web interface: dashboards, task actions, settings (compose-network-internal 4380, Caddy-fronted; docs/web-ui.md) |
 | `review-guide/` | Per-area review ground truth (carried; feeds reviewers + the Laya dataset) |
 | `eval/cases.jsonl` | Golden tasks (carried) |
+| `eval/readiness.json` | The pinned agent-readiness baseline (gap P2.8): the 4-axis score per registered repo; `factory readiness` writes it, `readiness --check` (run by `make eval`) gates against it |
 | `prompts/` | Stage prompt seeds (being rewritten for the terminal/GitHub contract) |
 
 ## Dev loop
@@ -57,17 +59,26 @@ make cli ARGS='status'    # one-shot CLI against the daemon's shared SQLite volu
 # ARGS also takes `run "..." --repo discordmod` (plan Q&A + approval are interactive;
 # after approval the run exits and the daemon implements), `approve <task>`,
 # `escalate <task> [--abandon]`, `ack <task>` (ack pending security
-# escalations per 8A §5; resumes a task parked Escalated by them), `stop [--force]`, `cleanup [--build-cache]` (the host-hygiene sweep of 12A §11 — the daemon runs it hourly on its own; the verb is the on-demand handle). GITHUB_TOKEN (or
+# escalations per 8A §5; resumes a task parked Escalated by them), `stop [--force]`, `readiness [--check]` (gap P2.8 agent-readiness score: pin eval/readiness.json, or gate against it), `cleanup [--build-cache]` (the host-hygiene sweep of 12A §11 — the daemon runs it hourly on its own; the verb is the on-demand handle). GITHUB_TOKEN (or
 # /run/secrets/github_token) is needed for PR creation. Mounts: docker.sock,
 # DiscordMod checkout, worktrees root, factory-home volume (the event DB),
 # deploy key + known_hosts, omp config.
+# Web interface: `factory web` — compose service `factory-web`, internal 4380
+# behind Caddy only (no published port by construction): dashboards, task
+# actions, settings editing; docs/web-ui.md.
 make eval      # M5 S4 standing capacity (cybernetic plan A5): the scheduled eval
                # scan — eval/cases.jsonl through the OpenJev decision-model judge (detects JUDGE
-               # drift), environment drift (runner image, policy script, repos.toml),
+               # drift), environment drift (runner image, policy script, repos.toml, agent-readiness baseline),
                # and GitHub API-shape canaries (eval/fixtures/). The compose
                # `factory-eval` service reruns it weekly; dormant-control drills
                # (C3) follow the schedule in docs/drills.md; the quarterly
                # regulator review (§4 M6 + §8) is docs/ops-quarterly.md.
+make prod-tranche  # G9: sampled production-traffic judging — export the live
+               # laya corpus, sample a fraction (default 5%, the midpoint of the
+               # course's 1-10% band; env FACTORY_EVAL_SAMPLE_FRACTION), run the
+               # fixed OpenJev judge over the sample, append
+               # eval/prod-tranche-summary.tsv + dated eval/prod-report-<stamp>.tsv.
+               # The compose `factory-eval` loop runs it weekly after the drift scan.
 ```
 
 Status: **M4 done** — the sandbox is a policy, not a suggestion: deny-by-default

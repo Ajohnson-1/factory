@@ -3,7 +3,10 @@
 //! config text itself, and the allowlist + per-repo channel IDs live here
 //! — NOT in `repos.toml`, which task containers can read (11A §2: a
 //! Discord reply that appends `PlanApproved` is a privilege surface, so
-//! its authorization data stays out of agent reach).
+//! its authorization data stays out of agent reach). The optional
+//! `[permissions]` table narrows each allowlisted user to an exact
+//! permission set (the per-person matrix, 14A §5/§7); an absent entry
+//! keeps the full set, so every pre-matrix config behaves identically.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -18,6 +21,44 @@ fn default_token_file() -> String {
 
 fn default_poll_secs() -> u64 {
     5
+}
+
+/// One permission class per verb family the bridge exposes (14A §5,
+/// gap 12). Snake-case spellings are the config keys AND the
+/// refusal-note text (`as_str` keeps the two honest without serde).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Permission {
+    /// `/status` — the ephemeral task board.
+    Status,
+    /// `/run` — queue a new task.
+    Run,
+    /// Thread replies: answers AND plan-thread change notes (both feed
+    /// the planner; neither decides).
+    Answer,
+    /// Approve + Reject buttons — one plan-decision class; a user who
+    /// can't Approve can only stall, never advance.
+    Approve,
+    /// Resume / Abandon escalation buttons + the 15A §5.2 Open-PR
+    /// confirm (an escalation-side park resolution).
+    Escalate,
+    /// Security Ack — the most dangerous verb after Approve (8A §5),
+    /// gets its own permission.
+    Ack,
+}
+
+impl Permission {
+    /// The config spelling of this permission.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Permission::Status => "status",
+            Permission::Run => "run",
+            Permission::Answer => "answer",
+            Permission::Approve => "approve",
+            Permission::Escalate => "escalate",
+            Permission::Ack => "ack",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -37,6 +78,13 @@ pub struct BridgeConfig {
     /// `discord:<id>`; everyone else's messages and clicks are ignored.
     #[serde(default)]
     pub allowlist: Vec<String>,
+    /// Optional per-person narrowing (14A §5, gap 12): user ID → the
+    /// EXACT permission set that user keeps. Membership (`allowlist`)
+    /// stays the gate; this only narrows. An allowlisted user with no
+    /// entry keeps the full set (byte-compatible with every legacy
+    /// config); an empty list keeps none.
+    #[serde(default)]
+    pub permissions: BTreeMap<String, Vec<Permission>>,
     /// Outbox drain / resolution-sweep period, seconds.
     #[serde(default = "default_poll_secs")]
     pub poll_secs: u64,
@@ -67,6 +115,17 @@ impl BridgeConfig {
                 reason: "allowlist is empty: no one could ever answer".into(),
             });
         }
+        for user in cfg.permissions.keys() {
+            if !cfg.allowlist.iter().any(|u| u == user) {
+                // Dead policy never runs: a permissions entry for a
+                // stranger would silently do nothing, so the sidecar
+                // refuses to boot instead.
+                return Err(BridgeError::Config {
+                    path: path.to_path_buf(),
+                    reason: format!("permissions entry `{user}` is not allowlisted"),
+                });
+            }
+        }
         Ok(cfg)
     }
 
@@ -95,6 +154,16 @@ impl BridgeConfig {
     pub fn authorized(&self, user_id: &str, guild_id: Option<&str>) -> bool {
         guild_id == Some(self.guild_id.as_str()) && self.allowlist.iter().any(|u| u == user_id)
     }
+
+    /// The second half of authorization: membership (`authorized`) first,
+    /// then this. An absent entry keeps the full set; a present entry is
+    /// exact — listed permissions granted, everything else denied (an
+    /// empty list denies everything).
+    pub fn permission_granted(&self, user_id: &str, perm: Permission) -> bool {
+        self.permissions
+            .get(user_id)
+            .is_none_or(|list| list.contains(&perm))
+    }
 }
 
 #[cfg(test)]
@@ -107,6 +176,7 @@ mod tests {
             token_file: default_token_file(),
             channels: BTreeMap::from([("discordmod".to_string(), "c1".to_string())]),
             allowlist: vec!["u1".into()],
+            permissions: BTreeMap::new(),
             poll_secs: 5,
         }
     }
@@ -125,5 +195,123 @@ mod tests {
         let c = cfg();
         assert_eq!(c.channel_for("discordmod"), Some("c1"));
         assert_eq!(c.channel_for("factory"), None);
+    }
+
+    // ---- Per-person permission matrix (14A §5, gap 12) ----
+
+    fn load_cfg(tag: &str, text: &str) -> Result<BridgeConfig, BridgeError> {
+        let dir =
+            std::env::temp_dir().join(format!("factory-discord-cfg-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bridge.toml");
+        std::fs::write(&path, text).unwrap();
+        BridgeConfig::load(&path)
+    }
+
+    const ALL_PERMS: [Permission; 6] = [
+        Permission::Status,
+        Permission::Run,
+        Permission::Answer,
+        Permission::Approve,
+        Permission::Escalate,
+        Permission::Ack,
+    ];
+
+    #[test]
+    fn legacy_allowlist_grants_every_permission() {
+        // Flat allowlist, no [permissions] table: byte-compatible with
+        // every pre-matrix config — every member keeps the full set.
+        let c = cfg();
+        assert!(c.permissions.is_empty());
+        for perm in ALL_PERMS {
+            assert!(
+                c.permission_granted("u1", perm),
+                "legacy config must grant {perm:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn permissions_table_narrows_a_listed_user() {
+        let c = load_cfg(
+            "narrow",
+            r#"
+guild_id = "g1"
+allowlist = ["u1", "u2"]
+
+[permissions]
+"u2" = ["status", "answer"]
+"#,
+        )
+        .unwrap();
+        for perm in ALL_PERMS {
+            assert!(
+                c.permission_granted("u1", perm),
+                "absent entry keeps the full set ({perm:?})"
+            );
+            let expected = matches!(perm, Permission::Status | Permission::Answer);
+            assert_eq!(
+                c.permission_granted("u2", perm),
+                expected,
+                "listed user vs {perm:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_permission_spelling_fails_boot() {
+        let err = load_cfg(
+            "unknown",
+            r#"
+guild_id = "g1"
+allowlist = ["u1"]
+
+[permissions]
+"u1" = ["approvee"]
+"#,
+        )
+        .unwrap_err();
+        assert!(matches!(err, BridgeError::Config { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn permissions_key_outside_allowlist_fails_boot() {
+        let err = load_cfg(
+            "not-allowlisted",
+            r#"
+guild_id = "g1"
+allowlist = ["u1"]
+
+[permissions]
+"u9" = ["status"]
+"#,
+        )
+        .unwrap_err();
+        assert!(matches!(err, BridgeError::Config { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn empty_list_denies_everything_absent_entry_grants_everything() {
+        let c = load_cfg(
+            "empty",
+            r#"
+guild_id = "g1"
+allowlist = ["u1", "u2"]
+
+[permissions]
+"u1" = []
+"#,
+        )
+        .unwrap();
+        for perm in ALL_PERMS {
+            assert!(
+                !c.permission_granted("u1", perm),
+                "empty list denies {perm:?}"
+            );
+            assert!(
+                c.permission_granted("u2", perm),
+                "absent entry grants {perm:?}"
+            );
+        }
     }
 }

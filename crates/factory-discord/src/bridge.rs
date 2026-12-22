@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::client::{DiscordClient, RestClient};
-use crate::config::BridgeConfig;
+use crate::config::{BridgeConfig, Permission};
 use crate::embed::{
     buttons_for, parse_custom_id, post_payload, thread_name, VERB_ABANDON, VERB_ACK, VERB_APPROVE,
     VERB_OPEN_PR, VERB_REJECT, VERB_RESUME,
@@ -237,6 +237,21 @@ impl<C: DiscordClient> Bridge<C> {
             return self.record_thread_question(&row, &channel_id, &author_id, content);
         }
         if row.kind == NOTIFY_PLAN {
+            // Per-person permission matrix (14A §5, gap 12): change
+            // notes are the Answer class. A refusal is an in-thread
+            // note and appends NOTHING — no event, no resolution.
+            if !self
+                .config
+                .permission_granted(&author_id, Permission::Answer)
+            {
+                self.client
+                    .post_message(
+                        &thread_id,
+                        json!({ "content": permission_refusal(Permission::Answer) }),
+                    )
+                    .await?;
+                return Ok(());
+            }
             // 14A v2: while a plan waits, a thread reply IS the change
             // request — the daemon re-plans carrying these notes, and the
             // new plan arrives as a new notification. Approve/Reject stay
@@ -273,6 +288,21 @@ impl<C: DiscordClient> Bridge<C> {
                 .post_message(
                     &thread_id,
                     json!({ "content": "Use the buttons on the notification above for this one." }),
+                )
+                .await?;
+            return Ok(());
+        }
+        // Per-person permission matrix (14A §5, gap 12): answers are
+        // the Answer class. Gated before the episode check so a refused
+        // user can neither append nor trigger a resolution.
+        if !self
+            .config
+            .permission_granted(&author_id, Permission::Answer)
+        {
+            self.client
+                .post_message(
+                    &thread_id,
+                    json!({ "content": permission_refusal(Permission::Answer) }),
                 )
                 .await?;
             return Ok(());
@@ -380,6 +410,30 @@ impl<C: DiscordClient> Bridge<C> {
         let Some(parsed) = parse_custom_id(&custom_id) else {
             return Ok(());
         };
+        // Per-person permission matrix (14A §5, gap 12): membership
+        // passed (`authorized` above); this is the narrowing. A refusal
+        // is a note, never an event — nothing is appended, nothing
+        // resolved.
+        let perm = match parsed.verb.as_str() {
+            VERB_APPROVE | VERB_REJECT => Permission::Approve,
+            VERB_RESUME | VERB_ABANDON => Permission::Escalate,
+            VERB_ACK => Permission::Ack,
+            // 15A §5.2: the PR-confirm resolves an escalation-side park
+            // (ResultsGate) — the same class as Resume/Abandon.
+            VERB_OPEN_PR => Permission::Escalate,
+            // parse_custom_id admits only the six known verbs.
+            _ => return Ok(()),
+        };
+        if !self.config.permission_granted(&author_id, perm) {
+            self.client
+                .respond_interaction(
+                    &interaction_id,
+                    &interaction_token,
+                    json!({ "content": permission_refusal(perm) }),
+                )
+                .await?;
+            return Ok(());
+        }
         let Some(row) = self.store.notification_by_message(&message_id)? else {
             return Ok(());
         };
@@ -449,6 +503,26 @@ impl<C: DiscordClient> Bridge<C> {
                 )
                 .await?;
             return Ok(());
+        }
+        // Per-person permission matrix (14A §5, gap 12): `/status` and
+        // `/run` are distinct permissions; unknown commands keep their
+        // existing path below.
+        let perm = match name.as_str() {
+            "status" => Some(Permission::Status),
+            "run" => Some(Permission::Run),
+            _ => None,
+        };
+        if let Some(perm) = perm {
+            if !self.config.permission_granted(&author_id, perm) {
+                self.client
+                    .respond_interaction(
+                        &interaction_id,
+                        &interaction_token,
+                        json!({ "content": permission_refusal(perm) }),
+                    )
+                    .await?;
+                return Ok(());
+            }
         }
         let opt = |k: &str| options.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         match name.as_str() {
@@ -755,6 +829,16 @@ impl<C: DiscordClient> Bridge<C> {
     }
 }
 
+/// The one refusal sentence every permission gate emits (ephemeral for
+/// interactions, in-thread for replies). A refusal is a note, never an
+/// event: nothing appends, nothing resolves.
+fn permission_refusal(perm: Permission) -> String {
+    format!(
+        "You lack the `{}` permission for this action.",
+        perm.as_str()
+    )
+}
+
 /// Registry repo names for `/run` choices + validation (14A v2): the same
 /// registry ladder the CLI/TUI use (env, then the image-baked path, then
 /// the worktree copy). Unreadable = empty list = `/run` refuses loudly.
@@ -898,6 +982,7 @@ const _LIFECYCLE: (&str, &str, &str) = (NOTIFY_PENDING, NOTIFY_SENT, NOTIFY_RESO
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Permission;
     use factory_core::event::EscalationReason;
     use factory_core::tier::RiskTier;
     use factory_store::{NOTIFY_FOREMAN_ANSWER, NOTIFY_FOREMAN_CLUSTER, NOTIFY_FOREMAN_SILENT};
@@ -995,6 +1080,7 @@ mod tests {
             token_file: "unused".into(),
             channels: BTreeMap::from([("discordmod".to_string(), "c1".to_string())]),
             allowlist: vec!["u1".into()],
+            permissions: BTreeMap::new(),
             poll_secs: 5,
         }
     }
@@ -2044,6 +2130,352 @@ mod tests {
                 .filter(|r| r.kind == NOTIFY_FOREMAN_PR_CONFIRM)
                 .count(),
             0
+        );
+    }
+
+    // ---- Per-person permission matrix (14A §5, gap 12) ----
+
+    fn narrowed_config(perms: &[(&str, Vec<Permission>)]) -> BridgeConfig {
+        let mut cfg = test_config();
+        cfg.permissions = perms
+            .iter()
+            .map(|(user, list)| ((*user).to_string(), list.clone()))
+            .collect();
+        cfg
+    }
+
+    /// A task parked on plan approval (the Approve/Reject packet):
+    /// returns (task id, plan version id).
+    fn park_plan(store: &Store) -> (u64, u64) {
+        let id = store.create_task("p", "discordmod").unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::PlanningStarted {
+                    run_id: "r1".into(),
+                },
+                "planning_started:r1",
+            )
+            .unwrap();
+        let v1 = store
+            .insert_plan_version(
+                id,
+                "h1",
+                "plan one",
+                RiskTier::Tier2,
+                &["a".into()],
+                &["ok".into()],
+                &[],
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::PlanGenerated {
+                    plan_version_id: v1,
+                    hash: "h1".into(),
+                    tier: RiskTier::Tier2,
+                },
+                &format!("plan_generated:{id}:{v1}"),
+            )
+            .unwrap();
+        (id, v1)
+    }
+
+    fn button_env(row: &NotificationRow, verb: &str, author: &str) -> Inbound {
+        Inbound::Button {
+            interaction_id: "i1".into(),
+            interaction_token: "t".into(),
+            author_id: author.into(),
+            guild_id: Some("g1".into()),
+            channel_id: "c1".into(),
+            message_id: row.discord_message_id.clone().unwrap(),
+            custom_id: crate::embed::custom_id(verb, row),
+        }
+    }
+
+    fn has_event(store: &Store, id: u64, f: impl Fn(&TaskEvent) -> bool) -> bool {
+        store.replay(id).unwrap().iter().any(|r| f(&r.event))
+    }
+
+    #[tokio::test]
+    async fn approve_and_reject_without_approve_permission_refuse() {
+        let (store, _p) = temp_store("perm-approve");
+        let (id, _v1) = park_plan(&store);
+        // u1 may answer but not decide.
+        let bridge = Bridge::new(
+            store.clone(),
+            narrowed_config(&[("u1", vec![Permission::Answer])]),
+            FakeClient::default(),
+        );
+        bridge.drain_once().await.unwrap();
+        let row = store.sent_notifications().unwrap()[0].clone();
+        for verb in [VERB_APPROVE, VERB_REJECT] {
+            bridge
+                .handle_inbound(button_env(&row, verb, "u1"))
+                .await
+                .unwrap();
+        }
+        let notes = bridge.client.interactions.lock().unwrap().clone();
+        assert_eq!(notes.len(), 2, "both clicks refused: {notes:?}");
+        for (_, note) in &notes {
+            assert!(
+                note.contains("approve"),
+                "refusal names the permission: {note}"
+            );
+        }
+        // Nothing recorded: no approvals row, no event, state untouched,
+        // row unresolved — a refusal is a note, never an event.
+        assert!(
+            store.approved_plan_version(id).unwrap().is_none(),
+            "no approvals row"
+        );
+        assert!(!has_event(&store, id, |e| matches!(
+            e,
+            TaskEvent::PlanApproved { .. } | TaskEvent::PlanRejected { .. }
+        )));
+        assert_eq!(
+            store.project(id).unwrap().state,
+            TaskState::AwaitingPlanApproval
+        );
+        assert_eq!(store.sent_notifications().unwrap().len(), 1);
+        // Control: the legacy full-set user still approves — the matrix
+        // default is byte-identical to the pre-matrix behaviour.
+        let full = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        full.handle_inbound(button_env(&row, VERB_APPROVE, "u1"))
+            .await
+            .unwrap();
+        assert_eq!(store.project(id).unwrap().state, TaskState::Approved);
+    }
+
+    #[tokio::test]
+    async fn ack_without_ack_permission_refuses_then_full_user_acks() {
+        let (store, _p) = temp_store("perm-ack");
+        let id = store.create_task("sec", "discordmod").unwrap();
+        assert!(store
+            .raise_security_escalation(id, "head1", "secret_in_diff:aws_key", None)
+            .unwrap());
+        store.notify_security_scan(id, "head1").unwrap();
+        // u1 may run but not ack.
+        let narrowed = Bridge::new(
+            store.clone(),
+            narrowed_config(&[("u1", vec![Permission::Run])]),
+            FakeClient::default(),
+        );
+        narrowed.drain_once().await.unwrap();
+        let row = store.sent_notifications().unwrap()[0].clone();
+        assert_eq!(row.kind, NOTIFY_SECURITY);
+        narrowed
+            .handle_inbound(button_env(&row, VERB_ACK, "u1"))
+            .await
+            .unwrap();
+        let notes = narrowed.client.interactions.lock().unwrap().clone();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].1.contains("ack"), "{notes:?}");
+        // Refusal changed nothing: escalation still pending, no resume,
+        // row unresolved.
+        assert_eq!(store.pending_security_escalations(id).unwrap(), 1);
+        assert!(!has_event(&store, id, |e| matches!(
+            e,
+            TaskEvent::EscalationResume
+        )));
+        assert_eq!(store.sent_notifications().unwrap().len(), 1);
+        // Control: a full-set user's ack lands (shared CLI semantics).
+        let full = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        full.handle_inbound(button_env(&row, VERB_ACK, "u1"))
+            .await
+            .unwrap();
+        assert_eq!(store.pending_security_escalations(id).unwrap(), 0);
+        let full_notes = full.client.interactions.lock().unwrap().clone();
+        assert!(full_notes[0].1.contains("acked 1"), "{full_notes:?}");
+    }
+
+    #[tokio::test]
+    async fn resume_and_abandon_without_escalate_permission_refuse() {
+        let (store, _p) = temp_store("perm-escalate");
+        let (id, _v1) = park_plan(&store);
+        // Escalated needs a legal origin: approve the plan first, then park.
+        assert!(store.approve_plan(id, "cli:test").unwrap());
+        store
+            .record(
+                id,
+                &TaskEvent::Escalated {
+                    reason: EscalationReason::LoopCap,
+                },
+                "escalated:loop_cap",
+            )
+            .unwrap();
+        // u1 may status but not escalate.
+        let bridge = Bridge::new(
+            store.clone(),
+            narrowed_config(&[("u1", vec![Permission::Status])]),
+            FakeClient::default(),
+        );
+        bridge.drain_once().await.unwrap();
+        // park_plan left its own (now stale) plan packet beside the
+        // escalated one: both drain, but this test drives the escalated
+        // row only.
+        let rows = store.sent_notifications().unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r.kind == NOTIFY_ESCALATED)
+            .unwrap()
+            .clone();
+        for verb in [VERB_RESUME, VERB_ABANDON] {
+            bridge
+                .handle_inbound(button_env(&row, verb, "u1"))
+                .await
+                .unwrap();
+        }
+        let notes = bridge.client.interactions.lock().unwrap().clone();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        for (_, note) in &notes {
+            assert!(note.contains("escalate"), "{note}");
+        }
+        assert_eq!(store.project(id).unwrap().state, TaskState::Escalated);
+        assert!(!has_event(&store, id, |e| matches!(
+            e,
+            TaskEvent::EscalationResume | TaskEvent::EscalationAbandon
+        )));
+        assert!(
+            store
+                .sent_notifications()
+                .unwrap()
+                .iter()
+                .any(|r| r.id == row.id),
+            "escalated row unresolved"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_without_run_permission_refuses_and_creates_nothing() {
+        let (store, _p) = temp_store("perm-run");
+        std::env::set_var("FACTORY_CONFIG", "../../config/repos.toml");
+        // u1 may status but not run.
+        let bridge = Bridge::new(
+            store.clone(),
+            narrowed_config(&[("u1", vec![Permission::Status])]),
+            FakeClient::default(),
+        );
+        bridge
+            .handle_inbound(cmd(
+                "run",
+                vec![("prompt", "add a cache layer"), ("repo", "factory")],
+            ))
+            .await
+            .unwrap();
+        let notes = bridge.client.interactions.lock().unwrap().clone();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].1.contains("run"), "{notes:?}");
+        assert!(store.all_tasks().unwrap().is_empty(), "no task created");
+        std::env::remove_var("FACTORY_CONFIG");
+    }
+
+    #[tokio::test]
+    async fn status_without_status_permission_refuses_with_it_embeds() {
+        let (store, _p) = temp_store("perm-status");
+        store.create_task("one", "discordmod").unwrap();
+        // u1 may run but not status.
+        let refused_bridge = Bridge::new(
+            store.clone(),
+            narrowed_config(&[("u1", vec![Permission::Run])]),
+            FakeClient::default(),
+        );
+        refused_bridge
+            .handle_inbound(cmd("status", vec![]))
+            .await
+            .unwrap();
+        let notes = refused_bridge.client.interactions.lock().unwrap().clone();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].1.contains("status"), "{notes:?}");
+        // With Status: the ephemeral board as always (empty content = embed).
+        let allowed = Bridge::new(
+            store.clone(),
+            narrowed_config(&[("u1", vec![Permission::Status])]),
+            FakeClient::default(),
+        );
+        allowed.handle_inbound(cmd("status", vec![])).await.unwrap();
+        let notes = allowed.client.interactions.lock().unwrap().clone();
+        assert!(notes[0].1.is_empty(), "status answers with embeds");
+    }
+
+    #[tokio::test]
+    async fn answer_reply_without_answer_permission_refuses_and_records_nothing() {
+        let (store, _p) = temp_store("perm-answer");
+        let id = park_answer(&store);
+        // u1 may approve but not answer.
+        let bridge = Bridge::new(
+            store.clone(),
+            narrowed_config(&[("u1", vec![Permission::Approve])]),
+            FakeClient::default(),
+        );
+        bridge.drain_once().await.unwrap();
+        let thread = store.sent_notifications().unwrap()[0]
+            .discord_thread_id
+            .clone()
+            .unwrap();
+        bridge
+            .handle_inbound(reply_env(&thread, "u1", "use redis", "m1"))
+            .await
+            .unwrap();
+        let posts = bridge.client.thread_posts();
+        assert!(
+            posts
+                .iter()
+                .any(|p| p["content"].as_str().unwrap_or_default().contains("answer")),
+            "in-thread refusal: {posts:?}"
+        );
+        assert_eq!(store.project(id).unwrap().state, TaskState::AwaitingAnswer);
+        assert!(store.task_answers(id).unwrap().is_empty());
+        assert!(!has_event(&store, id, |e| matches!(
+            e,
+            TaskEvent::Answered { .. }
+        )));
+        assert_eq!(
+            store.sent_notifications().unwrap().len(),
+            1,
+            "row unresolved"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_change_note_without_answer_permission_refuses_and_records_nothing() {
+        let (store, _p) = temp_store("perm-plan-notes");
+        let (id, _v1) = park_plan(&store);
+        // u1 may approve but not answer: change notes are the Answer class.
+        let bridge = Bridge::new(
+            store.clone(),
+            narrowed_config(&[("u1", vec![Permission::Approve])]),
+            FakeClient::default(),
+        );
+        bridge.drain_once().await.unwrap();
+        let thread = store.sent_notifications().unwrap()[0]
+            .discord_thread_id
+            .clone()
+            .unwrap();
+        bridge
+            .handle_inbound(reply_env(&thread, "u1", "use redis not postgres", "m1"))
+            .await
+            .unwrap();
+        let posts = bridge.client.thread_posts();
+        assert!(
+            posts
+                .iter()
+                .any(|p| p["content"].as_str().unwrap_or_default().contains("answer")),
+            "in-thread refusal: {posts:?}"
+        );
+        assert_eq!(
+            store.project(id).unwrap().state,
+            TaskState::AwaitingPlanApproval
+        );
+        assert!(!has_event(&store, id, |e| matches!(
+            e,
+            TaskEvent::ChangesRequested { .. }
+        )));
+        assert_eq!(
+            store.sent_notifications().unwrap().len(),
+            1,
+            "row unresolved"
         );
     }
 }

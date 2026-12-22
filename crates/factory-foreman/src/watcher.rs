@@ -1062,7 +1062,7 @@ mod tests {
                 None,
                 "cluster",
                 "{\"ok\":true,\"over_cap\":false}",
-                "{\"tokens\":5,\"wall_clock_secs\":1,\"agent_invocations\":1,\"tool_calls\":0,\"ci_reruns\":0,\"pr_updates\":0,\"review_rounds\":0,\"dollars_cents\":0}",
+                "{\"tokens\":5,\"wall_clock_secs\":1,\"run_wall_clock_secs\":1,\"agent_invocations\":1,\"tool_calls\":0,\"ci_reruns\":0,\"pr_updates\":0,\"review_rounds\":0,\"dollars_cents\":0}",
                 None,
             )
             .expect("diagnosis");

@@ -156,19 +156,25 @@ fn event_name(event: &TaskEvent) -> &'static str {
         AgentResume => "AgentResume",
         Merged { .. } => "Merged",
         OutcomeRegression { .. } => "OutcomeRegression",
+        FollowUpProposed { .. } => "FollowUpProposed",
         CancelRequested => "CancelRequested",
     }
 }
 
 pub fn apply(task: &Task, event: &TaskEvent) -> Result<Task, TransitionError> {
-    // `Merged` is closed but not deaf: post-merge outcome sensing appends
-    // the observation as a no-op self-transition (12A §2 outcome_regression
-    // row) — the task stays closed, it is never un-closed. This guard is
-    // the single legal transition out of a terminal state; every other
-    // event from any terminal state still hits the terminal guard below,
-    // and every non-terminal state rejects it through the matrix's
-    // catch-all `Invalid` arm.
-    if matches!(event, TaskEvent::OutcomeRegression { .. }) && task.state == TaskState::Merged {
+    // `Merged` is closed but not deaf: the two outcome-loop events append
+    // as no-op self-transitions (12A §2 `outcome_regression` /
+    // `follow_up_proposed` rows) — the task stays closed, it is never
+    // un-closed. These guards are the only legal transitions out of a
+    // terminal state; every other event from any terminal state still hits
+    // the terminal guard below, and every non-terminal state rejects them
+    // through the matrix's catch-all `Invalid` arm.
+    if task.state == TaskState::Merged
+        && matches!(
+            event,
+            TaskEvent::OutcomeRegression { .. } | TaskEvent::FollowUpProposed { .. }
+        )
+    {
         return Ok(task.clone());
     }
     if task.state.is_terminal() {
@@ -1007,6 +1013,64 @@ mod tests {
         // The other terminal states stay frozen: only `Merged` listens.
         let cancelled = ev(&open, &CancelRequested);
         let err = apply(&cancelled, &observation()).unwrap_err();
+        assert_eq!(err, TransitionError::Terminal(TaskState::Cancelled));
+    }
+
+    #[test]
+    fn follow_up_proposed_is_a_merged_self_loop_only() {
+        // Gap 11's actuator record: `factory followup` appends this on the
+        // regressed row — legal ONLY from `Merged`, as a no-op
+        // self-transition; the row stays terminal, the follow-up rides on
+        // as its own task through the existing pipeline.
+        let merged = through(
+            to_pr_open(),
+            &[
+                CiStarted {
+                    head_sha: "sha1".into(),
+                },
+                ReviewStarted {
+                    head_sha: "sha1".into(),
+                },
+                FindingsConsolidated {
+                    head_sha: "sha1".into(),
+                    blocking: 0,
+                },
+                Merged { sha: "sha1".into() },
+            ],
+        );
+        let proposal = || FollowUpProposed {
+            followup_task_id: 99,
+        };
+        let t = ev(&merged, &proposal());
+        assert_eq!(t, merged, "self-transition: nothing moves");
+        // Repeated proposals stay a no-op (the `followup:{task}` dedup key
+        // drops the second record at insert; apply is pure).
+        let t = ev(&t, &proposal());
+        assert_eq!(t.state, TaskState::Merged);
+        assert!(t.state.is_terminal(), "the task stays closed");
+        // Every other non-terminal state rejects it as a matrix violation.
+        let open = to_pr_open();
+        for t in [
+            Task::new(),
+            to_plan_approval(),
+            open.clone(),
+            ev(
+                &open,
+                &CiStarted {
+                    head_sha: "sha1".into(),
+                },
+            ),
+        ] {
+            let err = apply(&t, &proposal()).unwrap_err();
+            assert!(
+                matches!(err, TransitionError::Invalid(s, "FollowUpProposed") if s == t.state),
+                "legal from {:?}",
+                t.state
+            );
+        }
+        // The other terminal states stay frozen: only `Merged` listens.
+        let cancelled = ev(&open, &CancelRequested);
+        let err = apply(&cancelled, &proposal()).unwrap_err();
         assert_eq!(err, TransitionError::Terminal(TaskState::Cancelled));
     }
 

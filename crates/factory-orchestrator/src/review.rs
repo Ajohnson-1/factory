@@ -32,9 +32,10 @@ use factory_store::{CheckObservation, PlanRow, RunStatusName, Store, StoreError}
 use factory_verify::{consolidate, readiness, security_triggers, SecurityTrigger};
 
 use crate::flow::{
-    agent_env, agent_mounts, allowlisted_egress, budget_exhausted, checkout_store_mounts,
-    escalate_budget, finding_line, llm_egress, parse_acceptance_criteria, read_prompt_file,
-    review_guide_mount, AGENT_TIMEOUT_SECS,
+    agent_env, agent_mounts, allowlisted_egress, budget_exhausted, cargo_caches,
+    checkout_store_mounts, criterion_evidence_block, escalate_budget, finding_line, llm_egress,
+    parse_acceptance_criteria, read_prompt_file, registry_egress, review_guide_mount,
+    stage_tool_disclosure, AGENT_TIMEOUT_SECS,
 };
 use crate::flow::{Deps, FlowError, StepOutcome};
 use crate::worker::escalation_summary;
@@ -1153,20 +1154,33 @@ fn dispatch_round(
         roles: pending.iter().map(|(n, _)| n.clone()).collect(),
     };
     writeln!(out, "task {task_id}: {step:?}")?;
+    // Criterion evidence record (8A §3): the orchestrator-executed bound
+    // checks for this exact SHA, rendered beside the acceptance criteria;
+    // computed once per round (empty when the plan declares none — the
+    // prompt stays byte-identical to the pre-feature shape).
+    let criterion_evidence = criterion_evidence_block(store, task_id, sha, &plan.body)?;
     for (name, role) in pending {
         let attempt = store.next_attempt(task_id, &name)?;
         let run_id = format!("factory-task{task_id}-{name}-{attempt}");
         store.start_run(task_id, &run_id, attempt, &name)?;
-        let launch = reviewer_launch(
+        let (mut launch, prompt) = role_launch_and_prompt(
             cfg,
+            prompts_dir,
             traces_dir,
             task_id,
             worktree,
             &name,
+            role,
             attempt,
+            plan,
+            sha,
+            tier,
+            &criterion_evidence,
             llm_endpoint,
         )?;
-        let prompt = reviewer_prompt(cfg, prompts_dir, role, plan, sha, tier)?;
+        // Progressive tool disclosure (gap 7): stage the pinned overlay
+        // + block for this reviewer; catalog missing = None = baseline.
+        launch.tool_disclosure = stage_tool_disclosure(prompts_dir, traces_dir, task_id);
         let store = store.clone();
         let traces = traces_dir.to_path_buf();
         let sha = sha.to_string();
@@ -1527,16 +1541,25 @@ pub fn spot_audit_pass(
         protected_path_decls: vec![],
     });
     let tier = crate::flow::plan_tier(&plan);
-    let launch = reviewer_launch(
+    let criterion_evidence = criterion_evidence_block(store, task_id, sha, &plan.body)?;
+    let (mut launch, prompt) = role_launch_and_prompt(
         cfg,
+        prompts_dir,
         traces_dir,
         task_id,
         &worktree,
         role_name,
+        role,
         attempt,
+        &plan,
+        sha,
+        tier,
+        &criterion_evidence,
         llm_endpoint,
     )?;
-    let prompt = reviewer_prompt(cfg, prompts_dir, role, &plan, sha, tier)?;
+    // Progressive tool disclosure (gap 7): stage the pinned overlay +
+    // block for this spot-audit reviewer; catalog missing = None.
+    launch.tool_disclosure = stage_tool_disclosure(prompts_dir, traces_dir, task_id);
     let interrupt_detail = serde_json::to_string(&InterruptReason::ProcessExit { code: None })?;
     let failure_detail = serde_json::to_string(&FailureKind::Agent)?;
     // Trace-redaction inventory: the repo's declared secret NAMES against
@@ -1626,13 +1649,22 @@ fn reviewer_launch(
         // No credential crosses into a reviewer container: read-only
         // identity, and no role carries one any more (11A §5).
         container_name: format!("factory-task{task_id}-{role_name}-{attempt}"),
+        // Set by the launch call sites (gap 7): `dispatch_round` and the
+        // spot audit stage the disclosure block + overlay; None = baseline.
+        tool_disclosure: None,
+        // Gap P1.1: the registry chain for THIS reviewer role (the wire
+        // name from the `reviewers` list); empty vec = host default.
+        models: cfg.model_chain_for_role(role_name),
     })
 }
 
 /// Role prompt + the orchestrator-owned constraint block: frozen sha,
 /// base branch, diff instruction, plan body/hash + acceptance criteria,
 /// tier, and the review-guide mount (contract §7 step 4). Constraints are
-/// handed over; authority never is.
+/// handed over; authority never is. `criterion_evidence` is the 8A §3
+/// criterion-evidence block for this exact SHA (empty when the plan
+/// declares no bound checks — the prompt then stays byte-identical to the
+/// pre-feature shape).
 fn reviewer_prompt(
     cfg: &RepoConfig,
     prompts_dir: &std::path::Path,
@@ -1640,6 +1672,7 @@ fn reviewer_prompt(
     plan: &PlanRow,
     sha: &str,
     tier: RiskTier,
+    criterion_evidence: &str,
 ) -> Result<String, FlowError> {
     let base = read_prompt_file(prompts_dir, role.prompt_file())?;
     let mut s = String::from("\n\n## Round constraints (orchestrator-owned)\n");
@@ -1667,7 +1700,152 @@ fn reviewer_prompt(
             s.push_str(&format!("- {c}\n"));
         }
     }
+    // Criterion evidence record (8A §3): recorded results for this exact
+    // SHA, beside the criteria they verify. Empty block ⇒ nothing
+    // appended ⇒ the prompt is byte-identical to the pre-feature shape.
+    if !criterion_evidence.is_empty() {
+        s.push_str("\n## Criterion checks (orchestrator-executed evidence)\n");
+        s.push_str(criterion_evidence);
+    }
     Ok(format!("{base}{s}"))
+}
+
+/// User-testing validator launch (P1.3): reviewer-like — frozen-head
+/// READ-ONLY worktree, the checkout identity mounts for `rev-parse`/`diff`
+/// sanity, zero credential of any kind (the app runs with zero secrets,
+/// 2026-12-11 audit: a start that fails on missing credentials is the
+/// honest-block path, never a reason to smuggle a token in) — but
+/// BUILD-CAPABLE: the cargo cache volumes ride (builds write only to the
+/// target volume; `agent_env` pins `CARGO_TARGET_DIR=/tmp/omp-target` for
+/// cargo repos) and the FULL registry egress rides (its fetches are the
+/// implementer's fetches, not the reviewers' read-only ones). NO
+/// review-guide mount: the black-box role has no guide to consult — the
+/// guide is a code-doc map, not an operating manual. Single-source helpers
+/// (M4-review nit 23): the exact functions the implementer launch rides.
+fn user_tester_launch(
+    cfg: &RepoConfig,
+    traces_dir: &std::path::Path,
+    task_id: u64,
+    worktree: &std::path::Path,
+    role_name: &str,
+    attempt: u64,
+    llm_endpoint: Option<&str>,
+) -> Result<OmpLaunch, FlowError> {
+    let mut mounts = agent_mounts(traces_dir, task_id)?;
+    mounts.extend(checkout_store_mounts(cfg, task_id, false));
+    Ok(OmpLaunch {
+        runner_image: cfg.runner_image.clone(),
+        worktree: worktree.to_path_buf(),
+        worktree_readonly: true,
+        mounts,
+        env_assignments: agent_env(cfg.cargo),
+        cache_volumes: cargo_caches(cfg, true),
+        network: NetworkPolicy::GithubOnly,
+        // The one declared extra is the daemon's model endpoint (11A §2),
+        // same builder every networked launch rides; loopback app traffic
+        // needs no egress at all.
+        egress: llm_egress(llm_endpoint)
+            .into_iter()
+            .chain(registry_egress(cfg))
+            .collect(),
+        container_name: format!("factory-task{task_id}-{role_name}-{attempt}"),
+        // Gap 7 disclosure stays off for the black-box role: no
+        // user-test dispatch stages a block (None = baseline).
+        tool_disclosure: None,
+        // #48: registry model chain for this role (empty = host default).
+        models: cfg.model_chain_for_role(role_name),
+    })
+}
+
+/// User-testing validator prompt + the orchestrator-owned constraint block:
+/// frozen sha, read-only worktree + build-target note, echo requirement,
+/// tier, plan body + acceptance criteria. Deliberately NOT the diff-review
+/// and review-guide lines `reviewer_prompt` adds: the black-box role has
+/// neither a diff to review nor a guide to consult — its constraint block
+/// is the round's plan, and nothing else.
+fn user_tester_prompt(
+    prompts_dir: &std::path::Path,
+    role: AgentRole,
+    plan: &PlanRow,
+    sha: &str,
+    tier: RiskTier,
+) -> Result<String, FlowError> {
+    let base = read_prompt_file(prompts_dir, role.prompt_file())?;
+    let mut s = String::from("\n\n## Round constraints (orchestrator-owned)\n");
+    s.push_str(&format!(
+        "- frozen head SHA: `{sha}` — `/work` is checked out at exactly this commit.\n"
+    ));
+    s.push_str(&format!(
+        "- the verdict MUST echo `head_sha` = `{sha}`; a verdict citing anything else is discarded (8A §1.4).\n"
+    ));
+    s.push_str("- `/work` is READ-ONLY: build artifacts land only in `CARGO_TARGET_DIR` (for cargo repos, `/tmp/omp-target`); the worktree stays untouched.\n");
+    s.push_str(&format!("- tier: `{tier:?}`.\n"));
+    s.push_str(&format!(
+        "\n## Approved plan (hash `{}`)\n\n{}\n",
+        plan.hash, plan.body
+    ));
+    let criteria = parse_acceptance_criteria(&plan.body);
+    if !criteria.is_empty() {
+        s.push_str("\n## Acceptance criteria\n\n");
+        for c in &criteria {
+            s.push_str(&format!("- {c}\n"));
+        }
+    }
+    Ok(format!("{base}{s}"))
+}
+
+/// Role → (launch, prompt) — the ONE branch point both the round dispatch
+/// (`dispatch_round`) and the spot-audit walk (`spot_audit_pass`) route
+/// every registry reviewer through, so the spot audit can never hand the
+/// user tester a code-reviewer-shaped container (or vice versa).
+/// `UserTester` gets the build-capable launch + black-box prompt; every
+/// other role keeps today's `reviewer_launch`/`reviewer_prompt` pair
+/// byte-for-byte.
+#[allow(clippy::too_many_arguments)]
+fn role_launch_and_prompt(
+    cfg: &RepoConfig,
+    prompts_dir: &std::path::Path,
+    traces_dir: &std::path::Path,
+    task_id: u64,
+    worktree: &std::path::Path,
+    role_name: &str,
+    role: AgentRole,
+    attempt: u64,
+    plan: &PlanRow,
+    sha: &str,
+    tier: RiskTier,
+    criterion_evidence: &str,
+    llm_endpoint: Option<&str>,
+) -> Result<(OmpLaunch, String), FlowError> {
+    match role {
+        AgentRole::UserTester => {
+            let launch = user_tester_launch(
+                cfg,
+                traces_dir,
+                task_id,
+                worktree,
+                role_name,
+                attempt,
+                llm_endpoint,
+            )?;
+            let prompt = user_tester_prompt(prompts_dir, role, plan, sha, tier)?;
+            Ok((launch, prompt))
+        }
+        _ => {
+            let launch = reviewer_launch(
+                cfg,
+                traces_dir,
+                task_id,
+                worktree,
+                role_name,
+                attempt,
+                llm_endpoint,
+            )?;
+            let prompt =
+                reviewer_prompt(cfg, prompts_dir, role, plan, sha, tier, criterion_evidence)?;
+            Ok((launch, prompt))
+        }
+    }
 }
 
 /// Consolidation (contract §7 step 5): dedupe + route, the round-closing
@@ -3577,5 +3755,655 @@ secrets = []
             "the maintainability approval for THIS sha flips merge_ready"
         );
         tri_clean(&path);
+    }
+
+    #[test]
+    fn reviewer_launch_carries_the_role_model_chain_independently() {
+        // Gap P1.1: the reviewer launch resolves the failover chain for
+        // ITS role name (the wire name from the `reviewers` list); two
+        // roles resolve independently, and a role without an explicit
+        // pin gets the empty vec even when the repo has a models table
+        // (failover is insurance for an explicit commitment).
+        use crate::flow::{stage_omp_config_fixtures, MOUNTS_ENV_GUARD};
+        use factory_core::repo::parse_registry;
+        let _guard = MOUNTS_ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("factory-review-{}-modelchain", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        stage_omp_config_fixtures(&dir);
+        let traces = dir.join("traces");
+        let worktree = std::path::Path::new("/w/task/7");
+        // correctness pins a primary; security pins a DIFFERENT one; the
+        // repo fallback is shared. maintainability pins nothing.
+        let text = format!(
+            "{TRI_REVIEWER_REGISTRY}\n[repos.models]\ncorrectness = \"m-corr\"\nsecurity = \"m-sec\"\nfallback = [\"m-fb\"]\n"
+        );
+        let repos = parse_registry(&text).expect("registry parses");
+        let cfg = repos.iter().find(|r| r.name == "demo").expect("demo entry");
+        let correctness = reviewer_launch(cfg, &traces, 7, worktree, "correctness", 1, None)
+            .expect("correctness launch");
+        assert_eq!(
+            correctness.models,
+            vec!["m-corr".to_string(), "m-fb".to_string()],
+            "the correctness chain is its primary + the repo fallback"
+        );
+        let security = reviewer_launch(cfg, &traces, 7, worktree, "security", 1, None)
+            .expect("security launch");
+        assert_eq!(
+            security.models,
+            vec!["m-sec".to_string(), "m-fb".to_string()],
+            "the security chain resolves independently of correctness's"
+        );
+        let maintainability =
+            reviewer_launch(cfg, &traces, 7, worktree, "maintainability", 1, None)
+                .expect("maintainability launch");
+        assert!(
+            maintainability.models.is_empty(),
+            "an unpinned role runs the host default even with a fallback set"
+        );
+
+        // Without the models table: every reviewer launch is empty.
+        let repos = parse_registry(TRI_REVIEWER_REGISTRY).expect("registry parses");
+        let cfg = repos.iter().find(|r| r.name == "demo").expect("demo entry");
+        for role in ["correctness", "security", "maintainability"] {
+            let launch = reviewer_launch(cfg, &traces, 7, worktree, role, 1, None).expect("launch");
+            assert!(
+                launch.models.is_empty(),
+                "{role} has no chain without the table"
+            );
+        }
+
+        std::env::remove_var("FACTORY_OMP_CONFIG");
+        std::env::remove_var("FACTORY_OMP_MODELS");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reviewer_prompt_criterion_evidence_is_appended_and_empty_is_byte_identical() {
+        use factory_core::repo::parse_registry;
+        let repos = parse_registry(TRI_REVIEWER_REGISTRY).expect("registry parses");
+        let cfg = repos.iter().find(|r| r.name == "demo").expect("demo entry");
+        // Temp role-prompt file: the base is the file content verbatim.
+        let dir = std::env::temp_dir().join(format!(
+            "factory-review-prompt-{}-criterion",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        std::fs::write(dir.join("correctness.md"), "ROLE TEXT\n").expect("role file");
+
+        // Hand-built body: exactly what `assemble_plan_md` emits with zero
+        // criterion checks, plus the plan row the prompt binds.
+        let body = "# T\n\n## Plan\n\nsum\n\n## Scope\n\n- `src/**`\n\n\
+                    ## Protected paths declared\n\n- none\n\n\
+                    ## Acceptance criteria\n\n- green\n";
+        let plan = PlanRow {
+            id: 1,
+            hash: "deadbeef".into(),
+            body: body.into(),
+            tier: "Tier2".into(),
+            scope_paths: vec![],
+            protected_path_decls: vec![],
+        };
+        let prompt = reviewer_prompt(
+            cfg,
+            &dir,
+            AgentRole::CorrectnessReviewer,
+            &plan,
+            "sha123",
+            RiskTier::Tier2,
+            "",
+        )
+        .expect("prompt");
+        // Byte-identical to the pre-feature prompt: base + the
+        // orchestrator constraint block + the plan + the criteria, and
+        // nothing else. This pin IS the backward-compat guarantee: a plan
+        // without declared checks produces today's prompt, byte for byte.
+        let expected = format!(
+            // The base file ends `\n`; the constraint block starts `\n\n` —
+            // three newlines between them is the exact pre-feature shape.
+            "ROLE TEXT\n\n\n## Round constraints (orchestrator-owned)\n\
+             - frozen head SHA: `sha123` — `/work` is checked out at exactly this commit.\n\
+             - judge `git diff master...sha123` plus full-file reads of every touched file.\n\
+             - the verdict MUST echo `head_sha` = `sha123`; a verdict citing anything else is discarded (8A §1.4).\n\
+             - `/work` is READ-ONLY: review changes nothing, commits nothing.\n\
+             - the review guide is mounted read-only at `/review-guide`; apply its README path map and name the docs applied, or write `no area doc matched` in the summary.\n\
+             - tier: `Tier2`.\n\
+             \n## Approved plan (hash `deadbeef`)\n\n{body}\n\
+             \n## Acceptance criteria\n\n- green\n"
+        );
+        assert_eq!(prompt, expected);
+
+        // With evidence, the section appends after everything else,
+        // verbatim: the relation pins placement without re-pinning the
+        // base bytes a second time.
+        let evidence = "- green\n  check: cargo test\n  recorded: PASS (exit 0)\n";
+        let with = reviewer_prompt(
+            cfg,
+            &dir,
+            AgentRole::CorrectnessReviewer,
+            &plan,
+            "sha123",
+            RiskTier::Tier2,
+            evidence,
+        )
+        .expect("prompt with evidence");
+        assert_eq!(
+            with,
+            format!("{prompt}\n## Criterion checks (orchestrator-executed evidence)\n{evidence}")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- P1.3: the user-testing validator joins the round ----
+
+    /// Quad registry: the shipped reviewer list plus `user-testing` as the
+    /// last entry (the discordmod opt-in shape), with real registry/egress
+    /// values so the launch-shape test pins the egress list.
+    const QUAD_REVIEWER_REGISTRY: &str = r#"
+[[repos]]
+name = "quad"
+github = { owner = "octo", repo = "quad" }
+checkout = "/c"
+base_branch = "master"
+runner_image = "img"
+checks = []
+protected_paths = []
+env_allowlist = []
+worktrees_root = "/w"
+required_checks = []
+reviewers = ["correctness", "security", "maintainability", "user-testing"]
+registries = ["crates.io"]
+egress_allow = ["192.168.0.172:8080"]
+secrets = []
+"#;
+
+    fn quad_store(tag: &str) -> (Store, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "factory-review-p13-{}-{}.sqlite3",
+            std::process::id(),
+            tag
+        ));
+        let _ = std::fs::remove_file(&path);
+        (Store::open(&path).expect("open"), path)
+    }
+
+    fn quad_clean(path: &std::path::Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    fn quad_cfg() -> RepoConfig {
+        use factory_core::repo::parse_registry;
+        let repos = parse_registry(QUAD_REVIEWER_REGISTRY).expect("registry parses");
+        repos
+            .iter()
+            .find(|r| r.name == "quad")
+            .expect("quad entry")
+            .clone()
+    }
+
+    /// The `FACTORY_OMP_*` fixture env for the launch-shape tests:
+    /// `agent_mounts` stages the omp config files from these knobs (the
+    /// flow.rs issue #38 shape). The shared `MOUNTS_ENV_GUARD` keeps a
+    /// concurrent test's fixture env from being deleted under this read.
+    fn ut_env_fixtures(dir: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let cfg_src = dir.join("cfg-src.yml");
+        let models_src = dir.join("models-src.yml");
+        std::fs::write(&cfg_src, "providers: fixture\n").expect("cfg");
+        std::fs::write(&models_src, "models: fixture\n").expect("models");
+        std::fs::set_permissions(&cfg_src, std::fs::Permissions::from_mode(0o600))
+            .expect("cfg mode");
+        std::fs::set_permissions(&models_src, std::fs::Permissions::from_mode(0o600))
+            .expect("models mode");
+        std::env::set_var("FACTORY_OMP_CONFIG", &cfg_src);
+        std::env::set_var("FACTORY_OMP_MODELS", &models_src);
+    }
+
+    fn ut_clear_env() {
+        std::env::remove_var("FACTORY_OMP_CONFIG");
+        std::env::remove_var("FACTORY_OMP_MODELS");
+    }
+
+    #[test]
+    fn the_user_testing_reviewer_drives_the_same_round() {
+        // P1.3: `required_roles` maps the registry list through
+        // `AgentRole::from_name`, so "user-testing" listed LAST becomes a
+        // fourth required approval at Tier 2/3 while Tier 1's
+        // `truncate(1)` keeps correctness-first semantics. The dispatch
+        // list = the roles without a verdict row for THIS head; each
+        // verdict shrinks the pending set by exactly that role.
+        let cfg = quad_cfg();
+        let (store, path) = quad_store("dispatch");
+        let id = store.create_task("quad review", "quad").expect("create");
+        let sha = "b".repeat(40);
+        let mut sink = std::io::sink();
+        let roles = required_roles(&cfg, RiskTier::Tier2, &mut sink).expect("roles");
+        assert_eq!(
+            roles.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            ["correctness", "security", "maintainability", "user-testing"],
+            "the registry list drives the round, in order"
+        );
+        assert_eq!(roles[3].1, AgentRole::UserTester);
+        let pending = |store: &Store| -> Vec<String> {
+            roles
+                .iter()
+                .filter(|(n, _)| !role_verdict_recorded(store, id, &sha, n).expect("verdict read"))
+                .map(|(n, _)| n.clone())
+                .collect()
+        };
+        assert_eq!(
+            pending(&store),
+            vec![
+                "correctness".to_string(),
+                "security".to_string(),
+                "maintainability".to_string(),
+                "user-testing".to_string()
+            ],
+            "a fresh round dispatches all four concurrently"
+        );
+        store
+            .record_verdict(id, "run-c", "correctness", &sha, true)
+            .expect("verdict");
+        assert_eq!(
+            pending(&store),
+            vec![
+                "security".to_string(),
+                "maintainability".to_string(),
+                "user-testing".to_string()
+            ],
+            "one verdict shrinks the pending set by exactly that role"
+        );
+        let t1: Vec<String> = required_roles(&cfg, RiskTier::Tier1, &mut sink)
+            .expect("tier1")
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(
+            t1,
+            vec!["correctness".to_string()],
+            "tier 1 truncates to the first reviewer — user-testing never \
+             rides a Tier 1 head"
+        );
+        quad_clean(&path);
+    }
+
+    #[test]
+    fn merge_ready_waits_for_the_user_testing_approval() {
+        // `present_ready` gates on the SAME `required_roles` list the
+        // round dispatched: the three incumbent approvals are NOT enough —
+        // the missing user-testing verdict keeps the head un-presentable
+        // (8A §3: a missing verdict is not an approval), and the approval
+        // recorded for THIS sha is what flips the gate. `readiness`
+        // (factory-verify) is untouched: the predicate gained one more
+        // required approval, nothing else moved.
+        let cfg = quad_cfg();
+        let (store, path) = quad_store("ready");
+        let id = store.create_task("ready quad", "quad").expect("create");
+        let sha = "e".repeat(40);
+        let evs: Vec<(TaskEvent, String)> = vec![
+            (
+                TaskEvent::PlanningStarted {
+                    run_id: "r1".into(),
+                },
+                format!("p13r:plan:{id}"),
+            ),
+            (
+                TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h".into(),
+                    tier: RiskTier::Tier2,
+                },
+                format!("p13r:gen:{id}:1"),
+            ),
+            (
+                TaskEvent::PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+                format!("p13r:appr:{id}:1"),
+            ),
+            (
+                TaskEvent::ImplementationStarted {
+                    run_id: format!("factory-task{id}-implementer-1"),
+                },
+                format!("p13r:impl:{id}"),
+            ),
+            (
+                TaskEvent::PrCreated {
+                    pr_number: 26,
+                    head_sha: sha.clone(),
+                },
+                format!("pr:{id}:26"),
+            ),
+            (
+                TaskEvent::CiStarted {
+                    head_sha: sha.clone(),
+                },
+                format!("p13r:ci:{id}:{sha}"),
+            ),
+            (
+                TaskEvent::ReviewStarted {
+                    head_sha: sha.clone(),
+                },
+                format!("p13r:rev:{id}:{sha}"),
+            ),
+            (
+                TaskEvent::FindingsConsolidated {
+                    head_sha: sha.clone(),
+                    blocking: 0,
+                },
+                format!("p13r:cons:{id}:{sha}"),
+            ),
+        ];
+        for (e, k) in &evs {
+            store.record(id, e, k).expect("walk");
+        }
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::AwaitingMerge
+        );
+        let mut sink = std::io::sink();
+        let required: Vec<String> = required_roles(&cfg, RiskTier::Tier2, &mut sink)
+            .expect("roles")
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(
+            required,
+            vec![
+                "correctness".to_string(),
+                "security".to_string(),
+                "maintainability".to_string(),
+                "user-testing".to_string()
+            ],
+            "the required set is the registry list, user-testing included"
+        );
+        for (run, role) in [
+            ("run-c", "correctness"),
+            ("run-s", "security"),
+            ("run-m", "maintainability"),
+        ] {
+            store
+                .record_verdict(id, run, role, &sha, true)
+                .expect("verdict");
+        }
+        let required_approved = || {
+            store
+                .reviewers_approved(id, &sha, &required)
+                .expect("required")
+        };
+        assert!(
+            !required_approved(),
+            "the three incumbent approvals hold no gate over the fourth"
+        );
+        // merge_ready, exactly the `present_ready` predicate over that
+        // boolean (green CI, no blocking findings, no escalations).
+        let ready = |approved: bool| {
+            readiness(
+                sha.clone(),
+                true,
+                true,
+                approved,
+                store.open_blocking_count(id, &sha).expect("blocking"),
+                store.pending_security_escalations(id).expect("escalations"),
+            )
+            .ready()
+        };
+        assert!(
+            !ready(required_approved()),
+            "merge_ready stays false while the user-testing verdict is missing"
+        );
+        store
+            .record_verdict(id, "run-u", "user-testing", &sha, true)
+            .expect("u");
+        assert!(
+            required_approved(),
+            "ALL four required approved THIS sha now holds"
+        );
+        assert!(
+            ready(required_approved()),
+            "the user-testing approval for THIS sha flips merge_ready"
+        );
+        quad_clean(&path);
+    }
+
+    #[test]
+    fn user_tester_launch_is_readonly_build_capable_and_credential_free() {
+        use crate::flow::MOUNTS_ENV_GUARD;
+        use factory_exec::EgressSource;
+        let _guard = MOUNTS_ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "factory-review-p13-{}-utlaunch",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        ut_env_fixtures(&dir);
+        let cfg = quad_cfg();
+        let worktree = std::path::Path::new("/w/quad/task-9");
+        let launch = user_tester_launch(
+            &cfg,
+            &dir.join("traces"),
+            9,
+            worktree,
+            "user-testing",
+            3,
+            Some("192.168.0.126:8088"),
+        )
+        .expect("launch");
+        ut_clear_env();
+        // Frozen-head READ-ONLY worktree: the tester changes nothing.
+        assert!(launch.worktree_readonly);
+        assert_eq!(launch.worktree, worktree);
+        // Both cargo cache volumes: registry + target. Builds write only
+        // to the target volume (`agent_env` pins CARGO_TARGET_DIR to it).
+        let vols: Vec<(String, String)> = launch
+            .cache_volumes
+            .iter()
+            .map(|v| (v.name.clone(), v.container.to_string_lossy().into_owned()))
+            .collect();
+        assert!(
+            vols.contains(&(
+                "factory-quad-cargo-registry".into(),
+                "/usr/local/cargo/registry".into()
+            )),
+            "{vols:?}"
+        );
+        assert!(
+            vols.contains(&("factory-quad-target".into(), "/tmp/omp-target".into())),
+            "{vols:?}"
+        );
+        // Registry + model egress: the FULL registry list rides (the
+        // tester builds), plus the one RuntimeLlm destination.
+        assert_eq!(launch.network, NetworkPolicy::GithubOnly);
+        assert!(
+            launch
+                .egress
+                .iter()
+                .any(|e| e.destination == "192.168.0.126:8088"
+                    && e.source == EgressSource::RuntimeLlm),
+            "{:?}",
+            launch.egress
+        );
+        assert!(
+            launch
+                .egress
+                .iter()
+                .any(|e| e.destination == "crates.io" && e.source == EgressSource::Registry),
+            "{:?}",
+            launch.egress
+        );
+        assert!(
+            launch.egress.iter().any(
+                |e| e.destination == "192.168.0.172:8080" && e.source == EgressSource::Registry
+            ),
+            "{:?}",
+            launch.egress
+        );
+        // NO review-guide mount: black-box role, the guide is a code-doc map.
+        assert!(
+            !launch
+                .mounts
+                .iter()
+                .any(|m| m.container == std::path::Path::new("/review-guide")),
+            "{:?}",
+            launch.mounts
+        );
+        // The checkout identity mounts ride (RO base — `rev-parse`/`diff`
+        // sanity, nothing writable).
+        assert!(launch
+            .mounts
+            .iter()
+            .any(|m| m.repo_store && m.read_only && m.host == cfg.checkout));
+        // No credential-shaped env: exactly the agent_env pair for a cargo
+        // repo; DEFAULT_ENV and these merge at `build_spec`, and no name
+        // here is credential-shaped.
+        let env_names: Vec<&str> = launch
+            .env_assignments
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(env_names, vec!["CARGO_TARGET_DIR", "GIT_TERMINAL_PROMPT"]);
+        for name in &env_names {
+            let up = name.to_ascii_uppercase();
+            assert!(
+                !up.contains("TOKEN") && !up.contains("SECRET") && !up.contains("KEY"),
+                "credential-shaped env name {name}"
+            );
+        }
+        // Container-name convention: cancel handle + trace stem.
+        assert_eq!(launch.container_name, "factory-task9-user-testing-3");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_tester_prompt_carries_constraints_but_neither_diff_nor_guide() {
+        let dir = std::env::temp_dir().join(format!(
+            "factory-review-p13-{}-utprompt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("user-testing.md"), "# fixture user-testing role\n")
+            .expect("prompt");
+        let plan = PlanRow {
+            id: 1,
+            hash: "h1".into(),
+            body: "do the thing\n\n## Acceptance criteria\n\n- app builds\n- api answers /health\n"
+                .into(),
+            tier: "Tier2".into(),
+            scope_paths: vec![],
+            protected_path_decls: vec![],
+        };
+        let sha = "c".repeat(40);
+        let prompt = user_tester_prompt(&dir, AgentRole::UserTester, &plan, &sha, RiskTier::Tier2)
+            .expect("prompt");
+        // The base role prompt rides first.
+        assert!(prompt.starts_with("# fixture user-testing role\n"));
+        // Frozen-SHA constraint, echo requirement, RO-worktree build note.
+        assert!(
+            prompt.contains(&format!("frozen head SHA: `{sha}`")),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains(&format!("echo `head_sha` = `{sha}`")),
+            "{prompt}"
+        );
+        assert!(prompt.contains("/work` is READ-ONLY"), "{prompt}");
+        assert!(prompt.contains("CARGO_TARGET_DIR"), "{prompt}");
+        // Tier + plan body + the acceptance-criteria block.
+        assert!(prompt.contains("tier: `Tier2`"), "{prompt}");
+        assert!(prompt.contains("do the thing"), "{prompt}");
+        assert!(prompt.contains("## Acceptance criteria"), "{prompt}");
+        assert!(prompt.contains("- app builds"), "{prompt}");
+        assert!(prompt.contains("- api answers /health"), "{prompt}");
+        // The diff-review and review-guide lines are the code reviewer's:
+        // the black-box role gets neither.
+        assert!(!prompt.contains("git diff"), "{prompt}");
+        assert!(!prompt.contains("/review-guide"), "{prompt}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn role_launch_and_prompt_branches_user_testing_from_the_code_reviewers() {
+        // The ONE branch point both dispatch sites route through:
+        // UserTester gets the build-capable launch + black-box prompt;
+        // every other role keeps today's reviewer pair (guide mount, no
+        // cache volumes, diff instruction).
+        use crate::flow::MOUNTS_ENV_GUARD;
+        let _guard = MOUNTS_ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "factory-review-p13-{}-utbranch",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        ut_env_fixtures(&dir);
+        std::fs::write(dir.join("user-testing.md"), "# ut fixture\n").expect("ut prompt");
+        std::fs::write(dir.join("correctness.md"), "# cr fixture\n").expect("cr prompt");
+        let cfg = quad_cfg();
+        let worktree = std::path::Path::new("/w/quad/task-9");
+        let plan = PlanRow {
+            id: 1,
+            hash: "h1".into(),
+            body: "plan body".into(),
+            tier: "Tier2".into(),
+            scope_paths: vec![],
+            protected_path_decls: vec![],
+        };
+        let sha = "f".repeat(40);
+        let (launch, prompt) = role_launch_and_prompt(
+            &cfg,
+            &dir,
+            &dir.join("traces"),
+            9,
+            worktree,
+            "user-testing",
+            AgentRole::UserTester,
+            1,
+            &plan,
+            &sha,
+            RiskTier::Tier2,
+            "",
+            None,
+        )
+        .expect("user-testing branch");
+        assert_eq!(launch.container_name, "factory-task9-user-testing-1");
+        assert!(!launch.cache_volumes.is_empty(), "the tester builds");
+        assert!(!prompt.contains("/review-guide"), "{prompt}");
+        assert!(!prompt.contains("git diff"), "{prompt}");
+        let (launch, prompt) = role_launch_and_prompt(
+            &cfg,
+            &dir,
+            &dir.join("traces"),
+            9,
+            worktree,
+            "correctness",
+            AgentRole::CorrectnessReviewer,
+            1,
+            &plan,
+            &sha,
+            RiskTier::Tier2,
+            "",
+            None,
+        )
+        .expect("correctness branch");
+        assert_eq!(launch.container_name, "factory-task9-correctness-1");
+        assert!(
+            launch.cache_volumes.is_empty(),
+            "code reviewers compile nothing"
+        );
+        assert!(launch
+            .mounts
+            .iter()
+            .any(|m| m.container == std::path::Path::new("/review-guide")));
+        assert!(prompt.contains("git diff"), "{prompt}");
+        assert!(prompt.contains("/review-guide"), "{prompt}");
+        ut_clear_env();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

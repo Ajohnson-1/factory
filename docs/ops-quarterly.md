@@ -112,6 +112,21 @@ overlay snapshot). Check quarterly, and after any image rebuild streak:
       `*/debug/incremental` is safe to delete at any time (rebuild cost
       only). `factory-discordmod-target` reached 12 GB on this host.
 
+## Error analysis
+
+- [ ] Error-analysis tranche sampled + coded this quarter
+      (`docs/error-analysis.md`): `error_analysis.py sample` + `code` over
+      the newest exports, open signals resolved or carried in the tranche,
+      frequency×harm report filed, fixed failures appended to
+      `eval/cases.jsonl` via `add-cases`.
+
+The quarterly error analysis is the second-order sensor for failure modes
+themselves: open/axial coding over ~100 exported traces against the frozen
+taxonomies, ranked by frequency×harm. Run it with `scripts/error_analysis.py`
+(pinned by `scripts/test_error_analysis.py`); the procedure, crosswalk, harm
+rubric, and the list of what still needs human coders live in
+`docs/error-analysis.md`.
+
 ## Drills
 
 - [ ] Any "unused" mechanism cut for efficiency in the last quarter? Any

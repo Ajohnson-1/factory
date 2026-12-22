@@ -22,7 +22,7 @@ CARGO := $(DOCKER) run --rm \
 	-v $(REGISTRY_VOL):/usr/local/cargo/registry \
 	--entrypoint cargo $(RUST_IMAGE)
 
-.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs foreman foreman-logs egress-smoke judge eval sync-trilium foreman-journal
+.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs foreman foreman-logs egress-smoke judge eval prod-tranche alignment replay replay-harvest sync-trilium foreman-journal
 
 # M5 operator-side LLM judge: score an exported laya dataset through the live
 # OpenJev decision model (omlx /v1/systemone on 192.168.0.7:8088 — a host
@@ -46,6 +46,29 @@ judge:
 		--entrypoint python3 $(RUST_IMAGE) \
 		scripts/judge_openjev.py $(if $(ARGS),$(ARGS),$(LAST_LAYA_EXPORT))
 
+# G2 human-alignment loop (scripts/judge_alignment.py): seed machine ground
+# truth from outcome_regressions, pack the labeling worksheet + inbox,
+# ingest human labels, Cohen's kappa on the double-labeled subset, and the
+# deliverable — judge TPR/TNR/precision/recall per question on the held-out
+# split (report runs the LIVE judge; pack/ingest/seed/kappa/findings are
+# offline). One-shot python3 in the runner image, host network so the LAN
+# model server is reached, same key mount as `judge`. The script accepts
+# both `<export> <subcommand>` (this target's ARGS style, mirroring `judge`'s
+# dataset-first form) and subcommand-first invocation.
+# ARGS='<file>.jsonl <pack|ingest|seed|kappa|findings|report> [args...]';
+# bare `make alignment` runs `report` on the newest eval/laya-*.jsonl export
+# if present.
+alignment:
+	@if [ -z "$(ARGS)$(LAST_LAYA_EXPORT)" ]; then \
+		echo 'alignment: pass ARGS=<file>.jsonl <pack|ingest|seed|kappa|findings|report> [...]' >&2; exit 1; fi
+	$(DOCKER) run --rm --network=host \
+		-v $(CURDIR):$(CURDIR) -w $(CURDIR) \
+		$(if $(wildcard /opt/discordmod/.env),-v /opt/discordmod/.env:/opt/discordmod/.env:ro,) \
+		-e OPENJEV_BASE_URL=$${OPENJEV_BASE_URL:-} \
+		-e OPENJEV_API_KEY=$${OPENJEV_API_KEY:-} \
+		--entrypoint python3 $(RUST_IMAGE) \
+		scripts/judge_alignment.py $(if $(ARGS),$(ARGS),$(LAST_LAYA_EXPORT) report)
+
 # M5 S4 standing capacity (cybernetic plan A5): the scheduled eval scan.
 # Three modes, one entry: fixtures (GitHub API-shape canaries, offline),
 # env (toolchain/config drift, no network), cases (eval/cases.jsonl verdict
@@ -58,6 +81,9 @@ judge:
 # it probes, so `docker run` failing on a missing image gates it upstream.
 # Any FAIL exits nonzero; compose.yaml's factory-eval service keeps it weekly
 # (docs/drills.md).
+# The env mode's step 6 (gap P2.8) gates agent-readiness degradation:
+# `factory:local readiness --check` against the committed eval/readiness.json
+# baseline (SKIPs with the same honest ladder when factory:local/socket absent).
 # The judge key rides OPENJEV_API_KEY with the same /opt/discordmod/.env
 # fallback as `judge` (mounted read-only when present).
 eval:
@@ -69,6 +95,82 @@ eval:
 		-e OPENJEV_API_KEY=$${OPENJEV_API_KEY:-} \
 		--entrypoint python3 $(RUST_IMAGE) \
 		scripts/run_eval.py all
+
+# G9: the sampled production-traffic tranche — export the live laya corpus,
+# sample a fraction of it (default 5%: the midpoint of the course's 1-10%
+# band; widen with ARGS='--fraction 0.1' or env FACTORY_EVAL_SAMPLE_FRACTION),
+# run the FIXED OpenJev judge over the sample, and append
+# eval/prod-tranche-summary.tsv + a dated eval/prod-report-<stamp>.tsv.
+# Two steps: the export reads the daemon's shared SQLite volume
+# (`docker compose run factory`, the `cli` pattern — run from the repo
+# root, the path-identical mount assumption `make cli` shares), then the
+# tranche runs as one-shot python3 in the runner image, same shape as
+# judge/eval (repo mounted path-identically, host network for the LAN
+# model server, judge .env wildcard mount). The weekly `factory-eval`
+# compose loop runs the same tranche after the drift scan (compose.yaml).
+prod-tranche: image
+	$(DOCKER) compose run --rm factory export laya --out $(CURDIR)/eval/tranche-manual.jsonl
+	$(DOCKER) run --rm --network=host \
+		-v $(CURDIR):$(CURDIR) -w $(CURDIR) \
+		$(if $(wildcard /opt/discordmod/.env),-v /opt/discordmod/.env:/opt/discordmod/.env:ro,) \
+		-e OPENJEV_BASE_URL=$${OPENJEV_BASE_URL:-} \
+		-e OPENJEV_API_KEY=$${OPENJEV_API_KEY:-} \
+		-e FACTORY_EVAL_SAMPLE_FRACTION=$${FACTORY_EVAL_SAMPLE_FRACTION:-0.05} \
+		--entrypoint python3 $(RUST_IMAGE) \
+		scripts/prod_tranche.py --export $(CURDIR)/eval/tranche-manual.jsonl $(ARGS)
+
+# C-M11 reviewer replay scorer (gap G3): the pre-merge keep gate for
+# prompts/*.md changes. For ONE reviewer role, runs the OLD prompt (--old-ref,
+# default master) and the NEW prompt (working tree) over the same frozen
+# cases (eval/replay-cases.jsonl: inline diff + plan, no checkout needed),
+# and gates keeping the change: KEEP iff new overall >= floor AND capability
+# passes did not drop (the anti-mask hard rule — an aggregate cannot mask a
+# lost detection). --min-score FLOAT is an absolute bar; the default
+# 'baseline' is the legacy eval-run semantics (score dropped = don't keep).
+# Exit 0 KEEP / 1 REJECT / 2 infrastructure. The TSV report
+# (eval/replay-report-*.tsv, gitignored) pins the instrument (model, old/new
+# prompt blob SHAs, case-file hash, role, min_score, gate verdict).
+# NOT wired into CI: the gate is a pre-merge operator act (spawns cost
+# money); the weekly factory-eval scan stays the judge-drift canary.
+# Reviewer roles only — planner/implementer/qa changes exit 2 mechanically.
+# Model: the omlx reviewer-class endpoint (FACTORY_LLM_API_BASE /
+# FACTORY_LLM_MODEL env; the defaults are the compose.yaml facts), NOT the
+# OpenJev judge model. Bearer key rides FACTORY_LLM_API_KEY else the
+# /opt/discordmod/.env fallback (mounted ro when present), same as `judge`.
+# The two endpoint envs + the key pass through so a host override reaches
+# the container; unset ones fall back to the script's defaults inside.
+# ARGS='<score flags>'; e.g. `make replay ARGS='--role security'`.
+replay:
+	$(DOCKER) run --rm --network=host \
+		-v $(CURDIR):$(CURDIR) -w $(CURDIR) \
+		$(if $(wildcard /opt/discordmod/.env),-v /opt/discordmod/.env:/opt/discordmod/.env:ro,) \
+		-e FACTORY_LLM_API_BASE=$${FACTORY_LLM_API_BASE:-} \
+		-e FACTORY_LLM_MODEL=$${FACTORY_LLM_MODEL:-} \
+		-e FACTORY_LLM_API_KEY=$${FACTORY_LLM_API_KEY:-} \
+		-e OPENJEV_API_KEY=$${OPENJEV_API_KEY:-} \
+		-e OPENJEV_BASE_URL=$${OPENJEV_BASE_URL:-} \
+		--entrypoint python3 $(RUST_IMAGE) \
+		scripts/replay_reviewers.py $(ARGS)
+
+# C-M11 harvest: freeze past factory tasks into replay cases. Needs the
+# registry checkouts (compose.yaml binds ${HOME}/DiscordMod, ${HOME}/factory,
+# ${HOME}/discord-bot path-identically), so each is bind-mounted ro when
+# present (wildcard-guarded like the .env mount). Reads a `factory export
+# laya` file, freezes capability (blocking-finding) + known-good (clean
+# merge) cases with inline diffs, dedupes by id, and never clobbers a
+# curated:true row. ARGS='--export eval/laya-*.jsonl [--dry]'. The scorer
+# itself never needs a checkout; only harvest does.
+replay-harvest:
+	$(DOCKER) run --rm --network=host \
+		-v $(CURDIR):$(CURDIR) -w $(CURDIR) \
+		$(if $(wildcard /opt/discordmod/.env),-v /opt/discordmod/.env:/opt/discordmod/.env:ro,) \
+		$(if $(wildcard $(HOME)/DiscordMod),-v $(HOME)/DiscordMod:$(HOME)/DiscordMod:ro,) \
+		$(if $(wildcard $(HOME)/factory),-v $(HOME)/factory:$(HOME)/factory:ro,) \
+		$(if $(wildcard $(HOME)/discord-bot),-v $(HOME)/discord-bot:$(HOME)/discord-bot:ro,) \
+		-e OPENJEV_API_KEY=$${OPENJEV_API_KEY:-} \
+		-e OPENJEV_BASE_URL=$${OPENJEV_BASE_URL:-} \
+		--entrypoint python3 $(RUST_IMAGE) \
+		scripts/replay_reviewers.py harvest $(ARGS)
 
 build:
 	$(CARGO) build --workspace

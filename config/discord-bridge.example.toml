@@ -25,6 +25,21 @@ allowlist = [
   "000000000000000000",
 ]
 
+# Optional per-person narrowing (14A §5) — the allowlist above stays the
+# MEMBERSHIP gate; this table is the graduated grant on top of it. An
+# allowlisted user with NO entry here keeps the full permission set
+# (every pre-matrix config behaves identically); an entry lists the
+# EXACT permissions that user keeps — an empty list keeps none. A key
+# that is not in the allowlist, or an unknown permission spelling, is a
+# boot error: the bridge refuses to start rather than run with dead
+# policy. Permissions: status (/status) · run (/run) · answer (thread
+# replies: answers + plan change notes) · approve (Approve/Reject
+# buttons) · escalate (Resume/Abandon) · ack (security Ack). Config is
+# read once at boot — a permission edit needs a sidecar restart.
+[permissions]
+# A guest who may look and answer but never decide:
+# "000000000000000001" = ["status", "answer"]
+
 # Repo registry name -> channel snowflake. A parked task whose repo has
 # no entry stays pending in the outbox (loud in bridge logs) — there is
 # deliberately no fallback channel.

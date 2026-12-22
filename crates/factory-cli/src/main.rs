@@ -2,8 +2,9 @@
 //! shared SQLite volume (the daemon owns the DB; writes here are append-only
 //! events). Interactive flows (`run`, `answer`) stream over the mounted TTY.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -14,11 +15,12 @@ const CLI_LEASE_TTL_SECS: i64 = 300;
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use factory_agent::OmpAdapter;
-use factory_core::event::TaskEvent;
+use factory_core::agent_readiness::{AgentReadiness, ReadinessAxes, ReadinessFacts};
+use factory_core::event::{Recorded, TaskEvent};
 use factory_core::finding::FindingClass;
 use factory_core::repo::{
     find, load_settings, parse_registry, schedulable, DeployCfg, RepoConfig,
-    DEFAULT_OUTCOME_WATCH_DAYS, DEFAULT_VERIFICATION_OVERHEAD_RATIO_MAX,
+    DEFAULT_OUTCOME_WATCH_DAYS,
 };
 use factory_core::state::TaskState;
 use factory_deploy::config::{expand_tilde, ConfigError, Driver};
@@ -112,6 +114,21 @@ enum Command {
     },
     /// Tasks, states, and what is waiting on the human.
     Status,
+    /// Agent-readiness score (gap P2.8): the deterministic 4-axis count
+    /// per registered repo — registry checks, required_checks, runner
+    /// reproducibility, onboarding docs. Default pins the baseline to
+    /// `eval/readiness.json` (commit it to pin); `--check` is the
+    /// read-only degradation gate (exit 0 at/above the pinned baseline,
+    /// 1 on DEGRADED/UNPINNED/STALE). No store involvement.
+    Readiness {
+        /// Read-only gate: never writes; nonzero exit on any repo below
+        /// its pinned baseline.
+        #[arg(long)]
+        check: bool,
+        /// Repo registry TOML (same `pick` ladder as `run --config`).
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// Live read-only task board.
     Tui,
     /// Machine-readable exports for operator-side analysis.
@@ -140,6 +157,21 @@ enum Command {
     /// row, so the verb that makes it terminal owns the directory; the
     /// branch survives.
     Cancel { task: u64 },
+    /// List merged tasks carrying an outcome regression with no follow-up
+    /// proposal yet: every observation plus the drafted follow-up prompt
+    /// `factory followup <task>` would commit.
+    Followups,
+    /// Propose a follow-up task for a regressed merged task — the human
+    /// approval gate of the outcome loop (gap 11). Creates the task in the
+    /// same repo (the daemon plans it next tick; it parks for plan
+    /// approval) and appends `FollowUpProposed` to the regressed row
+    /// (dedup `followup:<task>`: one proposal per regressed task).
+    Followup {
+        task: u64,
+        /// Repo registry TOML (same `pick` ladder as `run --config`).
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// One host-hygiene sweep (12A §11): the daemon runs this hourly on
     /// its own; the verb is the on-demand handle. Removes stopped and
     /// orphaned `factory-task*` containers and prunes dangling images;
@@ -172,6 +204,25 @@ enum Command {
         /// task's history first, 15A §7).
         #[arg(long)]
         task: Option<u64>,
+    },
+    /// Web interface (docs/web-ui.md): dashboards, task actions, settings —
+    /// compose-network-internal port 4380 behind Caddy; no published port.
+    Web {
+        /// Listen port (default 4380).
+        #[arg(long, default_value_t = factory_web::DEFAULT_PORT)]
+        port: u16,
+        /// Repo registry TOML (the board's gate fields + settings seed;
+        /// same `pick` ladder as `run --config`).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Role prompt directory (settings seed source; same ladder as
+        /// `run --prompts-dir`).
+        #[arg(long)]
+        prompts_dir: Option<PathBuf>,
+        /// Checkout whose eval/judge-report-*.tsv feed the judge block
+        /// (read-only; the compose service mounts the factory checkout ro).
+        #[arg(long)]
+        checkout: Option<PathBuf>,
     },
     /// Run the Discord bridge (docs/specs/14A): the sidecar service that
     /// posts park packets to per-repo channels and turns allowlisted
@@ -846,6 +897,336 @@ fn cmd_tui(db: Option<PathBuf>) {
     }
 }
 
+// ------------------------------------------------- agent readiness ----
+
+/// Where the repo facts live (docs/, images/, eval/) — the fact root.
+/// (1) the `is_factory: true` entry's checkout when it is an existing
+/// directory AND the operator did NOT name a registry explicitly: this
+/// is the daemon-container case, where the registry is baked at
+/// /opt/factory/config/repos.toml but the repo itself (docs/, images/,
+/// eval/) is the ${HOME}/factory bind mount. An explicit `--config` (or
+/// $FACTORY_CONFIG) names the clone to score — a host clone, the eval
+/// gate's REPO_ROOT mount — so there the registry's own grandparent is
+/// the root, never a second checkout the operator did not point at.
+/// (2) the registry file's grandparent when it is an existing directory
+/// (`config/repos.toml` sits one level under the root); (3) else
+/// unresolved — the caller prints a note, never guesses.
+fn fact_root(repos: &[RepoConfig], config: Option<&Path>) -> Option<PathBuf> {
+    let named = registry_named_by_operator(config.map(Path::to_path_buf));
+    if !named {
+        if let Some(factory) = repos.iter().find(|r| r.is_factory) {
+            if factory.checkout.is_dir() {
+                return Some(factory.checkout.clone());
+            }
+        }
+    }
+    // The registry path may be relative (the `config/repos.toml` default);
+    // a grandparent of a relative path is meaningless unless resolved.
+    let config_path = registry_path(config.map(Path::to_path_buf));
+    let config_path = std::fs::canonicalize(&config_path).unwrap_or(config_path);
+    let root = config_path.parent()?.parent()?;
+    root.is_dir().then(|| root.to_path_buf())
+}
+
+/// The IO-sourced facts of one repo at the fact root: the onboarding doc
+/// (`docs/onboarding/<name>.md`) and the runner Dockerfile
+/// (`images/<rest>/Dockerfile` for the declared runner image). An
+/// unmapped runner image name has no Dockerfile to find: the axis is
+/// false, never a panic.
+fn readiness_facts(root: &Path, cfg: &RepoConfig) -> ReadinessFacts {
+    let onboarding = root
+        .join("docs")
+        .join("onboarding")
+        .join(format!("{}.md", cfg.name));
+    let dockerfile = factory_core::agent_readiness::runner_dockerfile_rel(&cfg.runner_image)
+        .map(|rel| root.join(rel));
+    ReadinessFacts {
+        runner_dockerfile: dockerfile.is_some_and(|p| p.is_file()),
+        onboarding_doc: onboarding.is_file(),
+    }
+}
+
+/// The committed pinned baseline: `eval/readiness.json` under the fact
+/// root. A FILE and not the store: the eval one-shot container mounts
+/// only the repo + docker socket (compose.yaml), never the factory-home
+/// DB volume — a DB-stored score is invisible to the gate it must feed.
+/// Versioned in git: the baseline's history IS the trend for this slice.
+/// Pinning is a deliberate human act (`factory readiness`, then commit);
+/// the daemon/CLI never auto-writes it on ticks.
+fn readiness_baseline_path(root: &Path) -> PathBuf {
+    root.join("eval").join("readiness.json")
+}
+
+/// One pinned repo: points + the four axes at pin time.
+struct PinnedRepo {
+    points: u8,
+    axes: ReadinessAxes,
+}
+
+/// Read + validate the pinned baseline. Err is operator-facing (the
+/// `--check` line or the pin-mode diff note); an unparseable baseline
+/// reads as "no usable baseline", never as a silent pass. The axis keys
+/// are REQUIRED: a future axis addition makes every older baseline
+/// refuse to load — the deliberate re-pin the plan names, never a silent
+/// rescale.
+fn read_baseline(root: &Path) -> Result<BTreeMap<String, PinnedRepo>, String> {
+    let path = readiness_baseline_path(root);
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("unparseable JSON: {e}"))?;
+    let repos = value
+        .get("repos")
+        .and_then(|v| v.as_object())
+        .ok_or("baseline has no `repos` object")?;
+    let mut out = BTreeMap::new();
+    for (name, entry) in repos {
+        let points = entry
+            .get("points")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| format!("repo {name}: no `points`"))?;
+        let points = u8::try_from(points)
+            .map_err(|_| format!("repo {name}: points {points} outside 0..=255"))?;
+        let axes_obj = entry
+            .get("axes")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| format!("repo {name}: no `axes` object"))?;
+        let mut axes = ReadinessAxes {
+            checks: false,
+            required_checks: false,
+            runner: false,
+            docs: false,
+        };
+        for (key, slot) in [
+            ("checks", &mut axes.checks),
+            ("required_checks", &mut axes.required_checks),
+            ("runner", &mut axes.runner),
+            ("docs", &mut axes.docs),
+        ] {
+            *slot = axes_obj
+                .get(key)
+                .and_then(|v| v.as_bool())
+                .ok_or_else(|| format!("repo {name}: axes.{key} missing or not a bool"))?;
+        }
+        out.insert(name.clone(), PinnedRepo { points, axes });
+    }
+    Ok(out)
+}
+
+/// Assemble + write the pinned baseline: `pinned_at` (UTC, now) + one
+/// entry per scored repo, sorted keys so two runs over the same facts
+/// produce byte-identical files — a diff in git history is a real change,
+/// never formatting. Returns the written path.
+fn write_baseline(root: &Path, scores: &[(String, AgentReadiness)]) -> Result<PathBuf, String> {
+    let mut sorted: Vec<&(String, AgentReadiness)> = scores.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut repos = serde_json::Map::new();
+    for (name, s) in sorted {
+        repos.insert(
+            name.clone(),
+            serde_json::json!({
+                "points": s.points,
+                "axes": {
+                    "checks": s.axes.checks,
+                    "required_checks": s.axes.required_checks,
+                    "runner": s.axes.runner,
+                    "docs": s.axes.docs,
+                },
+            }),
+        );
+    }
+    let doc = serde_json::json!({
+        "pinned_at": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        "repos": repos,
+    });
+    let path = readiness_baseline_path(root);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let mut text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+    text.push('\n');
+    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// `factory readiness` (gap P2.8): the 4-axis score for every registered
+/// repo from the registry + the repo facts at the fact root, then either
+/// pin (default — print the table, diff the existing baseline, write
+/// eval/readiness.json) or gate (`--check` — read-only, exit 1 on
+/// degradation). No store involvement. Returns the process exit code:
+/// 0 ok / 1 check failure / 2 the die ladder (config).
+fn cmd_readiness(check: bool, config: Option<PathBuf>, out: &mut impl Write) -> i32 {
+    let repos = load_registry(config.clone());
+    let root = match fact_root(&repos, config.as_deref()) {
+        Some(r) => r,
+        None => die(format!(
+            "cannot resolve the fact root: no is_factory checkout directory exists, and the registry's grandparent ({}) is not one — run from a repo clone or mount the checkout",
+            registry_path(config).display()
+        )),
+    };
+    let scores: Vec<(String, AgentReadiness)> = repos
+        .iter()
+        .map(|cfg| {
+            let facts = readiness_facts(&root, cfg);
+            (
+                cfg.name.clone(),
+                factory_core::agent_readiness::score(cfg, &facts),
+            )
+        })
+        .collect();
+    if check {
+        return readiness_check(&root, &scores, out);
+    }
+    // Pin mode: table, diff vs the existing baseline, write.
+    let _ = writeln!(
+        out,
+        "agent readiness — 4 axes from the registry + repo facts (fact root: {})",
+        root.display()
+    );
+    let _ = writeln!(
+        out,
+        "{:<16} {:<7} {:<8} {:<17} {:<8} {:<6}",
+        "repo", "points", "checks", "required_checks", "runner", "docs"
+    );
+    for (name, s) in &scores {
+        let mark = |b: bool| if b { "x" } else { "-" };
+        let _ = writeln!(
+            out,
+            "{:<16} {:<7} {:<8} {:<17} {:<8} {:<6}",
+            name,
+            format!("{}/4", s.points),
+            mark(s.axes.checks),
+            mark(s.axes.required_checks),
+            mark(s.axes.runner),
+            mark(s.axes.docs),
+        );
+    }
+    match read_baseline(&root) {
+        Ok(baseline) => {
+            for (name, s) in &scores {
+                match baseline.get(name) {
+                    None => {
+                        let _ = writeln!(
+                            out,
+                            "diff vs baseline: {name} — UNPINNED (new in the registry)"
+                        );
+                    }
+                    Some(pinned) => {
+                        let gained = s.axes.lost_vs(&pinned.axes);
+                        let lost = pinned.axes.lost_vs(&s.axes);
+                        let detail = if gained.is_empty() && lost.is_empty() {
+                            " (unchanged)".to_string()
+                        } else {
+                            let mut parts = Vec::new();
+                            if !gained.is_empty() {
+                                parts.push(format!("gained: {}", gained.join(", ")));
+                            }
+                            if !lost.is_empty() {
+                                parts.push(format!("lost: {}", lost.join(", ")));
+                            }
+                            format!(" ({})", parts.join("; "))
+                        };
+                        let _ = writeln!(
+                            out,
+                            "diff vs baseline: {name} {}/4 vs pinned {}/4{}",
+                            s.points, pinned.points, detail
+                        );
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(out, "diff vs baseline: none usable ({e}) — pinning fresh");
+        }
+    }
+    match write_baseline(&root, &scores) {
+        Ok(path) => {
+            let _ = writeln!(out, "wrote {} — commit it to pin", path.display());
+            0
+        }
+        Err(e) => die(format!("cannot write baseline: {e}")),
+    }
+}
+
+/// The `--check` gate: every registered repo at or above its pinned
+/// points, every baseline entry still in the registry. Failures print
+/// operator-facing lines and return 1; an improvement prints an
+/// informational IMPROVED line and does NOT fail (the gate catches
+/// degradation, per P2.8 — a registry change demands a re-pin, loud
+/// beats silent). The baseline itself missing or unparseable fails with
+/// the pin hint: a gate with nothing pinned never passes.
+fn readiness_check(root: &Path, scores: &[(String, AgentReadiness)], out: &mut impl Write) -> i32 {
+    let baseline = match read_baseline(root) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = writeln!(
+                out,
+                "readiness --check: no usable pinned baseline ({e}) — run `factory readiness` to pin"
+            );
+            return 1;
+        }
+    };
+    let mut failures = 0;
+    for (name, s) in scores {
+        match baseline.get(name) {
+            None => {
+                failures += 1;
+                let _ = writeln!(
+                    out,
+                    "UNPINNED {name} — not in the pinned baseline; run `factory readiness` to pin"
+                );
+            }
+            Some(pinned) => {
+                if s.points < pinned.points {
+                    failures += 1;
+                    let lost = pinned.axes.lost_vs(&s.axes);
+                    let lost_text = if lost.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — axes lost: {}", lost.join(", "))
+                    };
+                    let _ = writeln!(
+                        out,
+                        "DEGRADED {name} {}/4 < pinned {}/4{lost_text}",
+                        s.points, pinned.points
+                    );
+                } else if s.points > pinned.points {
+                    let gained = s.axes.lost_vs(&pinned.axes);
+                    let gained_text = if gained.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — axes gained: {}", gained.join(", "))
+                    };
+                    let _ = writeln!(
+                        out,
+                        "IMPROVED {name} {}/4 > pinned {}/4{gained_text} — re-pin: `factory readiness`",
+                        s.points, pinned.points
+                    );
+                }
+            }
+        }
+    }
+    for stale in baseline
+        .keys()
+        .filter(|n| !scores.iter().any(|(name, _)| name == *n))
+    {
+        failures += 1;
+        let _ = writeln!(
+            out,
+            "STALE {stale} — in the pinned baseline, gone from the registry; re-pin after the registry change"
+        );
+    }
+    if failures > 0 {
+        let _ = writeln!(out, "readiness --check: {failures} failure(s)");
+        return 1;
+    }
+    let _ = writeln!(
+        out,
+        "readiness: {} repo(s) at or above the pinned baseline",
+        scores.len()
+    );
+    0
+}
+
 fn cmd_status(db: Option<PathBuf>, out: &mut impl Write) {
     cmd_status_at(db, Utc::now(), out);
 }
@@ -926,6 +1307,16 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
             }
         }
     }
+    // The four aggregate blocks — M5 P2 outcome, M6 weekly merge, A2 drift,
+    // A8 overhead — come from the shared StatusAggregate: the same source
+    // the web dashboard serves (AC: "same numbers as factory status"), so
+    // the lines below and the UI can never drift apart. The resolution rules
+    // (watched-days consensus, knob-consensus overhead threshold, the
+    // 3*7/7 target) live in factory_store::metrics, verbatim.
+    let agg = match factory_store::metrics::StatusAggregate::compute(&store, &rows, &repos, now) {
+        Ok(a) => a,
+        Err(e) => die(format!("cannot read status aggregate: {e}")),
+    };
     // The M5 P2 outcome aggregate, one line under the task table: how many
     // merged tasks the outcome observer marked regressed. The watch window
     // is the registry's `outcome_watch_days` when every repo agrees (via
@@ -936,6 +1327,12 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
     // escalation packet on its task row, readable with
     // `factory status <task>`; the row itself stays `Merged` (the event
     // is a no-op self-loop), so the packet is the handle a human pulls.
+    // Gap 4: each observed regression also auto-creates ONE prioritized
+    // follow-up task per source (priority 1, origin-guarded — the loop
+    // guard); the follow-up is a plain `Received` task behind the human
+    // plan-approval gate. Gap 11 adds the manual handle: `factory
+    // followups` / `factory followup <task>` commit the drafted
+    // follow-up task and append `FollowUpProposed` to the regressed row.
     let (merged, regressed) = match store.outcome_stats() {
         Ok(s) => s,
         Err(e) => die(format!("cannot read outcome stats: {e}")),
@@ -949,24 +1346,19 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
     };
     let _ = writeln!(
         out,
-        "outcome: {regressed}/{merged} merged tasks regressed (watched {watched_days}d; each carries an outcome_regression packet — the labels ride `factory export laya`; a Merged row is terminal and no verb reopens it)"
+        "outcome: {regressed}/{merged} merged tasks regressed (watched {watched_days}d; each regression auto-creates one prioritized follow-up task per source and carries an outcome_regression packet — the labels ride `factory export laya`; a Merged row is terminal and no verb reopens it; the manual proposal handle stays `factory followups` / `factory followup <task>`)"
     );
     // M6 exit instrument: the weekly merge rate, the number the milestone is
     // judged on — read from `Merged` event timestamps (`merged_counts_since`),
     // the same timestamped fact the outcome watcher already walks. Printed
     // even at zero: a target with no line printed is a target nobody checked.
-    let merged_window_days: i64 = 7;
-    let since =
-        now - chrono::TimeDelta::try_days(merged_window_days).expect("a whole-number window");
-    let merged_week = match store.merged_counts_since(since) {
-        Ok(m) => m,
-        Err(e) => die(format!("cannot read merged counts: {e}")),
-    };
-    let merged_total: usize = merged_week.iter().map(|(_, n)| n).sum();
-    let per_repo = if merged_week.is_empty() {
+    let merged_window_days = agg.merged.window_days;
+    let merged_total = agg.merged.total;
+    let per_repo = if agg.merged.per_repo.is_empty() {
         "no merges in the window".to_string()
     } else {
-        merged_week
+        agg.merged
+            .per_repo
             .iter()
             .map(|(repo, n)| format!("{repo} {n}"))
             .collect::<Vec<_>>()
@@ -977,7 +1369,7 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
     // line claiming a week it had not measured, and the target still said
     // "/week" beside an N-day count. 7 days scales the published target exactly,
     // so the shipped wording is unchanged and no future window can lie.
-    let target_in_window = 3 * merged_window_days / 7;
+    let target_in_window = agg.merged.target_in_window;
     let _ = writeln!(
         out,
         "merged {merged_window_days}d: {merged_total} ({per_repo}) — the M6 throughput target is ≥ {target_in_window} per {merged_window_days} days from `Merged` event timestamps"
@@ -986,18 +1378,13 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
     // planner-quality lever — each drifted task is a re-plan cycle the
     // scope gate at `approve` could have tightened away; `approve` is the
     // actuator named on the line).
-    let drift = match store.drift_stats() {
-        Ok(d) => d,
-        Err(e) => die(format!("cannot read drift stats: {e}")),
-    };
-    for (repo, drifted, total) in drift {
-        if total == 0 {
+    for (repo, drifted, total) in &agg.drift {
+        if *total == 0 {
             continue;
         }
         let _ = writeln!(
             out,
-            "drift: {drifted}/{total} tasks in {repo} drifted \
-             (planner lever: approve tightens scope)"
+            "drift: {drifted}/{total} tasks in {repo} drifted (planner lever: approve tightens scope)"
         );
     }
     // A8: per-tier verification-overhead ratio (review + planner + pr-agent
@@ -1008,35 +1395,70 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
     // line): one distinct knob value among the repos hosting this tier's
     // tasks is that tier's threshold; absent or disagreeing knobs, the
     // shipped default constant — one global line cannot carry conflicting
-    // knobs (same rule as `watched_days` above).
-    let overhead = match store.overhead_stats() {
-        Ok(o) => o,
-        Err(e) => die(format!("cannot read overhead stats: {e}")),
-    };
-    for (tier, verification, implementation) in overhead {
-        if implementation == 0 {
+    // knobs (same rule as `watched_days` above). The consensus resolution
+    // and the OVERHEAD-ALERT flag live in the aggregate.
+    for row in &agg.overhead {
+        if row.implementation == 0 {
             continue;
         }
-        let max = {
-            let knobs: Vec<f64> = rows
-                .iter()
-                .filter(|r| r.tier.as_deref() == Some(tier.as_str()))
-                .filter_map(|r| {
-                    find(&repos, &r.repo).and_then(|c| c.verification_overhead_ratio_max)
-                })
-                .collect();
-            match knobs.first().copied() {
-                Some(x) if knobs.iter().all(|k| *k == x) => x,
-                _ => DEFAULT_VERIFICATION_OVERHEAD_RATIO_MAX,
-            }
-        };
-        let ratio = verification as f64 / implementation as f64;
-        let alert = if ratio > max { "OVERHEAD-ALERT " } else { "" };
+        let alert = if row.alert { "OVERHEAD-ALERT " } else { "" };
         let _ = writeln!(
             out,
-            "{alert}overhead: tier {tier} {verification}/{implementation} tokens \
-             (ratio {ratio:.1}, threshold {max} in config/repos.toml)"
+            "{alert}overhead: tier {tier} {verification}/{implementation} tokens (ratio {ratio:.1}, threshold {max} in config/repos.toml)",
+            tier = row.tier,
+            verification = row.verification,
+            implementation = row.implementation,
+            ratio = row.ratio,
+            max = row.threshold,
         );
+    }
+    // P2.8: the agent-readiness lines, one per registered repo — the
+    // same signal `factory readiness --check` gates the eval env scan
+    // on, at the operator's board. Display-only: a missing or
+    // unparseable baseline prints the pin hint, never fails status (the
+    // gate is eval's job). Follows the aggregate blocks' rule: the
+    // empty-store early return above means this prints only with tasks
+    // on the board.
+    match fact_root(&repos, None) {
+        None => {
+            let _ = writeln!(
+                out,
+                "readiness: fact root unresolved (no is_factory checkout dir; the registry's grandparent is not one) — `factory readiness` to pin"
+            );
+        }
+        Some(root) => {
+            let baseline = read_baseline(&root).unwrap_or_default();
+            for cfg in &repos {
+                let facts = readiness_facts(&root, cfg);
+                let s = factory_core::agent_readiness::score(cfg, &facts);
+                match baseline.get(&cfg.name) {
+                    None => {
+                        let _ = writeln!(
+                            out,
+                            "readiness: {} {}/4 (no pinned baseline — factory readiness)",
+                            cfg.name, s.points
+                        );
+                    }
+                    Some(pinned) => {
+                        let flag = if s.points < pinned.points {
+                            let lost = pinned.axes.lost_vs(&s.axes);
+                            if lost.is_empty() {
+                                " DEGRADED".to_string()
+                            } else {
+                                format!(" DEGRADED — missing: {}", lost.join(", "))
+                            }
+                        } else {
+                            String::new()
+                        };
+                        let _ = writeln!(
+                            out,
+                            "readiness: {} {}/4 (pinned {}/4){flag}",
+                            cfg.name, s.points, pinned.points
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1112,6 +1534,36 @@ fn print_gate(store: &Store, repos: &[RepoConfig], row: &TaskRow, sha: &str, out
         Err(e) => die(format!("task {}: {e}", row.id)),
     };
     let _ = writeln!(out, "    pending security acks: {acks}");
+    // Criterion evidence record (8A §3): the bound checks the orchestrator
+    // executed for this head. Rows present ⇒ one summary line plus one
+    // line per non-passing criterion; no rows ⇒ nothing (existing output
+    // untouched). Advisory only — `merge_ready` never consumes this record.
+    let criterion_rows = match store.criterion_results(row.id, sha) {
+        Ok(rows) => rows,
+        Err(e) => die(format!("task {}: {e}", row.id)),
+    };
+    if !criterion_rows.is_empty() {
+        let passed = criterion_rows.iter().filter(|r| r.status == "pass").count();
+        let _ = writeln!(
+            out,
+            "    criterion checks: {}/{} passed",
+            passed,
+            criterion_rows.len()
+        );
+        for r in criterion_rows.iter().filter(|r| r.status != "pass") {
+            let exit = r
+                .exit_code
+                .map(|e| format!(" (exit {e})"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "    criterion `{}`: {}{}",
+                stripped(&r.criterion),
+                r.status,
+                exit
+            );
+        }
+    }
     let Some(r) = &rollup else { return };
     // Approval binding is intact once Approved and drift cannot restore it:
     // drift moves the state back to AwaitingPlanApproval (contract §7 step
@@ -1293,7 +1745,7 @@ fn laya_line(store: &Store, row: &TaskRow, inventory: &[(&str, &str)]) -> Result
         .runs_for(row.id)
         .map_err(|e| format!("task {}: {e}", row.id))?;
     let findings = store
-        .findings_all(row.id)
+        .findings_all_with_reclass(row.id)
         .map_err(|e| format!("task {}: {e}", row.id))?;
     let verdicts = store
         .verdicts_for(row.id)
@@ -1312,8 +1764,11 @@ fn laya_line(store: &Store, row: &TaskRow, inventory: &[(&str, &str)]) -> Result
         "runs": runs,
         "findings": findings
             .into_iter()
-            .map(|(id, head_sha, f)| {
-                serde_json::json!({"id": id, "head_sha": head_sha, "finding": f})
+            .map(|(id, head_sha, f, reclassified_by)| {
+                serde_json::json!({
+                    "id": id, "head_sha": head_sha, "finding": f,
+                    "reclassified_by": reclassified_by,
+                })
             })
             .collect::<Vec<_>>(),
         "verdicts": verdicts
@@ -1411,6 +1866,276 @@ fn cmd_cancel(db: Option<PathBuf>, task: u64) {
     reap_worktree(&store, task, &load_registry(None));
 }
 
+/// One outcome observation on a regressed row, shaped for the proposal
+/// print and the drafted prompt alike: the observation's timestamp, its
+/// observed SHA, and the watcher's summary.
+#[derive(Debug)]
+struct FollowupObservation {
+    at: String,
+    observed_sha: String,
+    summary: String,
+}
+
+/// The regressed row's facts once every gate has passed: its repo and its
+/// outcome observations.
+#[derive(Debug)]
+struct FollowupFacts {
+    repo: String,
+    observations: Vec<FollowupObservation>,
+}
+
+/// What `followup_gates` found: the gate verdict, not an error type — the
+/// three outcomes the verb prints differently.
+#[derive(Debug)]
+enum FollowupGate {
+    /// Every gate passed: the facts the act needs.
+    Go(FollowupFacts),
+    /// Idempotent re-run: the proposal already exists on the log.
+    AlreadyProposed { followup_task_id: u64 },
+    /// Refusal: operator-facing reason; nothing was written.
+    Refuse(String),
+}
+
+/// The outcome observations on a replayed log, oldest first.
+fn outcome_observations(log: &[Recorded]) -> Vec<FollowupObservation> {
+    log.iter()
+        .filter_map(|rec| match &rec.event {
+            TaskEvent::OutcomeRegression {
+                observed_sha,
+                summary,
+            } => Some(FollowupObservation {
+                at: rec.at.to_rfc3339(),
+                observed_sha: observed_sha.clone(),
+                summary: summary.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The id of the follow-up this log already proposed, if any.
+fn proposed_followup_id(log: &[Recorded]) -> Option<u64> {
+    log.iter().find_map(|rec| match &rec.event {
+        TaskEvent::FollowUpProposed { followup_task_id } => Some(*followup_task_id),
+        _ => None,
+    })
+}
+
+/// The read-only gate walk `factory followup` runs BEFORE any write, in
+/// the plan's order: the row exists and is `Merged`; the registry entry is
+/// schedulable (the daemon's claim walk skips unknown-repo and
+/// unschedulable rows forever — a task created against them would be a
+/// zombie, so the verb refuses where `cmd_run` refuses); the log carries
+/// ≥1 `OutcomeRegression` and no `FollowUpProposed`. `Refuse` carries the
+/// operator-facing reason; nothing is written on that path. Kept separate
+/// from `cmd_followup` (which dies on refusal, exiting the process) so the
+/// refusal cases are testable in-process.
+fn followup_gates(store: &Store, task: u64, config: Option<PathBuf>) -> FollowupGate {
+    let rows = match store.all_tasks() {
+        Ok(r) => r,
+        Err(e) => return FollowupGate::Refuse(format!("cannot read tasks: {e}")),
+    };
+    let Some(row) = rows.iter().find(|r| r.id == task) else {
+        return FollowupGate::Refuse(format!("task {task}: no such task"));
+    };
+    if row.state != TaskState::Merged {
+        return FollowupGate::Refuse(format!(
+            "task {task}: {:?} is not Merged — only merged tasks regress",
+            row.state
+        ));
+    }
+    // Registry gates, the exact composition `cmd_run` runs: one read feeds
+    // both the repos parse and the `[settings]` gate.
+    let config_path = registry_path(config);
+    let registry_text = match std::fs::read_to_string(&config_path) {
+        Ok(t) => t,
+        Err(e) => {
+            return FollowupGate::Refuse(format!(
+                "cannot read registry {}: {e}",
+                config_path.display()
+            ))
+        }
+    };
+    let repos = match parse_registry(&registry_text) {
+        Ok(r) => r,
+        Err(e) => return FollowupGate::Refuse(format!("registry parse: {e}")),
+    };
+    let Some(cfg) = find(&repos, &row.repo) else {
+        return FollowupGate::Refuse(format!(
+            "repo {:?} not in registry (have: {:?}) — the daemon claim walk \
+             would skip a follow-up task against it forever",
+            row.repo,
+            repos.iter().map(|r| &r.name).collect::<Vec<_>>()
+        ));
+    };
+    if let Err(reason) = schedulable(&load_settings(&registry_text), cfg) {
+        return FollowupGate::Refuse(reason);
+    }
+    let log = match store.replay(task) {
+        Ok(l) => l,
+        Err(e) => return FollowupGate::Refuse(format!("task {task}: {e}")),
+    };
+    if let Some(n) = proposed_followup_id(&log) {
+        return FollowupGate::AlreadyProposed {
+            followup_task_id: n,
+        };
+    }
+    let observations = outcome_observations(&log);
+    if observations.is_empty() {
+        return FollowupGate::Refuse(format!(
+            "task {task}: no outcome_regression event on the log — nothing regressed"
+        ));
+    }
+    FollowupGate::Go(FollowupFacts {
+        repo: row.repo.clone(),
+        observations,
+    })
+}
+
+/// The drafted follow-up prompt (the plan's fixed shape): every
+/// observation line, the original task prompt, the instruction.
+/// Mechanical — the planner gets context via Trilium/repo as always, but
+/// the prompt is self-contained.
+fn draft_followup_prompt(task: u64, facts: &FollowupFacts, original_prompt: &str) -> String {
+    let mut out = format!(
+        "Follow-up for task {task} ({}): post-merge outcome regression.\n\nObservations on task {task}:\n",
+        facts.repo
+    );
+    for obs in &facts.observations {
+        out.push_str(&format!(
+            "- {} ({}): {}\n",
+            obs.at, obs.observed_sha, obs.summary
+        ));
+    }
+    out.push_str(&format!(
+        "\nOriginal task prompt:\n{original_prompt}\n\nInvestigate the regression and ship the fix.\n"
+    ));
+    out
+}
+
+/// `factory followups`: the outcome loop's proposal list — a pure log
+/// walk (no registry read, no writes): every `Merged` row carrying ≥1
+/// `OutcomeRegression` and no `FollowUpProposed` gets a proposal block —
+/// task, repo, every observation, and the drafted prompt
+/// `factory followup <task>` would commit.
+fn cmd_followups(db: Option<PathBuf>, out: &mut impl Write) {
+    let store = open_store(db);
+    let rows = match store.all_tasks() {
+        Ok(r) => r,
+        Err(e) => die(format!("cannot read tasks: {e}")),
+    };
+    let mut pending = 0usize;
+    for row in rows.into_iter().filter(|r| r.state == TaskState::Merged) {
+        let log = match store.replay(row.id) {
+            Ok(l) => l,
+            Err(e) => die(format!("task {}: {e}", row.id)),
+        };
+        let observations = outcome_observations(&log);
+        if observations.is_empty() || proposed_followup_id(&log).is_some() {
+            continue;
+        }
+        let original_prompt = match store.task_prompt(row.id) {
+            Ok(p) => p,
+            Err(e) => die(format!("task {}: {e}", row.id)),
+        };
+        let facts = FollowupFacts {
+            repo: row.repo.clone(),
+            observations,
+        };
+        pending += 1;
+        let _ = writeln!(
+            out,
+            "task {} ({}): {} outcome regression(s), no follow-up proposed",
+            row.id,
+            row.repo,
+            facts.observations.len()
+        );
+        for obs in &facts.observations {
+            let _ = writeln!(
+                out,
+                "  - {} ({}): {}",
+                obs.at, obs.observed_sha, obs.summary
+            );
+        }
+        let _ = writeln!(out, "drafted prompt:");
+        // Same `| ` gutter the status escalation packets print: the draft
+        // is a review artifact here; `factory followup <task>` commits it
+        // verbatim, unprefixed.
+        for line in draft_followup_prompt(row.id, &facts, &original_prompt).lines() {
+            let _ = writeln!(out, "  | {line}");
+        }
+        let _ = writeln!(out, "propose: factory followup {}", row.id);
+        let _ = writeln!(out);
+    }
+    if pending == 0 {
+        let _ = writeln!(out, "no pending follow-up proposals");
+    }
+}
+
+/// `factory followup <task>`: the outcome loop's human actuator (gap 11's
+/// approval gate). Ordered so nothing is written before every gate passes
+/// (the `cmd_run` discipline): gates (row + registry + log), then
+/// `create_task`, then the `FollowUpProposed` marker under dedup
+/// `followup:<task>`. The follow-up is a plain `Received` row: the daemon
+/// plans it on its next tick and it parks for plan approval — task
+/// creation stays human (daemon-auto-created tasks are gap P1.4's front
+/// door, a different gap).
+fn cmd_followup(db: Option<PathBuf>, task: u64, config: Option<PathBuf>, out: &mut impl Write) {
+    let store = open_store(db);
+    let facts = match followup_gates(&store, task, config) {
+        FollowupGate::Go(f) => f,
+        FollowupGate::AlreadyProposed { followup_task_id } => {
+            // Idempotent re-run (the `cmd_cancel` pattern): the proposal
+            // exists, nothing is created a second time.
+            let _ = writeln!(
+                out,
+                "task {task}: follow-up already proposed as task {followup_task_id}"
+            );
+            return;
+        }
+        FollowupGate::Refuse(reason) => die(reason),
+    };
+    let original_prompt = match store.task_prompt(task) {
+        Ok(p) => p,
+        Err(e) => die(format!("task {task}: {e}")),
+    };
+    let prompt = draft_followup_prompt(task, &facts, &original_prompt);
+    let new = match store.create_task(&prompt, &facts.repo) {
+        Ok(id) => id,
+        Err(e) => die(format!("cannot create follow-up task: {e}")),
+    };
+    match store.record(
+        task,
+        &TaskEvent::FollowUpProposed {
+            followup_task_id: new,
+        },
+        &format!("followup:{task}"),
+    ) {
+        Ok(true) => {
+            let _ = writeln!(
+                out,
+                "task {task}: follow-up proposed as task {new} ({repo}) — \
+                 the daemon plans it next tick; it parks for plan approval \
+                 (factory approve {new})",
+                repo = facts.repo
+            );
+        }
+        Ok(false) => {
+            // A concurrent verb won the dedup race: the created task has
+            // no proposal marker, and no rollback primitive exists. Loud,
+            // with the id first — single-operator race, the human resolves.
+            die(format!(
+                "task {task}: follow-up task {new} was created, but a concurrent \
+                 `factory followup {task}` won the dedup race — keep it or \
+                 `factory cancel {new}`"
+            ));
+        }
+        Err(e) => die(format!(
+            "task {task}: {e} — follow-up task {new} was created before the rejection"
+        )),
+    }
+}
+
 /// `factory cleanup`: one housekeeping sweep on demand (12A §11) — the
 /// operator's handle for the daemon's hourly pass (post-crash, drills,
 /// before a disk-pressure scare). The rules are the daemon's exact rules
@@ -1467,10 +2192,34 @@ fn reap_worktree(store: &Store, task: u64, repos: &[RepoConfig]) {
 }
 
 fn cmd_daemon(db: Option<PathBuf>) {
+    let store = open_store(db);
+    // Web UI boot overlay (Q3): saved env overrides ride the process env
+    // BEFORE anything reads it (the PrAgentCfg / llm_endpoint / worker_dir
+    // ladders), then the settings baseline seeds from the baked
+    // registry/prompts, the pending DB values overlay onto them, the
+    // EFFECTIVE registry/prompts materialize back into the container-local
+    // baked paths (atomically, and only when overrides exist), and the boot
+    // snapshot records what loaded. The per-tick `[settings]` re-read and
+    // every `read_prompt_file` then see effective values with zero
+    // orchestrator changes; a `docker compose restart` re-materializes from
+    // the DB (idempotent merge). Host-side `docker cp` registry edits are
+    // superseded by the DB overlay at the next restart — that is Q3's
+    // intent: the toml is the bootstrap seed only.
+    match factory_store::settings::apply_env_overrides(&store) {
+        Ok(names) if !names.is_empty() => eprintln!(
+            "factory daemon: applied saved env override(s): {}",
+            names.join(", ")
+        ),
+        Ok(_) => {}
+        Err(e) => die(format!("settings env overrides: {e}")),
+    }
+    // Overlay/seed failure on an existing DB dies loudly (consistent with
+    // `load_registry`); an empty store with no overrides behaves exactly as
+    // before (the baked files are never rewritten).
+    daemon_settings_overlay(&store).unwrap_or_else(|e| die(format!("settings overlay: {e}")));
     let repos = load_registry(None);
     let (gh, _credential) = resolve_gh(None);
     let (ssh_key, known_hosts) = ssh_paths(None, None);
-    let store = open_store(db);
     let worker = match Worker::new(repos, store, gh, ssh_key, known_hosts) {
         Ok(w) => w,
         Err(e) => die(format!("worker: {e}")),
@@ -1619,6 +2368,154 @@ fn cmd_ask(db: Option<PathBuf>, question: String, task: Option<u64>) {
             std::process::exit(1);
         }
         Err(e) => die(format!("ask: {e}")),
+    }
+}
+
+/// The prompts-dir ladder for the settings materialization: the worker's
+/// `worker_dir` ladder mirrored exactly (flag/env knob, then first existing
+/// candidate, then the stated default) — the worker reads the same paths, so
+/// the materialized bytes are the bytes the worker consumes.
+fn settings_prompts_dir(explicit: Option<PathBuf>) -> PathBuf {
+    pick(
+        explicit,
+        "FACTORY_PROMPTS_DIR",
+        &["/opt/factory/prompts", "prompts"],
+    )
+}
+
+/// The prompt seed set: every `*.md` under the prompts dir except
+/// README.md — the five `AgentRole::prompt_file` roles plus `qa.md`. A
+/// missing dir seeds nothing (not an error).
+fn read_prompt_seed(prompts_dir: &Path) -> Result<BTreeMap<String, String>, String> {
+    let mut files = BTreeMap::new();
+    let rd = match std::fs::read_dir(prompts_dir) {
+        Ok(rd) => rd,
+        Err(_) => return Ok(files),
+    };
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("prompts dir {}: {e}", prompts_dir.display()))?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if stem == "README" {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("prompt {}: {e}", path.display()))?;
+        files.insert(stem.to_string(), text);
+    }
+    Ok(files)
+}
+
+/// Atomic write: temp file beside the target + rename — a crash mid-write
+/// never leaves a half registry/prompts file at a baked path.
+fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
+    let tmp = PathBuf::from(format!("{}.{}.tmp", path.display(), std::process::id()));
+    std::fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename {} -> {}: {e}", tmp.display(), path.display())
+    })
+}
+
+/// The daemon boot settings step (web UI plan Q3), split from `cmd_daemon`
+/// so a test can drive it over temp-dir seed files. See `cmd_daemon` for the
+/// failure semantics.
+fn daemon_settings_overlay(store: &Store) -> Result<(), String> {
+    daemon_settings_overlay_at(store, &registry_path(None), &settings_prompts_dir(None))
+}
+
+fn daemon_settings_overlay_at(
+    store: &Store,
+    registry: &Path,
+    prompts_dir: &Path,
+) -> Result<(), String> {
+    let registry_text = std::fs::read_to_string(registry)
+        .map_err(|e| format!("cannot read registry {}: {e}", registry.display()))?;
+    let prompt_files = read_prompt_seed(prompts_dir)?;
+    factory_store::settings::seed_if_empty(store, &registry_text, &prompt_files)
+        .map_err(|e| format!("settings seed: {e}"))?;
+    let mut repos = parse_registry(&registry_text).map_err(|e| format!("registry parse: {e}"))?;
+    let mut settings_doc = load_settings(&registry_text);
+    let mut prompts = prompt_files;
+    let effective =
+        factory_store::settings::overlay(store, &mut repos, &mut settings_doc, &mut prompts)
+            .map_err(|e| format!("settings overlay: {e}"))?;
+    // Materialize ONLY when overrides exist: an empty store (or env/prompt-
+    // only rows) leaves the baked files byte-identical — they are never
+    // rewritten, so "seed only == baked file" holds trivially.
+    if factory_store::settings::has_document_overrides(store)
+        .map_err(|e| format!("settings overrides: {e}"))?
+    {
+        let text = factory_store::settings::materialize_registry_text(
+            &effective.repos,
+            &effective.settings,
+        )
+        .map_err(|e| format!("materialize registry: {e}"))?;
+        atomic_write(registry, &text)?;
+    }
+    if factory_store::settings::has_prompt_overrides(store)
+        .map_err(|e| format!("settings overrides: {e}"))?
+    {
+        for row in effective
+            .pending
+            .iter()
+            .filter(|p| p.category == factory_store::settings::CAT_PROMPT)
+        {
+            let text = effective
+                .prompts
+                .get(&row.key)
+                .cloned()
+                .ok_or_else(|| format!("prompt {} missing from the effective set", row.key))?;
+            atomic_write(&prompts_dir.join(format!("{}.md", row.key)), &text)?;
+        }
+    }
+    factory_store::settings::record_boot_snapshot(store, &effective)
+        .map_err(|e| format!("boot snapshot: {e}"))?;
+    Ok(())
+}
+
+/// `factory web` (docs/web-ui.md): the web interface — dashboards, task
+/// actions, settings editing — one Rust HTTP service off the same image.
+/// Compose-network-internal port 4380 only (Q9: no published port by
+/// construction); Caddy is the only entry point (Q4). The service reads and
+/// writes the shared SQLite volume through factory-store transactions and
+/// NEVER writes config/repos.toml, prompts/, or compose.yaml on the host
+/// (Q3): settings are DB-persisted, the daemon materializes them at boot.
+fn cmd_web(
+    db: Option<PathBuf>,
+    port: u16,
+    config: Option<PathBuf>,
+    prompts_dir: Option<PathBuf>,
+    checkout: Option<PathBuf>,
+) {
+    let store = open_store(db);
+    // Seed the settings baseline when the store is empty: the web may boot
+    // before the daemon's first boot, and `seed_if_empty` is
+    // transaction-guarded (one winner). An unreadable registry ladder skips
+    // the seed — the UI degrades to "no baseline" rather than dying.
+    match std::fs::read_to_string(registry_path(config.clone())) {
+        Ok(registry_text) => {
+            let prompts = read_prompt_seed(&settings_prompts_dir(prompts_dir)).unwrap_or_default();
+            if let Err(e) = factory_store::settings::seed_if_empty(&store, &registry_text, &prompts)
+            {
+                eprintln!("factory web: settings seed skipped: {e}");
+            }
+        }
+        Err(e) => eprintln!("factory web: settings seed skipped (registry unreadable): {e}"),
+    }
+    let checkout = pick(checkout, "FACTORY_CHECKOUT", &["/root/factory", "factory"]);
+    if let Err(e) = factory_web::serve(factory_web::Config {
+        store,
+        port,
+        config,
+        checkout,
+    }) {
+        die(format!("web: {e}"));
     }
 }
 
@@ -1987,6 +2884,11 @@ fn main() {
             cmd_finding(cli.db, id)
         }
         Command::Status => cmd_status(cli.db, &mut io::stdout()),
+        Command::Readiness { check, config } => {
+            let code = cmd_readiness(check, config, &mut io::stdout());
+            let _ = io::stdout().flush();
+            std::process::exit(code);
+        }
         Command::Tui => cmd_tui(cli.db),
         Command::Export {
             dataset: ExportDataset::Laya { out },
@@ -1995,10 +2897,18 @@ fn main() {
         Command::Takeover { task } => cmd_takeover(cli.db, task),
         Command::Resume { task } => cmd_resume(cli.db, task),
         Command::Cancel { task } => cmd_cancel(cli.db, task),
+        Command::Followups => cmd_followups(cli.db, &mut io::stdout()),
+        Command::Followup { task, config } => cmd_followup(cli.db, task, config, &mut io::stdout()),
         Command::Cleanup { build_cache } => cmd_cleanup(cli.db, build_cache),
         Command::Daemon => cmd_daemon(cli.db),
         Command::Foreman { action } => cmd_foreman(cli.db, action),
         Command::Ask { question, task } => cmd_ask(cli.db, question, task),
+        Command::Web {
+            port,
+            config,
+            prompts_dir,
+            checkout,
+        } => cmd_web(cli.db, port, config, prompts_dir, checkout),
         Command::DiscordBridge { config } => cmd_discord_bridge(cli.db, config),
         Command::Deploy {
             repo,
@@ -2402,6 +3312,7 @@ mod tests {
             drift_warn_threshold: None,
             spot_audit_every: None,
             deploy: None,
+            models: None,
         };
         let repos = [cfg.clone()];
         let sha = "0123456789abcdef0123456789abcdef01234567";
@@ -2453,6 +3364,117 @@ mod tests {
         assert!(
             text.contains("reviewers_approved_head"),
             "tier2 render: {text}"
+        );
+
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn print_gate_renders_criterion_summary_when_rows_exist() {
+        use factory_core::repo::GitHubRepo;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // Unique temp path: same convention as the gate-render test above.
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "factory-cli-criterion-test-{}-{n}.sqlite3",
+            std::process::id(),
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).expect("open temp store");
+
+        let cfg = RepoConfig {
+            name: "criterion-repo".into(),
+            github: GitHubRepo {
+                owner: "tester".into(),
+                repo: "CriterionRepo".into(),
+            },
+            checkout: "/repos/CriterionRepo".into(),
+            base_branch: "master".into(),
+            runner_image: "factory-runner-rust:local".into(),
+            cargo: true,
+            checks: vec!["cargo test --workspace".into()],
+            protected_paths: vec![],
+            env_allowlist: vec!["PATH".into()],
+            worktrees_root: "/worktrees".into(),
+            required_checks: vec![],
+            ci_repro: vec![],
+            reviewers: vec!["correctness".into()],
+            registries: vec!["crates.io".into()],
+            egress_allow: vec![],
+            secrets: vec![],
+            deploy_key: None,
+            is_factory: false,
+            outcome_watch_days: None,
+            verification_overhead_ratio_max: None,
+            drift_warn_threshold: None,
+            spot_audit_every: None,
+            deploy: None,
+            models: None,
+        };
+        let repos = [cfg.clone()];
+        let sha = "abcdef0123456789abcdef0123456789abcdef01";
+        let id = store.create_task("criterion probe", &cfg.name).unwrap();
+        let row = TaskRow {
+            id,
+            repo: cfg.name.clone(),
+            state: TaskState::AwaitingMerge,
+            pr_url: None,
+            tier: Some("Tier1".into()),
+            lease_owner: None,
+            lease_expires_at: None,
+        };
+
+        // No rows ⇒ no criterion line at all (existing output untouched).
+        let mut buf = Vec::new();
+        print_gate(&store, &repos, &row, sha, &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(!text.contains("criterion checks"), "{text}");
+
+        // One pass + one fail ⇒ the summary line plus one line per
+        // non-passing criterion; passing rows get no detail line.
+        store
+            .record_criterion_check(
+                id,
+                sha,
+                &factory_store::CriterionResult {
+                    criterion: "cargo test green".into(),
+                    command: "cargo test --workspace".into(),
+                    status: "pass".into(),
+                    exit_code: Some(0),
+                    output_tail: String::new(),
+                    ran_at: "t".into(),
+                },
+            )
+            .unwrap();
+        store
+            .record_criterion_check(
+                id,
+                sha,
+                &factory_store::CriterionResult {
+                    criterion: "grep finds the marker".into(),
+                    command: "grep -r marker src".into(),
+                    status: "fail".into(),
+                    exit_code: Some(1),
+                    output_tail: "no match".into(),
+                    ran_at: "t".into(),
+                },
+            )
+            .unwrap();
+        let mut buf = Vec::new();
+        print_gate(&store, &repos, &row, sha, &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(text.contains("criterion checks: 1/2 passed"), "{text}");
+        assert!(
+            text.contains("criterion `grep finds the marker`: fail (exit 1)"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("criterion `cargo test green`"),
+            "passing rows get no detail line: {text}"
         );
 
         for suffix in ["", "-wal", "-shm"] {
@@ -2854,6 +3876,16 @@ secrets = ["SPEC_REPO_TOKEN"]
             assert!(spec.worktree_readonly, "{state:?} mounts /work read-only");
             assert_eq!(spec.worktree, PathBuf::from("/src/SpecRepo"));
             assert_eq!(spec.container_name, "factory-task7-planner-0");
+            // P3.10: the planner identity carries the staged-skills
+            // bind (existence/catalog is a live fact the pure preview
+            // never sees — the documented honest-preview caveat).
+            assert!(
+                spec.mounts.iter().any(|m| m.skills
+                    && m.read_only
+                    && m.container == std::path::Path::new("/skills")),
+                "{state:?} planner identity carries the staged skills bind: {:?}",
+                spec.mounts
+            );
             assert_eq!(
                 spec.egress,
                 vec![EgressDest {
@@ -2889,6 +3921,14 @@ secrets = ["SPEC_REPO_TOKEN"]
                     spec.mounts
                 );
             }
+            // P3.10: the implementer identity carries the same bind.
+            assert!(
+                spec.mounts.iter().any(|m| m.skills
+                    && m.read_only
+                    && m.container == std::path::Path::new("/skills")),
+                "{state:?} implementer identity carries the staged skills bind: {:?}",
+                spec.mounts
+            );
             assert!(spec
                 .egress
                 .iter()
@@ -2917,6 +3957,14 @@ secrets = ["SPEC_REPO_TOKEN"]
             .mounts
             .iter()
             .any(|m| m.container == std::path::Path::new("/review-guide") && m.read_only));
+        // Reviewers do NOT opt into the staged set this slice: no
+        // /skills bind on the reviewer identity (their channel stays
+        // review-guide).
+        assert!(
+            !spec.mounts.iter().any(|m| m.skills),
+            "reviewer identity carries no skills mount: {:?}",
+            spec.mounts
+        );
         assert_eq!(
             spec.egress,
             vec![factory_exec::EgressDest {
@@ -3012,8 +4060,10 @@ secrets = ["SPEC_REPO_TOKEN"]
         // The M5 outcome aggregate under the table: nothing merged or
         // regressed in this store, and the fixture registry omits the
         // `outcome_watch_days` knob — the core getter answers the default.
+        // Gap 4: the line now names the auto follow-up actuator too.
         assert!(
-            text.contains("outcome: 0/0 merged tasks regressed (watched 7d; each carries an outcome_regression packet"),
+            text.contains("outcome: 0/0 merged tasks regressed (watched 7d; each regression auto-creates one prioritized follow-up task per source and carries an outcome_regression packet")
+                && text.contains("the manual proposal handle stays `factory followups` / `factory followup <task>`"),
             "outcome aggregate line missing: {text}"
         );
         // The A2 drift aggregate under the table: one task, nothing
@@ -3628,12 +4678,14 @@ secrets = ["SPEC_REPO_TOKEN"]
     /// as `Recorded` JSON, and every collection present as an array.
     #[test]
     fn cmd_export_writes_one_parseable_line_per_task() {
-        // FACTORY_CONFIG is process-global and laya_inventory reads it: a
-        // sibling env-knob test may be mid-mutation (including the
-        // deliberately-broken-registry window), and a named-but-unparseable
-        // registry makes export `die` — which kills the whole test process.
-        // Hold the shared guard for the body (M4-review nit 22 pattern).
+        // `laya_inventory` reads $FACTORY_CONFIG fail-closed: a NAMED but
+        // unreadable registry is `die` — process::exit takes the whole test
+        // binary down — and the drift-warn test points that knob at an
+        // absent path mid-test. Guard and declare the knob unset: the export
+        // assertions never depend on a registry (same hygiene as the deploy
+        // tests, which clear their knobs first).
         let _env = env_guard();
+        std::env::remove_var("FACTORY_CONFIG");
         static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let pid = std::process::id();
@@ -3655,6 +4707,64 @@ secrets = ["SPEC_REPO_TOKEN"]
                 "exp:plan",
             )
             .expect("record");
+        // G12: a finished run's wall clock rides the export as a JSON
+        // number; a run never finished as null (unknown, never zero).
+        store
+            .start_run(id, "factory-task1-implementer-1", 1, "implementer")
+            .expect("start run");
+        store
+            .finish_run(
+                "factory-task1-implementer-1",
+                factory_store::RunStatusName::Completed,
+                None,
+                None,
+                Some(10),
+                Some(1),
+            )
+            .expect("finish run");
+        store
+            .start_run(id, "factory-task1-implementer-2", 2, "implementer")
+            .expect("start unfinished run");
+        // G2 alignment export contract: findings ship with the human
+        // reclassification stamp. Insert two, reclassify one to
+        // false_positive; the export must carry the actor (and null for
+        // the untouched row) — without the stamp a reclassification and a
+        // reviewer-self-filed false positive are indistinguishable.
+        use factory_core::finding::{Finding, Severity};
+        let mk_finding = |file: &str, line: u32, class: FindingClass| Finding {
+            reviewer: "correctness".into(),
+            head_sha: "sha-exp".into(),
+            file: file.into(),
+            line,
+            severity: Severity::Minor,
+            class,
+            rationale: "r".into(),
+            suggested_fix: None,
+        };
+        assert!(store
+            .insert_finding(
+                id,
+                "rev-exp-1",
+                &mk_finding("src/a.rs", 3, FindingClass::BlockingDefect)
+            )
+            .expect("insert finding 1"));
+        assert!(store
+            .insert_finding(
+                id,
+                "rev-exp-2",
+                &mk_finding("src/b.rs", 9, FindingClass::NonBlockingSuggestion)
+            )
+            .expect("insert finding 2"));
+        let exp_findings = store
+            .findings_all_with_reclass(id)
+            .expect("findings with reclass");
+        assert!(store
+            .reclassify_finding(
+                exp_findings[1].0,
+                FindingClass::FalsePositive,
+                "export-actor"
+            )
+            .expect("reclassify"));
         let id2 = store.create_task("second task", "other").expect("create");
         drop(store);
         cmd_export(Some(db_path.clone()), out_path.clone());
@@ -3696,6 +4806,30 @@ secrets = ["SPEC_REPO_TOKEN"]
                 lines[0]
             );
         }
+        let runs0 = lines[0]["runs"].as_array().expect("runs array");
+        assert_eq!(runs0.len(), 2, "finished AND running rows export");
+        assert!(
+            runs0[0]["duration_secs"].is_number(),
+            "finished run carries its wall clock: {}",
+            runs0[0]
+        );
+        assert!(
+            runs0[1]["duration_secs"].is_null(),
+            "unfinished run's duration is null, never 0: {}",
+            runs0[1]
+        );
+        // G2: the reclassification stamp ships — null on the untouched
+        // row, the human actor on the reclassified one, with `class`
+        // overwritten in place (the seed reads exactly this key).
+        let exp_lines_findings = lines[0]["findings"].as_array().expect("findings array");
+        assert_eq!(exp_lines_findings.len(), 2);
+        assert!(
+            exp_lines_findings[0]["reclassified_by"].is_null(),
+            "untouched finding stamps null: {}",
+            exp_lines_findings[0]
+        );
+        assert_eq!(exp_lines_findings[1]["reclassified_by"], "export-actor");
+        assert_eq!(exp_lines_findings[1]["finding"]["class"], "false_positive");
         // The second task's line is empty-collection clean and one line
         // (no embedded newline broke the JSONL framing).
         assert_eq!(lines[1]["plan_versions"].as_array().unwrap().len(), 0);
@@ -4134,5 +5268,762 @@ secrets = ["SPEC_REPO_TOKEN"]
         ] {
             std::env::remove_var(k);
         }
+    }
+
+    /// Daemon boot overlay (web UI plan Q3, AC2): an EMPTY store leaves the
+    /// baked registry/prompts byte-identical (they are never rewritten
+    /// without overrides) and records the boot snapshot; a SAVED override
+    /// materializes the effective registry back into the seed path (the
+    /// override present, the document still parses) and the snapshot
+    /// reflects it. Files outside the temp dirs are never touched — the
+    /// step only ever writes the two paths it is given.
+    #[test]
+    fn daemon_boot_overlay_materializes_effective_and_preserves_seed() {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("factory-cli-overlay-{pid}-{n}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("prompts")).unwrap();
+        let registry = dir.join("repos.toml");
+        let seed_text = SPEC_REPO_TOML.to_string();
+        std::fs::write(&registry, &seed_text).unwrap();
+        std::fs::write(dir.join("prompts").join("planner.md"), "seed planner").unwrap();
+        let db_path = dir.join("factory.sqlite3");
+        let store = Store::open(&db_path).expect("open temp store");
+
+        // Empty store: files byte-identical, snapshot recorded.
+        daemon_settings_overlay_at(&store, &registry, &dir.join("prompts")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&registry).unwrap(),
+            seed_text,
+            "an empty store leaves the baked registry byte-identical"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("prompts").join("planner.md")).unwrap(),
+            "seed planner",
+            "an empty store leaves the baked prompts byte-identical"
+        );
+        assert!(
+            factory_store::settings::boot_snapshot(&store)
+                .unwrap()
+                .is_some(),
+            "the boot snapshot records even with no overrides"
+        );
+
+        // Saved override: the effective registry materializes (override
+        // present, document still parses); the snapshot reflects it.
+        factory_store::settings::save(
+            &store,
+            factory_store::settings::CAT_GLOBAL,
+            "max_parallel_tasks",
+            "7",
+            "operator",
+        )
+        .unwrap();
+        daemon_settings_overlay_at(&store, &registry, &dir.join("prompts")).unwrap();
+        let materialized = std::fs::read_to_string(&registry).unwrap();
+        assert_ne!(materialized, seed_text, "the override rewrites the file");
+        assert_eq!(load_settings(&materialized).max_parallel_tasks(), 7);
+        assert!(parse_registry(&materialized).is_ok());
+        let snap = factory_store::settings::boot_snapshot(&store)
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap.payload.settings.max_parallel_tasks(), 7);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two-repo follow-up fixture: `followrepo` (schedulable) and
+    /// `selfrepo` (the factory's own entry — refused while the
+    /// self-modification gate is down, the composition
+    /// `settings_gate_refuses_factory_entry_in_cmd_run` asserts). No
+    /// `[settings]` table at all: every gate closed (11A §2).
+    const FOLLOWUP_REPO_TOML: &str = r#"
+[[repos]]
+name = "followrepo"
+github = { owner = "tester", repo = "FollowRepo" }
+checkout = "/src/FollowRepo"
+base_branch = "master"
+runner_image = "factory-runner-rust:local"
+checks = ["cargo test --workspace"]
+protected_paths = ["Makefile"]
+env_allowlist = ["PATH"]
+worktrees_root = "/worktrees"
+required_checks = []
+reviewers = ["correctness"]
+registries = ["crates.io"]
+egress_allow = []
+secrets = []
+
+[[repos]]
+name = "selfrepo"
+github = { owner = "tester", repo = "SelfRepo" }
+checkout = "/src/SelfRepo"
+base_branch = "master"
+runner_image = "factory-runner-rust:local"
+checks = ["make test"]
+protected_paths = ["Makefile"]
+env_allowlist = ["PATH"]
+worktrees_root = "/worktrees"
+required_checks = []
+reviewers = ["correctness"]
+registries = []
+egress_allow = []
+secrets = []
+is_factory = true
+"#;
+
+    // ------------------------------------------------- agent readiness ----
+
+    /// A registry entry with both check lists populated — the live
+    /// registry's shape — scored against the fact root's files.
+    const READINESS_REPO_TOML: &str = r#"
+[[repos]]
+name = "specrepo"
+github = { owner = "tester", repo = "SpecRepo" }
+checkout = "/src/SpecRepo"
+base_branch = "master"
+runner_image = "factory-runner-rust:local"
+checks = ["cargo test --workspace"]
+protected_paths = []
+env_allowlist = ["PATH"]
+worktrees_root = "/worktrees"
+required_checks = ["fmt + clippy + test"]
+reviewers = ["correctness"]
+registries = ["crates.io"]
+egress_allow = []
+secrets = []
+"#;
+
+    /// A temp fact root for the readiness tests: the registry sits at
+    /// `<root>/config/repos.toml`, so `fact_root`'s grandparent branch
+    /// resolves to `<root>` deterministically (no is_factory entry in the
+    /// fixtures). The directories the facts read and the baseline writes
+    /// into exist empty; each test fills what it needs.
+    fn readiness_fixture(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "factory-cli-readiness-{}-{n}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in [
+            "config",
+            "docs/onboarding",
+            "images/runner-rust",
+            "images/runner-node",
+            "eval",
+        ] {
+            std::fs::create_dir_all(root.join(dir)).expect("fixture dir");
+        }
+        root
+    }
+
+    /// `factory readiness` (pin mode): the 4-axis table for every
+    /// registered repo, the baseline written to `<root>/eval/readiness.json`
+    /// with points + all four axes, and the commit-to-pin hint. All facts
+    /// present + both check lists populated = 4/4.
+    #[test]
+    fn readiness_pin_writes_the_baseline_and_scores_the_facts() {
+        let root = readiness_fixture("pin");
+        std::fs::write(root.join("config/repos.toml"), READINESS_REPO_TOML).expect("registry");
+        std::fs::write(root.join("docs/onboarding/specrepo.md"), "# preflight\n").expect("doc");
+        std::fs::write(root.join("images/runner-rust/Dockerfile"), "FROM rust:1\n")
+            .expect("dockerfile");
+        let mut buf = Vec::new();
+        let code = cmd_readiness(false, Some(root.join("config/repos.toml")), &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert_eq!(code, 0, "pin mode exits 0: {text}");
+        let row = text
+            .lines()
+            .find(|l| l.starts_with("specrepo"))
+            .unwrap_or_else(|| panic!("table line missing: {text}"));
+        assert!(row.contains("4/4"), "specrepo scores 4/4: {row}");
+        assert!(
+            text.contains("commit it to pin"),
+            "pin hint missing: {text}"
+        );
+        let baseline: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("eval/readiness.json")).expect("baseline written"),
+        )
+        .expect("baseline parses");
+        assert_eq!(
+            baseline["repos"]["specrepo"]["points"],
+            serde_json::json!(4)
+        );
+        assert_eq!(
+            baseline["repos"]["specrepo"]["axes"]["checks"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            baseline["repos"]["specrepo"]["axes"]["docs"],
+            serde_json::json!(true)
+        );
+        assert!(
+            baseline["pinned_at"]
+                .as_str()
+                .is_some_and(|s| s.ends_with('Z')),
+            "pinned_at is a UTC stamp: {baseline}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `factory readiness --check`: exit 0 at the pinned baseline; exit 1
+    /// naming the repo, the points on both sides, and the lost axis when a
+    /// fact degrades (the onboarding doc dropped here).
+    #[test]
+    fn readiness_check_passes_at_baseline_and_fails_on_degradation() {
+        let root = readiness_fixture("check");
+        std::fs::write(root.join("config/repos.toml"), READINESS_REPO_TOML).expect("registry");
+        std::fs::write(root.join("docs/onboarding/specrepo.md"), "# preflight\n").expect("doc");
+        std::fs::write(root.join("images/runner-rust/Dockerfile"), "FROM rust:1\n")
+            .expect("dockerfile");
+        let config = root.join("config/repos.toml");
+        // Pin first: the baseline exists at 4/4.
+        let mut buf = Vec::new();
+        assert_eq!(cmd_readiness(false, Some(config.clone()), &mut buf), 0);
+        // At baseline: the gate passes.
+        let mut buf = Vec::new();
+        let code = cmd_readiness(true, Some(config.clone()), &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert_eq!(code, 0, "at-baseline check exits 0: {text}");
+        assert!(
+            text.contains("at or above the pinned baseline"),
+            "pass summary missing: {text}"
+        );
+        // Degrade: drop the onboarding doc -> docs axis lost, exit 1.
+        std::fs::remove_file(root.join("docs/onboarding/specrepo.md")).expect("remove doc");
+        let mut buf = Vec::new();
+        let code = cmd_readiness(true, Some(config.clone()), &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert_eq!(code, 1, "degraded check exits 1: {text}");
+        assert!(
+            text.contains("DEGRADED specrepo 3/4 < pinned 4/4"),
+            "degraded line missing: {text}"
+        );
+        assert!(
+            text.contains("axes lost: docs"),
+            "lost axis missing: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `factory readiness --check` without a pinned baseline: exit 1 with
+    /// the pin hint — a gate with nothing pinned never passes silently.
+    #[test]
+    fn readiness_check_fails_without_a_baseline_naming_the_pin_hint() {
+        let root = readiness_fixture("nobaseline");
+        std::fs::write(root.join("config/repos.toml"), READINESS_REPO_TOML).expect("registry");
+        let mut buf = Vec::new();
+        let code = cmd_readiness(true, Some(root.join("config/repos.toml")), &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert_eq!(code, 1, "missing baseline exits 1: {text}");
+        assert!(
+            text.contains("no usable pinned baseline"),
+            "missing-baseline line: {text}"
+        );
+        assert!(
+            text.contains("factory readiness"),
+            "pin hint missing: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `factory readiness --check` against a baseline that no longer
+    /// matches the registry: STALE (baseline repo gone) and UNPINNED
+    /// (registry repo never pinned) both fail — a registry change demands
+    /// a re-pin, loud beats silent. Unparseable baseline JSON: the pin
+    /// hint, never a silent pass.
+    #[test]
+    fn readiness_check_fails_on_baseline_registry_mismatch_and_garbage() {
+        // STALE: the baseline pins a repo the registry no longer carries.
+        let root = readiness_fixture("stale");
+        std::fs::write(root.join("config/repos.toml"), READINESS_REPO_TOML).expect("registry");
+        std::fs::write(
+            root.join("eval/readiness.json"),
+            r#"{"pinned_at":"2026-12-16T00:00:00Z","repos":{"specrepo":{"points":4,"axes":{"checks":true,"required_checks":true,"runner":true,"docs":true}},"ghost":{"points":2,"axes":{"checks":true,"required_checks":false,"runner":false,"docs":false}}}}"#,
+        )
+        .expect("baseline");
+        let mut buf = Vec::new();
+        let code = cmd_readiness(true, Some(root.join("config/repos.toml")), &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert_eq!(code, 1, "stale baseline exits 1: {text}");
+        assert!(text.contains("STALE ghost"), "stale line missing: {text}");
+        let _ = std::fs::remove_dir_all(&root);
+
+        // UNPINNED: the baseline carries only a repo the registry dropped.
+        let root = readiness_fixture("unpinned");
+        std::fs::write(root.join("config/repos.toml"), READINESS_REPO_TOML).expect("registry");
+        std::fs::write(
+            root.join("eval/readiness.json"),
+            r#"{"pinned_at":"2026-12-16T00:00:00Z","repos":{"ghost":{"points":2,"axes":{"checks":true,"required_checks":false,"runner":false,"docs":false}}}}"#,
+        )
+        .expect("baseline");
+        let mut buf = Vec::new();
+        let code = cmd_readiness(true, Some(root.join("config/repos.toml")), &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert_eq!(code, 1, "unpinned registry repo exits 1: {text}");
+        assert!(
+            text.contains("UNPINNED specrepo"),
+            "unpinned line missing: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Garbage baseline: the pin hint, never a silent pass.
+        let root = readiness_fixture("garbage");
+        std::fs::write(root.join("config/repos.toml"), READINESS_REPO_TOML).expect("registry");
+        std::fs::write(root.join("eval/readiness.json"), "not json at all").expect("baseline");
+        let mut buf = Vec::new();
+        let code = cmd_readiness(true, Some(root.join("config/repos.toml")), &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert_eq!(code, 1, "unparseable baseline exits 1: {text}");
+        assert!(
+            text.contains("no usable pinned baseline"),
+            "missing-baseline line: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Improvement is NOT a failure: the gate catches degradation (P2.8),
+    /// so a repo above its pin prints IMPROVED + the re-pin hint and exits 0.
+    #[test]
+    fn readiness_check_reports_improvement_without_failing() {
+        let root = readiness_fixture("improved");
+        std::fs::write(root.join("config/repos.toml"), READINESS_REPO_TOML).expect("registry");
+        std::fs::write(root.join("docs/onboarding/specrepo.md"), "# preflight\n").expect("doc");
+        std::fs::write(root.join("images/runner-rust/Dockerfile"), "FROM rust:1\n")
+            .expect("dockerfile");
+        // Baseline pinned BELOW current (docs axis missing at pin time).
+        std::fs::write(
+            root.join("eval/readiness.json"),
+            r#"{"pinned_at":"2026-12-16T00:00:00Z","repos":{"specrepo":{"points":3,"axes":{"checks":true,"required_checks":true,"runner":true,"docs":false}}}}"#,
+        )
+        .expect("baseline");
+        let mut buf = Vec::new();
+        let code = cmd_readiness(true, Some(root.join("config/repos.toml")), &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert_eq!(code, 0, "improvement is not a failure: {text}");
+        assert!(
+            text.contains("IMPROVED specrepo 4/4 > pinned 3/4"),
+            "improved line missing: {text}"
+        );
+        assert!(text.contains("re-pin"), "re-pin hint missing: {text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `factory status` carries the P2.8 readiness lines: one per
+    /// registered repo, current vs pinned, the DEGRADED flag + lost axis
+    /// when below baseline, the pin hint when nothing is pinned.
+    /// Display-only — the same board that prints OVERHEAD-ALERT prints
+    /// readiness. SPEC_REPO_TOML's specrepo: checks ✓, required_checks ✗
+    /// (empty), + the fixture's doc + Dockerfile = 3/4 current.
+    #[test]
+    fn cmd_status_prints_readiness_lines_with_the_degraded_flag() {
+        let _env = env_guard();
+        let root = readiness_fixture("status");
+        let reg_path = root.join("config/repos.toml");
+        let db_path = root.join("status.sqlite3");
+        std::fs::write(&reg_path, SPEC_REPO_TOML).expect("registry");
+        std::fs::write(root.join("docs/onboarding/specrepo.md"), "# preflight\n").expect("doc");
+        std::fs::write(root.join("images/runner-rust/Dockerfile"), "FROM rust:1\n")
+            .expect("dockerfile");
+        std::env::set_var("FACTORY_CONFIG", &reg_path);
+        let store = Store::open(&db_path).expect("open temp store");
+        store
+            .create_task("readiness probe", "specrepo")
+            .expect("create");
+        drop(store);
+        // No baseline yet: the pin hint.
+        let mut buf = Vec::new();
+        cmd_status(Some(db_path.clone()), &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(
+            text.contains("readiness: specrepo 3/4 (no pinned baseline — factory readiness)"),
+            "no-baseline readiness line missing: {text}"
+        );
+        // Baseline pinned above current (4/4): DEGRADED + the lost axis.
+        std::fs::write(
+            root.join("eval/readiness.json"),
+            r#"{"pinned_at":"2026-12-16T00:00:00Z","repos":{"specrepo":{"points":4,"axes":{"checks":true,"required_checks":true,"runner":true,"docs":true}}}}"#,
+        )
+        .expect("baseline");
+        let mut buf = Vec::new();
+        cmd_status(Some(db_path.clone()), &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(
+            text.contains(
+                "readiness: specrepo 3/4 (pinned 4/4) DEGRADED — missing: required_checks"
+            ),
+            "degraded readiness line missing: {text}"
+        );
+        std::env::remove_var("FACTORY_CONFIG");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The fact-root refinement: an explicit `--config` (or $FACTORY_CONFIG)
+    /// names the clone to score, so its grandparent is the root EVEN WHEN a
+    /// different `is_factory` checkout exists — the eval gate's REPO_ROOT
+    /// mount and every `--config` pin depend on this. With no explicit
+    /// registry (the daemon case), the is_factory checkout wins instead.
+    #[test]
+    fn fact_root_prefers_the_named_config_clone_over_a_second_checkout() {
+        let _env = env_guard();
+        std::env::remove_var("FACTORY_CONFIG");
+        // Two temp roots: the is_factory checkout, and the clone we point
+        // --config at.
+        let checkout = readiness_fixture("factroot-checkout");
+        let clone = readiness_fixture("factroot-clone");
+        // A registry whose is_factory entry points at the checkout dir.
+        let reg = READINESS_REPO_TOML.replace(
+            "checkout = \"/src/SpecRepo\"",
+            &format!("checkout = \"{}\"\nis_factory = true", checkout.display()),
+        );
+        std::fs::write(clone.join("config/repos.toml"), &reg).expect("registry");
+        let repos = parse_registry(&reg).expect("registry parses");
+        // Explicit --config: the config's grandparent (the clone) wins.
+        assert_eq!(
+            fact_root(&repos, Some(clone.join("config/repos.toml").as_path())),
+            Some(clone.clone())
+        );
+        // No explicit registry: the is_factory checkout wins (daemon case).
+        assert_eq!(fact_root(&repos, None), Some(checkout.clone()));
+        let _ = std::fs::remove_dir_all(&checkout);
+        let _ = std::fs::remove_dir_all(&clone);
+    }
+
+    /// Seed a `Merged` row by walking the event chain — the same
+    /// `store.record` steps the daemon's drive arms append.
+    fn seed_merged_row(store: &Store, prompt: &str, repo: &str) -> u64 {
+        let id = store.create_task(prompt, repo).unwrap();
+        let steps = [
+            TaskEvent::PlanningStarted {
+                run_id: format!("p{id}"),
+            },
+            TaskEvent::PlanGenerated {
+                plan_version_id: 1,
+                hash: format!("h{id}"),
+                tier: factory_core::tier::RiskTier::Tier2,
+            },
+            TaskEvent::PlanApproved {
+                plan_version_id: 1,
+                actor: "human".into(),
+            },
+            TaskEvent::WorktreeCreated {
+                path: format!("/w{id}"),
+            },
+            TaskEvent::ImplementationStarted {
+                run_id: format!("i{id}"),
+            },
+            TaskEvent::PrCreated {
+                pr_number: 7,
+                head_sha: "sha1".into(),
+            },
+            TaskEvent::CiStarted {
+                head_sha: "sha1".into(),
+            },
+            TaskEvent::ReviewStarted {
+                head_sha: "sha1".into(),
+            },
+            TaskEvent::FindingsConsolidated {
+                head_sha: "sha1".into(),
+                blocking: 0,
+            },
+            TaskEvent::Merged { sha: "sha1".into() },
+        ];
+        for (i, ev) in steps.iter().enumerate() {
+            assert!(
+                store.record(id, ev, &format!("merge-{id}-{i}")).unwrap(),
+                "step {i}"
+            );
+        }
+        id
+    }
+
+    /// The watcher's post-merge append (worker.rs `observe_merged_outcomes`
+    /// shape): `OutcomeRegression` under the outcome dedup key + an
+    /// `outcome_regression` escalation packet.
+    fn seed_regression(store: &Store, id: u64, sha: &str, summary: &str) {
+        assert!(
+            store
+                .record(
+                    id,
+                    &TaskEvent::OutcomeRegression {
+                        observed_sha: sha.into(),
+                        summary: summary.into(),
+                    },
+                    &factory_core::event::outcome_dedup_key(id, sha),
+                )
+                .unwrap(),
+            "regression append"
+        );
+        store
+            .write_escalation(id, "outcome_regression", summary)
+            .unwrap();
+    }
+
+    /// Temp-store fixture pair for the follow-up tests (unique per call,
+    /// same convention as the gate/takeover tests).
+    fn followup_fixture(tag: &str) -> (PathBuf, PathBuf) {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let pid = std::process::id();
+        let db_path = std::env::temp_dir().join(format!("factory-cli-{tag}-{pid}-{n}.sqlite3"));
+        let reg_path = std::env::temp_dir().join(format!("factory-cli-{tag}-{pid}-{n}.toml"));
+        let _ = std::fs::remove_file(&db_path);
+        std::fs::write(&reg_path, FOLLOWUP_REPO_TOML).expect("write fixture registry");
+        (db_path, reg_path)
+    }
+
+    /// `factory followup <task>` (gap 11's actuator): on a Merged row
+    /// carrying outcome regressions it creates the follow-up task in the
+    /// same repo — the prompt carries the original prompt and EVERY
+    /// observation — and appends `FollowUpProposed` under dedup
+    /// `followup:<task>`. Re-running prints the existing id and creates
+    /// nothing (the `cmd_cancel` idempotence pattern).
+    #[test]
+    fn cmd_followup_creates_the_task_then_dedups() {
+        let (db_path, reg_path) = followup_fixture("followup-act");
+        let store = Store::open(&db_path).expect("open temp store");
+        let orig = seed_merged_row(&store, "the original prompt", "followrepo");
+        seed_regression(&store, orig, "cafe1234", "reverted by follow-up commit");
+        seed_regression(
+            &store,
+            orig,
+            "beef5678",
+            "CI regression on the touched files",
+        );
+        let before = store.all_tasks().unwrap().len();
+
+        let mut buf = Vec::new();
+        cmd_followup(
+            Some(db_path.clone()),
+            orig,
+            Some(reg_path.clone()),
+            &mut buf,
+        );
+        let text = String::from_utf8(buf).expect("utf8");
+        // The proposal marker on the regressed row carries the new id,
+        // under the plan's dedup key.
+        let rec = store
+            .replay(orig)
+            .unwrap()
+            .into_iter()
+            .find(|r| matches!(r.event, TaskEvent::FollowUpProposed { .. }))
+            .expect("FollowUpProposed on the regressed row");
+        assert_eq!(rec.dedup_key, format!("followup:{orig}"));
+        let proposed = match &rec.event {
+            TaskEvent::FollowUpProposed { followup_task_id } => *followup_task_id,
+            _ => unreachable!(),
+        };
+        assert_ne!(proposed, orig);
+        assert!(
+            text.contains(&format!("follow-up proposed as task {proposed}")),
+            "{text}"
+        );
+        assert!(text.contains("factory approve"), "{text}");
+        // The new row: same repo, plain `Received` (the daemon plans it).
+        let row = store
+            .all_tasks()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == proposed)
+            .expect("new row");
+        assert_eq!(row.repo, "followrepo");
+        assert_eq!(row.state, TaskState::Received);
+        // The drafted prompt: original prompt + every observation summary.
+        let prompt = store.task_prompt(proposed).unwrap();
+        assert!(prompt.contains("the original prompt"), "{prompt}");
+        assert!(prompt.contains("reverted by follow-up commit"), "{prompt}");
+        assert!(
+            prompt.contains("CI regression on the touched files"),
+            "{prompt}"
+        );
+        assert!(prompt.contains(&format!("task {orig}")), "{prompt}");
+        // The regressed row stays Merged, terminal.
+        assert_eq!(store.project(orig).unwrap().state, TaskState::Merged);
+
+        // Idempotent re-run: the existing id, no second task.
+        let mut buf = Vec::new();
+        cmd_followup(
+            Some(db_path.clone()),
+            orig,
+            Some(reg_path.clone()),
+            &mut buf,
+        );
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(
+            text.contains(&format!(
+                "task {orig}: follow-up already proposed as task {proposed}"
+            )),
+            "{text}"
+        );
+        assert_eq!(
+            store.all_tasks().unwrap().len(),
+            before + 1,
+            "no second task"
+        );
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+        }
+        let _ = std::fs::remove_file(&reg_path);
+    }
+
+    /// `factory followups`: the proposal list — the pending row gets its
+    /// block (observations + drafted prompt + propose line); proposed,
+    /// non-merged, and regression-free rows are excluded; an empty store
+    /// prints the empty case.
+    #[test]
+    fn cmd_followups_lists_pending_proposals_only() {
+        let (db_path, reg_path) = followup_fixture("followup-list");
+        let store = Store::open(&db_path).expect("open temp store");
+        // Empty store: the empty case.
+        let mut buf = Vec::new();
+        cmd_followups(Some(db_path.clone()), &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert_eq!(text.trim(), "no pending follow-up proposals");
+        // The pending row: merged + regressed, no proposal.
+        let pending = seed_merged_row(&store, "pending prompt", "followrepo");
+        seed_regression(&store, pending, "cafe1234", "reverted by follow-up commit");
+        // Excluded: merged + regressed + ALREADY proposed.
+        let proposed_row = seed_merged_row(&store, "proposed prompt", "followrepo");
+        seed_regression(
+            &store,
+            proposed_row,
+            "cafe1234",
+            "reverted by follow-up commit",
+        );
+        store
+            .record(
+                proposed_row,
+                &TaskEvent::FollowUpProposed {
+                    followup_task_id: proposed_row + 100,
+                },
+                &format!("followup:{proposed_row}"),
+            )
+            .unwrap();
+        // Excluded: merged, no regression.
+        let clean = seed_merged_row(&store, "clean prompt", "followrepo");
+        assert_eq!(store.project(clean).unwrap().state, TaskState::Merged);
+        // Excluded: not merged.
+        let received = store.create_task("plain prompt", "followrepo").unwrap();
+        assert_eq!(store.project(received).unwrap().state, TaskState::Received);
+
+        let mut buf = Vec::new();
+        cmd_followups(Some(db_path.clone()), &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        // The pending row is listed with its observations and draft.
+        assert!(
+            text.contains(&format!(
+                "task {pending} (followrepo): 1 outcome regression(s), no follow-up proposed"
+            )),
+            "{text}"
+        );
+        assert!(text.contains("reverted by follow-up commit"), "{text}");
+        assert!(text.contains("Follow-up for task"), "{text}");
+        assert!(text.contains("pending prompt"), "{text}");
+        assert!(
+            text.contains(&format!("propose: factory followup {pending}")),
+            "{text}"
+        );
+        // The excluded rows render no block.
+        assert!(!text.contains("proposed prompt"), "{text}");
+        assert!(!text.contains("clean prompt"), "{text}");
+        assert!(!text.contains("plain prompt"), "{text}");
+        assert!(!text.contains("no pending follow-up proposals"), "{text}");
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+        }
+        let _ = std::fs::remove_file(&reg_path);
+    }
+
+    /// The refusal gates (nothing written on any path): unknown id; row
+    /// not Merged; Merged without a regression; repo absent from the
+    /// registry; the closed self-modification gate against the factory's
+    /// own entry; plus the already-proposed verdict. `cmd_followup` dies
+    /// on a refusal (process exit), so the cases are asserted at the
+    /// `followup_gates` walk the command runs — the same discipline as
+    /// the takeover tests.
+    #[test]
+    fn followup_refusals_write_nothing() {
+        let (db_path, reg_path) = followup_fixture("followup-refuse");
+        let store = Store::open(&db_path).expect("open temp store");
+        let cfg = Some(reg_path.clone());
+        // Fixture setup (these writes are setup, not the verb's).
+        let received = store.create_task("plain", "followrepo").unwrap();
+        let clean = seed_merged_row(&store, "clean prompt", "followrepo");
+        let orphan = seed_merged_row(&store, "orphan prompt", "nosuchrepo");
+        let factory_row = seed_merged_row(&store, "factory probe", "selfrepo");
+        let regressed = seed_merged_row(&store, "regressed prompt", "followrepo");
+        seed_regression(&store, regressed, "cafe1234", "reverted");
+        let before = store.all_tasks().unwrap().len();
+
+        // Unknown id.
+        match followup_gates(&store, 999, cfg.clone()) {
+            FollowupGate::Refuse(reason) => {
+                assert!(reason.contains("no such task"), "{reason}")
+            }
+            other => panic!("expected refusal, got {other:?}"),
+        }
+        // Row not Merged.
+        match followup_gates(&store, received, cfg.clone()) {
+            FollowupGate::Refuse(reason) => {
+                assert!(reason.contains("not Merged"), "{reason}")
+            }
+            other => panic!("expected refusal, got {other:?}"),
+        }
+        // Merged without a regression.
+        match followup_gates(&store, clean, cfg.clone()) {
+            FollowupGate::Refuse(reason) => {
+                assert!(reason.contains("no outcome_regression"), "{reason}")
+            }
+            other => panic!("expected refusal, got {other:?}"),
+        }
+        // Repo absent from the registry.
+        match followup_gates(&store, orphan, cfg.clone()) {
+            FollowupGate::Refuse(reason) => {
+                assert!(reason.contains("not in registry"), "{reason}")
+            }
+            other => panic!("expected refusal, got {other:?}"),
+        }
+        // The closed self-modification gate (factory entry, no [settings]).
+        match followup_gates(&store, factory_row, cfg.clone()) {
+            FollowupGate::Refuse(reason) => {
+                assert!(reason.contains("self-modification gate"), "{reason}")
+            }
+            other => panic!("expected refusal, got {other:?}"),
+        }
+        // The happy gate still passes on the regressed row.
+        match followup_gates(&store, regressed, cfg.clone()) {
+            FollowupGate::Go(facts) => {
+                assert_eq!(facts.repo, "followrepo");
+                assert_eq!(facts.observations.len(), 1);
+            }
+            other => panic!("expected Go, got {other:?}"),
+        }
+        // Already proposed: the gate reports the existing id, no write.
+        store
+            .record(
+                regressed,
+                &TaskEvent::FollowUpProposed {
+                    followup_task_id: 77,
+                },
+                &format!("followup:{regressed}"),
+            )
+            .unwrap();
+        match followup_gates(&store, regressed, cfg.clone()) {
+            FollowupGate::AlreadyProposed { followup_task_id } => {
+                assert_eq!(followup_task_id, 77)
+            }
+            other => panic!("expected AlreadyProposed, got {other:?}"),
+        }
+        // No gate walk wrote a task (the marker record is an event row).
+        assert_eq!(store.all_tasks().unwrap().len(), before);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+        }
+        let _ = std::fs::remove_file(&reg_path);
     }
 }
