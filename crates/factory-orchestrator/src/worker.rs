@@ -1575,13 +1575,21 @@ impl Worker {
                     Self::short_sha(&local),
                     Self::short_sha(&remote)
                 )?,
-                Ok(SyncOutcome::Conflict) => writeln!(
-                    out,
-                    "checkout sync {}: {} CONFLICTS with origin/{} — merge aborted, branch untouched; resolve by hand",
-                    cfg.name,
-                    cfg.base_branch,
-                    cfg.base_branch
-                )?,
+                Ok(SyncOutcome::Conflict) => {
+                    writeln!(
+                        out,
+                        "checkout sync {}: {} CONFLICTS with origin/{} — merge aborted, branch untouched; resolve by hand",
+                        cfg.name,
+                        cfg.base_branch,
+                        cfg.base_branch
+                    )?;
+                    Self::record_sync_conflict_observation(
+                        &self.store,
+                        &cfg.name,
+                        &cfg.base_branch,
+                        out,
+                    );
+                }
                 Ok(SyncOutcome::Blocked { reason }) => writeln!(
                     out,
                     "checkout sync {}: {} blocked — {reason}",
@@ -1609,6 +1617,36 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    /// Route a checkout-sync conflict to the foreman (13A §1, 15A §4): the
+    /// divergence can't merge automatically, and the "resolve by hand" fact
+    /// the sync prints to stdout scrolls away on an idle daemon's quiet
+    /// ticks (UpToDate/LocalAhead print nothing). Recording it as a foreman
+    /// observation feeds the fleet-health path (cluster → diagnose → packet
+    /// → Discord) so a persistent divergence pages a human instead of living
+    /// only in a log. Best-effort by design — the sync never fails a tick,
+    /// so a store write failure prints to `out` and moves on. The store's
+    /// `(trigger, task_id, signature)` dedup index makes a conflict that
+    /// persists across ticks refresh ONE observation (clustered and packeted
+    /// once within the daily budget), never spamming the channel.
+    fn record_sync_conflict_observation(
+        store: &Store,
+        repo: &str,
+        branch: &str,
+        out: &mut impl Write,
+    ) {
+        let signature = format!("{repo}:{branch}");
+        let detail = format!(
+            "{repo} {branch} diverged from origin/{branch} and the merge conflicts; the \
+             checkout sync aborts whole — it never picks a side and never pushes — so a human \
+             must resolve the divergence and push, or the checkout stays behind origin/{branch}"
+        );
+        if let Err(e) =
+            store.foreman_record_observation("checkout-sync-conflict", None, &signature, &detail)
+        {
+            let _ = writeln!(out, "checkout sync: conflict observation not recorded: {e}");
+        }
     }
 
     /// First 7 chars of a sha — the daemon voice's short-ref shape.
@@ -3345,6 +3383,50 @@ is_factory = false
                 )
             })
             .count()
+    }
+
+    #[test]
+    fn sync_conflict_records_a_deduped_foreman_observation() {
+        // 13A §1 / 15A §4: the checkout sync is pull-only and fails closed
+        // on a conflict — but a conflict that only prints to stdout scrolls
+        // away on an idle daemon's quiet ticks (UpToDate/LocalAhead print
+        // nothing). Route it to the foreman so the fleet-health path
+        // (cluster → diagnose → packet → Discord) pages a human. The store's
+        // (trigger, task_id, signature) dedup index makes a conflict that
+        // persists across ticks refresh ONE observation — clustered and
+        // packeted once within the daily budget, never spamming the channel.
+        let (store, db_path) = temp_store("sync-conflict-obs");
+        let mut out = Vec::new();
+        Worker::record_sync_conflict_observation(&store, "factory", "master", &mut out);
+        let all = || {
+            store
+                .foreman_observations_since("1970-01-01T00:00:00Z")
+                .expect("observations")
+        };
+        let sync: Vec<_> = all()
+            .into_iter()
+            .filter(|o| o.trigger == "checkout-sync-conflict")
+            .collect();
+        assert_eq!(sync.len(), 1, "one observation for the conflict");
+        assert_eq!(sync[0].signature, "factory:master");
+        assert!(
+            sync[0].detail.contains("human") && sync[0].detail.contains("resolve"),
+            "detail names the human action: {}",
+            sync[0].detail
+        );
+        // A persistent conflict (the next tick) refreshes the SAME observation
+        // — the dedup index collides, so nothing appends.
+        Worker::record_sync_conflict_observation(&store, "factory", "master", &mut out);
+        let sync2: Vec<_> = all()
+            .into_iter()
+            .filter(|o| o.trigger == "checkout-sync-conflict")
+            .collect();
+        assert_eq!(
+            sync2.len(),
+            1,
+            "dedup: a second conflict refreshes, never appends"
+        );
+        clean(&db_path);
     }
 
     #[test]
