@@ -39,7 +39,8 @@ pub enum Permission {
     /// Approve + Reject buttons — one plan-decision class; a user who
     /// can't Approve can only stall, never advance.
     Approve,
-    /// Resume / Abandon escalation buttons.
+    /// Resume / Abandon escalation buttons + the 15A §5.2 Open-PR
+    /// confirm (an escalation-side park resolution).
     Escalate,
     /// Security Ack — the most dangerous verb after Approve (8A §5),
     /// gets its own permission.

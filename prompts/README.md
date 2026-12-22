@@ -23,6 +23,9 @@ says something different, this document wins.
 | Correctness review | [correctness.md](correctness.md) | active (M3) |
 | Security review | [security.md](security.md) | active (M3) |
 | Maintainability review | [maintainability.md](maintainability.md) | active (M5) |
+| Foreman diagnosis | [foreman.md](foreman.md) | active (15A P1) |
+| Foreman Q&A | [foreman_answer.md](foreman_answer.md) | active (15A P2) |
+| Test/QA | [qa.md](qa.md) | legacy-unused (board-era; no M3 role) |
 | User-testing | [user-testing.md](user-testing.md) | active (P1.3 slice; discordmod opt-in) |
 
 All active prompts speak the same contract: inputs are the spawn message
@@ -36,6 +39,12 @@ bind to `factory_core::finding::Finding` (`reviewer_findings`) and the
 severity/class vocabularies are the 8A §2 enum wire names; the security
 checklist is `docs/specs/8A-verification-contracts.md` §5, embedded in
 `security.md` as the role procedure.
+
+The foreman roles (15A) are orchestrator-side, not task roles: their
+runs get no repo mount, and their machine-read shapes live in
+`crates/factory-foreman` (`ForemanVerdict`, `parse_foreman`), not
+`crates/factory-agent`. `foreman_answer.md` emits prose, not a verdict
+block — its final message IS the answer.
 
 ## Shared launch-surface artifacts
 

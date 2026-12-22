@@ -10,6 +10,14 @@ services:
     image: factory:local
     restart: unless-stopped
     command: ["daemon"]
+    # Root, verified necessary (2026-12-19): runc clears the effective
+    # capability set for non-root container users (CapEff=0 even with
+    # cap_add: NET_ADMIN below), and the egress-chain sync (egress.rs)
+    # needs netfilter — a non-root daemon cannot launch tasks or run
+    # diagnoses. The root:root file churn is fixed at the source that
+    # matters (the Makefile gates run as the host user); the remaining
+    # root writers (the checkout-sync merge, task containers) are the
+    # host chown watchdog's job.
     # M4 egress firewall (11A §2): docker here runs the nftables backend, so
     # the FACTORY-Egress rules that gate factory-task-net live in the HOST
     # netfilter — host netns is the only way to reach them, and NET_ADMIN is
@@ -48,6 +56,11 @@ services:
       # docker-ssh driver still fails closed (exit 2, zero remote calls)
       # with the forwarding hint in its error text.
       DEPLOY_HOST: ${DEPLOY_HOST:-}
+      # Foreman liveness (15A §9): the daemon's tick reads foreman_heartbeat;
+      # when the foreman is declared expected here and goes quiet (older than
+      # 3× its tick), the daemon enqueues one foreman_silent Discord alert per
+      # staleness episode, cleared when the heartbeat returns.
+      FACTORY_FOREMAN_EXPECTED: "1"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - factory-home:/var/lib/factory
@@ -121,6 +134,7 @@ services:
   factory-discord:
     image: factory:local
     restart: unless-stopped
+    # Root: the shared WAL's writers share one uid (see the factory service).
     profiles: ["discord"]
     command: ["discord-bridge", "--config", "/run/secrets/discord-bridge.toml"]
     network_mode: host
@@ -130,6 +144,68 @@ services:
       - factory-home:/var/lib/factory
       - ${HOME}/factory-secrets/discord_bot_token:/run/secrets/discord_bot_token:ro
       - ${HOME}/factory-secrets/discord-bridge.toml:/run/secrets/discord-bridge.toml:ro
+
+  # Foreman (15A): proactive fleet watch — parks, stalls, regressions,
+  # storms, infra health; clusters root causes; acts within codified bounds;
+  # answers questions (Discord /ask, CLI factory ask). Separate process so a
+  # foreman outage never stalls daemon ticks (the same isolation reason as
+  # factory-discord). Shares the SQLite volume — WAL multi-process access is
+  # proven by CLI-vs-daemon since M2; the foreman holds no task leases and
+  # only appends events. The P1 diagnosis launches add docker.sock +
+  # the staging mounts below — with the daemon's network posture.
+  factory-foreman:
+    image: factory:local
+    restart: unless-stopped
+    command: ["foreman"]
+    # The daemon's exact posture, for one reason: the diagnosis launch
+    # path rebuilds the egress chain before every launch (11A §2
+    # fail-closed ordering — `egress::ensure_task_network`), and chain
+    # sync needs the host netns + NET_ADMIN. The foreman is
+    # orchestrator-side (the docker.sock it already holds implies host
+    # control); the chain it syncs ENFORCES the egress policy — the
+    # foreman syncs it, never waives it (15A §8, P1 live lesson
+    # 2026-12-18: the original bridge posture failed every diagnosis
+    # launch with `iptables -S DOCKER-USER: Could not fetch rules`).
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+    environment:
+      FACTORY_DB: /var/lib/factory/factory.sqlite3
+      FACTORY_FOREMAN_POLL_SECS: "60"
+      # P1 diagnosis launches (15A §8): the egress dest the diagnosis
+      # TaskSpecs allowlist (same endpoint the daemon uses; exactly one
+      # runtime_llm destination per launch), and the traces dir the
+      # redacted diagnosis traces land in.
+      FACTORY_LLM_API_BASE: http://192.168.0.7:8088/v1
+      FACTORY_TRACES_DIR: /home/factory/factory-traces
+    volumes:
+      - factory-home:/var/lib/factory
+      # Diagnosis containers launch as SIBLINGS on the mounted socket (the
+      # daemon's pattern); the omp staging sources must be host-visible
+      # path-identical binds or the staged files never reach the container.
+      # mcp.json also feeds the redaction inventory (token values to scrub
+      # from traces).
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${HOME}/omp-state:${HOME}/omp-state
+      - ${HOME}/.omp/agent/config.yml:${HOME}/.omp/agent/config.yml:ro
+      - ${HOME}/.omp/agent/models.yml:${HOME}/.omp/agent/models.yml:ro
+      - ${HOME}/.omp/agent/mcp.json:${HOME}/.omp/agent/mcp.json:ro
+      - ${HOME}/factory-traces:${HOME}/factory-traces
+      # §5.2 PR-confirm packets (15A §5.2, unit J): the foreman's
+      # read-only branch-completeness check runs git over the registry
+      # paths — every registry checkout + the shared worktrees root.
+      # Read-only (the foreman NEVER writes a repo) and PATH-IDENTICAL
+      # (a worktree's .git pointer resolves through the checkout mount;
+      # a divergent path would break every check). The registry itself
+      # needs no mount: the image bakes config/ to
+      # /opt/factory/config (the ladder's second rung); FACTORY_CONFIG
+      # overrides. All three registry repos exist on this host
+      # (factory, DiscordMod, discord-bot); a repo whose checkout were
+      # absent would fault its checks loudly (skipped, never packeted).
+      - ${HOME}/factory:${HOME}/factory:ro
+      - ${HOME}/DiscordMod:${HOME}/DiscordMod:ro
+      - ${HOME}/discord-bot:${HOME}/discord-bot:ro
+      - ${HOME}/factory-worktrees:${HOME}/factory-worktrees:ro
 
   # Web interface (docs/web-ui.md, plans/web-ui-spec-2026-12-16): dashboards,
   # task actions, settings editing — one Rust HTTP service off the same image.

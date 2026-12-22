@@ -1,0 +1,15 @@
+[package]
+name = "factory-foreman"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+factory-agent = { path = "../factory-agent" }
+factory-core.workspace = true
+factory-exec = { path = "../factory-exec" }
+factory-store = { path = "../factory-store" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

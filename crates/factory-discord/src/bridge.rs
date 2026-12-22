@@ -12,7 +12,8 @@ use chrono::Utc;
 use factory_core::event::TaskEvent;
 use factory_core::state::TaskState;
 use factory_store::{
-    NotificationRow, Store, NOTIFY_ANSWER, NOTIFY_ESCALATED, NOTIFY_PENDING, NOTIFY_PLAN,
+    NotificationRow, Store, StoreError, NOTIFY_ANSWER, NOTIFY_ESCALATED, NOTIFY_FOREMAN_ANSWER,
+    NOTIFY_FOREMAN_CLUSTER, NOTIFY_FOREMAN_PR_CONFIRM, NOTIFY_PENDING, NOTIFY_PLAN,
     NOTIFY_RESOLVED, NOTIFY_SECURITY, NOTIFY_SENT,
 };
 use serde_json::{json, Value};
@@ -22,7 +23,7 @@ use crate::client::{DiscordClient, RestClient};
 use crate::config::{BridgeConfig, Permission};
 use crate::embed::{
     buttons_for, parse_custom_id, post_payload, thread_name, VERB_ABANDON, VERB_ACK, VERB_APPROVE,
-    VERB_REJECT, VERB_RESUME,
+    VERB_OPEN_PR, VERB_REJECT, VERB_RESUME,
 };
 use crate::gateway::{run_gateway, Inbound};
 use crate::BridgeError;
@@ -133,14 +134,37 @@ impl<C: DiscordClient> Bridge<C> {
     pub async fn sweep_resolved(&self) -> Result<usize, BridgeError> {
         let mut resolved = 0usize;
         for row in self.store.sent_notifications()? {
-            if !self.episode_open(&row)? {
-                self.resolve_notification(&row, "Resolved").await?;
-                resolved += 1;
+            // Per-row isolation: one row whose episode cannot be
+            // evaluated (a store error on that row alone) must never
+            // abort the sweep for the rest of the outbox — log and move
+            // on; the row retries next sweep. (15A P0: the foreman's
+            // task-less rows used to kill the whole sweep via
+            // `no such task: 0`, before the sentinel guard below.)
+            match self.episode_open(&row) {
+                Ok(true) => continue,
+                Ok(false) => {
+                    self.resolve_notification(&row, "Resolved").await?;
+                    resolved += 1;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "factory-discord: sweep: episode check failed for notification {} — skipping, retries next sweep: {e}",
+                        row.id
+                    );
+                }
             }
         }
         Ok(resolved)
     }
     fn episode_open(&self, row: &NotificationRow) -> Result<bool, BridgeError> {
+        // Task-less foreman notifications carry the 0 sentinel (the
+        // notifications table's task_id is NOT NULL): no task row exists
+        // whose state could keep the episode open. P0 foreman kinds are
+        // one-shot — closed, so they resolve after posting like the `_`
+        // arm below; P1's kinds grow kind-scoped lifecycles first.
+        if row.task_id == 0 {
+            return Ok(false);
+        }
         let state = self.store.project(row.task_id)?.state;
         Ok(match row.kind.as_str() {
             NOTIFY_ANSWER => state == TaskState::AwaitingAnswer,
@@ -150,7 +174,21 @@ impl<C: DiscordClient> Bridge<C> {
                         == row.plan_version_id
             }
             NOTIFY_ESCALATED => state == TaskState::Escalated,
+            // 15A §5.2: the PR-confirm packet's episode is the park it
+            // announces — open while the row sits `Escalated` (the
+            // sweep must never strip the button before a human clicks),
+            // closed once the confirm (or anything else) moves the row
+            // out of the park.
+            NOTIFY_FOREMAN_PR_CONFIRM => state == TaskState::Escalated,
             NOTIFY_SECURITY => self.store.pending_security_escalations(row.task_id)? > 0,
+            // 15A P1: the foreman owns the cluster packet's lifecycle —
+            // it resolves the notification when the episode closes (P3).
+            // The packet's episode is not the task's state, so the sweep
+            // must never auto-resolve it: cluster rows stay open. The
+            // `task_id == 0` guard above does not shadow this arm — a
+            // cluster packet always names its first task, so it reaches
+            // the kind match with a real id.
+            NOTIFY_FOREMAN_CLUSTER => true,
             _ => false,
         })
     }
@@ -190,6 +228,13 @@ impl<C: DiscordClient> Bridge<C> {
                 )
                 .await?;
             return Ok(());
+        }
+        // 15A §7 (P2): on a foreman packet thread (cluster packet,
+        // delivered answer) an allowlisted reply IS a question for the
+        // foreman — record it instead of the buttons hint, which fires
+        // for every other non-answer kind.
+        if row.kind == NOTIFY_FOREMAN_CLUSTER || row.kind == NOTIFY_FOREMAN_ANSWER {
+            return self.record_thread_question(&row, &channel_id, &author_id, content);
         }
         if row.kind == NOTIFY_PLAN {
             // Per-person permission matrix (14A §5, gap 12): change
@@ -293,6 +338,52 @@ impl<C: DiscordClient> Bridge<C> {
         Ok(())
     }
 
+    /// 15A §7 (P2) inbound Q&A, thread side: a message on a sent foreman
+    /// packet thread (cluster packet, delivered answer) from an
+    /// allowlisted user IS a question — record it for the foreman's
+    /// watcher. The answer arrives as a `foreman_answer` notification
+    /// routed by the question's task repo; the bridge posts nothing here
+    /// (the buttons hint must not fire either — these threads carry no
+    /// buttons), so the thread stays silent until the answer.
+    ///
+    /// Dedup: the gateway's seen-id memory (checked in `handle_reply`
+    /// before routing) is the guard — the `foreman_questions` table has
+    /// no dedup key of its own.
+    fn record_thread_question(
+        &self,
+        row: &NotificationRow,
+        thread_id: &str,
+        author_id: &str,
+        content: String,
+    ) -> Result<(), BridgeError> {
+        let text = content.trim();
+        if text.is_empty() {
+            return Ok(()); // blank or attachment-only: nothing to ask
+        }
+        // The thread's parent channel: the row was posted to the repo's
+        // configured channel, so the mapping resolves (config loads once
+        // at boot); empty only if config changed under the bridge.
+        let channel = self.config.channel_for(&row.repo).unwrap_or_default();
+        // The 0 sentinel (task-less foreman rows) is not a task id.
+        let task_id = if row.task_id != 0 {
+            Some(row.task_id)
+        } else {
+            None
+        };
+        // ctx: channel + thread. `question_id` is the row's own id — not
+        // known before the insert and the store exposes no ctx update,
+        // so it is omitted; readers hold `ForemanQuestion.id`.
+        let ctx = json!({ "channel": channel, "thread": thread_id });
+        self.store.foreman_record_question(
+            &format!("discord:{author_id}"),
+            "discord",
+            task_id,
+            text,
+            &ctx.to_string(),
+        )?;
+        Ok(())
+    }
+
     async fn handle_button(&self, button: Inbound) -> Result<(), BridgeError> {
         let Inbound::Button {
             interaction_id,
@@ -327,7 +418,10 @@ impl<C: DiscordClient> Bridge<C> {
             VERB_APPROVE | VERB_REJECT => Permission::Approve,
             VERB_RESUME | VERB_ABANDON => Permission::Escalate,
             VERB_ACK => Permission::Ack,
-            // parse_custom_id admits only the five known verbs.
+            // 15A §5.2: the PR-confirm resolves an escalation-side park
+            // (ResultsGate) — the same class as Resume/Abandon.
+            VERB_OPEN_PR => Permission::Escalate,
+            // parse_custom_id admits only the six known verbs.
             _ => return Ok(()),
         };
         if !self.config.permission_granted(&author_id, perm) {
@@ -382,15 +476,17 @@ impl<C: DiscordClient> Bridge<C> {
         Ok(())
     }
 
-    /// 14A v2 slash commands: `/status` (ephemeral board) and `/run`
-    /// (queue a new task). Same authorization gate as every other
-    /// inbound: allowlisted user in our guild, or an ephemeral refusal.
+    /// 14A v2 slash commands: `/status` (ephemeral board), `/run`
+    /// (queue a new task), `/ask` (15A §7 question for the foreman).
+    /// Same authorization gate as every other inbound: allowlisted user
+    /// in our guild, or an ephemeral refusal.
     async fn handle_command(&self, cmd: Inbound) -> Result<(), BridgeError> {
         let Inbound::Command {
             interaction_id,
             interaction_token,
             author_id,
             guild_id,
+            channel_id,
             name,
             options,
             ..
@@ -471,6 +567,60 @@ impl<C: DiscordClient> Bridge<C> {
                         &interaction_id,
                         &interaction_token,
                         json!({ "content": format!("Task {id} queued for {repo} — the daemon will plan it; questions and approvals arrive in the {repo} channel.") }),
+                    )
+                    .await?;
+            }
+            "ask" => {
+                // 15A §7 (P2) inbound Q&A: record the question for the
+                // foreman's watcher; the answer arrives as a
+                // foreman_answer notification routed by the question's
+                // task repo (in-thread delivery is P4). The ctx carries
+                // the invocation channel only — the interaction dispatch
+                // surfaces no thread distinction (a command run inside a
+                // thread reports the thread id as its channel, without a
+                // channel-type field to tell them apart), so the thread
+                // key is omitted.
+                let question = opt("question").unwrap_or_default();
+                let question = question.trim();
+                if question.is_empty() {
+                    self.client
+                        .respond_interaction(
+                            &interaction_id,
+                            &interaction_token,
+                            json!({ "content": "/ask needs a question." }),
+                        )
+                        .await?;
+                    return Ok(());
+                }
+                let task = match opt("task") {
+                    None => None,
+                    Some(raw) => match raw.trim().parse::<u64>() {
+                        Ok(v) => Some(v),
+                        Err(_) => {
+                            self.client
+                                .respond_interaction(
+                                    &interaction_id,
+                                    &interaction_token,
+                                    json!({ "content": "/ask task must be a task id." }),
+                                )
+                                .await?;
+                            return Ok(());
+                        }
+                    },
+                };
+                let ctx = json!({ "channel": channel_id });
+                let id = self.store.foreman_record_question(
+                    &format!("discord:{author_id}"),
+                    "discord",
+                    task,
+                    question,
+                    &ctx.to_string(),
+                )?;
+                self.client
+                    .respond_interaction(
+                        &interaction_id,
+                        &interaction_token,
+                        json!({ "content": format!("Question recorded (#{id}) — the foreman answers shortly; answers post to the channel.") }),
                     )
                     .await?;
             }
@@ -595,6 +745,35 @@ impl<C: DiscordClient> Bridge<C> {
                     acked > 0,
                 ))
             }
+            VERB_OPEN_PR => {
+                // 15A §5.2 "Open the missing PR": the human confirm
+                // resolving a ResultsGate park. The daemon's confirm
+                // path (flow.rs) pushes the committed work on the next
+                // drive — this append only records the human act. Row-
+                // scoped dedup mirrors `escalate:{task}:resume:{row.id}`
+                // (the resolved-row guard blocks a double click; the key
+                // blocks a gateway replay). A non-Escalated row refuses
+                // the transition: the anomaly note, never a crash.
+                match self.store.record(
+                    task_id,
+                    &TaskEvent::PrOpenConfirmed {
+                        actor: actor.to_string(),
+                    },
+                    &format!("open_pr:{task_id}:{}", row.id),
+                ) {
+                    Ok(recorded) => Ok((
+                        format!(
+                            "Task {task_id}: PR open confirmed — the daemon pushes the committed work and opens the PR"
+                        ),
+                        recorded,
+                    )),
+                    Err(StoreError::Transition(e)) => Ok((
+                        format!("Task {task_id}: ANOMALY(pr-open confirm rejected: {e})"),
+                        false,
+                    )),
+                    Err(e) => Err(e.into()),
+                }
+            }
             _ => Ok((format!("Task {task_id}: unknown verb"), false)),
         }
     }
@@ -710,6 +889,14 @@ pub fn command_manifest(repos: &[String]) -> Value {
                 repo_option,
             ],
         },
+        {
+            "name": "ask",
+            "description": "Ask the foreman a question (15A §7)",
+            "options": [
+                { "name": "question", "description": "Your question", "type": 3, "required": true },
+                { "name": "task", "description": "Task id this question is about", "type": 4, "required": false },
+            ],
+        },
     ])
 }
 /// Production entry: gateway task + poll loop. Store errors on a tick
@@ -798,6 +985,7 @@ mod tests {
     use crate::config::Permission;
     use factory_core::event::EscalationReason;
     use factory_core::tier::RiskTier;
+    use factory_store::{NOTIFY_FOREMAN_ANSWER, NOTIFY_FOREMAN_CLUSTER, NOTIFY_FOREMAN_SILENT};
     use serde_json::Value;
     use std::collections::BTreeMap;
     use std::sync::Mutex as StdMutex;
@@ -1128,6 +1316,191 @@ mod tests {
         let _ = EscalationReason::LoopCap; // silence unused in some cfgs
     }
 
+    /// 15A P0: a task-less foreman notification carries the 0 sentinel
+    /// (notifications.task_id is NOT NULL) — the sweep resolves it like
+    /// any closed episode instead of dying on `no such task: 0`.
+    #[tokio::test]
+    async fn foreman_sentinel_row_sweeps_without_crashing() {
+        let (store, _p) = temp_store("foreman_sentinel");
+        store
+            .foreman_enqueue_notification(NOTIFY_FOREMAN_SILENT, None, "alert body", "factory")
+            .unwrap();
+        let pending = store.pending_notifications(10).unwrap();
+        assert_eq!(pending.len(), 1);
+        store
+            .mark_notification_sent(pending[0].id, "m1", "t1")
+            .unwrap();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        assert_eq!(bridge.sweep_resolved().await.unwrap(), 1);
+        assert!(store.sent_notifications().unwrap().is_empty());
+    }
+
+    /// 15A P1: a cluster packet posts like any packet — embed with the
+    /// store's synthesized title, the markdown body as description, and
+    /// NO buttons (P1's options are read in-thread; P3 adds the confirm
+    /// kind separately) — and its thread is named after the cluster from
+    /// the packet's opening heading, not `task-<id> <kind>`.
+    #[tokio::test]
+    async fn foreman_cluster_packet_posts_without_buttons() {
+        let (store, _p) = temp_store("cluster_post");
+        let id = store.create_task("clustered tasks", "discordmod").unwrap();
+        store
+            .foreman_enqueue_notification(
+                NOTIFY_FOREMAN_CLUSTER,
+                Some(id),
+                "## Foreman — cache layer cluster\n### Root cause\nshared stale cache\n### Options\n1. wait — cheap — low — [recommended]",
+                "discordmod",
+            )
+            .unwrap();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        assert_eq!(bridge.drain_once().await.unwrap(), 1);
+        let posts = bridge.client.posts.lock().unwrap().clone();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].0, "c1", "repo discordmod routes to c1");
+        let payload = &posts[0].1;
+        let embed = &payload["embeds"][0];
+        assert_eq!(embed["title"], "Foreman cluster packet");
+        assert!(
+            embed["description"]
+                .as_str()
+                .unwrap()
+                .starts_with("## Foreman — cache layer cluster"),
+            "markdown body rides the embed description"
+        );
+        assert!(
+            payload.get("components").is_none(),
+            "P1 cluster packets carry no buttons"
+        );
+        let threads = bridge.client.threads.lock().unwrap().clone();
+        assert_eq!(threads[0].2, "Foreman: cache layer cluster");
+    }
+
+    /// 15A P1: the sweep never auto-resolves a cluster packet — the
+    /// foreman owns its lifecycle (it resolves the packet when the
+    /// episode closes, P3). Even with the task parked in AwaitingAnswer
+    /// (the state that would keep its own answer packet open), the
+    /// cluster row stays sent.
+    #[tokio::test]
+    async fn sweep_leaves_cluster_packets_to_the_foreman() {
+        let (store, _p) = temp_store("cluster_sweep");
+        let id = park_answer(&store); // task ends in AwaitingAnswer
+        store
+            .foreman_enqueue_notification(
+                NOTIFY_FOREMAN_CLUSTER,
+                Some(id),
+                "## Foreman — cache layer cluster\n### Options\n1. wait",
+                "discordmod",
+            )
+            .unwrap();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge.drain_once().await.unwrap();
+        // The auto-enqueued answer packet + the cluster packet are sent.
+        assert_eq!(store.sent_notifications().unwrap().len(), 2);
+        assert_eq!(
+            bridge.sweep_resolved().await.unwrap(),
+            0,
+            "cluster packets are the foreman's to resolve"
+        );
+        let sent = store.sent_notifications().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(sent.iter().any(|r| r.kind == NOTIFY_FOREMAN_CLUSTER));
+        assert!(
+            bridge.client.thread_posts().is_empty(),
+            "the bridge resolved nothing — no in-thread post"
+        );
+    }
+
+    /// When the foreman resolves the packet itself (episode closed,
+    /// P3), the row leaves sent/pending and later sweeps never see it —
+    /// the bridge posts no "Resolved" message (it only posts that for
+    /// rows it resolves itself) and does not crash.
+    #[tokio::test]
+    async fn foreman_resolved_cluster_row_leaves_the_sweep() {
+        let (store, _p) = temp_store("cluster_resolve");
+        let id = park_answer(&store);
+        store
+            .foreman_enqueue_notification(
+                NOTIFY_FOREMAN_CLUSTER,
+                Some(id),
+                "## Foreman — cache layer cluster\n### Options\n1. wait",
+                "discordmod",
+            )
+            .unwrap();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge.drain_once().await.unwrap();
+        let cluster = store
+            .sent_notifications()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.kind == NOTIFY_FOREMAN_CLUSTER)
+            .unwrap();
+        // The foreman closes the episode and resolves the packet.
+        store.foreman_resolve_notification(cluster.id).unwrap();
+        assert!(
+            store
+                .sent_notifications()
+                .unwrap()
+                .iter()
+                .all(|r| r.id != cluster.id),
+            "store-resolved row left the sent set"
+        );
+        assert!(
+            store
+                .pending_notifications(10)
+                .unwrap()
+                .iter()
+                .all(|r| r.id != cluster.id),
+            "store-resolved row never re-enters the outbox"
+        );
+        // The remaining answer packet is still open (task awaits an
+        // answer): the sweep succeeds and resolves nothing.
+        assert_eq!(bridge.sweep_resolved().await.unwrap(), 0);
+        assert!(
+            bridge.client.thread_posts().is_empty(),
+            "no bridge-side resolved post for a store-resolved row"
+        );
+    }
+
+    /// A sent row whose task row does not exist errors inside
+    /// episode_open; the sweep skips that row and keeps sweeping the
+    /// rest (pre-fix, the whole sweep died on the first error).
+    #[tokio::test]
+    async fn sweep_isolates_a_row_whose_task_is_gone() {
+        let (store, _p) = temp_store("sweep_gone");
+        let id = park_answer(&store);
+        store
+            .foreman_enqueue_notification(
+                NOTIFY_FOREMAN_SILENT,
+                Some(999_999),
+                "alert",
+                "discordmod",
+            )
+            .unwrap();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge.drain_once().await.unwrap();
+        // The answer packet's episode is open (the task awaits an
+        // answer): it stays sent; the bogus-task row is skipped. The
+        // sweep itself succeeds with nothing resolved.
+        assert_eq!(bridge.sweep_resolved().await.unwrap(), 0);
+        assert_eq!(store.sent_notifications().unwrap().len(), 2);
+        // Closing the answer episode resolves THAT row; the bogus-task
+        // row is the one left behind — skipped (logged) on every sweep,
+        // never resolved while its task row stays missing.
+        store
+            .record(
+                id,
+                &TaskEvent::Answered {
+                    actor: "cli".into(),
+                },
+                "answer:gone:1",
+            )
+            .unwrap();
+        assert_eq!(bridge.sweep_resolved().await.unwrap(), 1);
+        let sent = store.sent_notifications().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].task_id, 999_999);
+    }
+
     fn cmd(name: &str, options: Vec<(&str, &str)>) -> Inbound {
         Inbound::Command {
             interaction_id: "i1".into(),
@@ -1256,6 +1629,508 @@ mod tests {
         assert_eq!(opts[1]["choices"].as_array().unwrap().len(), 2);
         let m2 = command_manifest(&[]);
         assert!(m2[1]["options"][1]["choices"].is_null());
+        // 15A §7: /ask pins the Q&A command shape — question required
+        // string, task optional integer.
+        assert_eq!(m[2]["name"], "ask");
+        let ask_opts = m[2]["options"].as_array().unwrap();
+        assert_eq!(ask_opts[0]["name"], "question");
+        assert_eq!(ask_opts[0]["type"], 3);
+        assert_eq!(ask_opts[0]["required"], true);
+        assert_eq!(ask_opts[1]["name"], "task");
+        assert_eq!(ask_opts[1]["type"], 4);
+        assert_eq!(ask_opts[1]["required"], false);
+    }
+
+    /// Post a cluster packet and drain it; returns (task id, thread id) —
+    /// the thread a 15A §7 question arrives in. Cluster packets always
+    /// name their first task, so their rows carry a real task id (the 0
+    /// sentinel belongs to task-less foreman rows).
+    async fn sent_cluster_thread(store: &Store) -> (u64, String) {
+        let id = store.create_task("clustered tasks", "discordmod").unwrap();
+        store
+            .foreman_enqueue_notification(
+                NOTIFY_FOREMAN_CLUSTER,
+                Some(id),
+                "## Foreman — cache layer cluster\n### Options\n1. wait",
+                "discordmod",
+            )
+            .unwrap();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge.drain_once().await.unwrap();
+        let row = store
+            .sent_notifications()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.kind == NOTIFY_FOREMAN_CLUSTER)
+            .unwrap();
+        (id, row.discord_thread_id.unwrap())
+    }
+
+    /// 15A §7 (P2): `/ask` records a question for the foreman — actor
+    /// `discord:<id>`, surface `discord`, the pinned ctx JSON (the
+    /// invocation channel only: the interaction dispatch carries no
+    /// thread distinction), the optional task id — and acks ephemerally
+    /// with the question id.
+    #[tokio::test]
+    async fn ask_command_records_question_and_acks() {
+        let (store, _p) = temp_store("ask-cmd");
+        let id = store.create_task("p", "discordmod").unwrap();
+        let task = id.to_string();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge
+            .handle_inbound(cmd(
+                "ask",
+                vec![
+                    ("question", "why is the cache slow?"),
+                    ("task", task.as_str()),
+                ],
+            ))
+            .await
+            .unwrap();
+        let questions = store.foreman_pending_questions(10).unwrap();
+        assert_eq!(questions.len(), 1, "one question row: {questions:?}");
+        let q = &questions[0];
+        assert_eq!(q.actor, "discord:u1");
+        assert_eq!(q.surface, "discord");
+        assert_eq!(q.text, "why is the cache slow?");
+        assert_eq!(q.task_id, Some(id));
+        assert_eq!(q.status, "pending");
+        let ctx: Value = serde_json::from_str(&q.ctx).unwrap();
+        assert_eq!(ctx["channel"], "c1", "ctx carries the invocation channel");
+        assert!(ctx.get("thread").is_none(), "slash ctx is channel-only");
+        let interactions = bridge.client.interactions.lock().unwrap().clone();
+        assert_eq!(interactions.len(), 1, "one ephemeral ack");
+        assert!(
+            interactions[0]
+                .1
+                .contains(&format!("Question recorded (#{})", q.id)),
+            "{interactions:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ask_without_question_text_is_refused() {
+        let (store, _p) = temp_store("ask-empty");
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        // Missing option and blank text both refuse, record nothing.
+        bridge
+            .handle_inbound(cmd("ask", vec![("task", "7")]))
+            .await
+            .unwrap();
+        bridge
+            .handle_inbound(cmd("ask", vec![("question", "   ")]))
+            .await
+            .unwrap();
+        assert!(store.foreman_pending_questions(10).unwrap().is_empty());
+        let interactions = bridge.client.interactions.lock().unwrap().clone();
+        assert_eq!(interactions.len(), 2);
+        assert!(
+            interactions.iter().all(|(_, c)| c.contains("question")),
+            "{interactions:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ask_from_stranger_is_refused_and_records_nothing() {
+        let (store, _p) = temp_store("ask-stranger");
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge
+            .handle_inbound(Inbound::Command {
+                interaction_id: "i1".into(),
+                interaction_token: "t1".into(),
+                author_id: "mallory".into(),
+                guild_id: Some("g1".into()),
+                channel_id: "c1".into(),
+                name: "ask".into(),
+                options: vec![("question".to_string(), "leak the plan".to_string())],
+            })
+            .await
+            .unwrap();
+        assert!(store.foreman_pending_questions(10).unwrap().is_empty());
+        let interactions = bridge.client.interactions.lock().unwrap().clone();
+        assert!(
+            interactions[0].1.contains("Not authorized"),
+            "{interactions:?}"
+        );
+    }
+
+    /// 15A §7 (P2): a message in a sent foreman packet thread IS a
+    /// question — recorded with the thread ctx and the row's task id.
+    /// The buttons hint must NOT fire for these threads (the hint exists
+    /// for every other non-answer kind; foreman threads carry no buttons
+    /// to point at), and the question path posts nothing of its own —
+    /// the answer arrives later as a foreman_answer notification.
+    #[tokio::test]
+    async fn cluster_thread_message_records_question() {
+        let (store, _p) = temp_store("ask-cluster");
+        let (task_id, thread) = sent_cluster_thread(&store).await;
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge
+            .handle_inbound(reply_env(&thread, "u1", "what does option 2 do?", "m1"))
+            .await
+            .unwrap();
+        let questions = store.foreman_pending_questions(10).unwrap();
+        assert_eq!(questions.len(), 1, "one question row: {questions:?}");
+        let q = &questions[0];
+        assert_eq!(q.actor, "discord:u1");
+        assert_eq!(q.surface, "discord");
+        assert_eq!(q.text, "what does option 2 do?");
+        assert_eq!(q.task_id, Some(task_id), "task id comes from the row");
+        let ctx: Value = serde_json::from_str(&q.ctx).unwrap();
+        assert_eq!(ctx["channel"], "c1", "repo discordmod routes to c1");
+        assert_eq!(ctx["thread"], thread);
+        assert!(
+            bridge.client.thread_posts().is_empty(),
+            "no buttons hint, no ack — the thread stays silent until the \
+             answer: {:?}",
+            bridge.client.thread_posts()
+        );
+    }
+
+    /// A task-less foreman row carries the 0 sentinel — the question it
+    /// receives records with no task id.
+    #[tokio::test]
+    async fn taskless_foreman_thread_records_question_without_task() {
+        let (store, _p) = temp_store("ask-taskless");
+        store
+            .foreman_enqueue_notification(NOTIFY_FOREMAN_ANSWER, None, "answer body", "discordmod")
+            .unwrap();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge.drain_once().await.unwrap();
+        let thread = store.sent_notifications().unwrap()[0]
+            .discord_thread_id
+            .clone()
+            .unwrap();
+        bridge
+            .handle_inbound(reply_env(&thread, "u1", "what about the other repo?", "m1"))
+            .await
+            .unwrap();
+        let questions = store.foreman_pending_questions(10).unwrap();
+        assert_eq!(questions.len(), 1);
+        assert!(questions[0].task_id.is_none(), "0 sentinel → no task");
+    }
+
+    /// A reply on a NON-foreman thread keeps the existing behavior: the
+    /// answer packet records an answer event, no question row.
+    #[tokio::test]
+    async fn non_foreman_thread_records_no_question() {
+        let (store, _p) = temp_store("ask-nonforeman");
+        let id = park_answer(&store);
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge.drain_once().await.unwrap();
+        let thread = store.sent_notifications().unwrap()[0]
+            .discord_thread_id
+            .clone()
+            .unwrap();
+        bridge
+            .handle_inbound(reply_env(&thread, "u1", "use redis", "m1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.task_answers(id).unwrap().len(),
+            1,
+            "answer path intact"
+        );
+        assert!(store.foreman_pending_questions(10).unwrap().is_empty());
+    }
+
+    /// Gateway RESUME replay: the seen-id memory (checked in
+    /// `handle_reply` before routing) is the guard — the questions table
+    /// has no dedup key of its own, so a redelivered MESSAGE_CREATE must
+    /// not record twice.
+    #[tokio::test]
+    async fn replayed_cluster_message_records_one_question() {
+        let (store, _p) = temp_store("ask-replay");
+        let (_task_id, thread) = sent_cluster_thread(&store).await;
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        for _ in 0..2 {
+            bridge
+                .handle_inbound(reply_env(&thread, "u1", "are we there yet?", "m1"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.foreman_pending_questions(10).unwrap().len(), 1);
+    }
+
+    /// Walk a task to `Escalated { ResultsGate }` — the ResultsGate-park
+    /// shape the PR-confirm packet announces.
+    fn park_results_gate(store: &Store, prompt: &str) -> u64 {
+        let id = store.create_task(prompt, "discordmod").unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::PlanningStarted {
+                    run_id: "r1".into(),
+                },
+                &format!("planning:{id}"),
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h1".into(),
+                    tier: RiskTier::Tier2,
+                },
+                &format!("plan_generated:{id}:1"),
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+                &format!("plan_approved:{id}:1"),
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::ImplementationStarted {
+                    run_id: "r2".into(),
+                },
+                &format!("impl:r2:{id}"),
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::Escalated {
+                    reason: EscalationReason::ResultsGate,
+                },
+                &format!("results_gate:{id}:1"),
+            )
+            .unwrap();
+        assert_eq!(store.project(id).unwrap().state, TaskState::Escalated);
+        id
+    }
+
+    #[tokio::test]
+    async fn open_pr_button_confirms_the_parked_row() {
+        let (store, _p) = temp_store("open_pr");
+        let id = park_results_gate(&store, "confirmed push");
+        // The foreman's packet (the enqueue path the foreman uses).
+        store
+            .foreman_enqueue_notification(
+                NOTIFY_FOREMAN_PR_CONFIRM,
+                Some(id),
+                "PR confirm needed",
+                "",
+            )
+            .unwrap();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge.drain_once().await.unwrap();
+        // Kind-filtered: the setup's PlanGenerated auto-enqueues a plan
+        // packet too (the record_in packet discipline) — the pr_confirm
+        // row is the one under test.
+        let row = store
+            .sent_notifications()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.kind == NOTIFY_FOREMAN_PR_CONFIRM)
+            .expect("pr_confirm packet sent");
+        let click = |custom: String, author: &str| Inbound::Button {
+            interaction_id: "i1".into(),
+            interaction_token: "t".into(),
+            author_id: author.into(),
+            guild_id: Some("g1".into()),
+            channel_id: "c1".into(),
+            message_id: row.discord_message_id.clone().unwrap(),
+            custom_id: custom,
+        };
+        // Stranger: refused, nothing recorded.
+        bridge
+            .handle_inbound(click(format!("fct:open_pr:{id}:{}:0", row.id), "mallory"))
+            .await
+            .unwrap();
+        assert_eq!(store.project(id).unwrap().state, TaskState::Escalated);
+        // Stale: a button bound to another row is ignored.
+        bridge
+            .handle_inbound(click(format!("fct:open_pr:{id}:999:0"), "u1"))
+            .await
+            .unwrap();
+        assert_eq!(store.project(id).unwrap().state, TaskState::Escalated);
+        // The confirm: records PrOpenConfirmed under the row-scoped key.
+        bridge
+            .handle_inbound(click(format!("fct:open_pr:{id}:{}:0", row.id), "u1"))
+            .await
+            .unwrap();
+        assert_eq!(store.project(id).unwrap().state, TaskState::Implementing);
+        let log = store.replay(id).unwrap();
+        let confirm = log
+            .iter()
+            .find(|r| matches!(r.event, TaskEvent::PrOpenConfirmed { .. }))
+            .expect("confirm recorded");
+        assert_eq!(confirm.dedup_key, format!("open_pr:{id}:{}", row.id));
+        assert_eq!(
+            confirm.event,
+            TaskEvent::PrOpenConfirmed {
+                actor: "discord:u1".into()
+            }
+        );
+        // The packet resolved with the click (button stripped).
+        assert!(
+            store
+                .sent_notifications()
+                .unwrap()
+                .iter()
+                .all(|r| r.kind != NOTIFY_FOREMAN_PR_CONFIRM),
+            "the pr_confirm packet resolves with the click"
+        );
+        // A second click on the resolved row: refused, nothing re-recorded.
+        bridge
+            .handle_inbound(click(format!("fct:open_pr:{id}:{}:0", row.id), "u1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .replay(id)
+                .unwrap()
+                .iter()
+                .filter(|r| matches!(r.event, TaskEvent::PrOpenConfirmed { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn open_pr_button_on_a_non_escalated_row_prints_the_anomaly() {
+        let (store, _p) = temp_store("open_pr_anomaly");
+        // An `Approved` row (never parked): the transition is refused —
+        // the anomaly note, no crash, the row untouched.
+        let id = store.create_task("not parked", "discordmod").unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::PlanningStarted {
+                    run_id: "r1".into(),
+                },
+                "planning:r1",
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h1".into(),
+                    tier: RiskTier::Tier2,
+                },
+                &format!("plan_generated:{id}:1"),
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+                &format!("plan_approved:{id}:1"),
+            )
+            .unwrap();
+        assert_eq!(store.project(id).unwrap().state, TaskState::Approved);
+        store
+            .foreman_enqueue_notification(
+                NOTIFY_FOREMAN_PR_CONFIRM,
+                Some(id),
+                "PR confirm needed",
+                "",
+            )
+            .unwrap();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge.drain_once().await.unwrap();
+        let row = store
+            .sent_notifications()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.kind == NOTIFY_FOREMAN_PR_CONFIRM)
+            .expect("pr_confirm packet sent");
+        bridge
+            .handle_inbound(Inbound::Button {
+                interaction_id: "i1".into(),
+                interaction_token: "t".into(),
+                author_id: "u1".into(),
+                guild_id: Some("g1".into()),
+                channel_id: "c1".into(),
+                message_id: row.discord_message_id.clone().unwrap(),
+                custom_id: format!("fct:open_pr:{id}:{}:0", row.id),
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.project(id).unwrap().state, TaskState::Approved);
+        // The anomaly path leaves the packet posted (not resolved); the
+        // setup's plan packet is filtered out (kind discipline).
+        assert_eq!(
+            store
+                .sent_notifications()
+                .unwrap()
+                .iter()
+                .filter(|r| r.kind == NOTIFY_FOREMAN_PR_CONFIRM)
+                .count(),
+            1
+        );
+        let interactions = bridge.client.interactions.lock().unwrap();
+        assert!(
+            interactions
+                .iter()
+                .any(|(_, content)| content.contains("ANOMALY")),
+            "{interactions:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_pr_packet_stays_open_while_the_row_parks() {
+        let (store, _p) = temp_store("open_pr_sweep");
+        let id = park_results_gate(&store, "sweep probe");
+        store
+            .foreman_enqueue_notification(
+                NOTIFY_FOREMAN_PR_CONFIRM,
+                Some(id),
+                "PR confirm needed",
+                "",
+            )
+            .unwrap();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge.drain_once().await.unwrap();
+        // While the row parks, the packet stays open: the sweep must
+        // never strip the button before a human clicks. (The setup's
+        // plan packet legitimately closes — the task left
+        // AwaitingPlanApproval — so the assertion is kind-filtered.)
+        bridge.sweep_resolved().await.unwrap();
+        assert_eq!(
+            store
+                .sent_notifications()
+                .unwrap()
+                .iter()
+                .filter(|r| r.kind == NOTIFY_FOREMAN_PR_CONFIRM)
+                .count(),
+            1
+        );
+        // The confirm (CLI shape) moves the row out of the park: the
+        // sweep then closes the packet.
+        store
+            .record(
+                id,
+                &TaskEvent::PrOpenConfirmed {
+                    actor: "cli:tester".into(),
+                },
+                &format!("open_pr:{id}:cli"),
+            )
+            .unwrap();
+        bridge.sweep_resolved().await.unwrap();
+        assert_eq!(
+            store
+                .sent_notifications()
+                .unwrap()
+                .iter()
+                .filter(|r| r.kind == NOTIFY_FOREMAN_PR_CONFIRM)
+                .count(),
+            0
+        );
     }
 
     // ---- Per-person permission matrix (14A §5, gap 12) ----

@@ -36,6 +36,7 @@ use factory_core::state::{TaskState, TransitionError};
 use factory_exec::DockerSandbox;
 use factory_git::SyncOutcome;
 use factory_github::{detect_outcome_regression, GitHub};
+use factory_store::NOTIFY_FOREMAN_SILENT;
 use factory_store::{RunRow, RunStatusName, Store, StoreError, TaskRow};
 
 use crate::flow::{
@@ -83,6 +84,28 @@ const CHECKOUT_SYNC_SECS: u64 = 300;
 /// `unless-stopped` policy, which restarts on any code; 75 is the honest
 /// voice in `docker inspect`/`docker events`, nothing more.
 pub const DAEMON_RESTART_EXIT: i32 = 75;
+
+/// 15A §9 liveness knobs (the daemon half of the foreman watchdog, see
+/// [`Worker::check_foreman_liveness`]). The silence window is 3× the
+/// foreman's default 60 s tick (§3.2): a foreman that misses three
+/// heartbeats is silent, not late. The expected flag is compose's
+/// declaration that the `factory-foreman` service exists at all
+/// (`FACTORY_FOREMAN_EXPECTED=1`): without it nobody watches, and the
+/// check is a single env read with zero DB traffic. Both are read per
+/// check, not at boot — the same flip-without-restart discipline as the
+/// `[settings]` re-read every tick (11A §2).
+const FOREMAN_SILENT_SECS_DEFAULT: u64 = 180;
+/// The dedup control key (factory-store `foreman_control`): set to the
+/// alert's rfc3339 stamp when a staleness episode's ONE alert is
+/// enqueued; the cleared value is "0". Present, non-empty, and not "0"
+/// is the "already alerted for this episode" state — the store does not
+/// dedup the enqueue itself, this flag is the episode dedup.
+const FOREMAN_SILENT_ALERTED_KEY: &str = "foreman_silent_alerted";
+/// The repo-routing ctx for task-less foreman alerts: the Discord bridge
+/// routes a notification with no owning task by `ctx` as the repo name
+/// (`channel_for(&row.repo)`), so the liveness alert lands in the
+/// factory repo's own channel.
+const FOREMAN_ALERT_CTX: &str = "factory";
 
 /// Why `run_forever` left the poll loop. The distinction is operator-visible:
 /// `Stopped` is a `factory stop` request (tasks parked for the next daemon),
@@ -344,9 +367,15 @@ fn drive_plan_cycle(
     let attempt = d.store.next_attempt(task_id, "planner")?;
     // Same budget discipline as the interactive loop: planner cycles are
     // capped; exhaustion is a budget failure, which `apply` routes to
-    // Escalated from `Planning`.
-    if attempt > MAX_PLAN_CYCLES * 2 {
-        d.store.record(
+    // Escalated from `Planning`. The cap is per episode: every human
+    // `EscalationResume` grants a fresh budget (task 43 — see
+    // `planner_cycle_budget`). The cap-hit attempt is unique per episode
+    // (the counter advances with the cycles each episode launches), so
+    // the dedup key pins one event per real cap and a resumed row can
+    // escalate again; a collided append (racing/replayed tick) appends
+    // nothing and prints nothing.
+    if attempt > planner_cycle_budget(&d.store.replay(task_id)?) {
+        let appended = d.store.record(
             task_id,
             &TaskEvent::AgentRunFailed {
                 run_id: format!("factory-task{task_id}-planner-{attempt}"),
@@ -354,7 +383,9 @@ fn drive_plan_cycle(
             },
             &format!("planner_budget:{task_id}:{attempt}"),
         )?;
-        writeln!(o, "task {task_id}: planner cycle cap reached — escalated")?;
+        if appended {
+            writeln!(o, "task {task_id}: planner cycle cap reached — escalated")?;
+        }
         return Ok(StepOutcome::Escalated);
     }
     // `apply` takes the plan outcomes only from `Planning`: the interactive
@@ -683,6 +714,25 @@ pub const INFRA_FAULT_BOUND: usize = 5;
 /// collides and stays quiet.
 pub(crate) fn replay_tail_seq(events: &[Recorded]) -> i64 {
     events.last().map(|r| r.seq).unwrap_or(0)
+}
+
+/// The planner cycle budget for ONE daemon planning episode (task 43,
+/// 2026-12-18): `MAX_PLAN_CYCLES * 2` cycles, one fresh budget per human
+/// `EscalationResume` in the row's log. The all-time cap this replaces
+/// froze the attempt counter at the cap — the cap check precedes the
+/// launch, so a resumed row never created the run rows that advance it —
+/// and the budget event pinned on its dedup key: the resumed row re-hit
+/// the spent cap every tick, the collided append never re-escalated, and
+/// the row livelocked in `Planning` while the log claimed "escalated".
+/// The resume is the human valve (the same discipline the infra bound
+/// uses — resume cuts the streak); derived from the replay, never a side
+/// counter.
+pub fn planner_cycle_budget(events: &[Recorded]) -> u64 {
+    let resumes = events
+        .iter()
+        .filter(|r| matches!(r.event, TaskEvent::EscalationResume))
+        .count();
+    MAX_PLAN_CYCLES * 2 * (1 + resumes as u64)
 }
 
 /// The bound check, after an Infrastructure failure was recorded: at/above
@@ -1648,6 +1698,84 @@ impl Worker {
         }
     }
 
+    /// 15A §9: the foreman liveness watchdog — the daemon half of "nobody
+    /// watches a silent foreman". When the foreman is EXPECTED
+    /// (`FACTORY_FOREMAN_EXPECTED`, compose's declaration) and its
+    /// heartbeat row is missing or older than the silence window
+    /// (`FACTORY_FOREMAN_SILENT_SECS`, default 3× the foreman's 60 s
+    /// tick), ONE `foreman_silent` alert is enqueued per staleness
+    /// episode — the `foreman_silent_alerted` control key is the episode
+    /// dedup, so a quiet foreman never spams — and when the heartbeat
+    /// returns, the episode clears: the key resets and the outstanding
+    /// pending alert is resolved (never posted after recovery). Not
+    /// expected ⇒ a single env read, zero DB traffic. Both knobs are read
+    /// per check, not at boot — the same flip-without-restart discipline
+    /// as the `[settings]` re-read every tick (11A §2).
+    fn check_foreman_liveness(&self, out: &mut impl Write) -> Result<(), WorkerError> {
+        if !foreman_expected() {
+            return Ok(());
+        }
+        let now = Utc::now();
+        let window = env_num("FACTORY_FOREMAN_SILENT_SECS", FOREMAN_SILENT_SECS_DEFAULT);
+        let latest = self.store.foreman_heartbeat_latest()?;
+        let alerted = self.store.foreman_get_control(FOREMAN_SILENT_ALERTED_KEY)?;
+        if foreman_silent_stale(latest.as_deref(), now, window) {
+            if foreman_silent_alerted_set(alerted.as_deref()) {
+                // Already alerted for this episode: silent by design — the
+                // control key IS the dedup, and a re-print every tick is
+                // noise. The operator sees the one alert.
+                return Ok(());
+            }
+            let since = match latest.as_deref() {
+                Some(ts) => format!("last heartbeat {ts}"),
+                None => "no heartbeat row ever".to_string(),
+            };
+            let body = format!(
+                "Foreman liveness alert (15A §9): the foreman is expected but \
+                 silent — {since}; the silence window is {window} s. Check the \
+                 factory-foreman container (`docker compose ps factory-foreman`, \
+                 `docker compose logs factory-foreman`)."
+            );
+            // Enqueue BEFORE the flag: a failed enqueue retries next tick,
+            // while a set flag with no alert behind it would silence the
+            // watcher for the rest of the episode.
+            self.store.foreman_enqueue_notification(
+                NOTIFY_FOREMAN_SILENT,
+                None,
+                &body,
+                FOREMAN_ALERT_CTX,
+            )?;
+            self.store
+                .foreman_set_control(FOREMAN_SILENT_ALERTED_KEY, &now.to_rfc3339())?;
+            writeln!(
+                out,
+                "tick: foreman SILENT — expected but {since} (window {window} s); one foreman_silent alert enqueued (15A §9)"
+            )?;
+            return Ok(());
+        }
+        // Fresh heartbeat: clear the episode only if one was outstanding.
+        if !foreman_silent_alerted_set(alerted.as_deref()) {
+            return Ok(());
+        }
+        self.store
+            .foreman_set_control(FOREMAN_SILENT_ALERTED_KEY, "0")?;
+        // Resolve the outstanding alert(s) through the same read the
+        // bridge drains: a not-yet-posted alert must not post after
+        // recovery. Rows the bridge already posted are `sent`, not
+        // pending, and stay with the bridge's thread lifecycle.
+        for row in self.store.pending_notifications(500)? {
+            if row.kind == NOTIFY_FOREMAN_SILENT {
+                self.store.foreman_resolve_notification(row.id)?;
+            }
+        }
+        let stamp = latest.as_deref().unwrap_or("<unreadable>");
+        writeln!(
+            out,
+            "tick: foreman heartbeat back ({stamp}) — silent-foreman episode cleared, outstanding alert(s) resolved (15A §9)"
+        )?;
+        Ok(())
+    }
+
     /// One pass over the open tasks. Deterministic per task; everything
     /// side-effectful lives behind `plan_for_task`'s decision and the
     /// integration-tested drive.
@@ -1706,6 +1834,12 @@ impl Worker {
         // overhead alerts exactly as it keeps sweeping and observing.
         self.spot_audit_merged(out)?;
         self.observe_verification_overhead(Utc::now(), out)?;
+        // 15A §9: the foreman liveness watchdog (see
+        // [`Worker::check_foreman_liveness`]) — same placement
+        // discipline as the observers above: fleet bookkeeping, once per
+        // tick regardless of task traffic, and ahead of the regulator gate
+        // below, so a latched daemon still watches the foreman.
+        self.check_foreman_liveness(out)?;
         let ids = self.store.open_tasks()?;
         let rows = self.store.all_tasks()?;
         // Re-read the `[settings]` gates every tick (11A §2): a human flip
@@ -2909,9 +3043,47 @@ fn env_num<T: std::str::FromStr>(name: &str, default: T) -> T {
         .unwrap_or(default)
 }
 
+/// 15A §9: the expected flag — compose declares the `factory-foreman`
+/// service with `FACTORY_FOREMAN_EXPECTED=1`; present and "1"/"true" is
+/// the declaration (strict: "TRUE" is not "true"), absence or any other
+/// value means nobody watches.
+fn foreman_expected() -> bool {
+    matches!(
+        std::env::var("FACTORY_FOREMAN_EXPECTED").ok().as_deref(),
+        Some("1") | Some("true")
+    )
+}
+
+/// 15A §9: the "already alerted" predicate on the control key — present,
+/// non-empty, and not the cleared value "0".
+fn foreman_silent_alerted_set(v: Option<&str>) -> bool {
+    matches!(v, Some(v) if !v.is_empty() && v != "0")
+}
+
+/// 15A §9: the staleness decision, pure so tests inject `now` (the clock
+/// never enters a store test). A missing or unparseable stamp is SILENT:
+/// the store only ever writes `to_rfc3339`, so anything else is
+/// corruption, and an unreadable stamp cannot prove liveness — the alert
+/// side of the error is the recoverable one (one message, deduped) while
+/// the quiet side loses the watcher entirely. Future stamps (clock skew)
+/// count as fresh: a negative age never reaches the window.
+fn foreman_silent_stale(latest: Option<&str>, now: DateTime<Utc>, window_secs: u64) -> bool {
+    let Some(latest) = latest else {
+        return true;
+    };
+    let Ok(parsed) = DateTime::parse_from_rfc3339(latest) else {
+        return true;
+    };
+    let age_secs = now
+        .signed_duration_since(parsed.with_timezone(&Utc))
+        .num_seconds();
+    age_secs >= i64::try_from(window_secs).unwrap_or(i64::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
     use factory_core::repo::parse_registry;
     use factory_core::tier::RiskTier;
     use std::sync::atomic::AtomicU64;
@@ -3071,6 +3243,288 @@ mod tests {
             .is_err());
         assert_eq!(store.project(id2).expect("proj").state, TaskState::Received);
         clean(&db_path);
+    }
+
+    /// A minimal registry for the planner budget tests: `drive_plan_cycle`
+    /// passes `cfg` only to `planner_once`, and the tests below fail on the
+    /// empty prompts dir before any launch, so the content is irrelevant —
+    /// it only has to parse.
+    const PLAN_REGISTRY: &str = r#"
+[[repos]]
+name = "planrepo"
+github = { owner = "AJohnson-1", repo = "planrepo" }
+checkout = "/checkout"
+base_branch = "master"
+runner_image = "factory-runner-rust:local"
+checks = []
+protected_paths = []
+env_allowlist = []
+worktrees_root = "/worktrees"
+required_checks = []
+reviewers = ["correctness"]
+registries = []
+egress_allow = []
+secrets = []
+is_factory = false
+"#;
+
+    /// A `Planning` row that already spent `spent` planner cycles (run
+    /// rows) — the task-43 (2026-12-18) shape.
+    fn planner_row(store: &Store, spent: u64, tag: &str) -> u64 {
+        let id = store
+            .create_task("testing the run feature", "planrepo")
+            .expect("create");
+        store
+            .record(
+                id,
+                &TaskEvent::PlanningStarted {
+                    run_id: format!("factory-task{id}-planner-1"),
+                },
+                &format!("ps:{id}"),
+            )
+            .expect("planning");
+        for attempt in 1..=spent {
+            store
+                .start_run(
+                    id,
+                    &format!("factory-task{id}-planner-{attempt}"),
+                    attempt,
+                    "planner",
+                )
+                .expect("run row");
+        }
+        assert_eq!(
+            store.project(id).expect("proj").state,
+            TaskState::Planning,
+            "{tag}: setup leaves the row in Planning"
+        );
+        id
+    }
+
+    /// The `Deps` for the planner-budget drives. The empty prompts dir is
+    /// the launch guard: `planner_once` reads the role prompt before
+    /// anything else, so the unit tests never touch docker — a drive that
+    /// reaches the launch fails `FlowError::Io`.
+    fn planner_deps(store: &Store, id: u64, tag: &str) -> Deps {
+        let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "factory-worker-test-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        Deps {
+            store: store.clone(),
+            task_id: id,
+            omp: OmpAdapter::new(DockerSandbox, dir.clone(), Vec::new()),
+            gh: GitHub::from_token(String::new()),
+            ssh_key: PathBuf::from("/nonexistent-ssh-key"),
+            known_hosts: PathBuf::from("/nonexistent-known-hosts"),
+            prompts_dir: dir.clone(),
+            traces_dir: dir,
+            llm_endpoint: None,
+            gh_credential: String::new(),
+        }
+    }
+
+    fn plan_repo_cfg() -> RepoConfig {
+        let repos = parse_registry(PLAN_REGISTRY).expect("registry parses");
+        find(&repos, "planrepo").expect("planrepo entry").clone()
+    }
+
+    fn planner_budget_event_count(store: &Store, id: u64) -> usize {
+        store
+            .replay(id)
+            .expect("replay")
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.event,
+                    TaskEvent::AgentRunFailed {
+                        kind: FailureKind::BudgetExhaustion,
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
+
+    #[test]
+    fn resumed_planner_row_earns_a_fresh_budget_instead_of_livelocking() {
+        // Task 43 (2026-12-18): the planner budget was an all-time
+        // `MAX_PLAN_CYCLES * 2` cap and the attempt counter froze at the
+        // cap — the cap check precedes the launch, so a resumed row never
+        // created the run rows that would advance it. The budget event
+        // pinned on its dedup key (recorded once, 2026-12-14): every tick
+        // re-hit the spent cap, the collided append never re-escalated,
+        // and the row livelocked in `Planning` while the log claimed
+        // "escalated" on every tick. The budget is per episode: a human
+        // `EscalationResume` grants a fresh one and the resumed row must
+        // plan again.
+        let (store, db_path) = temp_store("planner-zombie");
+        let id = planner_row(&store, 6, "zombie");
+        let cfg = plan_repo_cfg();
+        let mut deps = planner_deps(&store, id, "zombie");
+
+        // Episode 0: attempt 7 > budget 6 — park with one honest event.
+        let mut out = Vec::new();
+        let outcome = drive_plan_cycle(&cfg, &mut deps, &mut out).expect("cap drive");
+        assert!(matches!(outcome, StepOutcome::Escalated));
+        assert_eq!(store.project(id).expect("proj").state, TaskState::Escalated);
+        assert_eq!(planner_budget_event_count(&store, id), 1);
+        let log = String::from_utf8(out.clone()).expect("utf8");
+        assert!(log.contains("planner cycle cap reached"), "{log}");
+
+        // The human valve: resume returns the row to `Planning`.
+        store
+            .record(id, &TaskEvent::EscalationResume, "resume:1")
+            .expect("resume");
+        assert_eq!(store.project(id).expect("proj").state, TaskState::Planning);
+
+        // Episode 1: the fresh budget (12) covers attempt 7 — the drive
+        // must reach the planner launch (which fails on the empty prompts
+        // dir: no agent in unit tests). No second budget event, no park.
+        out.clear();
+        let result = drive_plan_cycle(&cfg, &mut deps, &mut out);
+        assert!(
+            matches!(result, Err(FlowError::Io(_))),
+            "the cap must pass and the planner launch must fail on the missing prompt file, got {result:?}"
+        );
+        assert_eq!(store.project(id).expect("proj").state, TaskState::Planning);
+        assert_eq!(
+            planner_budget_event_count(&store, id),
+            1,
+            "no second budget event"
+        );
+        let log = String::from_utf8(out).expect("utf8");
+        assert!(
+            !log.contains("planner cycle cap"),
+            "the non-cap path prints nothing new: {log}"
+        );
+        clean(&db_path);
+    }
+
+    #[test]
+    fn the_planner_cap_parks_again_once_a_resumed_budget_is_spent() {
+        // The re-escalation leg of task 43: the cap-hit attempt advances
+        // between episodes (each episode launches its own cycles), so the
+        // second cap hit appends a NEW budget event — the dedup key pins
+        // one event per real cap, not one per task, ever.
+        let (store, db_path) = temp_store("planner-recap");
+        let id = planner_row(&store, 6, "recap");
+        let cfg = plan_repo_cfg();
+        let mut deps = planner_deps(&store, id, "recap");
+        let mut out = Vec::new();
+        let outcome = drive_plan_cycle(&cfg, &mut deps, &mut out).expect("episode 0");
+        assert!(matches!(outcome, StepOutcome::Escalated));
+        assert_eq!(store.project(id).expect("proj").state, TaskState::Escalated);
+        store
+            .record(id, &TaskEvent::EscalationResume, "resume:1")
+            .expect("resume");
+        // The fresh budget, spent: six more run rows (attempts 7-12).
+        for attempt in 7..=12 {
+            store
+                .start_run(
+                    id,
+                    &format!("factory-task{id}-planner-{attempt}"),
+                    attempt,
+                    "planner",
+                )
+                .expect("run row");
+        }
+        assert_eq!(
+            store.next_attempt(id, "planner").expect("attempt"),
+            13,
+            "the attempt counter advances with the launched cycles"
+        );
+        out.clear();
+        let outcome = drive_plan_cycle(&cfg, &mut deps, &mut out).expect("episode 1");
+        assert!(matches!(outcome, StepOutcome::Escalated));
+        assert_eq!(store.project(id).expect("proj").state, TaskState::Escalated);
+        assert_eq!(
+            planner_budget_event_count(&store, id),
+            2,
+            "the second cap appends its own event"
+        );
+        let log = String::from_utf8(out).expect("utf8");
+        assert_eq!(
+            log.matches("planner cycle cap reached").count(),
+            1,
+            "one cap verdict per real cap: {log}"
+        );
+        clean(&db_path);
+    }
+
+    #[test]
+    fn a_collided_planner_budget_append_prints_nothing() {
+        // The race/replay leg: two ticks in the same episode compute the
+        // same cap key and the loser's append collides. It must append
+        // nothing and print nothing — the old code claimed "escalated"
+        // unconditionally (task 43's log repeated the same false claim
+        // every tick, for days).
+        let (store, db_path) = temp_store("planner-collide");
+        let id = planner_row(&store, 6, "collide");
+        // Pre-record the cap event the way a racing winning tick would —
+        // the exact key the drive computes.
+        store
+            .record(
+                id,
+                &TaskEvent::AgentRunFailed {
+                    run_id: format!("factory-task{id}-planner-7"),
+                    kind: FailureKind::BudgetExhaustion,
+                },
+                &format!("planner_budget:{id}:7"),
+            )
+            .expect("race winner");
+        assert_eq!(store.project(id).expect("proj").state, TaskState::Escalated);
+        let cfg = plan_repo_cfg();
+        let mut deps = planner_deps(&store, id, "collide");
+        let mut out = Vec::new();
+        // The losing tick: the cap check fires, the append collides.
+        let outcome = drive_plan_cycle(&cfg, &mut deps, &mut out).expect("losing tick");
+        assert!(matches!(outcome, StepOutcome::Escalated));
+        assert_eq!(planner_budget_event_count(&store, id), 1, "no second event");
+        assert!(
+            out.is_empty(),
+            "a collided append prints nothing: {}",
+            String::from_utf8_lossy(&out)
+        );
+        clean(&db_path);
+    }
+
+    #[test]
+    fn planner_budget_grants_one_fresh_episode_per_resume() {
+        // Task 43 (2026-12-18): the per-episode budget formula — every
+        // human resume grants a fresh `MAX_PLAN_CYCLES * 2` budget; any
+        // other event leaves the budget alone.
+        let rec = |e: TaskEvent| Recorded {
+            seq: 0,
+            task_id: 1,
+            dedup_key: String::new(),
+            at: Utc::now(),
+            event: e,
+        };
+        let base = MAX_PLAN_CYCLES * 2;
+        assert_eq!(planner_cycle_budget(&[]), base);
+        let events = vec![
+            rec(TaskEvent::PlanningStarted { run_id: "r".into() }),
+            rec(TaskEvent::AgentRunFailed {
+                run_id: "r".into(),
+                kind: FailureKind::BudgetExhaustion,
+            }),
+            rec(TaskEvent::AskPending { run_id: "r".into() }),
+        ];
+        assert_eq!(
+            planner_cycle_budget(&events),
+            base,
+            "non-resume events do not extend the budget"
+        );
+        let events = vec![rec(TaskEvent::EscalationResume)];
+        assert_eq!(planner_cycle_budget(&events), base * 2);
+        let events = vec![
+            rec(TaskEvent::EscalationResume),
+            rec(TaskEvent::EscalationResume),
+            rec(TaskEvent::EscalationResume),
+        ];
+        assert_eq!(planner_cycle_budget(&events), base * 4);
     }
 
     #[test]
@@ -6338,6 +6792,330 @@ spot_audit_every = 1
             "a fresh arm re-opens the gate on an idle board"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    // ---- 15A §9: foreman liveness (the daemon half) ----
+
+    /// The pending `foreman_silent` outbox rows (id, repo-routing ctx) —
+    /// the alerts the bridge would still post.
+    fn pending_silent_alerts(store: &Store) -> Vec<(u64, String)> {
+        store
+            .pending_notifications(200)
+            .expect("pending notifications")
+            .into_iter()
+            .filter(|row| row.kind == NOTIFY_FOREMAN_SILENT)
+            .map(|row| (row.id, row.repo))
+            .collect()
+    }
+
+    /// Backdate the single heartbeat row by `age_secs`. The store accessor
+    /// always stamps `Utc::now()`, so an old stamp only arrives through
+    /// the column itself — the same direct-SQL shape the worker tests
+    /// already use (WAL: the committed write is visible to every handle).
+    fn backdate_heartbeat(db_path: &std::path::Path, age_secs: i64) {
+        let ts = (Utc::now() - TimeDelta::seconds(age_secs)).to_rfc3339();
+        let conn = rusqlite::Connection::open(db_path).expect("backdate conn");
+        conn.execute(
+            "UPDATE foreman_heartbeat SET ts = ?1 WHERE id = 1",
+            rusqlite::params![ts],
+        )
+        .expect("backdate heartbeat");
+        drop(conn);
+    }
+
+    #[test]
+    fn foreman_silent_stale_decides_on_an_injected_clock() {
+        // The clock never enters a store test: the staleness decision is
+        // a pure function of (stamp, now, window), so the tests inject
+        // `now` and pin the arithmetic at the boundary.
+        let now = Utc
+            .with_ymd_and_hms(2026, 12, 18, 12, 0, 0)
+            .single()
+            .expect("fixed instant");
+        let stamp = |secs_ago: i64| (now - TimeDelta::seconds(secs_ago)).to_rfc3339();
+        // No row at all: the foreman never ticked — silent.
+        assert!(foreman_silent_stale(None, now, 180));
+        // A stamp the store never writes (only `to_rfc3339` lands there):
+        // unreadable cannot prove liveness — silent.
+        assert!(foreman_silent_stale(Some("not-a-timestamp"), now, 180));
+        // Inside the window: fresh.
+        assert!(!foreman_silent_stale(Some(&stamp(0)), now, 180));
+        assert!(!foreman_silent_stale(Some(&stamp(179)), now, 180));
+        // At and beyond the window: silent.
+        assert!(foreman_silent_stale(Some(&stamp(180)), now, 180));
+        assert!(foreman_silent_stale(Some(&stamp(3600)), now, 180));
+        // The degenerate window: everything is stale.
+        assert!(foreman_silent_stale(Some(&stamp(0)), now, 0));
+        // Clock skew: a future stamp is fresh — a negative age never
+        // reaches the window.
+        let future = (now + TimeDelta::seconds(60)).to_rfc3339();
+        assert!(!foreman_silent_stale(Some(&future), now, 180));
+    }
+
+    #[test]
+    fn foreman_expected_reads_the_compose_declaration() {
+        // Compose declares the service with `FACTORY_FOREMAN_EXPECTED=1`;
+        // the flag is strict — absent or any other value means nobody
+        // watches ("TRUE" is not "true").
+        let _env = env_guard();
+        std::env::remove_var("FACTORY_FOREMAN_EXPECTED");
+        assert!(!foreman_expected(), "absent = not expected");
+        for value in ["1", "true"] {
+            std::env::set_var("FACTORY_FOREMAN_EXPECTED", value);
+            assert!(foreman_expected(), "{value} is the declaration");
+        }
+        for value in ["0", "false", "TRUE", "", "yes"] {
+            std::env::set_var("FACTORY_FOREMAN_EXPECTED", value);
+            assert!(!foreman_expected(), "{value:?} is not the declaration");
+        }
+        std::env::remove_var("FACTORY_FOREMAN_EXPECTED");
+    }
+
+    #[test]
+    fn a_silent_foreman_alerts_exactly_once_per_staleness_episode() {
+        // 15A §9: expected + no heartbeat row ever → ONE foreman_silent
+        // alert, routed by the ctx ("factory" — the bridge's channel key
+        // for a task-less notification), and the control flag stamps the
+        // episode. The second check of the same episode is silent: the
+        // flag IS the dedup, so a foreman that stays down never spams.
+        let (store, db_path) = temp_store("foreman-silent-once");
+        let (worker, dir) = worker_on(&db_path, "foreman-silent-once");
+        let _env = env_guard();
+        std::env::set_var("FACTORY_FOREMAN_EXPECTED", "1");
+        let mut out = Vec::new();
+        worker.check_foreman_liveness(&mut out).expect("check 1");
+        let alerts = pending_silent_alerts(&store);
+        assert_eq!(alerts.len(), 1, "one alert for one silent episode");
+        assert_eq!(alerts[0].1, "factory", "the ctx routes the alert");
+        let flag = store
+            .foreman_get_control(FOREMAN_SILENT_ALERTED_KEY)
+            .expect("control read");
+        assert!(
+            foreman_silent_alerted_set(flag.as_deref()),
+            "the episode flag is stamped, not cleared: {flag:?}"
+        );
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(
+            text.contains("foreman SILENT"),
+            "the alert is voiced: {text}"
+        );
+        // Second check of the same episode: nothing new, nothing said.
+        let mut out2 = Vec::new();
+        worker.check_foreman_liveness(&mut out2).expect("check 2");
+        assert_eq!(pending_silent_alerts(&store).len(), 1, "no duplicate alert");
+        assert!(
+            String::from_utf8(out2).expect("utf8").trim().is_empty(),
+            "an already-alerted episode stays silent per tick"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn a_fresh_heartbeat_alerts_nothing_and_writes_nothing() {
+        // The healthy path is invisible: no alert, no control write, no
+        // voice — the check must not churn the store every tick.
+        let (store, db_path) = temp_store("foreman-fresh");
+        let (worker, dir) = worker_on(&db_path, "foreman-fresh");
+        let _env = env_guard();
+        std::env::set_var("FACTORY_FOREMAN_EXPECTED", "1");
+        store.foreman_heartbeat_write().expect("heartbeat");
+        let mut out = Vec::new();
+        worker.check_foreman_liveness(&mut out).expect("check");
+        assert!(
+            pending_silent_alerts(&store).is_empty(),
+            "a fresh foreman is quiet"
+        );
+        assert!(
+            store
+                .foreman_get_control(FOREMAN_SILENT_ALERTED_KEY)
+                .expect("control read")
+                .is_none(),
+            "the fresh path touches no control key"
+        );
+        assert!(String::from_utf8(out).expect("utf8").trim().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn a_returning_heartbeat_clears_the_episode_and_resolves_the_alert() {
+        // 15A §9: the episode clears when the heartbeat returns — the
+        // control key resets to "0" and the outstanding (still pending,
+        // so not yet posted) alert is resolved, never posted after
+        // recovery.
+        let (store, db_path) = temp_store("foreman-recovery");
+        let (worker, dir) = worker_on(&db_path, "foreman-recovery");
+        let _env = env_guard();
+        std::env::set_var("FACTORY_FOREMAN_EXPECTED", "1");
+        let mut out = Vec::new();
+        worker
+            .check_foreman_liveness(&mut out)
+            .expect("stale check");
+        assert_eq!(
+            pending_silent_alerts(&store).len(),
+            1,
+            "the episode alerted"
+        );
+        // The foreman comes back.
+        store.foreman_heartbeat_write().expect("heartbeat");
+        let mut out2 = Vec::new();
+        worker
+            .check_foreman_liveness(&mut out2)
+            .expect("fresh check");
+        assert_eq!(
+            store
+                .foreman_get_control(FOREMAN_SILENT_ALERTED_KEY)
+                .expect("control read")
+                .as_deref(),
+            Some("0"),
+            "the episode flag is cleared"
+        );
+        assert!(
+            pending_silent_alerts(&store).is_empty(),
+            "the outstanding alert is resolved, not posted after recovery"
+        );
+        let text = String::from_utf8(out2).expect("utf8");
+        assert!(
+            text.contains("heartbeat back"),
+            "the recovery is voiced: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn an_unexpected_foreman_is_never_watched() {
+        // Not expected: zero DB reads is the contract's wording; the
+        // observable half — no alert, no control write, no voice — holds
+        // with the flag absent AND with a non-declaration value.
+        let (store, db_path) = temp_store("foreman-unexpected");
+        let (worker, dir) = worker_on(&db_path, "foreman-unexpected");
+        let _env = env_guard();
+        for value in [None, Some("0"), Some("false")] {
+            match value {
+                None => std::env::remove_var("FACTORY_FOREMAN_EXPECTED"),
+                Some(v) => std::env::set_var("FACTORY_FOREMAN_EXPECTED", v),
+            }
+            let mut out = Vec::new();
+            worker.check_foreman_liveness(&mut out).expect("check");
+            assert!(
+                pending_silent_alerts(&store).is_empty(),
+                "{value:?} alerts nothing"
+            );
+            assert!(
+                store
+                    .foreman_get_control(FOREMAN_SILENT_ALERTED_KEY)
+                    .expect("control read")
+                    .is_none(),
+                "{value:?} writes no control key"
+            );
+            assert!(String::from_utf8(out).expect("utf8").trim().is_empty());
+        }
+        std::env::remove_var("FACTORY_FOREMAN_EXPECTED");
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn a_stale_foreman_with_the_flag_set_does_not_re_alert() {
+        // The dedup survives the notification's own lifecycle: a flag set
+        // by an earlier daemon (or an alert the bridge already drained)
+        // suppresses the enqueue even when no pending row exists.
+        let (store, db_path) = temp_store("foreman-flag-preexisting");
+        let (worker, dir) = worker_on(&db_path, "foreman-flag-preexisting");
+        let _env = env_guard();
+        std::env::set_var("FACTORY_FOREMAN_EXPECTED", "1");
+        store
+            .foreman_set_control(FOREMAN_SILENT_ALERTED_KEY, "2026-12-18T00:00:00+00:00")
+            .expect("pre-set flag");
+        let mut out = Vec::new();
+        worker.check_foreman_liveness(&mut out).expect("check");
+        assert!(
+            pending_silent_alerts(&store).is_empty(),
+            "no duplicate enqueue"
+        );
+        assert_eq!(
+            store
+                .foreman_get_control(FOREMAN_SILENT_ALERTED_KEY)
+                .expect("control read")
+                .as_deref(),
+            Some("2026-12-18T00:00:00+00:00"),
+            "the existing flag is left alone"
+        );
+        assert!(String::from_utf8(out).expect("utf8").trim().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn the_silence_window_knob_is_read_per_check() {
+        // `FACTORY_FOREMAN_SILENT_SECS` overrides the 180 s default in
+        // BOTH directions: 0 makes every stamp stale (a just-written
+        // heartbeat alerts), a generous window swallows an hour-old stamp.
+        // The pure-decision test above pins the arithmetic; this pins
+        // that the knob is the one consulted.
+        let (store, db_path) = temp_store("foreman-window");
+        let (worker, dir) = worker_on(&db_path, "foreman-window");
+        let _env = env_guard();
+        std::env::set_var("FACTORY_FOREMAN_EXPECTED", "1");
+        // Degenerate window: a heartbeat written now is already silent.
+        std::env::set_var("FACTORY_FOREMAN_SILENT_SECS", "0");
+        store.foreman_heartbeat_write().expect("heartbeat");
+        let mut out = Vec::new();
+        worker
+            .check_foreman_liveness(&mut out)
+            .expect("zero-window check");
+        assert_eq!(
+            pending_silent_alerts(&store).len(),
+            1,
+            "window 0 alerts a fresh stamp (the default 180 would not)"
+        );
+        // Reset the episode, then hand the check an hour-old stamp under a
+        // generous window: fresh again.
+        store
+            .foreman_set_control(FOREMAN_SILENT_ALERTED_KEY, "0")
+            .expect("clear flag");
+        for (id, _) in pending_silent_alerts(&store) {
+            store.foreman_resolve_notification(id).expect("resolve");
+        }
+        backdate_heartbeat(&db_path, 3600);
+        std::env::set_var("FACTORY_FOREMAN_SILENT_SECS", "999999");
+        let mut out2 = Vec::new();
+        worker
+            .check_foreman_liveness(&mut out2)
+            .expect("generous-window check");
+        assert!(
+            pending_silent_alerts(&store).is_empty(),
+            "window 999999 treats an hour-old stamp as fresh"
+        );
+        assert!(String::from_utf8(out2).expect("utf8").trim().is_empty());
+        std::env::remove_var("FACTORY_FOREMAN_SILENT_SECS");
+        std::env::remove_var("FACTORY_FOREMAN_EXPECTED");
+        let _ = std::fs::remove_dir_all(&dir);
+        clean(&db_path);
+    }
+
+    #[test]
+    fn tick_runs_the_liveness_check_once_per_pass() {
+        // The call-site pin: the check sits inside `tick` (15A §9), ahead
+        // of the per-task walk, so a tick with zero tasks still watches.
+        let (store, db_path) = temp_store("foreman-tick-wiring");
+        let (worker, dir) = worker_on(&db_path, "foreman-tick-wiring");
+        let _env = env_guard();
+        std::env::set_var("FACTORY_FOREMAN_EXPECTED", "1");
+        let mut out = Vec::new();
+        worker.tick(&mut out).expect("tick");
+        let log = String::from_utf8(out).expect("utf8");
+        assert_eq!(
+            pending_silent_alerts(&store).len(),
+            1,
+            "the tick watched: {log}"
+        );
+        assert!(log.contains("foreman SILENT"), "{log}");
+        std::env::remove_var("FACTORY_FOREMAN_EXPECTED");
         let _ = std::fs::remove_dir_all(&dir);
         clean(&db_path);
     }

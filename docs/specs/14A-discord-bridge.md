@@ -80,6 +80,7 @@ append through the store's own paths with actor `discord:<user id>`:
 | Approve button | `approve` | `approve_plan` — only if the click's `plan_version_id` is still latest (stale clicks refused, ephemeral note) |
 | Reject button | `approve` | `PlanRejected` (same stale guard) |
 | Resume / Abandon | `escalate` | `EscalationResume` / `EscalationAbandon` |
+| Open-PR button (ResultsGate park, 15A §5.2) | `escalate` | `PrOpenConfirmed` — the daemon pushes the committed work and opens the PR |
 | Ack | `ack` | `ack_security_and_resume` (shared with CLI semantics) |
 | `/status` | `status` | none — ephemeral embed |
 | `/run` | `run` | `create_task` |
@@ -166,8 +167,13 @@ park threads.
   The human event that returns the row to `Planning` (`Answered`,
   `ChangesRequested`) makes the next tick run the next cycle: the planner
   never blocks on a human, the state machine does. Planner cycles are
-  capped (`MAX_PLAN_CYCLES * 2`); exhaustion is a budget failure routed
-  to `Escalated` by `apply`.
+  capped per episode (`MAX_PLAN_CYCLES * 2`); exhaustion is a budget
+  failure routed to `Escalated` by `apply`. Each human `EscalationResume`
+  grants the row a fresh budget — the all-time cap this replaced froze
+  the attempt counter at the cap (the cap check precedes the launch, so
+  a resumed row never created the run rows that advance it) and the
+  deduped budget event never re-escalated, livelocking resumed rows in
+  `Planning` (task 43, 2026-12-18).
 - **Change notes**: while a plan waits, a thread reply IS the change
   request — `ChangesRequested` now carries `notes` (serde-defaulted so
   pre-v2 rows replay); the re-plan prompt carries them. Approve/Reject

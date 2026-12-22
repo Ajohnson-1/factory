@@ -8,13 +8,21 @@ RUST_IMAGE ?= factory-runner-rust:local
 TARGET_VOL ?= factory-cargo-target
 REGISTRY_VOL ?= factory-cargo-registry
 
+# Run as the host user: the workspace is mounted rw, and `cargo fmt` REWRITES
+# files — as root (the image default) every reformatted file lands root:root
+# on the host and breaks host-side edits (the 2026-12-18 foreman-session
+# incident: the gates kept re-rooting the tree; the journal script already
+# pins -u the same way). The cargo cache volumes are chowned to the host uid
+# once (a root `docker run` does it without host root).
 CARGO := $(DOCKER) run --rm \
+	-u $(shell id -u):$(shell id -g) \
+	-e HOME=/tmp \
 	-v $(CURDIR):/w -w /w \
 	-v $(TARGET_VOL):/w/target \
 	-v $(REGISTRY_VOL):/usr/local/cargo/registry \
 	--entrypoint cargo $(RUST_IMAGE)
 
-.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs egress-smoke judge eval prod-tranche alignment replay replay-harvest sync-trilium
+.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs foreman foreman-logs egress-smoke judge eval prod-tranche alignment replay replay-harvest sync-trilium foreman-journal
 
 # M5 operator-side LLM judge: score an exported laya dataset through the live
 # OpenJev decision model (omlx /v1/systemone on 192.168.0.7:8088 — a host
@@ -213,6 +221,15 @@ daemon: image
 daemon-logs:
 	docker compose logs -f factory
 
+# The foreman (15A): watch-only supervisor beside the daemon — shares the
+# DB volume, holds no task leases. P0 needs no docker.sock; P1 diagnosis
+# launches add the socket mount in compose.yaml.
+foreman: image
+	docker compose up -d factory-foreman
+
+foreman-logs:
+	docker compose logs -f factory-foreman
+
 # M4 exit-run helper: launch a container on factory-task-net behind the
 # FACTORY-Egress chain and print what a task agent can see — forbidden host
 # paths, the scrubbed env, and reachability of policy vs non-policy egress.
@@ -253,3 +270,21 @@ sync-trilium:
 		-v $(HOME)/.omp/agent/memories:$(HOME)/.omp/agent/memories:ro \
 		--entrypoint python3 $(RUST_IMAGE) \
 		scripts/sync_trilium.py
+
+# Foreman journal mirror (15A §9): one Trilium note per foreman episode
+# under `notes/factory/foreman/` (scripts/foreman_journal.py). The DB is
+# canonical — the script rewrites its notes from the DB on every run
+# (update-always; the journal is a pure mirror, unlike sync-trilium's
+# edit-safe skip). The factory DB lives on the factory-home volume (the
+# daemon + foreman services mount it at /var/lib/factory), so the one-shot
+# runs in the runner image with that volume mounted read-only at the same
+# path — same host-network + mcp.json-token shape as sync-trilium.
+# Advisory: a Trilium outage exits non-zero and blocks nothing; run after
+# episode closes or on schedule.
+foreman-journal:
+	$(DOCKER) run --rm --network=host -u $(shell id -u):$(shell id -g) \
+		-v $(CURDIR):$(CURDIR) -w $(CURDIR) \
+		-v factory_factory-home:/var/lib/factory:ro \
+		-v $(HOME)/.omp/agent/mcp.json:$(HOME)/.omp/agent/mcp.json:ro \
+		--entrypoint python3 $(RUST_IMAGE) \
+		scripts/foreman_journal.py

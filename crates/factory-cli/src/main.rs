@@ -34,7 +34,7 @@ use factory_github::GitHub;
 use factory_orchestrator::effective_spec;
 use factory_orchestrator::flow::{run_task, Deps};
 use factory_orchestrator::worker::{DaemonExit, Worker, DAEMON_RESTART_EXIT};
-use factory_store::{actor_id, Store, StoreError, TaskRow};
+use factory_store::{actor_id, ForemanAnswer, Store, StoreError, TaskRow};
 use factory_verify::readiness;
 
 #[derive(Parser)]
@@ -99,6 +99,12 @@ enum Command {
     /// Ack all pending security escalations on a task; an Escalated task
     /// resumes from the state it parked in.
     Ack { task: u64 },
+    /// Open the missing PR for a ResultsGate-parked task (15A §5.2): the
+    /// human confirm act. Records `PrOpenConfirmed` on the Escalated row —
+    /// the daemon's confirm path then pushes the branch's committed work
+    /// and opens the PR through the unchanged gate tail (no agent
+    /// re-dispatch, no gate bypass). A non-Escalated row is refused.
+    OpenPr { task: u64 },
     /// Human override on a review finding (8A §2 false-positive call).
     Finding {
         /// Findings row id (the number the review digest prints).
@@ -178,6 +184,27 @@ enum Command {
     },
     /// Run the orchestrator worker loop (what the daemon container runs).
     Daemon,
+    /// Foreman service (docs/specs/15A): the watch-only supervisor loop
+    /// (P0) — heartbeat + parked/stalled sweeps into observations. No
+    /// subcommand runs the loop forever (what the foreman container
+    /// runs); `status`, `pause`, `resume` are the operator verbs.
+    Foreman {
+        #[command(subcommand)]
+        action: Option<ForemanAction>,
+    },
+    /// Ask the foreman a question (15A §7): writes a `cli`-surface row
+    /// into `foreman_questions`, blocks on the answer (the watcher
+    /// answers on its next tick; up to 120 s), and prints it. On timeout
+    /// the question stays pending — the foreman posts it to Discord when
+    /// it answers.
+    Ask {
+        /// The question text.
+        question: String,
+        /// Scope the question to one task (the Q&A grounding reads that
+        /// task's history first, 15A §7).
+        #[arg(long)]
+        task: Option<u64>,
+    },
     /// Web interface (docs/web-ui.md): dashboards, task actions, settings —
     /// compose-network-internal port 4380 behind Caddy; no published port.
     Web {
@@ -302,6 +329,19 @@ enum ExportDataset {
         #[arg(long)]
         out: PathBuf,
     },
+}
+
+/// The operator verbs on `factory foreman` (15A §3.4); no subcommand
+/// runs the watcher loop itself.
+#[derive(Subcommand)]
+enum ForemanAction {
+    /// Heartbeat age, pause flag, 24h observations, open episodes, and
+    /// today's diagnosis budget usage.
+    Status,
+    /// Suspend autonomous acts immediately (watching continues).
+    Pause,
+    /// Lift the pause.
+    Resume,
 }
 
 /// Resolve a path knob: explicit flag, then env var, then each candidate in
@@ -787,6 +827,37 @@ fn cmd_ack(db: Option<PathBuf>, task: u64) {
         Err(StoreError::Transition(e)) => {
             println!("task {task}: ANOMALY(resume rejected: {e})")
         }
+        Err(e) => die(format!("task {task}: {e}")),
+    }
+}
+
+fn cmd_open_pr(db: Option<PathBuf>, task: u64) {
+    let store = open_store(db);
+    let dedup = format!("open_pr:{task}:{}", Utc::now().to_rfc3339());
+    match store.record(
+        task,
+        &TaskEvent::PrOpenConfirmed { actor: cli_actor() },
+        &dedup,
+    ) {
+        Ok(true) => {
+            // The state after the transition: the confirm returns the row
+            // to the state the escalation froze — the daemon's confirm
+            // path drives it from there.
+            let state = match store.project(task) {
+                Ok(t) => t.state,
+                Err(e) => die(format!("task {task}: {e}")),
+            };
+            println!(
+                "task {task}: PR open confirmed — daemon pushes the committed work and opens the PR (row now {state:?})"
+            );
+        }
+        Ok(false) => println!("task {task}: this PR confirmation is already recorded"),
+        // A rejected transition is the projection refusing a confirm on a
+        // row that is not `Escalated` (or a terminal row): the anomaly
+        // shape, nothing written (cmd_ack's Invalid discipline).
+        Err(StoreError::Transition(e)) => die(format!(
+            "task {task}: ANOMALY(pr-open confirm rejected: {e})"
+        )),
         Err(e) => die(format!("task {task}: {e}")),
     }
 }
@@ -2165,6 +2236,141 @@ fn cmd_daemon(db: Option<PathBuf>) {
     }
 }
 
+/// `factory foreman` (15A §3.2): no subcommand runs the watcher loop —
+/// the same forever shape as `daemon` (compose `restart: unless-stopped`
+/// owns restarts). The store path ladder is the CLI's (`open_store`);
+/// the loop and every sweep live in factory-foreman.
+fn cmd_foreman(db: Option<PathBuf>, action: Option<ForemanAction>) {
+    match action {
+        None => cmd_foreman_run(db),
+        Some(ForemanAction::Status) => cmd_foreman_status(db, &mut io::stdout()),
+        Some(ForemanAction::Pause) => cmd_foreman_pause(db, true),
+        Some(ForemanAction::Resume) => cmd_foreman_pause(db, false),
+    }
+}
+
+fn cmd_foreman_run(db: Option<PathBuf>) {
+    let store = open_store(db);
+    if let Err(e) = factory_foreman::watcher::run(&store, &mut io::stdout()) {
+        die(format!("foreman: {e}"));
+    }
+}
+
+fn cmd_foreman_status(db: Option<PathBuf>, out: &mut impl Write) {
+    let store = open_store(db);
+    if let Err(e) = factory_foreman::watcher::status(&store, Utc::now(), out) {
+        die(format!("foreman status: {e}"));
+    }
+}
+
+/// The pause kill-switch (15A §3.4): pause/resume flip the persisted
+/// `paused` control flag the watcher reads every tick; P0 has no acts to
+/// suspend yet — the flag is the contract P3's act engine gates on.
+fn cmd_foreman_pause(db: Option<PathBuf>, paused: bool) {
+    let store = open_store(db);
+    match factory_foreman::watcher::set_pause(&store, paused) {
+        Ok(()) => println!(
+            "foreman {} (act gate; watching continues)",
+            if paused { "paused" } else { "resumed" }
+        ),
+        Err(e) => die(format!("foreman: {e}")),
+    }
+}
+
+/// `factory ask` polling knobs (15A §7): the watcher answers on its next
+/// tick, so the terminal blocks on a short poll — 2 s between answer-table
+/// reads, 120 s total. Past that the question simply stays pending (the
+/// foreman posts it to Discord when it answers).
+const ASK_POLL_SECS: u64 = 2;
+const ASK_TIMEOUT_SECS: u64 = 120;
+
+/// The CLI actor identity (15A §7): `cli:<$USER>` — the audit distinguishes
+/// a terminal ask from a Discord `/ask` (which carries the bridge actor).
+/// An unset `$USER` degrades to `cli:cli`; the surface still names where
+/// the question came from.
+fn cli_actor() -> String {
+    format!(
+        "cli:{}",
+        std::env::var("USER").unwrap_or_else(|_| "cli".into())
+    )
+}
+
+/// The record half of `cmd_ask` (15A §7): one `foreman_questions` row —
+/// actor `cli:<$USER>`, surface `cli`, ctx empty (Discord questions carry
+/// the channel/thread ctx; the terminal has none), status `pending`.
+fn record_ask(store: &Store, question: &str, task: Option<u64>) -> Result<u64, StoreError> {
+    store.foreman_record_question(&cli_actor(), "cli", task, question, "")
+}
+
+/// Block on the answer to question `qid`: read the answer table every
+/// `poll_secs` until a row exists or `timeout_secs` elapse. `Ok(Some)` =
+/// the first answer; `Ok(None)` = timed out, still pending. The first read
+/// happens before any sleep, so an already-answered question returns at
+/// once; the loop is extracted from `cmd_ask` so tests drive it with
+/// 0/1-second knobs instead of sleeping the real 120 s.
+fn poll_answer(
+    store: &Store,
+    question_id: u64,
+    timeout_secs: u64,
+    poll_secs: u64,
+) -> Result<Option<ForemanAnswer>, StoreError> {
+    let start = std::time::Instant::now();
+    loop {
+        let answers = store.foreman_answers_for(question_id)?;
+        if let Some(answer) = answers.into_iter().next() {
+            return Ok(Some(answer));
+        }
+        if start.elapsed().as_secs() >= timeout_secs {
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(poll_secs));
+    }
+}
+
+/// The answer block `cmd_ask` prints: the answer text (control characters
+/// stripped — it is model output reaching the terminal, the same rule as
+/// escalation/finding text), then the attribution tail: source, question
+/// id, elapsed seconds. Extracted from the handler so the behavior test
+/// asserts the printed shape without the 120 s wait.
+fn print_answer(answer: &ForemanAnswer, elapsed_secs: u64, out: &mut impl Write) {
+    let _ = writeln!(out, "{}", stripped(&answer.text));
+    let _ = writeln!(
+        out,
+        "— answered by {}, question #{} ({}s)",
+        answer.source, answer.question_id, elapsed_secs
+    );
+}
+
+/// `factory ask` (15A §7): the terminal-surface equivalent of the Discord
+/// Q&A — write the question, wait for the foreman, print the answer. The
+/// question row is the audit (actor `cli:<$USER>`, surface `cli`); the
+/// wait is a bounded poll because the watcher answers on its own tick.
+/// Exit codes: 0 answered; 1 timed out (the question stays pending);
+/// store failure dies (exit 2, the `die` convention).
+fn cmd_ask(db: Option<PathBuf>, question: String, task: Option<u64>) {
+    let store = open_store(db);
+    let qid = match record_ask(&store, &question, task) {
+        Ok(qid) => qid,
+        Err(e) => die(format!("ask: {e}")),
+    };
+    println!("question #{qid} recorded — waiting for the foreman…");
+    let _ = io::stdout().flush();
+    let start = std::time::Instant::now();
+    match poll_answer(&store, qid, ASK_TIMEOUT_SECS, ASK_POLL_SECS) {
+        Ok(Some(answer)) => {
+            print_answer(&answer, start.elapsed().as_secs(), &mut io::stdout());
+        }
+        Ok(None) => {
+            eprintln!(
+                "no answer within {ASK_TIMEOUT_SECS} s — question #{qid} stays pending; \
+                 the foreman will post it to Discord when it answers"
+            );
+            std::process::exit(1);
+        }
+        Err(e) => die(format!("ask: {e}")),
+    }
+}
+
 /// The prompts-dir ladder for the settings materialization: the worker's
 /// `worker_dir` ladder mirrored exactly (flag/env knob, then first existing
 /// candidate, then the stated default) — the worker reads the same paths, so
@@ -2672,6 +2878,7 @@ fn main() {
         Command::Answer { task, text } => cmd_answer(cli.db, task, text),
         Command::Escalate { task, abandon } => cmd_escalate(cli.db, task, abandon),
         Command::Ack { task } => cmd_ack(cli.db, task),
+        Command::OpenPr { task } => cmd_open_pr(cli.db, task),
         Command::Finding { id, verdict } => {
             let FindingVerdict::FalsePositive = verdict;
             cmd_finding(cli.db, id)
@@ -2694,6 +2901,8 @@ fn main() {
         Command::Followup { task, config } => cmd_followup(cli.db, task, config, &mut io::stdout()),
         Command::Cleanup { build_cache } => cmd_cleanup(cli.db, build_cache),
         Command::Daemon => cmd_daemon(cli.db),
+        Command::Foreman { action } => cmd_foreman(cli.db, action),
+        Command::Ask { question, task } => cmd_ask(cli.db, question, task),
         Command::Web {
             port,
             config,
@@ -2817,6 +3026,238 @@ mod tests {
         // Default: no flag means the knob ladder (env/candidates) decides.
         let none = <Cli as clap::Parser>::try_parse_from(["factory", "stop"]).expect("parses");
         assert_eq!(none.db, None);
+    }
+
+    /// The `foreman` grammar (15A §3.4): bare runs the loop, the three
+    /// operator verbs parse under it.
+    #[test]
+    fn cli_grammar_accepts_foreman_and_verbs() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+        let bare = <Cli as clap::Parser>::try_parse_from(["factory", "foreman"]).expect("parses");
+        assert!(matches!(bare.cmd, Command::Foreman { action: None }));
+        let status = <Cli as clap::Parser>::try_parse_from(["factory", "foreman", "status"])
+            .expect("status parses");
+        assert!(matches!(
+            status.cmd,
+            Command::Foreman {
+                action: Some(ForemanAction::Status)
+            }
+        ));
+        let pause = <Cli as clap::Parser>::try_parse_from(["factory", "foreman", "pause"])
+            .expect("pause parses");
+        assert!(matches!(
+            pause.cmd,
+            Command::Foreman {
+                action: Some(ForemanAction::Pause)
+            }
+        ));
+        let resume = <Cli as clap::Parser>::try_parse_from(["factory", "foreman", "resume"])
+            .expect("resume parses");
+        assert!(matches!(
+            resume.cmd,
+            Command::Foreman {
+                action: Some(ForemanAction::Resume)
+            }
+        ));
+    }
+
+    /// The `ask` grammar (15A §7): the question is a required positional;
+    /// `--task` scopes it to one task.
+    #[test]
+    fn cli_grammar_accepts_ask_with_optional_task() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+        let bare =
+            <Cli as clap::Parser>::try_parse_from(["factory", "ask", "why is task 65 parked?"])
+                .expect("parses");
+        match bare.cmd {
+            Command::Ask { question, task } => {
+                assert_eq!(question, "why is task 65 parked?");
+                assert_eq!(task, None);
+            }
+            other => {
+                let _ = other;
+                panic!("wrong subcommand")
+            }
+        }
+        let scoped = <Cli as clap::Parser>::try_parse_from(["factory", "ask", "q", "--task", "65"])
+            .expect("parses");
+        match scoped.cmd {
+            Command::Ask { question, task } => {
+                assert_eq!(question, "q");
+                assert_eq!(task, Some(65));
+            }
+            other => {
+                let _ = other;
+                panic!("wrong subcommand")
+            }
+        }
+        // The question is required.
+        assert!(<Cli as clap::Parser>::try_parse_from(["factory", "ask"]).is_err());
+    }
+
+    /// `factory ask` (15A §7): the record step writes the pinned CLI row
+    /// (actor `cli:<$USER>`, surface `cli`, empty ctx, pending); the poll
+    /// loop returns a seeded answer immediately and an unanswered question
+    /// id times out at once with `None`; the printed block carries the
+    /// answer text + the attribution tail. Seeding the answer uses the
+    /// store's own `foreman_answer_question` (answer row + status flip in
+    /// one call — exactly the foreman's write).
+    #[test]
+    fn ask_records_cli_row_and_poll_returns_answer_or_timeout() {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "factory-cli-ask-test-{}-{n}.sqlite3",
+            std::process::id(),
+        ));
+        let _ = std::fs::remove_file(&path);
+        let _env = env_guard();
+        let old_user = std::env::var("USER").ok();
+        std::env::set_var("USER", "asktest");
+        let qid;
+        {
+            let store = Store::open(&path).expect("open temp store");
+            // Record half: the CLI question row (task-scoped).
+            qid = record_ask(&store, "why is task 65 parked?", Some(65)).expect("record");
+            let pending = store.foreman_pending_questions(10).expect("pending");
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].id, qid);
+            assert_eq!(pending[0].actor, "cli:asktest");
+            assert_eq!(pending[0].surface, "cli");
+            assert_eq!(pending[0].task_id, Some(65));
+            assert_eq!(pending[0].text, "why is task 65 parked?");
+            assert_eq!(pending[0].ctx, "");
+            assert_eq!(pending[0].status, "pending");
+            // The foreman's write: answer row + status flip in one call.
+            store
+                .foreman_answer_question(qid, "task 65 is parked on the results gate", "foreman")
+                .expect("answer");
+        }
+        let answer;
+        {
+            let store = Store::open(&path).expect("reopen");
+            // Seeded answer: immediate (1 s budget, 0 s poll).
+            answer = poll_answer(&store, qid, 1, 0)
+                .expect("poll")
+                .expect("answer present");
+            assert_eq!(answer.question_id, qid);
+            assert_eq!(answer.text, "task 65 is parked on the results gate");
+            assert_eq!(answer.source, "foreman");
+            // An unanswered question id: (0, 0) times out at once.
+            assert!(poll_answer(&store, qid + 9999, 0, 0)
+                .expect("poll")
+                .is_none());
+        }
+        // The printed shape: answer text + the attribution tail.
+        let mut buf: Vec<u8> = Vec::new();
+        print_answer(&answer, 3, &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(
+            text.contains("task 65 is parked on the results gate"),
+            "{text}"
+        );
+        assert!(text.contains("— answered by foreman, question #"), "{text}");
+        assert!(text.contains("(3s)"), "{text}");
+        match old_user {
+            Some(u) => std::env::set_var("USER", u),
+            None => std::env::remove_var("USER"),
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// The pause/resume verbs flip the persisted control flag (15A §3.4)
+    /// and `status` renders the full block against a seeded store.
+    #[test]
+    fn foreman_verbs_flip_control_and_status_renders() {
+        use factory_core::event::TaskEvent;
+        use factory_core::tier::RiskTier;
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "factory-cli-foreman-test-{}-{n}.sqlite3",
+            std::process::id(),
+        ));
+        let _ = std::fs::remove_file(&path);
+        let db = Some(path.clone());
+        {
+            let store = Store::open(&path).expect("open temp store");
+            // Seed: one Escalated task with its escalation row + one open episode.
+            let id = store.create_task("ship it", "discordmod").expect("create");
+            let steps: Vec<TaskEvent> = vec![
+                TaskEvent::PlanningStarted {
+                    run_id: "p1".into(),
+                },
+                TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h1".into(),
+                    tier: RiskTier::Tier2,
+                },
+                TaskEvent::PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+                TaskEvent::Escalated {
+                    reason: factory_core::event::EscalationReason::ResultsGate,
+                },
+            ];
+            for (i, ev) in steps.iter().enumerate() {
+                assert!(store.record(id, ev, &format!("seed-{i}")).expect("record"));
+            }
+            store
+                .write_escalation(id, "results_gate", "spend cap")
+                .expect("escalation row");
+            assert_eq!(
+                factory_foreman::watcher::sweep_parked(&store).expect("sweep"),
+                1
+            );
+            store
+                .foreman_open_episode("cluster-x", "git provisioning cluster", &[id])
+                .expect("episode");
+        }
+        cmd_foreman_pause(db.clone(), true);
+        {
+            let store = Store::open(&path).expect("reopen");
+            assert_eq!(
+                store
+                    .foreman_get_control("paused")
+                    .expect("control")
+                    .as_deref(),
+                Some("1")
+            );
+            assert!(factory_foreman::watcher::is_paused(&store).expect("paused"));
+        }
+        cmd_foreman_pause(db.clone(), false);
+        {
+            let store = Store::open(&path).expect("reopen");
+            assert_eq!(
+                store
+                    .foreman_get_control("paused")
+                    .expect("control")
+                    .as_deref(),
+                Some("0")
+            );
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        cmd_foreman_status(db, &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        for needle in [
+            "heartbeat:",
+            "paused: no",
+            "observations (24h): 1",
+            "escalated:results_gate",
+            "episodes (open): 1",
+            "cluster-x",
+            "diagnosis budget",
+        ] {
+            assert!(text.contains(needle), "status lacks {needle:?}: {text}");
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 
     /// M3 gate-renderer regression: the required-reviewer set is tier-aware
@@ -3186,6 +3627,119 @@ is_factory = true
             .record(id2, &TaskEvent::AgentResume, &format!("resume:{id2}"))
             .unwrap_err();
         assert!(matches!(err2, StoreError::Transition(_)), "{err2}");
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// The `factory open-pr` surface's store semantics (15A §5.2): the
+    /// pinned confirm append on an Escalated row (double-confirm dedup,
+    /// return to the frozen origin), and the refusal from a non-Escalated
+    /// row. `die` exits the process, so the illegal case is asserted at
+    /// the `record` call the commands make (the takeover test's
+    /// discipline).
+    #[test]
+    fn open_pr_parses_and_confirms_an_escalated_row_only() {
+        // Parse: `factory open-pr 65` — one required task number.
+        let p =
+            <Cli as clap::Parser>::try_parse_from(["factory", "open-pr", "65"]).expect("parses");
+        assert!(matches!(p.cmd, Command::OpenPr { task: 65 }));
+        assert!(<Cli as clap::Parser>::try_parse_from(["factory", "open-pr"]).is_err());
+
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "factory-cli-openpr-test-{}-{n}.sqlite3",
+            std::process::id(),
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).expect("open temp store");
+        // Walk to the ResultsGate park: plan → approve → implement → park.
+        let id = store.create_task("confirmed push", "r").unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::PlanningStarted {
+                    run_id: "r1".into(),
+                },
+                &format!("planning:{id}"),
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::PlanGenerated {
+                    plan_version_id: 1,
+                    hash: "h1".into(),
+                    tier: factory_core::tier::RiskTier::Tier2,
+                },
+                &format!("plan_generated:{id}:1"),
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::PlanApproved {
+                    plan_version_id: 1,
+                    actor: "human".into(),
+                },
+                &format!("plan_approved:{id}:1"),
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::ImplementationStarted {
+                    run_id: "r2".into(),
+                },
+                &format!("impl:r2:{id}"),
+            )
+            .unwrap();
+        store
+            .record(
+                id,
+                &TaskEvent::Escalated {
+                    reason: factory_core::event::EscalationReason::ResultsGate,
+                },
+                &format!("results_gate:{id}:1"),
+            )
+            .unwrap();
+        assert_eq!(store.project(id).unwrap().state, TaskState::Escalated);
+        // The command's exact append: recorded, returns to the frozen
+        // origin (the daemon's confirm path drives it from there).
+        let dedup = format!("open_pr:{id}:2026-12-18T00:00:00Z");
+        assert!(store
+            .record(
+                id,
+                &TaskEvent::PrOpenConfirmed {
+                    actor: "cli:tester".into()
+                },
+                &dedup
+            )
+            .unwrap());
+        assert_eq!(store.project(id).unwrap().state, TaskState::Implementing);
+        // The pinned key dedups a double confirm.
+        assert!(!store
+            .record(
+                id,
+                &TaskEvent::PrOpenConfirmed {
+                    actor: "cli:tester".into()
+                },
+                &dedup
+            )
+            .unwrap());
+        // A non-Escalated row refuses — the command's ANOMALY-die shape.
+        let id2 = store.create_task("not parked", "r").unwrap();
+        let err = store
+            .record(
+                id2,
+                &TaskEvent::PrOpenConfirmed {
+                    actor: "cli:tester".into(),
+                },
+                &format!("open_pr:{id2}:x"),
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Transition(_)), "{err}");
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }

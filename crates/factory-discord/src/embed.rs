@@ -5,7 +5,10 @@
 //! rendering truncates again (defence in depth: a hand-written packet
 //! row must never produce an API-rejected payload).
 
-use factory_store::{NotificationRow, NOTIFY_ESCALATED, NOTIFY_PLAN, NOTIFY_SECURITY};
+use factory_store::{
+    NotificationRow, NOTIFY_ESCALATED, NOTIFY_FOREMAN_CLUSTER, NOTIFY_FOREMAN_PR_CONFIRM,
+    NOTIFY_PLAN, NOTIFY_SECURITY,
+};
 use serde_json::{json, Value};
 
 /// Button verbs carried in `custom_id`s. One verb per discrete human
@@ -15,6 +18,9 @@ pub const VERB_REJECT: &str = "reject";
 pub const VERB_RESUME: &str = "resume";
 pub const VERB_ABANDON: &str = "abandon";
 pub const VERB_ACK: &str = "ack";
+/// 15A §5.2: the human "open the missing PR" confirm on a
+/// `foreman_pr_confirm` packet.
+pub const VERB_OPEN_PR: &str = "open_pr";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedButton {
@@ -41,7 +47,7 @@ pub fn parse_custom_id(raw: &str) -> Option<ParsedButton> {
     let verb = parts.next()?.to_string();
     if !matches!(
         verb.as_str(),
-        VERB_APPROVE | VERB_REJECT | VERB_RESUME | VERB_ABANDON | VERB_ACK
+        VERB_APPROVE | VERB_REJECT | VERB_RESUME | VERB_ABANDON | VERB_ACK | VERB_OPEN_PR
     ) {
         return None;
     }
@@ -98,6 +104,7 @@ pub fn buttons_for(row: &NotificationRow) -> Vec<Value> {
             btn(VERB_ABANDON, "Abandon task", 4),
         ],
         NOTIFY_SECURITY => vec![btn(VERB_ACK, "Ack security escalation", 3)],
+        NOTIFY_FOREMAN_PR_CONFIRM => vec![btn(VERB_OPEN_PR, "Open PR", 3)],
         _ => Vec::new(),
     }
 }
@@ -120,7 +127,12 @@ pub fn embed_for(row: &NotificationRow) -> Value {
     })
 }
 
-/// Full `POST /channels/{id}/messages` payload for a packet.
+/// Full `POST /channels/{id}/messages` payload for a packet. All kinds
+/// share one shape (title, markdown body as description, Task/Repo/State
+/// fields, footer; per-kind color via `color_for`, buttons via
+/// `buttons_for`). The foreman cluster kind (15A P1) rides this shared
+/// arm: no buttons — its options are read in-thread. The PR-confirm kind
+/// (15A §5.2) rides it with its single Open PR button (`buttons_for`).
 pub fn post_payload(row: &NotificationRow) -> Value {
     let buttons = buttons_for(row);
     let mut payload = json!({ "embeds": [embed_for(row)] });
@@ -131,8 +143,29 @@ pub fn post_payload(row: &NotificationRow) -> Value {
 }
 
 /// Thread name for a packet: `task-<id> <kind>`, Discord thread names
-/// cap at 100 chars (ours are far below).
+/// cap at 100 chars (ours are far below). Cluster packets (15A §6) name
+/// the thread after the cluster instead: the packet body opens with
+/// `## Foreman — <cluster title>`; a body without that heading falls
+/// back to the row's synthesized title.
 pub fn thread_name(row: &NotificationRow) -> String {
+    if row.kind == NOTIFY_FOREMAN_CLUSTER {
+        let head = row
+            .body
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim_start_matches(['#', ' ']);
+        let name = head
+            .split_once('—')
+            .map(|(_, title)| title.trim())
+            .filter(|t| !t.is_empty())
+            .unwrap_or(if head.is_empty() {
+                row.title.as_str()
+            } else {
+                head
+            });
+        return trunc(&format!("Foreman: {name}"), 100);
+    }
     trunc(&format!("task-{} {}", row.task_id, row.kind), 100)
 }
 
@@ -180,6 +213,19 @@ mod tests {
             ids(&row(NOTIFY_ANSWER)).is_empty(),
             "answer rides thread text"
         );
+        // 15A §5.2: the PR-confirm packet's single button; the pr-confirm
+        // rows carry no plan version (the 0 sentinel keeps the
+        // `fct:open_pr:<task>:<row>:0` shape under Discord's 100-char cap).
+        assert_eq!(
+            ids(&row(NOTIFY_FOREMAN_PR_CONFIRM)),
+            vec!["fct:open_pr:42:7:3"]
+        );
+        let mut confirm = row(NOTIFY_FOREMAN_PR_CONFIRM);
+        confirm.plan_version_id = None;
+        assert_eq!(custom_id(VERB_OPEN_PR, &confirm), "fct:open_pr:42:7:0");
+        assert!(custom_id(VERB_OPEN_PR, &confirm).chars().count() <= 100);
+        // The cluster packet keeps its buttons-off contract.
+        assert!(ids(&row(NOTIFY_FOREMAN_CLUSTER)).is_empty());
     }
 
     #[test]
@@ -195,6 +241,13 @@ mod tests {
         assert!(parse_custom_id("fct:explode:42:7:3").is_none());
         assert!(parse_custom_id("other:approve:42:7:3").is_none());
         assert!(parse_custom_id("fct:approve:42:7:3:extra").is_none());
+        // The 15A §5.2 verb round-trips.
+        let open = custom_id(VERB_OPEN_PR, &r);
+        let p = parse_custom_id(&open).expect("open_pr parses");
+        assert_eq!(p.verb, VERB_OPEN_PR);
+        assert_eq!(p.task_id, 42);
+        assert_eq!(p.notification_id, 7);
+        assert_eq!(p.plan_version_id, 3);
     }
 
     #[test]
@@ -222,5 +275,21 @@ mod tests {
             p["components"][0]["components"].as_array().unwrap().len(),
             2
         );
+    }
+
+    #[test]
+    fn cluster_thread_name_uses_packet_heading() {
+        let mut r = row(NOTIFY_FOREMAN_CLUSTER);
+        r.title = "Foreman cluster packet".into();
+        r.body = "## Foreman — cache layer cluster\n### Root cause\nstale cache".into();
+        assert_eq!(thread_name(&r), "Foreman: cache layer cluster");
+        // No heading in the body: the first line itself names the thread.
+        r.body = "loose first line".into();
+        assert_eq!(thread_name(&r), "Foreman: loose first line");
+        // Empty body: fall back to the row's synthesized title.
+        r.body = String::new();
+        assert_eq!(thread_name(&r), "Foreman: Foreman cluster packet");
+        // Non-cluster kinds keep the `task-<id> <kind>` discipline.
+        assert_eq!(thread_name(&row(NOTIFY_ANSWER)), "task-42 awaiting_answer");
     }
 }
