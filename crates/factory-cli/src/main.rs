@@ -529,6 +529,10 @@ fn cmd_run(
     if let Err(reason) = schedulable(&load_settings(&registry_text), cfg) {
         die(reason);
     }
+    // YOLO mode (owner directive, [settings] yolo_mode): the interactive
+    // planning half skips its approval prompt and records the approval
+    // itself (actor "yolo"); the daemon's walk does the same for parked rows.
+    let yolo = load_settings(&registry_text).yolo_mode;
     let (gh, gh_credential) = resolve_gh(token_file);
     let (ssh_key, known_hosts) = ssh_paths(deploy_key, known_hosts);
     let prompts_dir = pick(
@@ -600,7 +604,7 @@ fn cmd_run(
         llm_endpoint: llm_endpoint(),
         gh_credential,
     };
-    let outcome = run_task(cfg, prompt, &mut deps, &mut io::stdout());
+    let outcome = run_task(cfg, prompt, yolo, &mut deps, &mut io::stdout());
     // Release the interactive lease whatever the outcome (14A v2).
     lease_stop.store(true, Ordering::Relaxed);
     let _ = deps.store.release(task_id, &lease_owner);
@@ -1247,6 +1251,14 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
     // The gate block needs each repo's required checks + reviewer roster;
     // loaded once, and an unregistered repo just skips those lines.
     let repos = load_registry(None);
+    // YOLO mode is an operator-visible daemon-wide gate (owner directive):
+    // say so when raised; silence is the default.
+    if load_settings(&read_registry_text(None)).yolo_mode {
+        let _ = writeln!(
+            out,
+            "[settings] yolo_mode = true — plans auto-approved by the daemon (actor \"yolo\"); security acks and human merge unchanged"
+        );
+    }
     // The effective-spec preview (11A §8) reads the same launch knobs the
     // flow gets: only the model endpoint. Task containers carry no
     // credential, so the preview needs no credential presence at all.
@@ -4230,6 +4242,46 @@ secrets = ["SPEC_REPO_TOKEN"]
             !text.contains("OVERHEAD-ALERT overhead: tier Tier3"),
             "ratio 1.0 stays under the ceiling: {text}"
         );
+        let _ = std::fs::remove_file(&reg_path);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+        }
+    }
+
+    #[test]
+    fn cmd_status_prints_yolo_line_when_enabled() {
+        // YOLO mode (owner directive) is an operator-visible daemon-wide
+        // gate: `factory status` says so when the registry raises it, and
+        // stays silent when it is off (the default).
+        let _env = env_guard();
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let pid = std::process::id();
+        let db_path = std::env::temp_dir().join(format!("factory-cli-yolo-test-{pid}-{n}.sqlite3"));
+        let reg_path = std::env::temp_dir().join(format!("factory-cli-yolo-test-{pid}-{n}.toml"));
+        let _ = std::fs::remove_file(&db_path);
+        std::fs::write(
+            &reg_path,
+            format!("{SPEC_REPO_TOML}\n[settings]\nself_modification = true\nyolo_mode = true\n"),
+        )
+        .expect("write fixture registry");
+        std::env::set_var("FACTORY_CONFIG", &reg_path);
+        let store = Store::open(&db_path).expect("open temp store");
+        store.create_task("probe", "specrepo").expect("create");
+        let mut buf = Vec::new();
+        cmd_status(Some(db_path.clone()), &mut buf);
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(
+            text.contains("yolo_mode = true"),
+            "yolo line missing: {text}"
+        );
+        // Off (no yolo key): no line at all.
+        std::fs::write(&reg_path, SPEC_REPO_TOML).expect("rewrite fixture");
+        let mut buf2 = Vec::new();
+        cmd_status(Some(db_path.clone()), &mut buf2);
+        let text2 = String::from_utf8(buf2).expect("utf8");
+        std::env::remove_var("FACTORY_CONFIG");
+        assert!(!text2.contains("yolo_mode"), "off means silent: {text2}");
         let _ = std::fs::remove_file(&reg_path);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));

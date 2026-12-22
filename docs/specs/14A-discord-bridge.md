@@ -46,6 +46,32 @@ message/thread IDs (`pending → sent`). Failures back off per row; a
 repo with no configured channel stays `pending` with a loud log —
 there is no fallback channel and no silent drop.
 
+Packet posts are SILENT embeds: no operator mention/ping. A ping shipped
+2026-12-16 morning (packets had sat unseen in #factory — tasks 60/61/63/64)
+and the owner turned it off the same day; packets are found by checking the
+channel, and the bridge logs a loud line per post failure (14A §3 drain).
+
+Packet bodies are decision-first and short (2026-12-16 redesign): the
+embed title is the decision (`Approve plan v63? …`, `Ack security? …`,
+`Escalated: task 46 — spend gate`, `Answer needed? Task 64: 2
+question(s)`), and the description is exactly two blocks —
+`**Problem:**` (one or two lines: what blocks and why) and
+`**Solution:**` (the available actions and their effects). No prompt
+dump, no full plan text, no repeated explainers: plan packets carry the
+plan subject, tier, scope patterns and declared protected patterns; the
+full plan stays in its row/PR record. Security packets roll triggers up
+by class and directory pattern (`protected path
+`crates/factory-core/**` ×3 file(s)`) instead of listing every file;
+secrets, findings and reviewer escalations stay individual lines.
+
+Packet posts also attach a generated SVG diagram (`diagram.svg`,
+referenced from the embed image field): scope-by-area bars for plans,
+trigger-class bars for security packets, and option/flow boxes for
+escalated and answer packets. The bridge builds the SVG from store
+data at post time (plan row, unacked triggers) and uploads it as a
+message attachment (hand-rolled multipart, no GitHub credential in the
+bridge); a packet without chartable data posts plain as before.
+
 Buttons by kind: plan → Approve/Reject; escalated → Resume/Abandon;
 security → Ack; answer → none (free text in thread). A crash between
 post and record can re-post once on restart (Discord has no
@@ -194,6 +220,17 @@ park threads.
   Re-scanning the same head refreshes the pending packet in place; a
   fully-acked head retires an unposted packet instead of posting it
   late. `escalated` packets carry the prompt and the human verbs.
+
+  Related (2026-12-16): a `SecurityFinding` escalation posts ONE packet
+  total — the aggregated security packet is the ack surface, and the
+  store funnel suppresses the generic `escalated` packet for that reason
+  while a security packet is live (`pending`/`sent`); `notify_security_scan`
+  additionally retires any still-pending escalated packet, so the rule
+  holds in either enqueue order. Other escalation reasons keep their
+  packet, as does a `SecurityFinding` whose security packet already
+  resolved (acked). Before this, every security episode posted two
+  threads for one decision (task 45: messages `1582598710079000597` +
+  `1582598712394522685`).
 
 ## 10. Non-goals
 

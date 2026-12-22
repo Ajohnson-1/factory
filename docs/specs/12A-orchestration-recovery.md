@@ -49,7 +49,7 @@ One line of operational semantics each; the state effect is exactly what `apply`
 | `AskPending { run_id }` | An agent needs human input; legal from `Planning`/`Implementing`/`PrOpen`/`ChecksAndReview`; parks in `AwaitingAnswer`, origin saved in `asked_from`. |
 | `Answered { actor }` | Human answered in terminal Q&A; returns to `asked_from` (missing origin ⇒ `TransitionError::MissingOrigin`). |
 | `PlanGenerated { plan_version_id, hash, tier }` | Planner emitted plan version vN; `Planning → AwaitingPlanApproval`; during `AwaitingPlanApproval` a new version replaces the stale pending one (scope-drift re-planning, 8A §4). |
-| `PlanApproved { plan_version_id, actor }` | Human approved `(id, hash)` binding; `AwaitingPlanApproval → Approved`. |
+| `PlanApproved { plan_version_id, actor }` | Human approved `(id, hash)` binding; `AwaitingPlanApproval → Approved`. With `[settings] yolo_mode = true` the daemon records it itself (actor `yolo` — YOLO note below). |
 | `PlanRejected { plan_version_id, actor }` | Human rejected the plan; `AwaitingPlanApproval → Rejected` (terminal). |
 | `ChangesRequested { plan_version_id }` | Human wants a revised plan; `AwaitingPlanApproval → Planning`. |
 | `WorktreeCreated { path }` | Worktree + task branch exist (idempotent creation, §7); `Approved` stays `Approved`. |
@@ -77,6 +77,16 @@ One line of operational semantics each; the state effect is exactly what `apply`
 
 Invalid combinations (e.g. `PlanApproved` while `Implementing`) return `TransitionError::Invalid` and are recorded
 as anomalies for `factory status`, never applied.
+
+**YOLO mode (owner directive, `config/repos.toml` `[settings] yolo_mode`, 2026-12-16).**
+When the flag is raised, plan approval is recorded by the daemon instead of a human:
+the worker's walk approves rows parked `AwaitingPlanApproval` (actor `yolo`, the same
+transactional path `factory approve` uses), and the interactive CLI skips its approval
+prompt. The `(id, hash)` binding, the approvals row, and the event log are unchanged —
+the audit trail simply names the mode. The flag is daemon-wide, off by default, and
+re-read every tick (no restart); `factory status` prints the raised flag. What does NOT
+change: security escalations still require a human ack (8A §5), merges stay human-only
+(13A §5), and planner questions still park `AwaitingAnswer`.
 
 A watched PR closed on GitHub without merging (`state: closed`, `merged_at: null`) is
 neither a merge nor an open PR: the watch parks the row `Escalated { reason: PrClosedUnmerged }`

@@ -105,16 +105,81 @@ impl<C: DiscordClient> Bridge<C> {
         }
         Ok(posted)
     }
+    /// SVG diagram for a packet post, when the kind carries chartable
+    /// data; None falls back to a plain embed post.
+    fn packet_diagram(&self, row: &NotificationRow) -> Option<String> {
+        use crate::diagram;
+        let color = crate::embed::color_for(&row.kind);
+        match row.kind.as_str() {
+            NOTIFY_PLAN => {
+                let plan_id = row.plan_version_id?;
+                let plans = self.store.plan_versions(row.task_id).ok()?;
+                let plan = plans.iter().find(|p| p.id == plan_id)?;
+                let subject = plan
+                    .body
+                    .lines()
+                    .find(|l| l.starts_with("# "))
+                    .map(|l| l[2..].trim().to_string())
+                    .filter(|t| !t.is_empty() && t != "Plan")
+                    .unwrap_or_else(|| {
+                        plan.body
+                            .lines()
+                            .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+                            .unwrap_or("")
+                            .trim()
+                            .to_string()
+                    });
+                Some(diagram::plan_diagram(
+                    &subject,
+                    &plan.tier,
+                    &plan.scope_paths,
+                    plan.protected_path_decls.len(),
+                    color,
+                ))
+            }
+            NOTIFY_SECURITY => {
+                let triggers = self.store.unacked_security_triggers(row.task_id).ok()?;
+                if triggers.is_empty() {
+                    None
+                } else {
+                    Some(diagram::security_diagram(&triggers, color))
+                }
+            }
+            NOTIFY_ESCALATED => {
+                let short = row.title.rsplit(" — ").next().unwrap_or("escalated").trim();
+                Some(diagram::escalated_diagram(short, color))
+            }
+            NOTIFY_ANSWER => {
+                let n = row
+                    .body
+                    .lines()
+                    .filter(|l| l.trim().chars().next().is_some_and(|c| c.is_ascii_digit()))
+                    .count();
+                if n == 0 {
+                    None
+                } else {
+                    Some(diagram::answer_diagram(n, color))
+                }
+            }
+            _ => None,
+        }
+    }
 
     async fn post_packet(
         &self,
         row: &NotificationRow,
         channel_id: &str,
     ) -> Result<(), BridgeError> {
-        let msg = self
-            .client
-            .post_message(channel_id, post_payload(row))
-            .await?;
+        let svg = self.packet_diagram(row);
+        let payload = post_payload(row, svg.is_some());
+        let msg = match &svg {
+            Some(bytes) => {
+                self.client
+                    .post_message_with_file(channel_id, payload, "diagram.svg", bytes.as_bytes())
+                    .await?
+            }
+            None => self.client.post_message(channel_id, payload).await?,
+        };
         let thread_id = self
             .client
             .create_thread(channel_id, &msg.id, &thread_name(row))
@@ -1131,6 +1196,25 @@ mod tests {
         assert!(sent[0].discord_thread_id.is_some());
         // Second drain: nothing pending.
         assert_eq!(bridge.drain_once().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn drain_security_packet_with_diagram_posts() {
+        let (store, _p) = temp_store("drain-sec-diagram");
+        let id = store.create_task("ship it", "discordmod").unwrap();
+        store
+            .raise_security_escalation(id, "aaa", "secret_in_diff:a", None)
+            .unwrap();
+        store
+            .raise_security_escalation(id, "aaa", "protected_path:crates/x.rs", None)
+            .unwrap();
+        store.notify_security_scan(id, "aaa").unwrap();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        assert_eq!(bridge.drain_once().await.unwrap(), 1);
+        let sent = store.sent_notifications().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].kind, NOTIFY_SECURITY);
+        assert!(sent[0].discord_thread_id.is_some());
     }
 
     #[tokio::test]

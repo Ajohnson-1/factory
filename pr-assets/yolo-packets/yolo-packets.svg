@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 430" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+  <defs>
+    <marker id="arr" markerWidth="9" markerHeight="9" refX="7" refY="3.5" orient="auto">
+      <path d="M0 0 L7 3.5 L0 7 z" fill="#8b949e"/>
+    </marker>
+    <marker id="arrg" markerWidth="9" markerHeight="9" refX="7" refY="3.5" orient="auto">
+      <path d="M0 0 L7 3.5 L0 7 z" fill="#3fb950"/>
+    </marker>
+  </defs>
+  <rect width="920" height="430" fill="#0d1117"/>
+  <text x="460" y="34" text-anchor="middle" fill="#e6edf3" font-size="19" font-weight="700">Task 69 — YOLO plan auto-approval + SILENT packet redesign</text>
+
+  <rect x="20" y="56" width="430" height="330" rx="10" fill="#161b22" stroke="#3fb950" stroke-width="1.5"/>
+  <text x="235" y="84" text-anchor="middle" fill="#3fb950" font-size="15" font-weight="700">YOLO mode — [settings] yolo_mode</text>
+
+  <rect x="48" y="104" width="374" height="40" rx="8" fill="#21262d" stroke="#8b949e"/>
+  <text x="235" y="129" text-anchor="middle" fill="#e6edf3" font-size="12.5">task parked: AwaitingPlanApproval</text>
+
+  <line x1="235" y1="144" x2="235" y2="166" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <rect x="48" y="168" width="374" height="40" rx="8" fill="#21262d" stroke="#8b949e"/>
+  <text x="235" y="193" text-anchor="middle" fill="#e6edf3" font-size="12.5">daemon walk reads settings every tick</text>
+
+  <line x1="150" y1="208" x2="150" y2="234" stroke="#3fb950" stroke-width="1.5" marker-end="url(#arrg)"/>
+  <line x1="330" y1="208" x2="330" y2="234" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="118" y="226" fill="#3fb950" font-size="11.5" font-weight="700">true</text>
+  <text x="338" y="226" fill="#8b949e" font-size="11.5">false</text>
+
+  <rect x="48" y="236" width="204" height="56" rx="8" fill="#21262d" stroke="#3fb950"/>
+  <text x="150" y="259" text-anchor="middle" fill="#e6edf3" font-size="12">store.approve_plan(task, "yolo")</text>
+  <text x="150" y="277" text-anchor="middle" fill="#8b949e" font-size="11">same tx path as factory approve</text>
+
+  <rect x="272" y="236" width="150" height="56" rx="8" fill="#21262d" stroke="#8b949e"/>
+  <text x="347" y="259" text-anchor="middle" fill="#e6edf3" font-size="12">human gate</text>
+  <text x="347" y="277" text-anchor="middle" fill="#8b949e" font-size="11">factory approve N</text>
+
+  <line x1="150" y1="292" x2="150" y2="314" stroke="#3fb950" stroke-width="1.5" marker-end="url(#arrg)"/>
+
+  <rect x="48" y="316" width="374" height="40" rx="8" fill="#21262d" stroke="#3fb950"/>
+  <text x="235" y="341" text-anchor="middle" fill="#e6edf3" font-size="12.5">Approved — no human per plan; CLI prompt skipped</text>
+
+  <text x="235" y="374" text-anchor="middle" fill="#8b949e" font-size="11.5">security acks + merges stay human (13A §5) · default off, kill switch = flip the key</text>
+
+  <rect x="470" y="56" width="430" height="330" rx="10" fill="#161b22" stroke="#58a6ff" stroke-width="1.5"/>
+  <text x="685" y="84" text-anchor="middle" fill="#58a6ff" font-size="15" font-weight="700">Discord packets — 14A §3</text>
+
+  <rect x="498" y="104" width="374" height="40" rx="8" fill="#21262d" stroke="#8b949e"/>
+  <text x="685" y="122" text-anchor="middle" fill="#e6edf3" font-size="12">plan · answer · escalated · security · cluster · pr_confirm</text>
+  <text x="685" y="138" text-anchor="middle" fill="#8b949e" font-size="11">one shared payload shape (post_payload)</text>
+
+  <line x1="685" y1="144" x2="685" y2="166" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <rect x="498" y="168" width="374" height="40" rx="8" fill="#21262d" stroke="#58a6ff"/>
+  <text x="685" y="193" text-anchor="middle" fill="#e6edf3" font-size="12.5">SILENT embed — no operator ping (owner directive)</text>
+
+  <line x1="685" y1="208" x2="685" y2="230" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <rect x="498" y="232" width="374" height="40" rx="8" fill="#21262d" stroke="#8b949e"/>
+  <text x="685" y="250" text-anchor="middle" fill="#e6edf3" font-size="12">diagram.svg attached (diagram.rs) · decision-first subjects</text>
+  <text x="685" y="266" text-anchor="middle" fill="#8b949e" font-size="11">answer packets enriched: title + body</text>
+
+  <line x1="685" y1="272" x2="685" y2="294" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <rect x="498" y="296" width="374" height="40" rx="8" fill="#21262d" stroke="#8b949e"/>
+  <text x="685" y="321" text-anchor="middle" fill="#e6edf3" font-size="12.5">one security packet per episode (rollup + retire stragglers)</text>
+
+  <text x="685" y="366" text-anchor="middle" fill="#8b949e" font-size="11.5">packets found by checking the channel, not by notification</text>
+
+  <text x="460" y="412" text-anchor="middle" fill="#8b949e" font-size="11.5">gates unchanged: scope / protected-path / secret / §9 visual · config/repos.toml ships yolo_mode = true (owner directive)</text>
+</svg>

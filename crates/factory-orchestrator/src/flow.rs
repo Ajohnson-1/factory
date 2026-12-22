@@ -245,6 +245,26 @@ pub fn confirm(
     }
 }
 
+/// YOLO mode (owner directive, `[settings] yolo_mode`): record plan
+/// approval without the human gate — the same transactional path
+/// `factory approve` uses (approvals row + `PlanApproved` under the
+/// canonical key), actor "yolo" so the audit trail names the mode.
+/// False = nothing was pending (already approved / no plan row).
+pub(crate) fn yolo_approve(
+    store: &Store,
+    task_id: u64,
+    out: &mut impl Write,
+) -> Result<bool, FlowError> {
+    if !store.approve_plan(task_id, "yolo")? {
+        return Ok(false);
+    }
+    writeln!(
+        out,
+        "yolo mode: plan auto-approved (actor yolo) — no human gate"
+    )?;
+    Ok(true)
+}
+
 /// Planner tier string → `RiskTier`. Unknown strings are a failed launch,
 /// not a default: silently downgrading a tier-3 plan to tier 2 would erase
 /// the escalation policy the tier exists to enforce.
@@ -1371,6 +1391,7 @@ pub(crate) fn run_checks(
 pub fn run_task(
     cfg: &RepoConfig,
     prompt: &str,
+    yolo: bool,
     deps: &mut Deps,
     out: &mut impl Write,
 ) -> Result<RunOutcome, FlowError> {
@@ -1397,6 +1418,7 @@ pub fn run_task(
     let outcome = match plan_and_approve(
         cfg,
         prompt,
+        yolo,
         omp,
         store,
         prompts_dir,
@@ -3482,6 +3504,7 @@ pub fn planner_once(
 fn plan_and_approve(
     cfg: &RepoConfig,
     prompt: &str,
+    yolo: bool,
     omp: &mut OmpAdapter,
     store: &Store,
     prompts_dir: &Path,
@@ -3571,7 +3594,13 @@ fn plan_and_approve(
                     .map(|(i, q)| format!("{}. {q}", i + 1))
                     .collect::<Vec<_>>()
                     .join("\n");
-                let _ = store.enrich_answer_packet(rec.task_id, &questions_body);
+                let packet_title = format!(
+                    "Answer needed? Task {}: {} question(s)",
+                    rec.task_id,
+                    questions.len()
+                );
+                let packet_body = format!("**Problem:** Planner needs {} answer(s) before it can plan.\n{questions_body}\n**Solution:** Reply in this thread (one answer per question); the daemon re-plans with them.", questions.len());
+                let _ = store.enrich_answer_packet(rec.task_id, &packet_title, &packet_body);
                 let answers = collect_answers(&questions, input, out)?;
                 for (q, a) in questions.iter().zip(answers) {
                     transcript.push((q.clone(), a));
@@ -3624,6 +3653,19 @@ fn plan_and_approve(
                     "\n----- plan v{version} (tier {tier:?}, hash `{hash}`) -----\n{}",
                     display_stripped(&body)
                 )?;
+                // YOLO mode (owner directive): skip the human approval
+                // prompt and record the approval here — the same
+                // transactional path, actor "yolo" (8A §4 binding intact:
+                // the approval still binds to this exact plan version).
+                if yolo {
+                    if !yolo_approve(store, rec.task_id, out)? {
+                        return Err(FlowError::Plan(format!(
+                            "task {}: plan v{plan_id} left pending before yolo approval",
+                            rec.task_id
+                        )));
+                    }
+                    return Ok(ApprovalPhase::Approved(ApprovedPlan { hash }));
+                }
                 match approval_loop(input, out)? {
                     Approval::Approve => {
                         // The same transactional path `factory approve`
@@ -4243,6 +4285,68 @@ mod tests {
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn yolo_approve_records_actor_yolo_and_noops_when_nothing_pending() {
+        // YOLO mode (owner directive): the same transactional approval
+        // `factory approve` uses, but the actor is "yolo" so the audit
+        // trail names the mode; a second call with nothing pending is a
+        // no-op, never a second event.
+        let (store, db_path) = temp_store("yolo-approve");
+        let id = store.create_task("ship it", "r").expect("create");
+        store
+            .record(
+                id,
+                &TaskEvent::PlanningStarted {
+                    run_id: "r1".into(),
+                },
+                "planning_started:r1",
+            )
+            .expect("planning");
+        let plan_id = store
+            .insert_plan_version(
+                id,
+                "h1",
+                "# Do the thing",
+                RiskTier::Tier2,
+                &["src/**".into()],
+                &["tests pass".into()],
+                &[],
+            )
+            .expect("plan");
+        store
+            .record(
+                id,
+                &TaskEvent::PlanGenerated {
+                    plan_version_id: plan_id,
+                    hash: "h1".into(),
+                    tier: RiskTier::Tier2,
+                },
+                &format!("plan_generated:{id}:{plan_id}"),
+            )
+            .expect("generated");
+        assert_eq!(
+            store.project(id).expect("p").state,
+            TaskState::AwaitingPlanApproval
+        );
+        let mut out = Vec::new();
+        assert!(yolo_approve(&store, id, &mut out).expect("approve"));
+        assert_eq!(store.project(id).expect("p").state, TaskState::Approved);
+        let log = String::from_utf8(out).expect("utf8");
+        assert!(log.contains("yolo"), "approval named the mode: {log}");
+        assert!(
+            store.replay(id).expect("replay").iter().any(
+                |r| matches!(&r.event, TaskEvent::PlanApproved { actor, .. } if actor == "yolo")
+            ),
+            "approval row carries actor yolo"
+        );
+        let mut out2 = Vec::new();
+        assert!(
+            !yolo_approve(&store, id, &mut out2).expect("noop"),
+            "nothing pending"
+        );
+        clean(&db_path);
     }
 
     /// Walk a fresh row to `Implementing` through the store (the same

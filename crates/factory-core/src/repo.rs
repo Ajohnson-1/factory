@@ -457,6 +457,15 @@ pub struct Settings {
     /// [`DEFAULT_PR_CAP`], keeping pre-cap registries byte-compatible.
     #[serde(default)]
     pub pr_cap: Option<u64>,
+    /// YOLO plan auto-approval (owner directive 2026-12-16): when true,
+    /// the daemon records plan approval itself (actor "yolo") for every
+    /// task parked AwaitingPlanApproval, and the interactive CLI skips
+    /// its approval prompt — no human per plan. Security escalations
+    /// still require a human ack, and merges stay human (13A §5).
+    /// `#[serde(default)]` IS permitted: absence removes nothing — off
+    /// is the default, and a malformed table reads off (strict read).
+    #[serde(default)]
+    pub yolo_mode: bool,
 }
 
 /// The claim cap per tick when the registry omits `max_parallel_tasks`
@@ -536,6 +545,7 @@ pub fn load_settings(text: &str) -> Settings {
             self_modification: false,
             max_parallel_tasks: None,
             pr_cap: None,
+            yolo_mode: false,
         })
 }
 
@@ -887,6 +897,7 @@ secrets = ["DISCORD_BOT_TOKEN", "DISCORD_LOGIN_CLIENT_SECRET", "PROVIDER_OPENAI_
             self_modification: false,
             max_parallel_tasks: None,
             pr_cap: None,
+            yolo_mode: false,
         };
         assert!(schedulable(&closed, cfg).is_err());
         assert!(schedulable(&closed, dm).is_ok());
@@ -1184,6 +1195,27 @@ secrets = ["DISCORD_BOT_TOKEN", "DISCORD_LOGIN_CLIENT_SECRET", "PROVIDER_OPENAI_
     }
 
     #[test]
+    fn yolo_mode_defaults_off_parses_true_and_rejects_typos() {
+        // YOLO plan auto-approval (owner directive): absence is OFF — the
+        // same "absence is never permission" semantics as the
+        // self-modification gate; only an explicit true turns it on, and a
+        // wrong-typed or typo'd key reads off (the strict table fails the
+        // whole read, and the read answers every gate closed).
+        assert!(!load_settings("[settings]\nself_modification = true\n").yolo_mode);
+        assert!(
+            load_settings("[settings]\nself_modification = true\nyolo_mode = true\n").yolo_mode
+        );
+        assert!(
+            !load_settings("[settings]\nself_modification = true\nyolo_mode = \"yes\"\n").yolo_mode,
+            "wrong type reads off"
+        );
+        assert!(
+            !load_settings("[settings]\nself_modification = true\nyolo = true\n").yolo_mode,
+            "typo'd key reads off"
+        );
+    }
+
+    #[test]
     fn max_parallel_tasks_defaults_to_one_and_parses_explicit() {
         // Absence is the conservative cap (C5): the getter answers 1; a
         // present key is the cap itself. A malformed `[settings]` still
@@ -1228,11 +1260,13 @@ secrets = ["DISCORD_BOT_TOKEN", "DISCORD_LOGIN_CLIENT_SECRET", "PROVIDER_OPENAI_
             self_modification: false,
             max_parallel_tasks: None,
             pr_cap: None,
+            yolo_mode: false,
         };
         let open = Settings {
             self_modification: true,
             max_parallel_tasks: None,
             pr_cap: None,
+            yolo_mode: false,
         };
         let mut cfg = example();
         // Non-factory repos schedule regardless of the gate.

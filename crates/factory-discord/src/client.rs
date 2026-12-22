@@ -24,6 +24,19 @@ pub trait DiscordClient {
         payload: Value,
     ) -> Result<PostedMessage, BridgeError>;
 
+    /// Post a message with a file attachment (the packet diagram). The
+    /// default ignores the file so test fakes need no change; RestClient
+    /// uploads multipart with the embed referencing the attachment.
+    async fn post_message_with_file(
+        &self,
+        channel_id: &str,
+        payload: Value,
+        _filename: &str,
+        _bytes: &[u8],
+    ) -> Result<PostedMessage, BridgeError> {
+        self.post_message(channel_id, payload).await
+    }
+
     /// Create a (public) thread on a message; returns the thread id.
     async fn create_thread(
         &self,
@@ -107,6 +120,54 @@ impl RestClient {
         }
         serde_json::from_str(&text).map_err(|e| BridgeError::Discord(format!("{path}: {e}")))
     }
+
+    /// Multipart POST (Discord file uploads): payload_json plus
+    /// files[0]. Hand-rolled boundary (diagram bytes are ours and
+    /// cannot contain it) so no extra reqwest feature is needed.
+    async fn request_multipart(
+        &self,
+        path: &str,
+        payload: Value,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<Value, BridgeError> {
+        const BOUNDARY: &str = "factoryboundary42";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n{}\r\n--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"{}\"\r\nContent-Type: image/svg+xml\r\n\r\n",
+                payload,
+                filename
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+        let resp = self
+            .http
+            .request(reqwest::Method::POST, format!("{API_BASE}{path}"))
+            .header("Authorization", authorization_value(&self.token))
+            .header(
+                "Content-Type",
+                format!("multipart/form-data; boundary={BOUNDARY}"),
+            )
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| BridgeError::Discord(format!("{path}: {e}")))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(BridgeError::Discord(format!(
+                "{path}: HTTP {status}: {}",
+                truncate(&text, 400)
+            )));
+        }
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&text).map_err(|e| BridgeError::Discord(format!("{path}: {e}")))
+    }
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -134,6 +195,30 @@ impl DiscordClient for RestClient {
         if id.is_empty() {
             return Err(BridgeError::Discord(
                 "post_message: response carried no id".into(),
+            ));
+        }
+        Ok(PostedMessage { id })
+    }
+
+    async fn post_message_with_file(
+        &self,
+        channel_id: &str,
+        payload: Value,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<PostedMessage, BridgeError> {
+        let v = self
+            .request_multipart(
+                &format!("/channels/{channel_id}/messages"),
+                payload,
+                filename,
+                bytes,
+            )
+            .await?;
+        let id = v["id"].as_str().unwrap_or_default().to_string();
+        if id.is_empty() {
+            return Err(BridgeError::Discord(
+                "post_message_with_file: response carried no id".into(),
             ));
         }
         Ok(PostedMessage { id })

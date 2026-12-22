@@ -1106,6 +1106,11 @@ fn seed_settings_from_rows(conn: &rusqlite::Connection) -> Result<RegistrySettin
         // daemon reads it from the baked registry (worker's throttle);
         // the boot-snapshot view omits it until the store models it.
         pr_cap: None,
+        // yolo_mode (owner directive 2026-12-16) is likewise not a
+        // settings-store key yet: the daemon re-reads the baked registry
+        // every tick; the boot-snapshot view omits it until the store
+        // models it (same candidate follow-up as pr_cap).
+        yolo_mode: false,
     })
 }
 
