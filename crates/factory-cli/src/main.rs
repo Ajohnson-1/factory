@@ -20,7 +20,7 @@ use factory_core::event::{Recorded, TaskEvent};
 use factory_core::finding::FindingClass;
 use factory_core::repo::{
     find, load_settings, parse_registry, schedulable, DeployCfg, RepoConfig,
-    DEFAULT_OUTCOME_WATCH_DAYS, DEFAULT_VERIFICATION_OVERHEAD_RATIO_MAX,
+    DEFAULT_OUTCOME_WATCH_DAYS,
 };
 use factory_core::state::TaskState;
 use factory_deploy::config::{expand_tilde, ConfigError, Driver};
@@ -178,6 +178,25 @@ enum Command {
     },
     /// Run the orchestrator worker loop (what the daemon container runs).
     Daemon,
+    /// Web interface (docs/web-ui.md): dashboards, task actions, settings —
+    /// compose-network-internal port 4380 behind Caddy; no published port.
+    Web {
+        /// Listen port (default 4380).
+        #[arg(long, default_value_t = factory_web::DEFAULT_PORT)]
+        port: u16,
+        /// Repo registry TOML (the board's gate fields + settings seed;
+        /// same `pick` ladder as `run --config`).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Role prompt directory (settings seed source; same ladder as
+        /// `run --prompts-dir`).
+        #[arg(long)]
+        prompts_dir: Option<PathBuf>,
+        /// Checkout whose eval/judge-report-*.tsv feed the judge block
+        /// (read-only; the compose service mounts the factory checkout ro).
+        #[arg(long)]
+        checkout: Option<PathBuf>,
+    },
     /// Run the Discord bridge (docs/specs/14A): the sidecar service that
     /// posts park packets to per-repo channels and turns allowlisted
     /// thread replies/buttons back into store events. Config defaults to
@@ -1217,6 +1236,16 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
             }
         }
     }
+    // The four aggregate blocks — M5 P2 outcome, M6 weekly merge, A2 drift,
+    // A8 overhead — come from the shared StatusAggregate: the same source
+    // the web dashboard serves (AC: "same numbers as factory status"), so
+    // the lines below and the UI can never drift apart. The resolution rules
+    // (watched-days consensus, knob-consensus overhead threshold, the
+    // 3*7/7 target) live in factory_store::metrics, verbatim.
+    let agg = match factory_store::metrics::StatusAggregate::compute(&store, &rows, &repos, now) {
+        Ok(a) => a,
+        Err(e) => die(format!("cannot read status aggregate: {e}")),
+    };
     // The M5 P2 outcome aggregate, one line under the task table: how many
     // merged tasks the outcome observer marked regressed. The watch window
     // is the registry's `outcome_watch_days` when every repo agrees (via
@@ -1252,18 +1281,13 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
     // judged on — read from `Merged` event timestamps (`merged_counts_since`),
     // the same timestamped fact the outcome watcher already walks. Printed
     // even at zero: a target with no line printed is a target nobody checked.
-    let merged_window_days: i64 = 7;
-    let since =
-        now - chrono::TimeDelta::try_days(merged_window_days).expect("a whole-number window");
-    let merged_week = match store.merged_counts_since(since) {
-        Ok(m) => m,
-        Err(e) => die(format!("cannot read merged counts: {e}")),
-    };
-    let merged_total: usize = merged_week.iter().map(|(_, n)| n).sum();
-    let per_repo = if merged_week.is_empty() {
+    let merged_window_days = agg.merged.window_days;
+    let merged_total = agg.merged.total;
+    let per_repo = if agg.merged.per_repo.is_empty() {
         "no merges in the window".to_string()
     } else {
-        merged_week
+        agg.merged
+            .per_repo
             .iter()
             .map(|(repo, n)| format!("{repo} {n}"))
             .collect::<Vec<_>>()
@@ -1274,7 +1298,7 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
     // line claiming a week it had not measured, and the target still said
     // "/week" beside an N-day count. 7 days scales the published target exactly,
     // so the shipped wording is unchanged and no future window can lie.
-    let target_in_window = 3 * merged_window_days / 7;
+    let target_in_window = agg.merged.target_in_window;
     let _ = writeln!(
         out,
         "merged {merged_window_days}d: {merged_total} ({per_repo}) — the M6 throughput target is ≥ {target_in_window} per {merged_window_days} days from `Merged` event timestamps"
@@ -1283,18 +1307,13 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
     // planner-quality lever — each drifted task is a re-plan cycle the
     // scope gate at `approve` could have tightened away; `approve` is the
     // actuator named on the line).
-    let drift = match store.drift_stats() {
-        Ok(d) => d,
-        Err(e) => die(format!("cannot read drift stats: {e}")),
-    };
-    for (repo, drifted, total) in drift {
-        if total == 0 {
+    for (repo, drifted, total) in &agg.drift {
+        if *total == 0 {
             continue;
         }
         let _ = writeln!(
             out,
-            "drift: {drifted}/{total} tasks in {repo} drifted \
-             (planner lever: approve tightens scope)"
+            "drift: {drifted}/{total} tasks in {repo} drifted (planner lever: approve tightens scope)"
         );
     }
     // A8: per-tier verification-overhead ratio (review + planner + pr-agent
@@ -1305,34 +1324,21 @@ fn cmd_status_at(db: Option<PathBuf>, now: chrono::DateTime<Utc>, out: &mut impl
     // line): one distinct knob value among the repos hosting this tier's
     // tasks is that tier's threshold; absent or disagreeing knobs, the
     // shipped default constant — one global line cannot carry conflicting
-    // knobs (same rule as `watched_days` above).
-    let overhead = match store.overhead_stats() {
-        Ok(o) => o,
-        Err(e) => die(format!("cannot read overhead stats: {e}")),
-    };
-    for (tier, verification, implementation) in overhead {
-        if implementation == 0 {
+    // knobs (same rule as `watched_days` above). The consensus resolution
+    // and the OVERHEAD-ALERT flag live in the aggregate.
+    for row in &agg.overhead {
+        if row.implementation == 0 {
             continue;
         }
-        let max = {
-            let knobs: Vec<f64> = rows
-                .iter()
-                .filter(|r| r.tier.as_deref() == Some(tier.as_str()))
-                .filter_map(|r| {
-                    find(&repos, &r.repo).and_then(|c| c.verification_overhead_ratio_max)
-                })
-                .collect();
-            match knobs.first().copied() {
-                Some(x) if knobs.iter().all(|k| *k == x) => x,
-                _ => DEFAULT_VERIFICATION_OVERHEAD_RATIO_MAX,
-            }
-        };
-        let ratio = verification as f64 / implementation as f64;
-        let alert = if ratio > max { "OVERHEAD-ALERT " } else { "" };
+        let alert = if row.alert { "OVERHEAD-ALERT " } else { "" };
         let _ = writeln!(
             out,
-            "{alert}overhead: tier {tier} {verification}/{implementation} tokens \
-             (ratio {ratio:.1}, threshold {max} in config/repos.toml)"
+            "{alert}overhead: tier {tier} {verification}/{implementation} tokens (ratio {ratio:.1}, threshold {max} in config/repos.toml)",
+            tier = row.tier,
+            verification = row.verification,
+            implementation = row.implementation,
+            ratio = row.ratio,
+            max = row.threshold,
         );
     }
     // P2.8: the agent-readiness lines, one per registered repo — the
@@ -2115,10 +2121,34 @@ fn reap_worktree(store: &Store, task: u64, repos: &[RepoConfig]) {
 }
 
 fn cmd_daemon(db: Option<PathBuf>) {
+    let store = open_store(db);
+    // Web UI boot overlay (Q3): saved env overrides ride the process env
+    // BEFORE anything reads it (the PrAgentCfg / llm_endpoint / worker_dir
+    // ladders), then the settings baseline seeds from the baked
+    // registry/prompts, the pending DB values overlay onto them, the
+    // EFFECTIVE registry/prompts materialize back into the container-local
+    // baked paths (atomically, and only when overrides exist), and the boot
+    // snapshot records what loaded. The per-tick `[settings]` re-read and
+    // every `read_prompt_file` then see effective values with zero
+    // orchestrator changes; a `docker compose restart` re-materializes from
+    // the DB (idempotent merge). Host-side `docker cp` registry edits are
+    // superseded by the DB overlay at the next restart — that is Q3's
+    // intent: the toml is the bootstrap seed only.
+    match factory_store::settings::apply_env_overrides(&store) {
+        Ok(names) if !names.is_empty() => eprintln!(
+            "factory daemon: applied saved env override(s): {}",
+            names.join(", ")
+        ),
+        Ok(_) => {}
+        Err(e) => die(format!("settings env overrides: {e}")),
+    }
+    // Overlay/seed failure on an existing DB dies loudly (consistent with
+    // `load_registry`); an empty store with no overrides behaves exactly as
+    // before (the baked files are never rewritten).
+    daemon_settings_overlay(&store).unwrap_or_else(|e| die(format!("settings overlay: {e}")));
     let repos = load_registry(None);
     let (gh, _credential) = resolve_gh(None);
     let (ssh_key, known_hosts) = ssh_paths(None, None);
-    let store = open_store(db);
     let worker = match Worker::new(repos, store, gh, ssh_key, known_hosts) {
         Ok(w) => w,
         Err(e) => die(format!("worker: {e}")),
@@ -2132,6 +2162,154 @@ fn cmd_daemon(db: Option<PathBuf>) {
         Ok(DaemonExit::RestartRequested) => std::process::exit(DAEMON_RESTART_EXIT),
         Ok(DaemonExit::Stopped) => {}
         Err(e) => die(format!("worker: {e}")),
+    }
+}
+
+/// The prompts-dir ladder for the settings materialization: the worker's
+/// `worker_dir` ladder mirrored exactly (flag/env knob, then first existing
+/// candidate, then the stated default) — the worker reads the same paths, so
+/// the materialized bytes are the bytes the worker consumes.
+fn settings_prompts_dir(explicit: Option<PathBuf>) -> PathBuf {
+    pick(
+        explicit,
+        "FACTORY_PROMPTS_DIR",
+        &["/opt/factory/prompts", "prompts"],
+    )
+}
+
+/// The prompt seed set: every `*.md` under the prompts dir except
+/// README.md — the five `AgentRole::prompt_file` roles plus `qa.md`. A
+/// missing dir seeds nothing (not an error).
+fn read_prompt_seed(prompts_dir: &Path) -> Result<BTreeMap<String, String>, String> {
+    let mut files = BTreeMap::new();
+    let rd = match std::fs::read_dir(prompts_dir) {
+        Ok(rd) => rd,
+        Err(_) => return Ok(files),
+    };
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("prompts dir {}: {e}", prompts_dir.display()))?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if stem == "README" {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("prompt {}: {e}", path.display()))?;
+        files.insert(stem.to_string(), text);
+    }
+    Ok(files)
+}
+
+/// Atomic write: temp file beside the target + rename — a crash mid-write
+/// never leaves a half registry/prompts file at a baked path.
+fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
+    let tmp = PathBuf::from(format!("{}.{}.tmp", path.display(), std::process::id()));
+    std::fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename {} -> {}: {e}", tmp.display(), path.display())
+    })
+}
+
+/// The daemon boot settings step (web UI plan Q3), split from `cmd_daemon`
+/// so a test can drive it over temp-dir seed files. See `cmd_daemon` for the
+/// failure semantics.
+fn daemon_settings_overlay(store: &Store) -> Result<(), String> {
+    daemon_settings_overlay_at(store, &registry_path(None), &settings_prompts_dir(None))
+}
+
+fn daemon_settings_overlay_at(
+    store: &Store,
+    registry: &Path,
+    prompts_dir: &Path,
+) -> Result<(), String> {
+    let registry_text = std::fs::read_to_string(registry)
+        .map_err(|e| format!("cannot read registry {}: {e}", registry.display()))?;
+    let prompt_files = read_prompt_seed(prompts_dir)?;
+    factory_store::settings::seed_if_empty(store, &registry_text, &prompt_files)
+        .map_err(|e| format!("settings seed: {e}"))?;
+    let mut repos = parse_registry(&registry_text).map_err(|e| format!("registry parse: {e}"))?;
+    let mut settings_doc = load_settings(&registry_text);
+    let mut prompts = prompt_files;
+    let effective =
+        factory_store::settings::overlay(store, &mut repos, &mut settings_doc, &mut prompts)
+            .map_err(|e| format!("settings overlay: {e}"))?;
+    // Materialize ONLY when overrides exist: an empty store (or env/prompt-
+    // only rows) leaves the baked files byte-identical — they are never
+    // rewritten, so "seed only == baked file" holds trivially.
+    if factory_store::settings::has_document_overrides(store)
+        .map_err(|e| format!("settings overrides: {e}"))?
+    {
+        let text = factory_store::settings::materialize_registry_text(
+            &effective.repos,
+            &effective.settings,
+        )
+        .map_err(|e| format!("materialize registry: {e}"))?;
+        atomic_write(registry, &text)?;
+    }
+    if factory_store::settings::has_prompt_overrides(store)
+        .map_err(|e| format!("settings overrides: {e}"))?
+    {
+        for row in effective
+            .pending
+            .iter()
+            .filter(|p| p.category == factory_store::settings::CAT_PROMPT)
+        {
+            let text = effective
+                .prompts
+                .get(&row.key)
+                .cloned()
+                .ok_or_else(|| format!("prompt {} missing from the effective set", row.key))?;
+            atomic_write(&prompts_dir.join(format!("{}.md", row.key)), &text)?;
+        }
+    }
+    factory_store::settings::record_boot_snapshot(store, &effective)
+        .map_err(|e| format!("boot snapshot: {e}"))?;
+    Ok(())
+}
+
+/// `factory web` (docs/web-ui.md): the web interface — dashboards, task
+/// actions, settings editing — one Rust HTTP service off the same image.
+/// Compose-network-internal port 4380 only (Q9: no published port by
+/// construction); Caddy is the only entry point (Q4). The service reads and
+/// writes the shared SQLite volume through factory-store transactions and
+/// NEVER writes config/repos.toml, prompts/, or compose.yaml on the host
+/// (Q3): settings are DB-persisted, the daemon materializes them at boot.
+fn cmd_web(
+    db: Option<PathBuf>,
+    port: u16,
+    config: Option<PathBuf>,
+    prompts_dir: Option<PathBuf>,
+    checkout: Option<PathBuf>,
+) {
+    let store = open_store(db);
+    // Seed the settings baseline when the store is empty: the web may boot
+    // before the daemon's first boot, and `seed_if_empty` is
+    // transaction-guarded (one winner). An unreadable registry ladder skips
+    // the seed — the UI degrades to "no baseline" rather than dying.
+    match std::fs::read_to_string(registry_path(config.clone())) {
+        Ok(registry_text) => {
+            let prompts = read_prompt_seed(&settings_prompts_dir(prompts_dir)).unwrap_or_default();
+            if let Err(e) = factory_store::settings::seed_if_empty(&store, &registry_text, &prompts)
+            {
+                eprintln!("factory web: settings seed skipped: {e}");
+            }
+        }
+        Err(e) => eprintln!("factory web: settings seed skipped (registry unreadable): {e}"),
+    }
+    let checkout = pick(checkout, "FACTORY_CHECKOUT", &["/root/factory", "factory"]);
+    if let Err(e) = factory_web::serve(factory_web::Config {
+        store,
+        port,
+        config,
+        checkout,
+    }) {
+        die(format!("web: {e}"));
     }
 }
 
@@ -2516,6 +2694,12 @@ fn main() {
         Command::Followup { task, config } => cmd_followup(cli.db, task, config, &mut io::stdout()),
         Command::Cleanup { build_cache } => cmd_cleanup(cli.db, build_cache),
         Command::Daemon => cmd_daemon(cli.db),
+        Command::Web {
+            port,
+            config,
+            prompts_dir,
+            checkout,
+        } => cmd_web(cli.db, port, config, prompts_dir, checkout),
         Command::DiscordBridge { config } => cmd_discord_bridge(cli.db, config),
         Command::Deploy {
             repo,
@@ -4530,6 +4714,70 @@ secrets = ["SPEC_REPO_TOKEN"]
         ] {
             std::env::remove_var(k);
         }
+    }
+
+    /// Daemon boot overlay (web UI plan Q3, AC2): an EMPTY store leaves the
+    /// baked registry/prompts byte-identical (they are never rewritten
+    /// without overrides) and records the boot snapshot; a SAVED override
+    /// materializes the effective registry back into the seed path (the
+    /// override present, the document still parses) and the snapshot
+    /// reflects it. Files outside the temp dirs are never touched — the
+    /// step only ever writes the two paths it is given.
+    #[test]
+    fn daemon_boot_overlay_materializes_effective_and_preserves_seed() {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("factory-cli-overlay-{pid}-{n}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("prompts")).unwrap();
+        let registry = dir.join("repos.toml");
+        let seed_text = SPEC_REPO_TOML.to_string();
+        std::fs::write(&registry, &seed_text).unwrap();
+        std::fs::write(dir.join("prompts").join("planner.md"), "seed planner").unwrap();
+        let db_path = dir.join("factory.sqlite3");
+        let store = Store::open(&db_path).expect("open temp store");
+
+        // Empty store: files byte-identical, snapshot recorded.
+        daemon_settings_overlay_at(&store, &registry, &dir.join("prompts")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&registry).unwrap(),
+            seed_text,
+            "an empty store leaves the baked registry byte-identical"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("prompts").join("planner.md")).unwrap(),
+            "seed planner",
+            "an empty store leaves the baked prompts byte-identical"
+        );
+        assert!(
+            factory_store::settings::boot_snapshot(&store)
+                .unwrap()
+                .is_some(),
+            "the boot snapshot records even with no overrides"
+        );
+
+        // Saved override: the effective registry materializes (override
+        // present, document still parses); the snapshot reflects it.
+        factory_store::settings::save(
+            &store,
+            factory_store::settings::CAT_GLOBAL,
+            "max_parallel_tasks",
+            "7",
+            "operator",
+        )
+        .unwrap();
+        daemon_settings_overlay_at(&store, &registry, &dir.join("prompts")).unwrap();
+        let materialized = std::fs::read_to_string(&registry).unwrap();
+        assert_ne!(materialized, seed_text, "the override rewrites the file");
+        assert_eq!(load_settings(&materialized).max_parallel_tasks(), 7);
+        assert!(parse_registry(&materialized).is_ok());
+        let snap = factory_store::settings::boot_snapshot(&store)
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap.payload.settings.max_parallel_tasks(), 7);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Two-repo follow-up fixture: `followrepo` (schedulable) and

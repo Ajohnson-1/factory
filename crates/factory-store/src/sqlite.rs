@@ -210,6 +210,38 @@ CREATE TABLE IF NOT EXISTS task_answers (
     at         TEXT    NOT NULL
 );";
 
+/// Web UI settings store (plans/web-ui-spec-2026-12-16 Q2/Q3): the seed
+/// baseline, the pending desired state, the audit trail, and the daemon's
+/// boot snapshot (crate::settings owns the semantics; the tables are
+/// additive like every other schema here). `settings_effective` is the
+/// single latest row (`slot = 1`): what the daemon actually loaded at boot,
+/// the honest "effective" source for the UI.
+const DDL_SETTINGS: &str = "
+CREATE TABLE IF NOT EXISTS settings_seed (
+    category TEXT    NOT NULL,
+    key      TEXT    NOT NULL,
+    value    TEXT    NOT NULL,
+    PRIMARY KEY (category, key));
+CREATE TABLE IF NOT EXISTS settings_values (
+    category   TEXT    NOT NULL,
+    key        TEXT    NOT NULL,
+    value      TEXT    NOT NULL,
+    updated_at TEXT    NOT NULL,
+    updated_by TEXT    NOT NULL,
+    PRIMARY KEY (category, key));
+CREATE TABLE IF NOT EXISTS settings_audit (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    at        TEXT    NOT NULL,
+    actor     TEXT    NOT NULL,
+    category  TEXT    NOT NULL,
+    key       TEXT    NOT NULL,
+    old_value TEXT,
+    new_value TEXT);
+CREATE TABLE IF NOT EXISTS settings_effective (
+    slot         INTEGER PRIMARY KEY CHECK (slot = 1),
+    applied_at   TEXT    NOT NULL,
+    payload_json TEXT    NOT NULL);";
+
 /// Columns added to the M2 `tasks` shape (M3 budget markers, then the
 /// outcome-follow-up `priority` / `origin_task_id`). Fresh DBs get them
 /// from `DDL_TASKS`; production DBs (created before this change) get them
@@ -447,7 +479,7 @@ impl Store {
              PRAGMA busy_timeout=5000;",
         )?;
         conn.execute_batch(&format!(
-"{DDL_TASKS}{DDL_TASK_EVENTS}{DDL_PLAN_VERSIONS}{DDL_APPROVALS}{DDL_AGENT_RUNS}{DDL_ESCALATIONS}{DDL_DAEMON_CONTROL}{DDL_CHECK_STATES}{DDL_CRITERION_CHECKS}{DDL_FINDINGS}{DDL_REVIEW_VERDICTS}{DDL_SECURITY_ESCALATIONS}{DDL_NOTIFICATIONS}{DDL_TASK_ANSWERS}"
+"{DDL_TASKS}{DDL_TASK_EVENTS}{DDL_PLAN_VERSIONS}{DDL_APPROVALS}{DDL_AGENT_RUNS}{DDL_ESCALATIONS}{DDL_DAEMON_CONTROL}{DDL_CHECK_STATES}{DDL_CRITERION_CHECKS}{DDL_FINDINGS}{DDL_REVIEW_VERDICTS}{DDL_SECURITY_ESCALATIONS}{DDL_NOTIFICATIONS}{DDL_TASK_ANSWERS}{DDL_SETTINGS}"
         ))?;
         migrate_tasks(&conn)?;
         migrate_plan_versions(&conn)?;

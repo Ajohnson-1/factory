@@ -131,6 +131,27 @@ services:
       - ${HOME}/factory-secrets/discord_bot_token:/run/secrets/discord_bot_token:ro
       - ${HOME}/factory-secrets/discord-bridge.toml:/run/secrets/discord-bridge.toml:ro
 
+  # Web interface (docs/web-ui.md, plans/web-ui-spec-2026-12-16): dashboards,
+  # task actions, settings editing — one Rust HTTP service off the same image.
+  # Q9: port 4380 is compose-network-internal only — NO `ports:` entry, so
+  # LAN-direct access is impossible by construction; Caddy is the only entry
+  # point (Q4: TLS + auth terminate there, the identity header names the
+  # actor). The DB volume is mounted path-identically to the daemon (task
+  # containers are siblings — mounts resolve on the host); the factory
+  # checkout rides read-only for the judge-report block. Settings are
+  # DB-persisted and the daemon materializes them at boot (Q3) — this
+  # service never writes config/repos.toml, prompts/, or compose.yaml.
+  factory-web:
+    image: factory:local
+    restart: unless-stopped
+    command: ["web"]
+    expose: ["4380"]            # network-internal only; NO ports: entry
+    environment:
+      FACTORY_DB: /var/lib/factory/factory.sqlite3
+    volumes:
+      - factory-home:/var/lib/factory
+      - ${HOME}/factory:${HOME}/factory:ro
+
   # M5 S4 standing capacity (cybernetic plan A5) + G9 production tranche:
   # the scheduled eval + drift scan AND the sampled production-traffic
   # tranche, on the same host-docker pattern as the daemon — a container
