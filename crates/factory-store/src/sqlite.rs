@@ -2164,30 +2164,14 @@ impl Store {
             )?;
             return Ok(());
         }
-        let head_short: String = head_sha.chars().take(9).collect();
-        let list = triggers
-            .iter()
-            .map(|t| format!("- `{t}`"))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let (sentence, rollup_lines) = trigger_rollup(&triggers);
         let body = format!(
-            "Repo `{repo}` · head `{head_short}` · {} un-acked trigger(s)\n\n\
-             **Task prompt:** {}\n\n\
-             **Triggers blocking merge-ready:**\n{}\n\n\
-             **What they mean:** `secret_in_diff:<label>` = a secret-like token \
-             matched in the diff (label only — secret text is never stored); \
-             `protected_path:<path>` = the diff touches a protected path; \
-             `finding:<file>:<line>` = a blocking/security review finding; \
-             `escalate:<role>` = a reviewer asked for a human.\n\n\
-             **To act:** press **Ack security escalation** or reply `ack` in \
-             this thread (acks every un-acked escalation of this task and \
-             resumes it); `factory ack {}` on the host does the same. A later \
-             push head re-scans and posts a fresh packet only if triggers \
-             remain.",
-            triggers.len(),
-            trunc_chars(&prompt, 400),
-            list,
-            task_id
+            "**Problem:** {sentence} — merge blocked until acked.\n\
+             {rollup_lines}\n\
+             Task: {}\n\
+             **Solution:** Ack (button above, reply `ack`, or `factory ack {task_id}`) \
+             → triggers closed, task resumes. Ignore → stays blocked.",
+            trunc_chars(first_line(&prompt), 120)
         );
         conn.execute(
             "INSERT INTO notifications \
@@ -2201,17 +2185,27 @@ impl Store {
                 repo,
                 NOTIFY_SECURITY,
                 format!("notify:{task_id}:sec:{head_sha}"),
-                trunc_chars(
-                    &format!(
-                        "Task {task_id}: security escalation needs ack \
-                         ({} triggers)",
-                        triggers.len()
-                    ),
-                    256
-                ),
+                trunc_chars(&format!("Ack security? Task {task_id}: {sentence}"), 256),
                 trunc_chars(&body, 3500),
                 pr_url,
                 Utc::now().to_rfc3339(),
+            ],
+        )?;
+        // One message per security episode, order-independent: if an
+        // escalated packet for this episode is somehow already queued
+        // (the funnel suppresses the notify-first order), retire it
+        // unposted — the aggregated security packet above is the single
+        // ack surface. Only PENDING rows retire; a posted packet is
+        // history and stays.
+        conn.execute(
+            "UPDATE notifications SET status = ?2, resolved_at = ?3 \
+             WHERE task_id = ?1 AND kind = ?4 AND status = ?5",
+            params![
+                task_id as i64,
+                NOTIFY_RESOLVED,
+                Utc::now().to_rfc3339(),
+                NOTIFY_ESCALATED,
+                NOTIFY_PENDING,
             ],
         )?;
         Ok(())
@@ -2227,6 +2221,21 @@ impl Store {
             |row| row.get(0),
         )?;
         Ok(n.max(0) as usize)
+    }
+    /// Unacked security triggers for a task (any head), oldest first —
+    /// the bridge counts these into the packet diagram.
+    pub fn unacked_security_triggers(&self, task_id: u64) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT trigger FROM security_escalations \
+             WHERE task_id = ?1 AND acked_by IS NULL ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![task_id as i64], |r| r.get(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     /// Human ack (`factory ack <task>`, §8): close every unacked security
@@ -2465,7 +2474,12 @@ impl Store {
     /// questions; `record_in` only saw `AskPending { run_id }`. Enrich the
     /// newest still-pending answer packet for the task with that text
     /// before the bridge drains it (14A §3). Returns rows updated.
-    pub fn enrich_answer_packet(&self, task_id: u64, body: &str) -> Result<usize, StoreError> {
+    pub fn enrich_answer_packet(
+        &self,
+        task_id: u64,
+        title: &str,
+        body: &str,
+    ) -> Result<usize, StoreError> {
         let conn = self.conn()?;
         let id: Option<i64> = conn
             .query_row(
@@ -2479,8 +2493,8 @@ impl Store {
             return Ok(0);
         };
         let changed = conn.execute(
-            "UPDATE notifications SET body = ?1 WHERE id = ?2",
-            params![trunc_chars(body, 3500), id],
+            "UPDATE notifications SET body = ?1, title = ?2 WHERE id = ?3",
+            params![trunc_chars(body, 3500), trunc_chars(title, 256), id],
         )?;
         Ok(changed)
     }
@@ -3422,6 +3436,186 @@ fn trunc_chars(s: &str, max: usize) -> String {
     }
 }
 
+/// First non-empty line, trimmed — the one-line task context every
+/// packet carries instead of a prompt dump.
+fn first_line(s: &str) -> &str {
+    s.lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+}
+
+/// Plan subject for packet titles: the body's `# heading` (mirrors the
+/// orchestrator's plan_title semantics), else its first prose line.
+fn packet_subject(body: &str) -> String {
+    if let Some(line) = body.lines().find(|l| l.starts_with("# ")) {
+        let t = line[2..].trim();
+        if !t.is_empty() && t != "Plan" {
+            return trunc_chars(t, 110);
+        }
+    }
+    let prose = body
+        .lines()
+        .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+        .unwrap_or("");
+    trunc_chars(prose.trim(), 110)
+}
+
+/// First `keep` string items of a JSON string array, joined, plus the
+/// hidden remainder count for a `+N more` tail.
+fn json_array_head(raw: &str, keep: usize) -> (String, usize) {
+    let v: serde_json::Value = serde_json::from_str(raw).unwrap_or(serde_json::Value::Null);
+    let serde_json::Value::Array(a) = &v else {
+        return (String::new(), 0);
+    };
+    let mut shown = String::new();
+    let mut n = 0usize;
+    for item in a {
+        if n >= keep {
+            break;
+        }
+        if let Some(s) = item.as_str() {
+            if !shown.is_empty() {
+                shown.push_str(", ");
+            }
+            shown.push_str(s);
+            n += 1;
+        }
+    }
+    (shown, a.len().saturating_sub(n))
+}
+
+/// Human one-liners for an escalated packet, keyed on the Debug name the
+/// funnel stored. Unknown reasons fall back to the raw name.
+fn escalation_short(raw: &str) -> String {
+    match raw {
+        "LoopCap" => "review loop cap".into(),
+        "BudgetCap" => "budget exhausted".into(),
+        "ResultsGate" => "spend gate".into(),
+        "SecurityFinding" => "security finding".into(),
+        "ScopeDriftUnresolved" => "scope drift".into(),
+        "ReviewerDisagreement" => "reviewer disagreement".into(),
+        "InfraFault" => "infra faults".into(),
+        "PrClosedUnmerged" => "PR closed unmerged".into(),
+        other => other.to_string(),
+    }
+}
+
+fn escalation_problem(raw: &str) -> String {
+    match raw {
+        "LoopCap" => "Review loop hit the 3-round cap with blocking findings still open.".into(),
+        "BudgetCap" => "Budget exhausted before the task finished.".into(),
+        "ResultsGate" => {
+            "Spend crossed the tier threshold with no PR open — large spend must produce a result."
+                .into()
+        }
+        "SecurityFinding" => "Security findings are blocking merge until acked.".into(),
+        "ScopeDriftUnresolved" => {
+            "Implementation drifted outside the approved plan and the delta was not approved."
+                .into()
+        }
+        "ReviewerDisagreement" => "Reviewers could not converge on a verdict.".into(),
+        "InfraFault" => "Infrastructure faults exhausted the retry bound.".into(),
+        "PrClosedUnmerged" => "The watched PR was closed without merging.".into(),
+        other => format!("Escalated ({other})."),
+    }
+}
+
+fn escalation_solution(raw: &str, task_id: u64) -> String {
+    match raw {
+        "ResultsGate" => {
+            "Open the PR for the task branch, then Resume (resume without a result re-parks). Or Abandon to resubmit smaller.".into()
+        }
+        "SecurityFinding" => format!(
+            "Ack the security escalations (button on the security packet, reply `ack`, or `factory ack {task_id}`), or Abandon."
+        ),
+        "PrClosedUnmerged" => "Reopen or replace the PR, then Resume. Or Abandon.".into(),
+        _ => "Resume → daemon retries from the parked state. Abandon → task ends. `factory takeover` drives it by hand.".into(),
+    }
+}
+
+/// Directory pattern for a touched file: first two path segments plus
+/// the recursive wildcard, or the file itself when shallower.
+fn path_pattern(path: &str) -> String {
+    let mut segs = path.split('/');
+    let first = segs.next().unwrap_or("");
+    match segs.next() {
+        Some(second) if !second.is_empty() => format!("{first}/{second}/**"),
+        _ => path.to_string(),
+    }
+}
+
+/// Roll a scan's per-file triggers into a one-sentence count plus grouped
+/// lines: path triggers collapse by directory pattern (never per file),
+/// secrets/findings/escalations stay individual because they are the
+/// actionable specifics. Returns (sentence, lines).
+fn trigger_rollup(triggers: &[String]) -> (String, String) {
+    let mut secret_lines = Vec::new();
+    let mut finding_lines = Vec::new();
+    let mut escalate_lines = Vec::new();
+    let mut other_lines = Vec::new();
+    let mut path_groups = std::collections::BTreeMap::new();
+    let (mut n_secret, mut n_path, mut n_auth, mut n_finding, mut n_escalate, mut n_other) =
+        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    for t in triggers {
+        if let Some(rest) = t.strip_prefix("secret_in_diff:") {
+            n_secret += 1;
+            secret_lines.push(format!("- secret-shaped line `{rest}` in diff"));
+        } else if let Some(path) = t.strip_prefix("protected_path:") {
+            n_path += 1;
+            let label = format!("protected path `{}`", path_pattern(path));
+            *path_groups.entry(label).or_insert(0usize) += 1;
+        } else if let Some(path) = t.strip_prefix("auth_crypto_path:") {
+            n_auth += 1;
+            let label = format!("auth/crypto path `{}`", path_pattern(path));
+            *path_groups.entry(label).or_insert(0usize) += 1;
+        } else if let Some(rest) = t.strip_prefix("finding:") {
+            n_finding += 1;
+            finding_lines.push(format!("- reviewer finding `{rest}`"));
+        } else if let Some(role) = t.strip_prefix("escalate:") {
+            n_escalate += 1;
+            escalate_lines.push(format!("- reviewer escalated: {role}"));
+        } else {
+            n_other += 1;
+            other_lines.push(format!("- `{t}`"));
+        }
+    }
+    let mut parts = Vec::new();
+    if n_secret > 0 {
+        parts.push(format!("{n_secret} secret-shaped line(s)"));
+    }
+    if n_path > 0 {
+        parts.push(format!("{n_path} protected-path touch(es)"));
+    }
+    if n_auth > 0 {
+        parts.push(format!("{n_auth} auth/crypto-path touch(es)"));
+    }
+    if n_finding > 0 {
+        parts.push(format!("{n_finding} reviewer finding(s)"));
+    }
+    if n_escalate > 0 {
+        parts.push(format!("{n_escalate} reviewer escalation(s)"));
+    }
+    if n_other > 0 {
+        parts.push(format!("{n_other} other trigger(s)"));
+    }
+    let sentence = parts.join(", ");
+    let mut lines = Vec::new();
+    lines.extend(secret_lines);
+    lines.extend(finding_lines);
+    lines.extend(escalate_lines);
+    for (label, n) in &path_groups {
+        lines.push(format!("- {label} ×{n} file(s)"));
+    }
+    lines.extend(other_lines);
+    if lines.len() > 10 {
+        let extra = lines.len() - 10;
+        lines.truncate(10);
+        lines.push(format!("+{extra} more trigger(s)"));
+    }
+    (sentence, lines.join("\n"))
+}
+
 /// Park-time packet enqueue (14A §2): called inside `record_in`'s
 /// transaction AFTER the projection update, so a rejected transition or a
 /// dedup collision writes no packet and a committed park always has one.
@@ -3465,6 +3659,26 @@ fn enqueue_notification(
         TaskEvent::Escalated { reason }
             if next.state == TaskState::Escalated && prev != TaskState::Escalated =>
         {
+            // One message per security episode: both call sites enqueue
+            // the aggregated security packet (notify_security_scan)
+            // BEFORE appending Escalated{SecurityFinding}, so a live
+            // (pending/sent, unresolved) security packet for this task
+            // already is the ack surface — a second generic escalated
+            // packet would post a duplicate thread for the same decision
+            // (task 45: messages 1582598710079000597 + 1582598712394522685
+            // for one ack). Other reasons, and a SecurityFinding whose
+            // security packet already resolved (acked), keep theirs.
+            if *reason == factory_core::event::EscalationReason::SecurityFinding {
+                let has_live_security: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM notifications \
+                     WHERE task_id = ?1 AND kind = ?2 AND status IN (?3, ?4))",
+                    params![task_id as i64, NOTIFY_SECURITY, NOTIFY_PENDING, NOTIFY_SENT],
+                    |row| row.get(0),
+                )?;
+                if has_live_security {
+                    return Ok(());
+                }
+            }
             let seq: i64 = conn.query_row(
                 "SELECT COALESCE(MAX(seq), 0) FROM task_events WHERE task_id = ?1",
                 params![task_id as i64],
@@ -3484,43 +3698,81 @@ fn enqueue_notification(
         params![task_id as i64],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    let prompt_excerpt = trunc_chars(&prompt, 600);
     let (title, body) = match kind {
         NOTIFY_ANSWER => (
-            format!("Task {task_id} needs your answer"),
-            format!("Repo `{repo}`\n\n{prompt_excerpt}"),
+            format!("Answer needed? Task {task_id}"),
+            "**Problem:** Planner asked questions before it can plan.\n\
+             **Solution:** Reply in this thread — the daemon re-plans with your answers."
+                .to_string(),
         ),
         NOTIFY_PLAN => {
             let plan_id = plan_version_id.unwrap_or(0);
-            let plan_body: Option<String> = conn
+            struct PlanBits {
+                body: String,
+                tier: String,
+                scope: String,
+                decls: String,
+            }
+            let bits = conn
                 .query_row(
-                    "SELECT body FROM plan_versions WHERE id = ?1",
+                    "SELECT body, tier, scope_paths, protected_path_decls \
+                     FROM plan_versions WHERE id = ?1",
                     params![plan_id as i64],
-                    |row| row.get(0),
+                    |row| {
+                        Ok(PlanBits {
+                            body: row.get(0)?,
+                            tier: row.get(1)?,
+                            scope: row.get(2)?,
+                            decls: row.get(3)?,
+                        })
+                    },
                 )
-                .optional()?;
-            let plan_text = plan_body.unwrap_or_else(|| "(plan body unavailable)".into());
+                .optional()?
+                .unwrap_or(PlanBits {
+                    body: String::new(),
+                    tier: String::new(),
+                    scope: String::new(),
+                    decls: String::new(),
+                });
+            let subject = packet_subject(&bits.body);
+            let (scope_shown, scope_more) = json_array_head(&bits.scope, 3);
+            let (decl_shown, decl_more) = json_array_head(&bits.decls, 2);
+            let scope_txt = if scope_shown.is_empty() {
+                "no scope paths recorded".to_string()
+            } else if scope_more > 0 {
+                format!("{scope_shown} (+{scope_more} more)")
+            } else {
+                scope_shown
+            };
+            let decl_txt = if decl_shown.is_empty() {
+                "none".to_string()
+            } else if decl_more > 0 {
+                format!("{decl_shown} (+{decl_more} more)")
+            } else {
+                decl_shown
+            };
             (
-                format!("Task {task_id}: plan approval needed (v{plan_id})"),
+                format!("Approve plan v{plan_id}? {subject}"),
                 format!(
-                    "Repo `{repo}` · plan v{plan_id}\n\n{}",
-                    trunc_chars(&plan_text, 2500)
+                    "**Problem:** {subject} ({}) — scope: {scope_txt}; protected: {decl_txt}. Blocked on your approval.\n\
+                     **Solution:** Approve → daemon implements. Reject → task ends. Reply `changes …` → re-plan with your notes.",
+                    bits.tier
                 ),
             )
         }
-        _ => (
-            format!("Task {task_id} escalated"),
-            format!(
-                "Repo `{repo}` · reason `{}`\n\n\
-                 **Task prompt:** {}\n\n\
-                 The task is parked: nothing proceeds until a human acts. \
-                 Use the buttons on this message (resume / abandon) or the \
-                 matching `factory` verb on the host (`takeover`, `resume`, \
-                 `cancel`, `ack` for security escalations).",
-                escalated_reason.as_deref().unwrap_or("Escalated"),
-                trunc_chars(&prompt, 400)
-            ),
-        ),
+        _ => {
+            let raw = escalated_reason.as_deref().unwrap_or("Escalated");
+            (
+                format!("Escalated: task {task_id} — {}", escalation_short(raw)),
+                format!(
+                    "**Problem:** {} Task: {}\n\
+                     **Solution:** {}",
+                    escalation_problem(raw),
+                    trunc_chars(first_line(&prompt), 140),
+                    escalation_solution(raw, task_id)
+                ),
+            )
+        }
     };
     conn.execute(
         "INSERT INTO notifications \
@@ -5071,7 +5323,7 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].kind, NOTIFY_ANSWER);
         assert_eq!(pending[0].repo, "discordmod");
-        assert!(pending[0].body.contains("build the thing"));
+        assert!(pending[0].body.contains("**Problem:** Planner asked"));
         // Dedup collision on the event appends nothing — and no packet.
         assert!(!store
             .record(
@@ -5086,12 +5338,21 @@ mod tests {
         // Flow enrichment replaces the placeholder body with real questions.
         assert_eq!(
             store
-                .enrich_answer_packet(id, "Q: which cache?\nA: pending")
+                .enrich_answer_packet(
+                    id,
+                    "Answer needed? Task 7: 1 question(s)",
+                    "Q: which cache?\nA: pending"
+                )
                 .unwrap(),
             1
         );
         let pending = store.pending_notifications(10).unwrap();
         assert!(pending[0].body.contains("which cache?"));
+        assert!(
+            pending[0].title.contains("Answer needed?"),
+            "{}",
+            pending[0].title
+        );
     }
 
     #[test]
@@ -5139,6 +5400,22 @@ mod tests {
             "{}",
             pending[0].body
         );
+        assert!(
+            pending[0].title.contains("Approve plan v"),
+            "{}",
+            pending[0].title
+        );
+        assert!(
+            pending[0].body.contains("**Problem:**"),
+            "{}",
+            pending[0].body
+        );
+        assert!(
+            pending[0].body.contains("**Solution:**"),
+            "{}",
+            pending[0].body
+        );
+        assert!(pending[0].body.contains("src/a.rs"), "{}", pending[0].body);
     }
 
     #[test]
@@ -5171,10 +5448,11 @@ mod tests {
         );
         let sec = pending.iter().find(|n| n.kind == NOTIFY_SECURITY).unwrap();
         for needle in [
-            "secret_in_diff:a",
-            "protected_path:x",
-            "ship it",
+            "secret-shaped line `a`",
+            "protected path `x`",
             "factory ack",
+            "**Problem:**",
+            "**Solution:**",
         ] {
             assert!(
                 sec.body.contains(needle),
@@ -5182,6 +5460,10 @@ mod tests {
                 sec.body
             );
         }
+        // Concise contract: task context is the prompt's first line only,
+        // never a prompt dump.
+        assert!(sec.body.contains("Task: ship it"), "{}", sec.body);
+        assert!(sec.title.contains("Ack security?"), "{}", sec.title);
         // The escalated packet carries prompt + the human verbs too.
         assert!(store
             .record(
@@ -5198,7 +5480,7 @@ mod tests {
             .into_iter()
             .find(|n| n.kind == NOTIFY_ESCALATED)
             .unwrap();
-        assert!(esc.body.contains("LoopCap"), "{}", esc.body);
+        assert!(esc.body.contains("3-round cap"), "{}", esc.body);
         assert!(esc.body.contains("ship it"), "{}", esc.body);
         // ack_security_and_resume mirrors `factory ack`: resume from Escalated.
         assert_eq!(store.ack_security_and_resume(id, "discord:42").unwrap(), 2);
@@ -5211,6 +5493,92 @@ mod tests {
         store.notify_security_scan(id, "aaa").unwrap();
         let after = store.pending_notifications(10).unwrap();
         assert!(!after.iter().any(|n| n.kind == NOTIFY_SECURITY));
+    }
+
+    #[test]
+    fn security_finding_escalation_posts_one_packet_not_two() {
+        let db = TempDb::new("notify-sec-one");
+        let store = db.open();
+        let id = store.create_task("ship it", "discordmod").unwrap();
+        open_pr(&store, id, "aaa");
+        // Notify-first (both production call sites): the escalated packet
+        // for the same episode must NOT enqueue a second message.
+        assert!(store
+            .raise_security_escalation(id, "aaa", "secret_in_diff:a", None)
+            .unwrap());
+        store.notify_security_scan(id, "aaa").unwrap();
+        assert!(store
+            .record(
+                id,
+                &TaskEvent::Escalated {
+                    reason: factory_core::event::EscalationReason::SecurityFinding,
+                },
+                "m3:sec:one"
+            )
+            .unwrap());
+        let pending = store.pending_notifications(10).unwrap();
+        assert!(
+            pending.iter().any(|n| n.kind == NOTIFY_SECURITY),
+            "security packet present: {pending:?}"
+        );
+        assert!(
+            !pending.iter().any(|n| n.kind == NOTIFY_ESCALATED),
+            "no second escalated packet for the same episode: {pending:?}"
+        );
+        // Ack + resume, then the head fully acks: notify retires the
+        // pending security packet and a FRESH SecurityFinding escalation
+        // gets its escalated packet back (no live security surface left).
+        assert_eq!(store.ack_security_and_resume(id, "discord:42").unwrap(), 1);
+        store.notify_security_scan(id, "aaa").unwrap();
+        assert!(store
+            .record(
+                id,
+                &TaskEvent::Escalated {
+                    reason: factory_core::event::EscalationReason::SecurityFinding,
+                },
+                "m3:sec:two"
+            )
+            .unwrap());
+        assert!(
+            store
+                .pending_notifications(10)
+                .unwrap()
+                .iter()
+                .any(|n| n.kind == NOTIFY_ESCALATED),
+            "acked episode re-escalated: escalated packet present"
+        );
+    }
+
+    #[test]
+    fn security_scan_retires_pending_escalated_packet() {
+        let db = TempDb::new("notify-sec-reverse");
+        let store = db.open();
+        let id = store.create_task("ship it", "discordmod").unwrap();
+        open_pr(&store, id, "aaa");
+        // Reverse order (defense in depth): escalated packet queued first,
+        // the scan that follows must retire it unposted.
+        assert!(store
+            .record(
+                id,
+                &TaskEvent::Escalated {
+                    reason: factory_core::event::EscalationReason::SecurityFinding,
+                },
+                "m3:sec:rev"
+            )
+            .unwrap());
+        assert!(store
+            .raise_security_escalation(id, "aaa", "secret_in_diff:a", None)
+            .unwrap());
+        store.notify_security_scan(id, "aaa").unwrap();
+        let pending = store.pending_notifications(10).unwrap();
+        assert!(
+            pending.iter().any(|n| n.kind == NOTIFY_SECURITY),
+            "{pending:?}"
+        );
+        assert!(
+            !pending.iter().any(|n| n.kind == NOTIFY_ESCALATED),
+            "pending escalated packet retired by the scan: {pending:?}"
+        );
     }
 
     #[test]
