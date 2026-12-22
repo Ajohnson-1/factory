@@ -121,6 +121,11 @@ Exit (spec §11, live fleet):
 1. git-provisioning cluster: foreman diagnoses once, then either heals
    the environment autonomously (if within named repairs) or proposes
    the exact repair with the task list — one packet, not ten parks;
+   **repaired by task 74 (2026-12-22): the blocker was the
+   git-provisioning wall (implementer containers could not write the
+   worktree under userns-remap); the fix retains `CAP_DAC_OVERRIDE` on
+   the implementer launch shape, verified by
+   `scripts/git_provisioning_probe.sh`;**
 2. one ResultsGate task reaches a prepared PR packet; human clicks Open
    PR (or runs `factory open-pr`); PR opens through existing machinery;
    or the task re-escalates in the new format with a real hypothesis;
@@ -165,7 +170,7 @@ are the contract between foreman and bridge. P4 items parallel after P3.
 | Diagnosis containers with the repo PAT can push | No token by default; github-only egress; read-only diagnosis token recorded as hardening; `spec_violations` gates the launch |
 | Two writers on one SQLite DB (daemon + foreman + CLI) | WAL + append-only funnel already proven multi-process (CLI-vs-daemon since M2); foreman holds no leases, never writes projections |
 | Bridge becomes a single point for Q&A | Q&A is best-effort by design; CLI `factory ask` is the fallback path; daemon/worker untouched by any foreman outage |
-| The live git-provisioning blocker is itself a factory-repo bug the foreman can't heal env-level | P3 exit accepts "proposes the exact repair" as success for that cluster; the repair itself ships as a normal task |
+| The live git-provisioning blocker is itself a factory-repo bug the foreman can't heal env-level | P3 exit accepts "proposes the exact repair" as success for that cluster; the repair itself ships as a normal task — **shipped: task 74 (2026-12-22), `CAP_DAC_OVERRIDE` on the implementer launch shape; cluster repaired** |
 | Liveness check defers while a daemon tick blocks on a long synchronous agent run (P0 live run: task51's reviewer blocked the tick >10 min; a `foreman_silent` alert fires on the next unblocked tick, late but never lost — the dedup flag persists) | Dedicated monitor thread is a P4 hardening item; until then the check inherits the daemon's tick cadence, same as every other supervisory act |
 | Diagnosis launches need the egress-chain sync, which needs the host netns (P1 live run: every launch failed `iptables -S DOCKER-USER: Could not fetch rules` under the original bridge posture) | The foreman joins the daemon's posture (host netns + NET_ADMIN); the chain it syncs enforces the policy — sync ≠ waive (spec §8 corrected in the same change) |
 

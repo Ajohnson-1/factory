@@ -1158,6 +1158,36 @@ mod tests {
     }
 
     #[test]
+    fn implementer_shape_spec_carries_dac_override() {
+        // Task 74 / 2026-12-22: build_spec wires worktree_readonly through
+        // to the spec, and docker_args turns the writable-worktree
+        // (implementer) shape into the --cap-add DAC_OVERRIDE launch that
+        // fixes the git-provisioning wall. End-to-end pin: launch -> spec
+        // -> argv.
+        let launch = launch("factory-task1-implementer-1", false);
+        let spec = build_spec(&launch, "prompt", 60);
+        let args = factory_exec::docker_args(&spec);
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--cap-add" && w[1] == "DAC_OVERRIDE"),
+            "implementer shape must carry --cap-add DAC_OVERRIDE: {args:?}"
+        );
+    }
+
+    #[test]
+    fn planner_shape_spec_drops_dac_override() {
+        // The planner (worktree_readonly) never writes the worktree, so its
+        // spec keeps the full capability drop.
+        let launch = launch("factory-task1-planner-1", true);
+        let spec = build_spec(&launch, "prompt", 60);
+        let args = factory_exec::docker_args(&spec);
+        assert!(
+            !args.windows(2).any(|w| w[0] == "--cap-add"),
+            "planner shape must not carry --cap-add: {args:?}"
+        );
+    }
+
+    #[test]
     fn extract_last_json_fence_wins() {
         let text = "Example first:\n```json\n{\"status\":\"ask\",\"questions\":[\"stale\"]}\n```\n\
                     Procedure:\n```sh\ncargo test\n```\nFinal verdict:\n\
