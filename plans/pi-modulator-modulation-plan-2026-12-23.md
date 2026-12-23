@@ -297,6 +297,10 @@ come straight from the engine research. **Not planned, not promised.**
 2. Seed profiles: author one experimental profile from existing trace
    data (P3 first?), or start with a calibration-only profile (review
    tendency text per model — the cheapest borrow, ships inside P1)?
+   (§7 addendum, 2026-12-23: answers this — the fleet's only model is
+   Qwen4, pi-modulator ships no Qwen profile, and PathGuided's Qwen4
+   data says author *structural* sections + calibration notes, not
+   model-specific prose.)
 3. Implementer gate strictness: refuse-and-rerun (costs tokens, mirrors
    pi-modulator's one-refusal budget) vs warn-and-record (instrument,
    per the M6 P2 "drift rate is an instrument, not a gate" precedent)?
@@ -312,4 +316,159 @@ come straight from the engine research. **Not planned, not promised.**
 
 Research claims in §1 were read from the cloned tree (commit at depth 1,
 2026-12-23); §2 factory facts cite `path:lines` in this checkout. No
-factory behavior was changed by this document.
+factory behavior was changed by this document. §7 was added the same day
+after the first push, in response to the owner question "how does this
+relate to Qwen4 instead of DeepSeek Flash?"
+
+## 7. Addendum — Qwen4-specific evidence (2026-12-23, post-first-push)
+
+The plan as first written treated model-specific profiling as deferred
+P3 work and never checked what is known about the model the factory
+actually runs. This addendum closes that gap. Three sources: PathGuided's
+two Qwen4 evaluations, a scan of the factory's own archived traces, and
+the factory's outcome-regression corpus.
+
+### 7.1 The fleet's only model is Qwen4; pi-modulator ships no Qwen profile
+
+- `compose.yaml:45-46` sets the daemon-wide default
+  `FACTORY_LLM_MODEL=Qwen4-35B-A3B-8bit` (omlx at `192.168.0.7:8088`);
+  `[repos.models]` ships dark (no pins), so **every role runs Qwen4**.
+- All model references across the 217 archived role traces in
+  `/mnt/coldStorage/factory-traces` (305 MB) are `Qwen4-35B-A3B-8bit`
+  (32,977 occurrences; zero other models).
+- The pi-modulator tree contains **zero Qwen references**; both bundled
+  profiles target DeepSeek V4.1 Flash (official + Isoquant ZDR routes).
+
+Consequence: P1's seed profile cannot be adapted from theirs. It must be
+authored for Qwen4 — or, per §7.2, authored *structurally* so the
+model-specific part stays small.
+
+### 7.2 What PathGuided's Qwen4 evaluations found
+
+**Spec Gym era-2, `PG-MOD-2026-12-06-QWEN4`** (`qwen4-35b-a3b:xhigh`,
+102 runs/arm, 306 isolated sandbox runs):
+
+- Build 60.0% full / 83.7% clean (36/43 non-timeout; 20/21 = 95.2% on
+  Dev); Review 61.5% full (24/39).
+- **Qwen4 was the Build near-control: 0 active v8 Build overrides.**
+  Model-aware modulation changed nothing on their Qwen4 build arm — the
+  DeepSeek-style build guards were not what moved Qwen4's build numbers.
+- **Review is where modulation paid**: v8 review calibration
+  (`ownRecord(over-pass)` + demoted-finding interception) lifted
+  bug-catch recall 37.0% → 51.9% (+14.9 pp over vanilla, +22.3 pp over
+  uniform v7). The vanilla/weak-calibration failure mode: *"Qwen4
+  frequently logged real defects as non-blocking notes while approving
+  defective PRs"* (bug recall 10/27 and 8/27).
+- Deliberation tail: 17 wall-clock build timeouts, completed-build p50
+  759.1 s, 80.1% of tokens beyond 100k context across 1,333 turns,
+  compaction events; stepping `:xhigh` → `:high` **degraded** hard-step
+  accuracy — xhigh is genuinely required for its 3B-active reasoning.
+- Cache economics: 95.91% build prompt-cache hit rate (88.83% review) —
+  prompt-prefix stability is a real cost lever for this model, which is
+  exactly what pi-modulator's silent-until-fired + bounded-section design
+  protects.
+
+**Workhorses study (Dec 11/21; Qwen4 "the Speed Demon Who Ghosts
+Mid-Thought"):**
+
+- Coding 38.1% → 56.0% under the profile; **the only model whose review
+  score fell: 50.0% → 46.4%**. Under the profile it found the target
+  defect in 6/20 flawed-patch reviews while accepting 7/8 clean ones —
+  *"if I only counted how often engineers had to argue with their
+  reviewer, Qwen would look terrific."*
+- Profile-swap test: models did as well with another model's profile or
+  the generic one as with their own (99/105/103 vs 57 vanilla correct
+  reviews of 140) — *"what helped them most was the part of the runtime
+  they all share."*
+
+Note the tension between the two studies and read it carefully: the
+Workhorses Qwen4 *review prose profile* slightly hurt, while era-2's
+*structural* v8 calibration (over-pass record + demoted-finding gate)
+helped a lot. Stable cross-study signature: **Qwen4 over-approves —
+real defects get logged as non-blocking notes and defective diffs get
+approved.** Second signature: long deliberation tails → timeouts and
+compaction ("ghosts mid-thought").
+
+### 7.3 Factory-local evidence (scanned 2026-12-23)
+
+Throwaway scan of all 217 traces (`/tmp/scan_traces.py`; the real P3
+harvest will replace it with ported `habit-guards.mjs` tokenization —
+heredoc-body stripping, command classification — instead of regexes):
+
+| role | runs | tool calls | bash share | shell-patch cand. | heredoc uses | serial single-read turns | edit/write failures |
+|---|---|---|---|---|---|---|---|
+| planner | 43 | 1,971 | 59% | 15 | 29 | 63 | 7 |
+| implementer | 71 | 5,326 | 61% | 65 | 105 | 347 | 188 |
+| correctness | 35 | 1,684 | 77% | 24 | 33 | 111 | 4 |
+| security | 34 | 805 | 72% | 0 | 5 | 32 | 0 |
+| maintainability | 34 | 1,260 | 72% | 4 | 21 | 88 | 3 |
+
+- Implementer runs show the DeepSeek-style build habits pi-modulator
+  guards target: ~0.9 shell-patch candidates/run, ~4.9 serial
+  single-read turns/run, ~2.6 edit/write failures/run. Worst run
+  (`task73-implementer-1`): 16 edit failures + 40 serial-read turns.
+  Caveat: the regex over-counts (scratch redirects count as patch
+  candidates); treat as an upper bound until P3 lands.
+- Reviewer runs are bash-heavy inspection (expected, read-only) with
+  near-zero edit failures — their failure mode is not tooling habits.
+- Outcome corpus (`eval/tranche-20261223T010022Z.jsonl`, 74 task
+  records): 34 reached reviewer verdicts, all 34 approved (8A only
+  advances on approval); **13 of 34 (38%) carry a subsequent
+  outcome-regression** (follow-up commits touching the PR's files), 14
+  of 74 overall. Approved-verdict spread: correctness 44,
+  maintainability 43, security 14. The 38% is an upper bound (some
+  regressions are unrelated later work), but it is the factory's own
+  over-approval signal and it points the same way as PathGuided's Qwen4
+  bug-recall data.
+
+### 7.4 Plan implications (amendments to §3)
+
+1. **P2 reviewer gates are the highest-value slice, now doubly
+   evidenced.** PathGuided's +14.9 pp bug recall came from exactly the
+   two gates P2 already lists (over-pass record, demoted-finding
+   interception); the factory's own 38% approved+regression rate gives
+   the internal baseline to measure against. Recommendation: fund the
+   reviewer gates first; the implementer `checks_run` gate stays
+   instrument-only until P3 says otherwise (§5 Q3 recommendation
+   unchanged, now with data behind it).
+2. **P1 seed profile: structural, not model-specific prose.** The
+   Workhorses swap test says generic structure ≈ model-specific for
+   Qwen4, and era-2's build arm had 0 overrides. So P1 sections carry
+   structural contracts (REQ→check mapping, seam-audit lens, evidence
+   requirements), and the `calibration` field carries the over-approval
+   note — data, not prose modulation. Do not adapt the DeepSeek
+   profiles' build rules for Qwen4 on faith.
+3. **P3 harvest priority: review-side first.** Verdict-vs-regression
+   correlation over the tranche corpus (already computable offline);
+   build-side habits second (measurable and present in §7.3, but
+   modulation value there is unproven for Qwen4 per era-2).
+4. **New failure mode to track: deliberation tail.** Qwen4 `:xhigh`
+   timeouts, the factory's `budget_exhausted` escalations (tranche
+   sample: 541k tokens), and third-party looping reports ("ghosts
+   mid-thought") all point at wall-time/token tails. P3 should record
+   per-run wall time and token tail alongside the habit signals; tier
+   and `--max-time` sizing are modulation-adjacent levers. Do **not**
+   lower thinking level as a rescue: era-2 measured `:high` degrading
+   Qwen4's hard-step accuracy.
+5. **Cache economics support the silent-guards design.** 95.9% cache
+   hit means prompt-prefix stability is worth protecting: modulation
+   stays bounded appended sections and post-hoc gates, never a rewrite
+   of the role-prompt prefix.
+6. **Single-model fleet raises the stakes on review gates.** PathGuided's
+   split-role pairing advice ("let the cat write, ask the bloodhound to
+   check") is not available here without a registry egress change
+   (`config/repos.toml` P1.1 note: cross-provider failover needs a human
+   egress change first). With every role on Qwen4, the structural review
+   gates are the only defect-catch multiplier the fleet has today.
+
+### 7.5 Sources
+
+- `PG-MOD-2026-12-06-QWEN4`, sha256 `81fcf7decf5e` —
+  <https://pathguided.com/models/updates/2026-12-06-qwen4-35b-a3b-era2>
+- *Meet the Workhorses* (updated Dec 21, 2026) —
+  <https://pathguided.com/journal/meet-the-workhorses>
+- Workhorses report — <https://pathguided.com/reports/workhorses>
+- Factory: `compose.yaml:45-46`; `/mnt/coldStorage/factory-traces`
+  (217 traces, 305 MB); `eval/tranche-20261223T010022Z.jsonl`;
+  scan script `/tmp/scan_traces.py` (throwaway, deleted after use).
+- pi-modulator depth-1 clone, 2026-12-23 (no Qwen references found).
