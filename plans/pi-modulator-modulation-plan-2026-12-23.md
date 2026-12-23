@@ -75,8 +75,14 @@ failure patterns.
 - Behavioral policy is **data** (schema-validated, pinned JSON), not prompt
   prose or plugin code; swapping policies when model weights change needs
   no code edit.
-- **Match the policy to the active model** — per-model failure modes, not
-  one prompt for all.
+- **Match the policy to the active model** — *contested by the source's
+  own data (§9.3)*: the 420-run swap test found own-profile ≤ swapped ≈
+  generic (all NS; CI rules out an own-profile advantage > +2.1 pp),
+  while the *generic* structural packet — zero mid-run rules — beat
+  stock by +32.9 pp (robust, p < 1e-7). Build-side model-specific fit
+  is an open question per the source (20-pair pilot: own 13/20 <
+  swapped 15/20). What transfers is structure — spec assembly, verdict
+  format, consistency gates — not per-model prose.
 - **Ambient silence**: guards inject nothing until a failure pattern is
   observed (keeps provider KV caches valid, zero overhead on clean runs).
 - **Doses + cooldowns + per-turn budget**: guards cannot become noise.
@@ -195,16 +201,29 @@ Port the *semantics* of pi-modulator's completion gates into the factory's
 existing verdict pipeline — enforcement stays where the factory's doctrine
 puts it (orchestrator + state machine), not in the agent:
 
-- **Implementer evidence gate**: add `checks_run: Vec<String>` to
-  `ImplementerVerdict` (lenient parse, like `visuals`). Orchestrator
-  cross-checks against the repo's declared `checks` in `repos.toml`: a
-  `done` verdict whose `checks_run` is empty or disjoint from the repo gate
-  commands is refused — **at most one refusal per run** (pi-modulator's
-  `shared_completion_refusals: 1`), then re-dispatch through the existing
-  retry machinery or park `Escalated` (budget-gate precedent, 12A).
-  New event variants via the event enum (`ImplementGateRefused` or
-  reuse of the existing refusal/re-dispatch events if they cover it —
-  check `factory_core::event` first).
+- **Implementer evidence gate** (amended per §9.5, 2026-12-23): add
+  `checks_run: Vec<String>` to `ImplementerVerdict` (lenient parse,
+  like `visuals`). Orchestrator cross-checks `checks_run` against
+  **tool calls actually executed in the run trace** (P3 telemetry
+  records them), never the verdict's self-report — an agent-written
+  string is gameable (BenchJack arXiv 2605.12673; Cursor's 2026 audit:
+  63% of Opus 4.8's SWE-bench Pro resolutions retrieved the fix rather
+  than derived it; DebugML harness-level cheating). The bar is not the
+  repo's declared `checks` alone: 48 of 51 Workhorses guidance-fixed
+  bugs had *already passed* the repo's existing suite, so the gate also
+  requires diff-covering new/updated tests (pi-modulator's
+  `require_new_test_file` analogue). A `done` verdict whose
+  trace-executed checks are empty or disjoint from the repo gate
+  commands, or with no new test covering the diff, is refused — **at
+  most one refusal per run** (pi-modulator's
+  `shared_completion_refusals: 1`), then re-dispatch through the
+  existing retry machinery or park `Escalated` (budget-gate precedent,
+  12A). Refusal messages must cite the specific missing locus (the
+  `{{missing_…}}` pattern): models cannot find their own errors, only
+  correct them when told where (Huang et al. ICLR 2024; Chen & Shu
+  2024; Tyen et al. 2024). New event variant via the event enum
+  (`VerdictGateRefused`; §8.3 verified none exists today), per
+  non-negotiable §2.
 - **Reviewer verdict gates** (from `src/review-gates.mjs`, factory terms):
   - `changes` verdict asserting a runtime/semantic defect with no
     verification evidence in the run trace → refuse once, re-dispatch;
@@ -249,6 +268,20 @@ existing `make judge` / alignment loop. This is the factory's answer to
 pi-modulator's 28-scenario evaluation: **author profiles from our own
 production traces, not from someone else's model benchmark.**
 
+Amendments from the §9 audit (2026-12-23):
+
+- Split **first-pass approvals from post-dissent-round approvals**: the
+  tranche holds 146 verdicts / 34 tasks with only 10 unanimous — the
+  state machine gates on `blocking == 0` (state.rs:263), not unanimity,
+  so 45 non-approving verdicts coexisted with advance. The modulation
+  question differs in each.
+- **Join verdicts against run traces** — the P2 `checks_run`
+  verification consumes this join.
+- The revert/follow-up classification exists only in free-text `summary`
+  strings today (no structured field; 0 of 60 tranche summaries match
+  /revert/i) — demand a structured classification in the laya export
+  before building the approved-then-patched metric on it (§9.7).
+
 Shadow-mode measurement closes the loop: with P1's shadow runs + P3's
 harvest, we can quantify "would the modulation section have changed
 anything" per model before flipping `shadow = false`.
@@ -270,7 +303,11 @@ case format):
   worktree, artifacts + patch + cost table committed under `docs/`.
 
 KEEP gate semantics unchanged — a modulation profile is a prompt/policy
-change and is kept or rejected by the same bar.
+change and is kept or rejected by the same bar. The capability
+non-regression condition is not boilerplate: guidance carries a measured
+2.8% pass→fail reversal risk (14/503 paired runs passed unguided and
+failed under guidance — extra verification/repair turns break working
+code, §9.4). A profile that trades reversals for gains fails the gate.
 
 ### P5 — (owner decision, deferred) runtime guards in task containers
 
@@ -301,7 +338,12 @@ the engine research. **Not planned, not promised.**
 
 1. Which phases to fund: P1+P2 are the core (policy data + evidence
    gates); P3 is the measurement loop that makes profiles trustworthy;
-   P4 is the acceptance gate. P5 stays deferred.
+   P4 is the acceptance gate. P5 stays deferred. **Funding floor
+   (§9.9):** if the owner funds one phase only, it is P1's structural
+   sections + P2's verdict-format/consistency gates — the generic
+   structural packet (zero mid-run rules) is the single strongest lever
+   in the source's data (+32.9 pp, robust); P3's habit detectors and P5
+   are the least-evidenced parts of the plan.
 2. Seed profiles: author one experimental profile from existing trace
    data (P3 first?), or start with a calibration-only profile (review
    tendency text per model — the cheapest borrow, ships inside P1)?
@@ -336,7 +378,12 @@ after the first push, in response to the owner question "how does this
 relate to Qwen4 instead of DeepSeek Flash?" §8 was added the same day in
 response to "what else isn't as deeply researched?" — it audits the plan
 for shallow spots and records what deeper research found, including one
-corrected premise (§8.1) and one data-quality finding (§8.5).
+corrected premise (§8.1) and one data-quality finding (§8.5). §9 was
+added the same day as a counter-research audit (external literature +
+re-read of PathGuided's primary pages + tranche re-derivation); its
+§9.9 amendments were applied to the plan body in place the same day
+(§1, §3 P2/P3/P4, §5 Q1, §6, §7.4, §8.6) — §9 is retained as the review
+record, the body above as the current plan.
 
 ## 7. Addendum — Qwen4-specific evidence (2026-12-23, post-first-push)
 
@@ -441,14 +488,20 @@ heredoc-body stripping, command classification — instead of regexes):
 
 ### 7.4 Plan implications (amendments to §3)
 
-1. **P2 reviewer gates are the highest-value slice, now doubly
-   evidenced.** PathGuided's +14.9 pp bug recall came from exactly the
-   two gates P2 already lists (over-pass record, demoted-finding
-   interception); the factory's own 38% approved+regression rate gives
-   the internal baseline to measure against. Recommendation: fund the
-   reviewer gates first; the implementer `checks_run` gate stays
+1. **P2 reviewer gates are the highest-value slice — directionally
+   evidenced, effect size unestablished (§9.1 downgrade).** PathGuided's
+   +14.9 pp bug recall came from exactly the two gates P2 already lists
+   (over-pass record, demoted-finding interception), but it is **not
+   significant at its own denominators** (10/27 → 14/27: p = 0.27, 95%
+   CI on the difference [−11, +41] pp; ~174/arm needed for 80% power),
+   and the era it comes from carries PathGuided's disclosed rerun-
+   selection bias (§9.2). The factory's own 38% approved+regression
+   rate is an uncontrolled upper bound (Wilson CI [24%, 55%]), not a
+   commensurate baseline. Recommendation: fund the reviewer gates first
+   — expected effect sizes are set by the factory's own A/B (P4), not
+   by the era-2 headline; the implementer `checks_run` gate stays
    instrument-only until P3 says otherwise (§5 Q3 recommendation
-   unchanged, now with data behind it).
+   unchanged, now with the §9.5 corrections behind it).
 2. **P1 seed profile: structural, not model-specific prose.** The
    Workhorses swap test says generic structure ≈ model-specific for
    Qwen4, and era-2's build arm had 0 overrides. So P1 sections carry
@@ -457,9 +510,10 @@ heredoc-body stripping, command classification — instead of regexes):
    note — data, not prose modulation. Do not adapt the DeepSeek
    profiles' build rules for Qwen4 on faith.
 3. **P3 harvest priority: review-side first.** Verdict-vs-regression
-   correlation over the tranche corpus (already computable offline);
-   build-side habits second (measurable and present in §7.3, but
-   modulation value there is unproven for Qwen4 per era-2).
+   correlation over the tranche corpus (already computable offline, but
+   the revert/follow-up split is free-text today — §9.7); build-side
+   habits second (measurable and present in §7.3, but modulation value
+   there is unproven for Qwen4 per era-2).
 4. **New failure mode to track: deliberation tail.** Qwen4 `:xhigh`
    timeouts, the factory's `budget_exhausted` escalations (tranche
    sample: 541k tokens), and third-party looping reports ("ghosts
@@ -660,11 +714,15 @@ tier budget; the budget gate escalates on exhaustion (`BudgetExhausted`
 → `Escalated{BudgetCap}`), and the M3 incident (2.5M tokens on one Tier 2
 before the gate caught it, factory-core/src/repo.rs:141-144) is the
 standing argument for keeping refusal budgets at 1 and the instrument
-caps tight. PathGuided's measured price of gates is the refusal + re-run
-loop itself — it is the mechanism behind the +14.9 pp bug recall — so the
-cost is real but bounded, and the factory's 38% approved-then-patched
-rate prices the alternative. The free lever is config: thinking-level
-pinning costs nothing but must be measured before any lowering.
+caps tight. The non-token cost is measured: 14/503 (2.8%) of Workhorses
+paired runs passed unguided and **failed under guidance** — extra
+verification/repair turns break working code (§9.4). PathGuided's
+measured price of gates is the refusal + re-run loop itself — the
+claimed mechanism behind the +14.9 pp bug recall (§9.1: not significant
+at n=27) — so the token cost is real but bounded, and the factory's
+38% approved-then-patched rate prices the alternative. The free lever
+is config: thinking-level pinning costs nothing but must be measured
+before any lowering.
 
 ### 8.7 What changes in the plan
 
@@ -684,3 +742,193 @@ pinning costs nothing but must be measured before any lowering.
    Qwen4 thinking level and measure.
 5. **Cost stance** (§8.6): refusal budget 1, instrument caps tight,
    M3 incident as the standing caution.
+
+## 9. Addendum 3 — counter-research review (2026-12-23, external audit + source re-read)
+
+A review of the research claims in §1/§7/§8 against (a) PathGuided's
+own primary pages re-read 2026-12-23 (Workhorses report, Spec Gym 2
+methodology, PG-MOD-2026-12-06-QWEN4), (b) the tranche export, and
+(c) external literature. The plan's in-tree citations were re-verified
+and are accurate (`compose.yaml:45-46`; event enum has no
+`VerdictGateRefused`; `MAX_REVIEW_ROUNDS=3` state.rs:30,
+`MAX_PLAN_CYCLES=3` flow.rs:39; `implementer_prompt` call
+flow.rs:~2008, def 3785; `stage_tool_disclosure` flow.rs:605;
+`detect_outcome_regression` factory-github/src/lib.rs:816;
+`outcome_watch_days=7` ×3 repos.toml). The §7.3 tranche counts
+re-derive exactly (74 records; 34 with verdicts; 14 with regressions;
+13/34 approved-then-patched; verdict spread 44/43/14; 60 regression
+entries, 0 revert-classified). What follows is what the evidence does
+**not** support, or contradicts.
+
+### 9.1 The era-2 "+14.9 pp bug recall" headline is not significant at its own denominators
+
+Era-2's own fractions: vanilla 10/27 → v8 14/27. Two-proportion
+z = 1.10, p = 0.27; Fisher exact p = 0.41; 95% CI on the difference
+≈ [−11 pp, +41 pp]. An 80%-power test of 37%→52% needs ~174 per arm;
+era-2 ran 27. §7.4.1's "doubly evidenced" overstates: the factory's
+38% is an uncontrolled upper bound (Wilson CI [24%, 55%]) with no
+planted-defect denominator and is not commensurate with PathGuided's
+recall over 27 planted bugs. Direction is consistent; magnitude is
+not established. Same for the Workhorses Qwen4 review *fall*
+(14/28 → 13/28, p = 0.79): "the only model whose review score fell"
+is also noise — the report itself states no route differs
+significantly from Opus.
+
+### 9.2 PathGuided's own disclosures temper the era-2 numbers
+
+- The archived v8-era methodology — the era PG-MOD-2026-12-06-QWEN4
+  (§7.2's primary source) belongs to — discloses: *"We saw the scores
+  before deciding which reruns to publish. We used 12 of 18 reruns and
+  left out six. … This selection favored the enhanced harness."*
+- The current (Dec 21) methodology adds: Tier-4 entry required ≥1
+  passing Claude Opus 5.5 attempt (reference-model bias); 6 of 7 corpus
+  repos are benchmark-author-owned (private, non-rerunnable); *"a
+  passing patch can still harbor defects outside test coverage."*
+- The plan mixes v8-era numbers (era-2) with Dec-21-protocol numbers
+  (Workhorses) without noting the protocol change. Every §7.2
+  era-2 citation should carry the rerun-selection caveat.
+
+### 9.3 PathGuided's strongest result undercuts §1's "match the policy to the model" principle
+
+The 420-run profile-swap test (report's own significance analysis):
+own-profile 70.7% vs swapped 75.0% vs generic 73.6% vs stock 40.7%.
+Own-vs-swapped/generic differences are **not significant**; CIs rule
+out an own-profile advantage > +2.1 pp (swapped) / +5.7 pp (generic);
+recomputed generic-vs-stock z ≈ 5.6, p < 1e-7 (robust). The generic
+profile shipped **zero mid-run rules** — only the Turn-1 env summary,
+pre-assembled spec/diff packet, and structured verdict format — and
+beat stock by +32.9 pp (CI [17.1, 48.6]). Coding-side fit is an open
+question by the report's own admission (20-pair pilot: own 13/20 <
+swapped 15/20). Implication: the load-bearing slice is P1's
+structural Turn-1 sections + P2's verdict-format/consistency gates,
+**not** P3's mid-run detectors or P5. §1's design principle "match the
+policy to the active model" should be downgraded from verified to
+*contested by the source's own review-side data, untested
+build-side*.
+
+### 9.4 Build-side gains are confounded with same-model self-review, and guidance carries measured regression risk
+
+The report's own attribution caveat: 474/586 (80.9%) guided coding
+runs included a fresh-session self-review + bounded repair pass **by
+the same model** — *"this study measures the combined runtime pipeline
+rather than isolating mid-run guards from self-review."* Combined with
+era-2's Qwen4 build arm having 0 active overrides, the +17.9 pp Qwen4
+build gain is most plausibly the self-review/repair pipeline, not the
+guards. Additionally: 14/503 (2.8%) paired runs passed unguided and
+**failed under guidance** (extra verification/repair turns break
+working code). §8.6's cost realism covers tokens but not this; add
+pass→fail reversals to the risk register, and keep P4's
+capability-non-regression condition prominent (it already guards this
+— say so explicitly).
+
+### 9.5 The `checks_run` gate as specified is gameable, and the repo suite is the wrong bar
+
+- Reward-hacking evidence: BenchJack (arXiv 2605.12673) — evaluators
+  trusting test output inside the agent-writable container are
+  systematically defeated; Cursor's 2026 audit — 63% of Opus 4.8's
+  SWE-bench Pro "resolutions" retrieved the fix rather than derived
+  it; DebugML — harness-level cheating across 1,000+ traces;
+  "Coding or Cheating?" (arXiv 2611.10404), SpecBench, EvilGenie,
+  ImpossibleBench all measure the same propensity. P2's implementer
+  gate reads `checks_run` from the verdict JSON — a self-reported
+  string the agent writes. As specified ("disjoint from the repo gate
+  commands"), listing `make test` without running it passes. Fix:
+  cross-check `checks_run` against **executed tool calls in the run
+  trace** (P3 telemetry already records them), not the verdict's
+  self-report.
+- Workhorses audit: 48 of 51 guidance-fixed bugs had **already passed
+  the repo's existing test suite**, failing only hidden acceptance
+  checks. A gate requiring the repo's declared checks is the wrong bar
+  for this failure mode; the junior-protocol analogue (`require_new_
+  test_file` + certify matrix rows after the final edit) is what moved
+  their numbers. P2 should require diff-covering new/updated tests,
+  not just the repo suite.
+- Self-correction literature (Huang et al. ICLR 2024; Chen & Shu
+  2024; Tyen et al. 2024): models cannot *find* their own errors,
+  only correct them when told where. Refusal messages must cite the
+  specific locus (pi-modulator's `Missing: {{missing_certification_
+  items}}` pattern) or the re-dispatch flails; the refusal budget of
+  1 assumes the message is actionable.
+
+### 9.6 Same-model self-review is a documented blind spot the plan does not price in
+
+Implementer and reviewer are the same weights (Qwen4). Self-preference
+bias is among the best-replicated results in LLM evaluation:
+Panickssery et al. (NeurIPS 2024, evaluators recognize and favor their
+own generations); self-preference in rubric-based evaluation (COLM
+2026); self-attribution bias (arXiv 2603.04582 — models rate actions
+more leniently when framed as their own); "Fresh Eyes Beat a Second
+Family" (preregistered cross-family review replay). Consequences for
+P2: **consistency gates** (approve + blocking/security finding present
+→ refuse; verdict-format gates) survive self-preference — they check
+internal inconsistency, not detection. **Detection-dependent gates**
+(`verify_runtime_claim`, `require_reachable_witness`) require the
+reviewer to *find* a defect in its own model's output — exactly where
+self-preference bites. And the 38% approved-then-patched rate is
+confounded: part may be a same-family review artifact, not a "Qwen4
+tendency". §7.4.6 understates this — the unavailable split-role
+pairing is precisely what the detection gates lean on. Until an egress
+change allows a cross-family reviewer arm, treat detection-gate gains
+as an upper bound; P4 should include that arm if ever permitted.
+
+### 9.7 Tranche nuances the §7.3 wording hides
+
+"34 reached reviewer verdicts, all 34 approved" is true at task level
+(all advanced), but the export carries **146 verdicts / 34 tasks**:
+only 10 tasks were unanimous; 45 verdicts were non-approving and
+coexisted with advance. The state machine gates on `blocking == 0`
+(state.rs:263), not unanimous approval — advisory dissent does not
+block. Two consequences: (a) P2's demotion gate targets a real seam
+(blocking→limitation demotion is exactly how `blocking == 0` gets
+faked) — this strengthens the plan's gate #1; (b) P3 must split
+first-pass approvals from post-dissent-round approvals — the
+modulation question differs in each. Also §8.4's "60 follow-up fixes,
+0 reverts": the tranche export carries no structured
+revert/follow-up field — the classification lives only in free-text
+`summary` strings (re-verified: 0 summaries match /revert/i). P3
+should demand a structured classification in the laya export before
+building the metric on it.
+
+### 9.8 External support worth adding to §1
+
+- Microsoft Freehand (Zeng et al., arXiv 2612.02442, cited in the
+  Workhorses report): replacing heavy harnesses with a bare shell
+  raised frontier scores (+5.1 avg, Terminal-Bench 4) but lowered
+  small models (−5.1 to −6.7; DeepSeek V4.1 Flash 28.9→23.8).
+  Scaffolding value is **model-size-conditional**: it supports the
+  plan's direction for Qwen4-35B-A3B but is not a universal
+  principle — §1 should state the conditionality.
+- Adoption pressure on pi-modulator is real but unvalidated:
+  hermes-agent catalog PR (NousResearch/hermes-agent#175065) and
+  pandacode issue (aicodeking/pandacode#755) request the technology;
+  **no third-party replication of the numbers exists** as of
+  2026-12-23. All effect sizes remain the vendor's own.
+
+### 9.9 Net effect on the plan
+
+1. §7.4.1 "doubly evidenced" → **downgrade**: directionally
+   consistent, individually non-significant. P2 reviewer gates remain
+   the highest-value slice, but expected effect sizes must be set by
+   the factory's own A/B (P4), not by the era-2 headline.
+2. §1 "match the policy to the model" → **contested** (review side:
+   own ≤ generic, NS; build side: open per the source). P1 sections
+   stay structural (§7.4.2's conclusion survives; the principle's
+   framing does not).
+3. P2 implementer gate: `checks_run` must be verified against
+   **executed tool calls in the trace**, and the bar must be
+   diff-covering new tests, not the repo suite (§9.5) — as specified
+   it is gameable and targets the wrong failure mode.
+4. Risk register: add the 2.8% pass→fail reversal (§9.4) alongside
+   token cost; keep P4's capability-non-regression condition
+   prominent.
+5. P3 additions: split first-pass vs post-dissent approvals;
+   join verdicts against traces; the revert/follow-up classification
+   is free-text today (§9.7).
+6. **The single strongest lever in all of PathGuided's data is the
+   generic structural Turn-1 packet** (zero mid-run rules, +32.9 pp,
+   robust). If the owner funds one phase only: P1 structural sections
+   + P2 verdict-format/consistency gates. P3's habit detectors and P5
+   are the least-evidenced parts of the plan.
+
+_Applied to the plan body in place on 2026-12-23 (§1, §3 P2/P3/P4, §5
+Q1, §6, §7.4, §8.6); §9 is retained as the review record._
