@@ -274,11 +274,19 @@ change and is kept or rejected by the same bar.
 
 ### P5 — (owner decision, deferred) runtime guards in task containers
 
-Only if two things both become true: omp grows a tool-call hook/extension
-API, and the owner relaxes the `--no-extensions` pin under 11A/13A review.
-If ever built: the P3 detectors are already pure Rust functions, reusable
-as a staged, read-only extension; dose/cooldown/nudge-budget semantics
-come straight from the engine research. **Not planned, not promised.**
+~~Only if omp grows a tool-call hook API~~ — **premise corrected 2026-12-23
+(§8.1): omp already ships it.** `tool_call` (block / replace input /
+trusted `additionalContext`), `tool_result` (content/details/isError
+overrides), `setThinkingLevel`, and `registerTool` are documented omp
+ExtensionAPI surface — pi-modulator's extension is built on the same
+package family (`@oh-my-pi/pi-coding-agent`). The only remaining gate is
+the owner relaxing the deliberate `--no-extensions` pin (task-53/57/63
+plan records document the denial strategy) via the established staged,
+read-only, discovery-pinned pattern (P3.10 `/skills` precedent) under
+11A/13A review. If ever built: the P3 detectors are pure Rust functions
+reusable as post-hoc analyzers regardless; the in-container guard would
+be a staged extension carrying dose/cooldown/nudge-budget semantics from
+the engine research. **Not planned, not promised.**
 
 ## 4. Non-goals
 
@@ -311,6 +319,13 @@ come straight from the engine research. **Not planned, not promised.**
    Verification in `prompts/planner.md`): adopt now (P2 depends on it for
    the matrix gate) or keep the current free-form plan and gate only on
    `criterion_checks` (already binding)?
+5. (§8.1, 2026-12-23) P5's premise was corrected: omp **already ships**
+   the hook surface pi-modulator needs (`tool_call`/`tool_result`
+   interception, `setThinkingLevel`, `registerTool`). The live question is
+   whether to explore a staged, read-only guard extension (the `/skills`
+   P3.10 pattern: pinned path, ambient discovery stays pinned off) under
+   11A/13A review — or keep `--no-extensions` pinned and stay
+   prompt/orchestrator-side only.
 
 ## 6. Verification note
 
@@ -318,7 +333,10 @@ Research claims in §1 were read from the cloned tree (commit at depth 1,
 2026-12-23); §2 factory facts cite `path:lines` in this checkout. No
 factory behavior was changed by this document. §7 was added the same day
 after the first push, in response to the owner question "how does this
-relate to Qwen4 instead of DeepSeek Flash?"
+relate to Qwen4 instead of DeepSeek Flash?" §8 was added the same day in
+response to "what else isn't as deeply researched?" — it audits the plan
+for shallow spots and records what deeper research found, including one
+corrected premise (§8.1) and one data-quality finding (§8.5).
 
 ## 7. Addendum — Qwen4-specific evidence (2026-12-23, post-first-push)
 
@@ -472,3 +490,197 @@ heredoc-body stripping, command classification — instead of regexes):
   (217 traces, 305 MB); `eval/tranche-20261223T010022Z.jsonl`;
   scan script `/tmp/scan_traces.py` (throwaway, deleted after use).
 - pi-modulator depth-1 clone, 2026-12-23 (no Qwen references found).
+
+## 8. Addendum 2 — deep research on the plan's shallow spots (2026-12-23)
+
+An audit of the plan as written found six under-researched spots: (1) P5's
+premise that omp might not have a hook API; (2) P1's integration point
+(never located in code); (3) P2's feasibility (event enum + re-dispatch
+precedent never checked); (4) the Qwen4 config mismatch (PathGuided
+evaluated `:xhigh` cloud weights; the factory serves 8bit-local); (5) P3's
+porting detail (detector internals + `calibration` consumption never
+read); (6) cost realism (refusal re-dispatch vs the factory's budget
+gates). This addendum records what each turned out to be.
+
+### 8.1 P5's premise was wrong — omp already ships pi-modulator's hook surface
+
+omp (`@oh-my-pi/pi-coding-agent` — the same package family pi-modulator
+extends) documents a full extension/hook runtime:
+
+- `tool_call` (pre-execution): return `{ block, reason }` to refuse,
+  `input` to replace execution arguments, or `additionalContext` for
+  trusted post-result guidance — pi-modulator's `shell_patch_guard`,
+  traversal refusal, and overlapping-edit folding are exactly this shape.
+- `tool_result` (post-execution): override `content`/`details`/`isError`,
+  attach `additionalContext` — the `edit_ergonomics` nudge and
+  `missing_path_inventory` shape.
+- `pi.setThinkingLevel` / `getThinkingLevel` — pi-modulator's
+  `compute_bounds` ceiling mechanism (modulator.ts:373 lowers the level
+  in-place; omp exposes the same API).
+- `pi.registerTool` — the `modulator_complete_build` /
+  `modulator_complete_review` completion-gate tools.
+- Lifecycle events: `session_start`, `input`, `before_agent_start`,
+  `turn_start`, `turn_end`, `agent_start`, `agent_end`, `context`
+  (message-transform), `session_before_compact`, etc.
+
+Mapping gaps (small): Pi's `agent_before_settle` / `agent_settled` /
+`model_select` have no documented omp counterparts — `agent_end` is the
+nearest, and the settle-style "stopped without calling a completion tool"
+interception would need re-targeting. `model_select` is moot for the
+factory: the orchestrator resolves the model at spawn from
+`[repos.models]`, so profile matching happens *before* launch, not at
+runtime — cleaner than pi-modulator's runtime match.
+
+The pin is deliberate, and the repo's own records say so: task-53's plan
+("--no-extensions is pinned … Verdict: keep off", about subagent
+fan-out), task-57 (denial strategy for context bloat), task-63 ("adds a
+*staged* channel without reopening discovery" — the P3.10 `/skills`
+precedent). So P5 is not an API question but a pin question: the
+established path to any new capability is staged + read-only + pinned
+path + discovery off, under 11A/13A review. A staged guard extension
+would ride an explicit extension path (ro-mounted, integrity-pinnable)
+with ambient discovery staying pinned off; the container sandbox
+(egress, mounts, caps) already bounds what it could do.
+
+### 8.2 P1's integration point is concrete (verified in flow.rs)
+
+The spawn message is assembled in two places, both already carrying
+additive optional blocks:
+
+- Implementer: `implementer_prompt(&base_prompt, &plan.hash, &plan.body,
+  &prompt, &fix_packet, drift_note, skills_block)` (flow.rs:2008-2016).
+  The `skills_block` comment states the pattern P1 must follow:
+  "missing/malformed ⇒ no block ⇒ byte-identical prompt"
+  (flow.rs:2003-2006). `drift_note` is the same shape (advisory, removal
+  never changes the drive).
+- Planner: `"{role_prompt}\n\n## Task\n\n{prompt}\n\n## Repo\n\n…"`
+  (flow.rs:3390-3396).
+- Staging precedent: `stage_tool_disclosure` (flow.rs:605-619) reads a
+  repo-owned catalog, writes a pinned overlay yml into the per-task
+  scratch, returns the block text; absent/empty ⇒ `None` ⇒ launch
+  byte-identical to baseline. The `--config` overlay flag rides the same
+  atomic pair (lib.rs:268-276).
+
+So P1 = one more additive parameter through these two assembly points +
+a staged profile file + SHA pin verification. No new launch machinery, no
+argv change in the default (shadow/absent) case.
+
+### 8.3 P2's feasibility: precedent exists; the refusal event is new
+
+Event enum (`crates/factory-core/src/event.rs`): `ChangesRequested` (43),
+`AgentRunInterrupted` (93), `AgentRunFailed` (102), `BudgetExhausted`
+(106), `Escalated` (109; reasons `LoopCap`/`BudgetCap`/`ResultsGate`/
+`SecurityFinding`/`ScopeDriftUnresolved`/`ReviewerDisagreement`),
+`OutcomeRegression` (141), `FollowUpProposed` (152). **No
+verdict-gate-refusal variant exists** — P2 adds one (e.g.
+`VerdictGateRefused`) through the enum, per non-negotiable §2.
+
+Re-dispatch precedents to ride:
+
+1. Reviewer re-dispatch on missing/timeout verdict (8A §1: "a missing
+   verdict is not an approval; the reviewer is re-dispatched").
+2. CI gate: "Deterministic gate, one fixer batch on red, escalate on
+   second red" (flow.rs:2050) — the exact shape of pi-modulator's
+   one-refusal budget (`shared_completion_refusals: 1`).
+3. Loop caps: `MAX_REVIEW_ROUNDS = 3` (state.rs:30), `MAX_PLAN_CYCLES =
+   3` (flow.rs:39).
+4. Budget gate → `Escalated{BudgetCap}` (flow.rs:2564-2573: every
+   implementer attempt runs behind the dispatch budget gate; CI re-runs
+   and PR updates spend budget units, 12A §8/§10).
+
+Gate logic to port, read in full (`src/review-gates.mjs:261-383`,
+`evaluateReviewVerdictGates`) — six gate kinds:
+
+| gate | fires on | factory mapping |
+|---|---|---|
+| `escalate_demoted_finding` | `pass` + non-actionable findings or defect-like limitations | `approve` + any `blocking`/`security`-severity finding present (the factory's severity enum makes this simpler than pi-modulator's regex demotion detection) |
+| `triage_blocking_findings` | `needs-fix` + > `max_blocking` (3) actionable findings | `changes` + > N `blocking` findings → demand root-cause merge |
+| `verify_runtime_claim` | `needs-fix` + runtime-defect claim + 0 exec commands | `changes` + runtime claim + no verification command in the run trace |
+| `require_reachable_witness` | `needs-fix` + edge-case claim without reachable caller | same, witness = `file:line` caller citation |
+| `trace_prod_from_test_flaw` | `needs-fix` + evidence-only findings | `changes` + findings citing only test/evidence files |
+| `calibration_over_pass_or_reject` | direction from `calibration` | **consumes `calibration.review_dev_record` + `review_tendency` inside the refusal message** — confirms §7.4's "calibration as data" claim mechanistically |
+
+Verdict-vocabulary mapping needed for the port: pi-modulator
+`pass`/`needs-fix` + `actionable` flag ↔ factory `approve`/`changes`/
+`escalate` + `FactoryFinding.severity`/`class` enums (factory-agent
+lib.rs:1019-1075).
+
+### 8.4 Regression evidence refined
+
+`detect_outcome_regression` (factory-github/src/lib.rs:816-860): a
+post-merge commit within `outcome_watch_days` (**7** in all three
+`repos.toml` repo entries) whose files intersect the PR's files;
+classified `revert` (reverts a landed sha) or `follow-up fix`.
+
+Latest tranche (`eval/tranche-20261223T010022Z.jsonl`): 60 regressions =
+**60 follow-up fixes, 0 reverts**. So no merged PR has been reverted
+inside its 7-day window; 13 of 34 approved tasks (38%, §7.3) carry ≥1
+follow-up touching PR files. The metric stays an upper bound (follow-ups
+include normal iteration), but revert=0 sharpens the reading: the failure
+mode is *ship-then-patch*, consistent with PathGuided's Qwen4
+over-approval signature. P3 should join verdicts + findings +
+regressions (all present in the laya export) into a per-reviewer
+approved-then-patched rate — computable offline today.
+
+### 8.5 Qwen4 config mismatch — measured, plus a data-quality finding
+
+- **The factory does not pin Qwen4's thinking level.** `config.yml`:
+  `modelRoles.default: Sushi/Qwen4-35B-A3B-8bit`; `models.yml`:
+  `Qwen4-35B-A3B-8bit: reasoning: true, contextWindow: 512000,
+  maxTokens: 64000` — no effort/level setting anywhere. PathGuided
+  evaluated `:xhigh` and measured `:high` degrading hard-step accuracy;
+  the factory's effective effort is omp's unpinned default. Pinning it
+  per role is the factory-native `compute_bounds` lever, and it rides the
+  existing `--config` overlay staging path (§8.2) — but era-2 says do not
+  lower it blindly. First P3 config experiment: pin + measure.
+- **Serving differs from the evaluations**: 8bit-quantized local MLX
+  (omlx) vs PathGuided's cloud fp8/unknown-quant routes. Their numbers
+  are directional for the factory, not exact.
+- **Factory trace measurements** (217 traces, rescanned 2026-12-23):
+  implementer median 47 turns/run (max 185), thinking_delta median
+  4.0 MB/run (max 15.1 MB); task44 needed ≥5 implementer attempts
+  (run 1 alone: 163 turns / 190 tool calls / 9.6 MB thinking); the six
+  longest-wall traces (task48/49 implementer-5..8, ~289 min) are
+  11-turn stalled/interrupted runs, not slow work. The deliberation-tail
+  signature is present under the factory's own config; the
+  `budget_exhausted` escalations (e.g. 541k tokens) are its factory
+  manifestation.
+- **Data-quality finding**: trace timestamps are inconsistent — session
+  events carry ISO strings, the bulk carry epoch-ms, and many files are
+  sparse enough that wall-time stats from traces are unreliable (p50
+  artifact ≈ 0 in this scan). The authoritative source is the
+  `agent_runs` table: `started_at` / `finished_at` / `duration_secs`
+  (factory-store/src/sqlite.rs:99-101, 374-383). **P3 must take wall
+  time from the DB, not the traces.**
+
+### 8.6 Cost realism
+
+A P2 refusal costs one re-dispatch run (tokens + wall time) against the
+tier budget; the budget gate escalates on exhaustion (`BudgetExhausted`
+→ `Escalated{BudgetCap}`), and the M3 incident (2.5M tokens on one Tier 2
+before the gate caught it, factory-core/src/repo.rs:141-144) is the
+standing argument for keeping refusal budgets at 1 and the instrument
+caps tight. PathGuided's measured price of gates is the refusal + re-run
+loop itself — it is the mechanism behind the +14.9 pp bug recall — so the
+cost is real but bounded, and the factory's 38% approved-then-patched
+rate prices the alternative. The free lever is config: thinking-level
+pinning costs nothing but must be measured before any lowering.
+
+### 8.7 What changes in the plan
+
+1. **P5 premise corrected** (§8.1): the API exists and matches; the
+   decision is the pin, via the staged read-only pattern. Rewritten in
+   place above; still deferred, still owner-gated.
+2. **P1 concretized** (§8.2): exact assembly points (`implementer_prompt`
+   flow.rs:2008, planner spawn flow.rs:3390), exact staging precedent
+   (`stage_tool_disclosure` flow.rs:605), exact additive-block doctrine
+   ("missing ⇒ byte-identical prompt").
+3. **P2 specified** (§8.3): one new event variant; four re-dispatch
+   precedents to ride; six gates to port with a factory verdict-mapping
+   table; `calibration` consumption confirmed in gate logic.
+4. **P3 sharpened** (§8.4-8.5): regression metric = per-reviewer
+   approved-then-patched rate (0 reverts / 60 follow-ups baseline);
+   wall time from `agent_runs`, not traces; first experiment = pin the
+   Qwen4 thinking level and measure.
+5. **Cost stance** (§8.6): refusal budget 1, instrument caps tight,
+   M3 incident as the standing caution.
