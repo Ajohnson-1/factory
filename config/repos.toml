@@ -254,12 +254,13 @@ base_branch = "master"
 # - `enabled = false` (or no table) => no profile resolution; launches are
 #   byte-identical to today.
 # - `enabled = true, shadow = true` => the orchestrator resolves the profile
-#   matched to (role, effective primary) and records it (run row + trace
-#   annotation); it injects nothing. This is the measurable-before-launching
-#   state P1 ships in.
-# - `enabled = true, shadow = false` => live injection of the matched
-#   profile's bounded sections. The owner's deliberate flip, only after
-#   P3/P4 evidence — not a knob to turn casually.
+#   matched to (role, effective primary) and records it as a
+#   `ModulationResolved` event in the task event log; it injects nothing.
+#   This is the measurable-before-launching state P1 ships in.
+# - `shadow = false` => **no effect until P2**: the knob is inert in P1
+#   (`resolve_modulation` never reads it), so a run still records and injects
+#   nothing. Live injection of the matched profile's bounded sections is a
+#   P2+ behavior gated on P3/P4 evidence — not a knob to flip casually.
 # - Profiles are SHA-256 pinned in `modulation/lock.toml`; an unpinned or
 #   mismatched profile is a hard load failure, never a silent fallback.
 # - `modulation/**` is a protected path on the factory entry: guard policy is

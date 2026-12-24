@@ -40,9 +40,12 @@ fn matches_model(m: &ProfileMatch, model: Option<&str>) -> bool {
     let Some(model) = model else {
         return false;
     };
-    m.models
-        .iter()
-        .any(|glob| wildcard_match(&glob.chars().collect::<Vec<_>>(), &model.chars().collect::<Vec<_>>()))
+    m.models.iter().any(|glob| {
+        wildcard_match(
+            &glob.chars().collect::<Vec<_>>(),
+            &model.chars().collect::<Vec<_>>(),
+        )
+    })
 }
 
 /// `*`-wildcard match over char slices (`*` = any run of characters,
@@ -102,7 +105,13 @@ mod tests {
     #[test]
     fn empty_roles_matches_every_role() {
         let ps = vec![profile("p", &[], &[])];
-        for role in ["planner", "implementer", "correctness", "security", "maintainability"] {
+        for role in [
+            "planner",
+            "implementer",
+            "correctness",
+            "security",
+            "maintainability",
+        ] {
             assert!(resolve(&ps, role, None).is_some(), "{role} should match");
         }
     }
@@ -137,7 +146,10 @@ mod tests {
             profile("first", &["implementer"], &[]),
             profile("second", &["implementer"], &[]),
         ];
-        assert_eq!(resolve(&ps, "implementer", None).map(|p| p.profile_id.as_str()), Some("first"));
+        assert_eq!(
+            resolve(&ps, "implementer", None).map(|p| p.profile_id.as_str()),
+            Some("first")
+        );
     }
 
     #[test]
@@ -150,7 +162,10 @@ mod tests {
     #[test]
     fn wildcard_match_basics() {
         let m = |pat: &str, txt: &str| {
-            wildcard_match(&pat.chars().collect::<Vec<_>>(), &txt.chars().collect::<Vec<_>>())
+            wildcard_match(
+                &pat.chars().collect::<Vec<_>>(),
+                &txt.chars().collect::<Vec<_>>(),
+            )
         };
         assert!(m("*", ""));
         assert!(m("*", "anything"));

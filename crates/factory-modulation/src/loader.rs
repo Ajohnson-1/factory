@@ -62,7 +62,9 @@ impl Lock {
             path: path.to_path_buf(),
             source: e,
         })?;
-        Ok(Lock { pins: file.profiles })
+        Ok(Lock {
+            pins: file.profiles,
+        })
     }
 
     /// The pin recorded for `file_name`, if any.
@@ -247,13 +249,17 @@ mod tests {
         for (name, content) in profiles {
             std::fs::write(dir.join("profiles").join(name), content.as_bytes())
                 .expect("write profile");
-            pins.push_str(&format!("{name:?} = {:?}\n", sha256_hex(content.as_bytes())));
+            pins.push_str(&format!(
+                "{name:?} = {:?}\n",
+                sha256_hex(content.as_bytes())
+            ));
         }
         std::fs::write(dir.join("lock.toml"), pins).expect("write lock");
     }
 
     fn tmpdir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("factory-modulation-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("factory-modulation-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
@@ -278,8 +284,11 @@ mod tests {
             "[profiles]\n\"alpha.json\" = \"0000000000000000000000000000000000000000000000000000000000000000\"\n",
         )
         .expect("write lock");
-        std::fs::write(dir.join("profiles").join("alpha.json"), profile_json("alpha"))
-            .expect("write profile");
+        std::fs::write(
+            dir.join("profiles").join("alpha.json"),
+            profile_json("alpha"),
+        )
+        .expect("write profile");
 
         let err = load(&dir).unwrap_err();
         assert!(
@@ -294,8 +303,11 @@ mod tests {
         let dir = tmpdir("unpinned");
         std::fs::create_dir_all(dir.join("profiles")).expect("mkdir");
         std::fs::write(dir.join("lock.toml"), "[profiles]\n").expect("write lock");
-        std::fs::write(dir.join("profiles").join("alpha.json"), profile_json("alpha"))
-            .expect("write profile");
+        std::fs::write(
+            dir.join("profiles").join("alpha.json"),
+            profile_json("alpha"),
+        )
+        .expect("write profile");
 
         let err = load(&dir).unwrap_err();
         assert!(
@@ -346,7 +358,10 @@ mod tests {
         let dir = tmpdir("dup");
         tree_with_pins(
             &dir,
-            &[("a.json", profile_json("same")), ("b.json", profile_json("same"))],
+            &[
+                ("a.json", profile_json("same")),
+                ("b.json", profile_json("same")),
+            ],
         );
 
         let err = load(&dir).unwrap_err();

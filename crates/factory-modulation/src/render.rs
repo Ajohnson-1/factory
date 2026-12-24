@@ -120,7 +120,7 @@ pub fn render(profile: &ModulationProfile, role: &str, cap: Option<u32>) -> Rend
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::{PROFILE_SCHEMA, Section};
+    use crate::profile::{Section, PROFILE_SCHEMA};
 
     fn section(id: &str, roles: &[&str], max_tokens: Option<u32>, text: &str) -> Section {
         Section {
@@ -149,7 +149,7 @@ mod tests {
         assert_eq!(estimate_tokens("a"), 1); // min 1 for non-empty
         assert_eq!(estimate_tokens("hello"), 2); // ceil(5/4)
         assert_eq!(estimate_tokens("hello!!"), 2); // ceil(7/4)
-        // Monotonic in length.
+                                                   // Monotonic in length.
         assert!(estimate_tokens("aaaa") < estimate_tokens("aaaaaaaaaa"));
     }
 
@@ -218,7 +218,10 @@ mod tests {
         // Cap 50: big (100) exceeds it outright; small (10) fits.
         let r = render(&p, "implementer", Some(50));
         assert_eq!(r.included, vec!["small"]);
-        assert_eq!(r.dropped, vec![("big".to_string(), DropReason::OverRemainingBudget)]);
+        assert_eq!(
+            r.dropped,
+            vec![("big".to_string(), DropReason::OverRemainingBudget)]
+        );
     }
 
     #[test]

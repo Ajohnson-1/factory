@@ -37,14 +37,12 @@ pub mod profile;
 pub mod render;
 pub mod resolve;
 
-pub use loader::{load, sha256_hex, Lock, LoadError};
+pub use loader::{load, sha256_hex, LoadError, Lock};
 pub use profile::{
-    Calibration, GateDeclaration, ModulationProfile, Provenance, ProfileMatch, Section,
+    Calibration, GateDeclaration, ModulationProfile, ProfileMatch, Provenance, Section,
     PROFILE_SCHEMA,
 };
-pub use render::{
-    estimate_tokens, render, DropReason, RenderedBlock, DEFAULT_SECTION_TOKEN_CAP,
-};
+pub use render::{estimate_tokens, render, DropReason, RenderedBlock, DEFAULT_SECTION_TOKEN_CAP};
 pub use resolve::resolve;
 
 /// The wire schema identifier every profile must carry. A profile whose
@@ -83,26 +81,34 @@ mod tests {
         // loudly if a profile edit forgets to re-pin.
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modulation");
         let profiles = load(&dir).expect("committed modulation tree loads (is the lock in sync?)");
-        assert_eq!(profiles.len(), 1, "the seed tree carries exactly one profile");
+        assert_eq!(
+            profiles.len(),
+            1,
+            "the seed tree carries exactly one profile"
+        );
         let seed = &profiles[0];
         assert_eq!(seed.profile_id, "factory-structural-v1");
 
         // The fleet's model (host default, unpinned) resolves: match.models
         // is empty = any model, so the structural profile covers the fleet.
-        let matched =
-            resolve(&profiles, "implementer", Some("Qwen4-35B-A3B-8bit")).expect("implementer resolves");
+        let matched = resolve(&profiles, "implementer", Some("Qwen4-35B-A3B-8bit"))
+            .expect("implementer resolves");
         assert_eq!(matched.profile_id, "factory-structural-v1");
 
         // Implementer render carries the evidence contract, not the seam audit.
         let impl_block = render(seed, "implementer", None);
-        assert!(impl_block.included.contains(&"evidence-contract".to_string()));
+        assert!(impl_block
+            .included
+            .contains(&"evidence-contract".to_string()));
         assert!(!impl_block.included.contains(&"seam-audit".to_string()));
         assert!(impl_block.estimated_tokens <= impl_block.cap);
 
         // A reviewer role carries the seam audit, not the evidence contract.
         let rev_block = render(seed, "security", None);
         assert!(rev_block.included.contains(&"seam-audit".to_string()));
-        assert!(!rev_block.included.contains(&"evidence-contract".to_string()));
+        assert!(!rev_block
+            .included
+            .contains(&"evidence-contract".to_string()));
         assert!(rev_block.estimated_tokens <= rev_block.cap);
 
         // Planner is outside match.roles: it resolves to nothing.

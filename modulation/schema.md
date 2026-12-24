@@ -140,10 +140,11 @@ profile_dir = "modulation"   # required; relative to the repo's checkout
 - `enabled = false` (or no table) ⇒ no profile resolution, byte-identical
   launches (today's behavior).
 - `enabled = true, shadow = true` ⇒ the orchestrator resolves the matched
-  profile and records it (run row + trace annotation) and **injects nothing** —
-  measurable before any launch changes.
-- `enabled = true, shadow = false` ⇒ the owner's deliberate flip to live
-  injection, only after P3/P4 evidence.
+  profile and records it as a `ModulationResolved` event in the task event log
+  and **injects nothing** — measurable before any launch changes.
+- `shadow = false` ⇒ **no effect until P2**: the knob is inert in P1 (the
+  resolver never reads it), so a run still records and injects nothing. Live
+  injection is a P2+ behavior gated on P3/P4 evidence.
 
 `profile_dir` is the only required key: a modulation table without a tree to
 load is a typo, not a default. A relative path resolves against the repo's

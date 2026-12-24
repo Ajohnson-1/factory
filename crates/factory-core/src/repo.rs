@@ -1471,7 +1471,10 @@ secrets = ["DISCORD_BOT_TOKEN", "DISCORD_LOGIN_CLIENT_SECRET", "PROVIDER_OPENAI_
             "{EXAMPLE}\n[repos.modulation]\nenabled = true\nshadow = true\nprofile_dir = \"modulation\"\n"
         );
         let repos = parse_registry(&text).expect("full modulation table parses");
-        let m = repos[0].modulation.as_ref().expect("modulation table present");
+        let m = repos[0]
+            .modulation
+            .as_ref()
+            .expect("modulation table present");
         assert!(m.enabled);
         assert!(m.shadow);
         assert_eq!(m.profile_dir, std::path::PathBuf::from("modulation"));
@@ -1479,8 +1482,14 @@ secrets = ["DISCORD_BOT_TOKEN", "DISCORD_LOGIN_CLIENT_SECRET", "PROVIDER_OPENAI_
         // true (the safe mode). Only `profile_dir` is required.
         let text = format!("{EXAMPLE}\n[repos.modulation]\nprofile_dir = \"modulation\"\n");
         let repos = parse_registry(&text).expect("minimal modulation table parses");
-        let m = repos[0].modulation.as_ref().expect("modulation table present");
-        assert!(!m.enabled, "enabled defaults false — the table alone is dark");
+        let m = repos[0]
+            .modulation
+            .as_ref()
+            .expect("modulation table present");
+        assert!(
+            !m.enabled,
+            "enabled defaults false — the table alone is dark"
+        );
         assert!(m.shadow, "shadow defaults true — the safe mode");
     }
 
