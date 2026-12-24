@@ -610,6 +610,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "factory-modulation"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
 name = "factory-orchestrator"
 version = "0.1.0"
 dependencies = [

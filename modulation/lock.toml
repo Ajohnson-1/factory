@@ -1,0 +1,15 @@
+# SHA-256 pins for the modulation profile tree (P1 of the modulation plan).
+#
+# The loader (factory-modulation::loader) verifies each profiles/*.json file
+# against the pin recorded for its FILE NAME before parsing it. An unpinned
+# file, or one whose bytes do not match its pin, is a hard load failure —
+# never a trust-by-omission. This file is policy: it lives under
+# `modulation/**`, which is a protected path on the factory repo entry, so a
+# task PR cannot re-pin a profile without declaring the delta.
+#
+# To re-pin after a deliberate profile edit:
+#   sha256sum modulation/profiles/<file>.json
+# and update the value below in the same commit.
+
+[profiles]
+"factory-structural-v1.json" = "9d93931ae362671bbc15b46d6e8b26760066da12c7a4c8c6970f2cd4f38b5d9b"

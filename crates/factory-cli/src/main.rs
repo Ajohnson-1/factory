@@ -3325,6 +3325,7 @@ mod tests {
             spot_audit_every: None,
             deploy: None,
             models: None,
+            modulation: None,
         };
         let repos = [cfg.clone()];
         let sha = "0123456789abcdef0123456789abcdef01234567";
@@ -3426,6 +3427,7 @@ mod tests {
             spot_audit_every: None,
             deploy: None,
             models: None,
+            modulation: None,
         };
         let repos = [cfg.clone()];
         let sha = "abcdef0123456789abcdef0123456789abcdef01";
