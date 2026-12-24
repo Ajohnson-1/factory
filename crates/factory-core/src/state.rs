@@ -157,6 +157,7 @@ fn event_name(event: &TaskEvent) -> &'static str {
         Merged { .. } => "Merged",
         OutcomeRegression { .. } => "OutcomeRegression",
         FollowUpProposed { .. } => "FollowUpProposed",
+        ModulationResolved { .. } => "ModulationResolved",
         CancelRequested => "CancelRequested",
     }
 }
@@ -179,6 +180,13 @@ pub fn apply(task: &Task, event: &TaskEvent) -> Result<Task, TransitionError> {
     }
     if task.state.is_terminal() {
         return Err(TransitionError::Terminal(task.state));
+    }
+    // Modulation resolution is an observation (P1 shadow telemetry): from
+    // any NON-terminal state it records which profile matched and never
+    // transitions. Placed after the terminal guard, so terminal states
+    // still reject it — a resolution is only meaningful for a live run.
+    if matches!(event, TaskEvent::ModulationResolved { .. }) {
+        return Ok(task.clone());
     }
     let mut t = task.clone();
 
@@ -1071,6 +1079,63 @@ mod tests {
         // The other terminal states stay frozen: only `Merged` listens.
         let cancelled = ev(&open, &CancelRequested);
         let err = apply(&cancelled, &proposal()).unwrap_err();
+        assert_eq!(err, TransitionError::Terminal(TaskState::Cancelled));
+    }
+
+    #[test]
+    fn modulation_resolved_is_a_noop_from_any_non_terminal_state() {
+        // P1 shadow telemetry (the modulation plan): the resolution
+        // observation records which profile matched and NEVER transitions.
+        // Unlike the Merged-only outcome events, it is legal from EVERY
+        // non-terminal state (a run resolves a profile mid-drive), and
+        // terminal states reject it — a resolution is only meaningful for
+        // a live run.
+        let observation = || ModulationResolved {
+            run_id: "factory-task1-implementer-1".into(),
+            profile_id: "factory-structural-v1".into(),
+            sections: vec!["evidence-contract".into()],
+            estimated_tokens: 42,
+            injected: false,
+        };
+        // No-op self-transition from non-terminal states: nothing moves.
+        let open = to_pr_open();
+        for t in [
+            Task::new(),
+            to_plan_approval(),
+            open.clone(),
+            ev(
+                &open,
+                &CiStarted {
+                    head_sha: "sha1".into(),
+                },
+            ),
+        ] {
+            let before = t.state;
+            let t = ev(&t, &observation());
+            assert_eq!(t.state, before, "no-op from {:?}", before);
+            assert!(!t.state.is_terminal());
+        }
+        // Terminal states reject it.
+        let merged = through(
+            to_pr_open(),
+            &[
+                CiStarted {
+                    head_sha: "sha1".into(),
+                },
+                ReviewStarted {
+                    head_sha: "sha1".into(),
+                },
+                FindingsConsolidated {
+                    head_sha: "sha1".into(),
+                    blocking: 0,
+                },
+                Merged { sha: "sha1".into() },
+            ],
+        );
+        let err = apply(&merged, &observation()).unwrap_err();
+        assert_eq!(err, TransitionError::Terminal(TaskState::Merged));
+        let cancelled = ev(&open, &CancelRequested);
+        let err = apply(&cancelled, &observation()).unwrap_err();
         assert_eq!(err, TransitionError::Terminal(TaskState::Cancelled));
     }
 

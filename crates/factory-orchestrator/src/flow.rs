@@ -2577,6 +2577,70 @@ enum AttemptOutcome {
     Escalated,
 }
 
+/// P1 modulation (shadow): resolve the behavioral-policy profile for
+/// `(role, model)` and record the resolution as a `ModulationResolved`
+/// observation event. The resolved block is returned for the caller to
+/// inject — but P1 injects nothing (shadow-only; the P2+ `shadow = false`
+/// flip is the owner's deliberate live decision), so callers ignore the
+/// return value. Dark by default: no `[repos.modulation]` table,
+/// `enabled = false`, or no profile matching `(role, model)` resolves
+/// nothing and records nothing, so the launch is byte-identical.
+///
+/// Failure policy: a load/resolve failure (a broken or unpinned profile
+/// tree) skips the recording — P1 modulation is advisory shadow telemetry,
+/// never a launch requirement (the `drift_note` precedent: an advisory read
+/// failure removes the note, never the drive). A RECORD failure is
+/// different: the event is a state no-op by construction, so a rejection
+/// means a wiring bug — that propagates, never swallowed.
+fn resolve_modulation(
+    cfg: &RepoConfig,
+    role: &str,
+    run_id: &str,
+    rec: &Recorder,
+) -> Result<Option<String>, FlowError> {
+    let Some(mod_cfg) = cfg.modulation.as_ref() else {
+        return Ok(None); // dark: no table
+    };
+    if !mod_cfg.enabled {
+        return Ok(None); // dark: table present but not enabled
+    }
+    // profile_dir: relative resolves against the repo checkout (the daemon
+    // sees both at the same path); absolute is taken as-is.
+    let profile_dir = if mod_cfg.profile_dir.is_absolute() {
+        mod_cfg.profile_dir.clone()
+    } else {
+        cfg.checkout.join(&mod_cfg.profile_dir)
+    };
+    // Load + resolve + render: best-effort (advisory shadow telemetry). A
+    // broken/unpinned tree skips the recording, never blocks the launch.
+    let Ok(profiles) = factory_modulation::load(&profile_dir) else {
+        return Ok(None);
+    };
+    // The effective primary: the head of the registry model chain, or None
+    // for an unpinned host-default role.
+    let chain = cfg.model_chain_for_role(role);
+    let primary = chain.first().map(String::as_str);
+    let Some(profile) = factory_modulation::resolve(&profiles, role, primary) else {
+        return Ok(None); // no profile matches (role, model)
+    };
+    let block = factory_modulation::render(profile, role, None);
+    // Record the resolution. `injected: false` — P1 shadow records what
+    // WOULD inject, never injects. A record rejection is a wiring bug (the
+    // event is a state no-op by construction): propagate, never swallow.
+    let key = format!("modulation:{run_id}");
+    rec.record_keyed(
+        &key,
+        TaskEvent::ModulationResolved {
+            run_id: run_id.to_string(),
+            profile_id: profile.profile_id.clone(),
+            sections: block.included.clone(),
+            estimated_tokens: block.estimated_tokens,
+            injected: false,
+        },
+    )?;
+    Ok(Some(block.text))
+}
+
 // Fixed-sequence private helper: every argument is a distinct dependency
 // one attempt needs; bundling them would only rename the plumbing.
 #[allow(clippy::too_many_arguments)]
@@ -2615,6 +2679,11 @@ fn run_implementer_attempt(
         escalate_results_gate(store, task_id, tier, &run_id)?;
         return Ok(AttemptOutcome::Escalated);
     }
+    // P1 modulation (shadow): resolve the policy profile for this run and
+    // record it. After the dispatch gates (a gated run records nothing),
+    // before start_run (a hard failure leaves no run row). Injects nothing
+    // — P1 is shadow-only; the return value is deliberately ignored.
+    let _ = resolve_modulation(cfg, "implementer", &run_id, rec);
     store.start_run(task_id, &run_id, attempt, "implementer")?;
     rec.record_keyed(
         &format!("impl:{run_id}"),
@@ -5087,6 +5156,161 @@ secrets = []
                 Some(1),
             )
             .expect("finish");
+    }
+
+    /// Lay out a temp modulation tree (one pinned profile) and return its
+    /// dir — the `profile_dir` a `ModulationCfg` points at.
+    fn temp_modulation_tree(tag: &str, profile: serde_json::Value) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "factory-mod-flow-{tag}-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("profiles")).expect("mkdir profiles");
+        let content = serde_json::to_string_pretty(&profile).expect("serialize profile");
+        std::fs::write(dir.join("profiles").join("test.json"), &content).expect("write profile");
+        let hash = factory_modulation::sha256_hex(content.as_bytes());
+        std::fs::write(
+            dir.join("lock.toml"),
+            format!("[profiles]\n\"test.json\" = \"{hash}\"\n"),
+        )
+        .expect("write lock");
+        dir
+    }
+
+    fn count_modulation_events(store: &Store, id: u64) -> usize {
+        store
+            .replay(id)
+            .expect("replay")
+            .iter()
+            .filter(|r| matches!(&r.event, TaskEvent::ModulationResolved { .. }))
+            .count()
+    }
+
+    #[test]
+    fn resolve_modulation_records_the_shadow_resolution_and_injects_nothing() {
+        // The P1 shadow contract: a matching profile is resolved, recorded
+        // as a `ModulationResolved` observation with `injected: false`, and
+        // the rendered block is returned but NEVER injected (P1 has no
+        // injection path — the caller ignores the return).
+        let (store, db_path) = temp_store("mod-resolved");
+        let id = store.create_task("mod", "r").expect("create");
+        let tree = temp_modulation_tree(
+            "resolved",
+            serde_json::json!({
+                "schema": "factory-modulation-profile/v1",
+                "profile_id": "test-profile",
+                "version": 1,
+                "match": { "roles": ["implementer"], "models": [] },
+                "sections": [{ "id": "evidence-contract", "roles": [], "text": "name your checks" }],
+                "provenance": { "source": "test" }
+            }),
+        );
+        let mut cfg = drift_repo("drifty");
+        cfg.modulation = Some(factory_core::repo::ModulationCfg {
+            enabled: true,
+            shadow: true,
+            profile_dir: tree.clone(),
+        });
+        let rec = Recorder::new(store.clone(), id);
+        let run_id = format!("factory-task{id}-implementer-1");
+
+        let block = resolve_modulation(&cfg, "implementer", &run_id, &rec)
+            .expect("a matching profile is not a hard failure");
+        assert!(block.is_some(), "the matching profile renders a block");
+
+        // The resolution was recorded, shadow-style.
+        assert_eq!(count_modulation_events(&store, id), 1);
+        let events = store.replay(id).expect("replay");
+        let resolved = events
+            .iter()
+            .find(|r| matches!(&r.event, TaskEvent::ModulationResolved { .. }))
+            .expect("resolution event");
+        match &resolved.event {
+            TaskEvent::ModulationResolved {
+                profile_id,
+                sections,
+                injected,
+                run_id: recorded_run,
+                ..
+            } => {
+                assert_eq!(profile_id, "test-profile");
+                assert_eq!(sections, &vec!["evidence-contract".to_string()]);
+                assert!(!injected, "P1 shadow records, never injects");
+                assert_eq!(recorded_run, &run_id);
+            }
+            _ => unreachable!(),
+        }
+        clean(&db_path);
+        let _ = std::fs::remove_dir_all(&tree);
+    }
+
+    #[test]
+    fn resolve_modulation_is_dark_when_disabled_or_unmatched() {
+        // Every dark path records NOTHING and returns None: no table,
+        // `enabled = false`, or a role the profile does not match. The
+        // launch stays byte-identical across all of them.
+        let (store, db_path) = temp_store("mod-dark");
+        let id = store.create_task("mod", "r").expect("create");
+        let tree = temp_modulation_tree(
+            "dark",
+            serde_json::json!({
+                "schema": "factory-modulation-profile/v1",
+                "profile_id": "test-profile",
+                "version": 1,
+                "match": { "roles": ["implementer"], "models": [] },
+                "sections": [],
+                "provenance": { "source": "test" }
+            }),
+        );
+        let run_id = format!("factory-task{id}-implementer-1");
+        let rec = Recorder::new(store.clone(), id);
+
+        // Dark: no modulation table at all.
+        let mut cfg = drift_repo("drifty");
+        cfg.modulation = None;
+        assert!(resolve_modulation(&cfg, "implementer", &run_id, &rec)
+            .unwrap()
+            .is_none());
+
+        // Dark: table present but not enabled.
+        cfg.modulation = Some(factory_core::repo::ModulationCfg {
+            enabled: false,
+            shadow: true,
+            profile_dir: tree.clone(),
+        });
+        assert!(resolve_modulation(&cfg, "implementer", &run_id, &rec)
+            .unwrap()
+            .is_none());
+
+        // Enabled, but the role does not match (profile is implementer-only).
+        cfg.modulation = Some(factory_core::repo::ModulationCfg {
+            enabled: true,
+            shadow: true,
+            profile_dir: tree.clone(),
+        });
+        assert!(resolve_modulation(&cfg, "planner", &run_id, &rec)
+            .unwrap()
+            .is_none());
+
+        // A broken tree (load failure) is best-effort: None, never a panic.
+        cfg.modulation = Some(factory_core::repo::ModulationCfg {
+            enabled: true,
+            shadow: true,
+            profile_dir: std::path::Path::new("/nonexistent/modulation/tree").to_path_buf(),
+        });
+        assert!(resolve_modulation(&cfg, "implementer", &run_id, &rec)
+            .unwrap()
+            .is_none());
+
+        assert_eq!(
+            count_modulation_events(&store, id),
+            0,
+            "dark paths record nothing"
+        );
+        clean(&db_path);
+        let _ = std::fs::remove_dir_all(&tree);
     }
 
     #[test]
