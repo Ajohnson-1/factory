@@ -141,6 +141,18 @@ pub enum TaskEvent {
     OutcomeRegression {
         observed_sha: String,
         summary: String,
+        /// The structured classification (P3 of the modulation plan,
+        /// `plans/pi-modulator-modulation-plan-2026-12-23.md` §9.7):
+        /// [`OutcomeRegressionKind::Revert`] when the offending commit
+        /// reverts landed work, [`OutcomeRegressionKind::FollowUpFix`]
+        /// otherwise. `#[serde(default)]` + `Option` keep pre-P3 stored
+        /// rows (which carry only the free-text `summary`) replayable;
+        /// every observation the outcome observer records from P3 on sets
+        /// it. The P3 behavior harvest reads THIS field, never the summary
+        /// string — the summary's `revert`/`follow-up fix` prefix is prose,
+        /// not a contract.
+        #[serde(default)]
+        kind: Option<OutcomeRegressionKind>,
     },
     /// The outcome loop's actuator record (gap 11's first closed loop): a
     /// human ran `factory followup` on this regressed task and the drafted
@@ -206,6 +218,19 @@ pub enum TaskEvent {
     },
     /// Legal from every non-terminal state.
     CancelRequested,
+}
+
+/// The structured classification of a [`TaskEvent::OutcomeRegression`]
+/// (P3 of the modulation plan §9.7): the offending post-merge commit
+/// reverts landed work (`Revert`) versus a follow-up fix that merely
+/// touches the PR's files (`FollowUpFix`). The detector derives it from the
+/// commit's title + revert trailer; the P3 behavior harvest splits the
+/// approved-then-patched rate on it instead of parsing the summary prose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutcomeRegressionKind {
+    Revert,
+    FollowUpFix,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,13 +316,35 @@ mod tests {
         let e = TaskEvent::OutcomeRegression {
             observed_sha: "cafe1234".into(),
             summary: "reverted by follow-up commit".into(),
+            kind: Some(OutcomeRegressionKind::Revert),
         };
         let json = serde_json::to_value(&e).expect("serializes");
         assert_eq!(json["type"], "outcome_regression");
         assert_eq!(json["observed_sha"], "cafe1234");
         assert_eq!(json["summary"], "reverted by follow-up commit");
+        // P3 §9.7: the structured classification is stable wire format —
+        // the snake_case tag is the contract the harvest joins on, so the
+        // test fails (no `kind` key) until the field exists.
+        assert_eq!(json["kind"], "revert");
         let back: TaskEvent = serde_json::from_value(json).expect("deserializes");
         assert_eq!(back, e);
+    }
+
+    #[test]
+    fn outcome_regression_pre_p3_row_without_kind_replays_as_none() {
+        // A stored row written before P3 carries only observed_sha +
+        // summary; serde(default) must replay it as kind: None, never a
+        // parse failure (the event log is immutable history).
+        let legacy = serde_json::json!({
+            "type": "outcome_regression",
+            "observed_sha": "cafe1234",
+            "summary": "follow-up fix cafe1234: fix touching 1 of the PR's files",
+        });
+        let e: TaskEvent = serde_json::from_value(legacy).expect("legacy row replays");
+        match e {
+            TaskEvent::OutcomeRegression { kind, .. } => assert_eq!(kind, None),
+            other => panic!("expected OutcomeRegression, got {other:?}"),
+        }
     }
 
     #[test]

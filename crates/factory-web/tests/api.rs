@@ -231,6 +231,7 @@ fn metrics_endpoint_matches_status_aggregate_and_judge_block() {
             &TaskEvent::OutcomeRegression {
                 observed_sha: "beef123".into(),
                 summary: "reverted".into(),
+                kind: None,
             },
             &format!("outcome-{regressed_id}-beef123"),
         )
@@ -375,6 +376,7 @@ fn task_list_views_and_terminal_filters() {
             &TaskEvent::OutcomeRegression {
                 observed_sha: "beef456".into(),
                 summary: "reverted".into(),
+                kind: None,
             },
             &format!("outcome-{a}-beef456"),
         )

@@ -790,8 +790,8 @@ fn is_revert_of_landed(commit: &CommitInfo, landed_shas: &[String]) -> bool {
 /// ([`GitHub::commits_since`], `files` populated — call with
 /// `since = merged_at` so the merge commit's own sha is present for
 /// revert matching), and `now`, report the regression the repo shows as
-/// `(offending_sha, one-line summary)`, or `None` when the outcome is
-/// clean.
+/// `(offending_sha, is_revert, one-line summary)`, or `None` when the
+/// outcome is clean.
 ///
 /// Rules, in order:
 /// * window: `now` STRICTLY more than `watch_days` past `merged_at`
@@ -802,7 +802,8 @@ fn is_revert_of_landed(commit: &CommitInfo, landed_shas: &[String]) -> bool {
 ///   whose `files` intersect `pr_files` on an EXACT path — a commit that
 ///   did not touch the PR's work cannot have regressed it;
 /// * classification: `Revert `-titled naming a landed sha (see
-///   is_revert_of_landed) => `revert`, anything else => `follow-up fix`;
+///   is_revert_of_landed) => `is_revert = true` (the summary's `revert`
+///   prefix), anything else => `false` (`follow-up fix`);
 /// * the offender is the candidate with the newest `date`; equal dates
 ///   tie-break to the FIRST such entry in input order, so the verdict is
 ///   deterministic across polls of a list GitHub already returns
@@ -811,15 +812,18 @@ fn is_revert_of_landed(commit: &CommitInfo, landed_shas: &[String]) -> bool {
 /// Summary is one line, exactly:
 /// `revert {sha7}: {first line} touching {k} of the PR's files` (or
 /// `follow-up fix …`), `sha7` the sha's first 7 chars, `k` the count of
-/// the commit's files intersecting `pr_files`. That string rides straight
-/// into `TaskEvent::OutcomeRegression`'s payload.
+/// the commit's files intersecting `pr_files`. The summary rides into
+/// `TaskEvent::OutcomeRegression`'s payload; `is_revert` is the structured
+/// classification the event's `kind` field carries (modulation plan P3
+/// §9.7) — the observer maps it to `OutcomeRegressionKind`, never re-parses
+/// the summary.
 pub fn detect_outcome_regression(
     pr_files: &[String],
     merged_at: DateTime<Utc>,
     watch_days: i64,
     commits: &[CommitInfo],
     now: DateTime<Utc>,
-) -> Option<(String, String)> {
+) -> Option<(String, bool, String)> {
     if TimeDelta::try_days(watch_days)
         .is_some_and(|window| now.signed_duration_since(merged_at) > window)
     {
@@ -853,6 +857,7 @@ pub fn detect_outcome_regression(
     let kind = if revert { "revert" } else { "follow-up fix" };
     Some((
         commit.sha.clone(),
+        revert,
         format!("{kind} {sha7}: {first_line} touching {k} of the PR's files"),
     ))
 }
@@ -1732,6 +1737,7 @@ mod tests {
             ),
             Some((
                 "rev2222bb".into(),
+                true,
                 "revert rev2222: Revert \"feat: outcome watcher (#12)\" touching 2 of the PR's files".into(),
             ))
         );
@@ -1756,6 +1762,7 @@ mod tests {
             ),
             Some((
                 "fix0007zz".into(),
+                false,
                 "follow-up fix fix0007: fix: watch window off-by-one touching 1 of the PR's files"
                     .into(),
             ))
@@ -1916,7 +1923,7 @@ mod tests {
             ),
             cinfo("merge01", "2026-12-01T00:00:00Z", "feat: x", &["src/a.rs"]),
         ];
-        let (sha, summary) = detect_outcome_regression(
+        let (sha, is_revert, summary) = detect_outcome_regression(
             &paths(&["src/a.rs"]),
             merged_at,
             7,
@@ -1925,6 +1932,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sha, "rev3333");
+        assert!(!is_revert, "unknown-sha revert classifies as follow-up");
         assert_eq!(
             summary,
             "follow-up fix rev3333: Revert \"feat: x\" touching 1 of the PR's files"

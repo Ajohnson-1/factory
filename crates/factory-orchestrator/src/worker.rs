@@ -29,7 +29,8 @@ use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use factory_agent::pr_agent::PrAgentCfg;
 use factory_agent::{AgentRole, OmpAdapter, RuntimeError};
 use factory_core::event::{
-    outcome_dedup_key, EscalationReason, FailureKind, InterruptReason, Recorded, TaskEvent,
+    outcome_dedup_key, EscalationReason, FailureKind, InterruptReason, OutcomeRegressionKind,
+    Recorded, TaskEvent,
 };
 use factory_core::repo::{find, load_settings, schedulable, RepoConfig, Settings};
 use factory_core::state::{TaskState, TransitionError};
@@ -1123,9 +1124,10 @@ fn regulator_trip(
 
 /// Post-merge outcome sensing seam (M5 P2, 12A §2): everything the outcome
 /// observer needs from the post-merge world, behind one call. `Ok(None)`
-/// = looked, saw nothing; `Ok(Some((observed_sha, summary)))` = the
-/// regression commit and its one-line summary, the verbatim payload of
-/// `TaskEvent::OutcomeRegression`; `Err` = the look itself failed
+/// = looked, saw nothing; `Ok(Some((observed_sha, kind, summary)))` = the
+/// regression commit, its structured classification (the event's `kind`
+/// field, modulation plan P3 §9.7), and its one-line summary — the verbatim
+/// payload of `TaskEvent::OutcomeRegression`; `Err` = the look itself failed
 /// (transport, auth, API) — an infrastructure fault, never an anomaly.
 /// The worker calls this only through the seam, so tests script answers
 /// without a network.
@@ -1138,7 +1140,7 @@ pub trait OutcomeProbe {
         merged_at: DateTime<Utc>,
         watch_days: i64,
         now: DateTime<Utc>,
-    ) -> Result<Option<(String, String)>, String>;
+    ) -> Result<Option<(String, OutcomeRegressionKind, String)>, String>;
 }
 
 /// The production probe: the three reads the outcome heuristic is built
@@ -1169,7 +1171,7 @@ impl OutcomeProbe for GitHubOutcomeProbe {
         merged_at: DateTime<Utc>,
         watch_days: i64,
         now: DateTime<Utc>,
-    ) -> Result<Option<(String, String)>, String> {
+    ) -> Result<Option<(String, OutcomeRegressionKind, String)>, String> {
         let pr_files = self
             .gh
             .pr_changed_files(owner, repo, pr_number)
@@ -1178,9 +1180,21 @@ impl OutcomeProbe for GitHubOutcomeProbe {
             .gh
             .commits_since(owner, repo, merged_at)
             .map_err(|e| e.to_string())?;
-        Ok(detect_outcome_regression(
-            &pr_files, merged_at, watch_days, &commits, now,
-        ))
+        // The detector's `is_revert` becomes the event's structured `kind`
+        // here — the one place the boolean and the enum meet (factory-github
+        // stays dependency-light; modulation plan P3 §9.7).
+        Ok(
+            detect_outcome_regression(&pr_files, merged_at, watch_days, &commits, now).map(
+                |(sha, is_revert, summary)| {
+                    let kind = if is_revert {
+                        OutcomeRegressionKind::Revert
+                    } else {
+                        OutcomeRegressionKind::FollowUpFix
+                    };
+                    (sha, kind, summary)
+                },
+            ),
+        )
     }
 }
 
@@ -2637,7 +2651,7 @@ impl Worker {
                     )?;
                     record_infra_fault(&self.store, id, out)?;
                 }
-                Ok(Some((observed_sha, summary))) => {
+                Ok(Some((observed_sha, kind, summary))) => {
                     let key = outcome_dedup_key(id, &observed_sha);
                     if append_event(
                         &self.store,
@@ -2645,6 +2659,7 @@ impl Worker {
                         TaskEvent::OutcomeRegression {
                             observed_sha: observed_sha.clone(),
                             summary: summary.clone(),
+                            kind: Some(kind),
                         },
                         &key,
                         out,
@@ -4928,10 +4943,10 @@ outcome_watch_days = 0
     struct ProbeState {
         calls: u32,
         last: Option<(u64, DateTime<Utc>, i64)>,
-        answer: Result<Option<(String, String)>, String>,
+        answer: Result<Option<(String, OutcomeRegressionKind, String)>, String>,
     }
     impl ScriptedProbe {
-        fn new(answer: Result<Option<(String, String)>, String>) -> Self {
+        fn new(answer: Result<Option<(String, OutcomeRegressionKind, String)>, String>) -> Self {
             Self {
                 state: Arc::new(Mutex::new(ProbeState {
                     calls: 0,
@@ -4956,7 +4971,7 @@ outcome_watch_days = 0
             merged_at: DateTime<Utc>,
             watch_days: i64,
             _now: DateTime<Utc>,
-        ) -> Result<Option<(String, String)>, String> {
+        ) -> Result<Option<(String, OutcomeRegressionKind, String)>, String> {
             let mut st = self.state.lock().unwrap();
             st.calls += 1;
             st.last = Some((pr_number, merged_at, watch_days));
@@ -5087,6 +5102,53 @@ outcome_watch_days = 0
             .count()
     }
 
+    /// P3 §9.7 integration contract: the classification the probe reports
+    /// rides into the recorded event's `kind` field — the behavior harvest
+    /// joins on it, never on the summary prose. The field did not exist
+    /// before P3, so this fails until the observer threads it through.
+    #[test]
+    fn outcome_regression_event_carries_structured_kind() {
+        let cases = [
+            (
+                "b".repeat(40),
+                "revert bbbb: a revert touching 1 of the PR's files".to_string(),
+                OutcomeRegressionKind::Revert,
+            ),
+            (
+                "c".repeat(40),
+                "follow-up fix cccc: a fixup touching 1 of the PR's files".to_string(),
+                OutcomeRegressionKind::FollowUpFix,
+            ),
+        ];
+        for (i, (sha, summary, expected)) in cases.into_iter().enumerate() {
+            let tag = format!("outcome-kind-{i}");
+            let (store, db_path) = temp_store(&tag);
+            let merged_at = outcome_now();
+            let id = merged_task_at(&store, &db_path, "watched", merged_at);
+            let (mut worker, dir) = outcome_worker(&db_path, &tag);
+            worker.outcome_probe = Box::new(ScriptedProbe::new(Ok(Some((sha, expected, summary)))));
+            worker
+                .observe_merged_outcomes(merged_at + TimeDelta::hours(1), &mut Vec::new())
+                .expect("observe");
+            let kinds: Vec<Option<OutcomeRegressionKind>> = store
+                .replay(id)
+                .expect("replay")
+                .iter()
+                .filter_map(|r| match &r.event {
+                    TaskEvent::OutcomeRegression { kind, .. } => Some(*kind),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                kinds,
+                vec![Some(expected)],
+                "the recorded event carries the probe's classification"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+            clean(&db_path);
+        }
+    }
+
     /// The deterministic anchor: a fixed noon UTC instant so `+1h` / `+2h`
     /// are always the same calendar day and `+25h` always the next.
     fn outcome_now() -> DateTime<Utc> {
@@ -5107,7 +5169,11 @@ outcome_watch_days = 0
             "revert {}: one fixup commit touching 2 of the PR's files",
             &sha[..7]
         );
-        let probe = ScriptedProbe::new(Ok(Some((sha.clone(), summary.clone()))));
+        let probe = ScriptedProbe::new(Ok(Some((
+            sha.clone(),
+            OutcomeRegressionKind::Revert,
+            summary.clone(),
+        ))));
         worker.outcome_probe = Box::new(probe.clone());
         let mut o1 = Vec::new();
         worker
@@ -5208,7 +5274,11 @@ outcome_watch_days = 0
         let expired = merged_task_at(&store, &db_path, "watched", merged_at);
         let opted_out = merged_task_at(&store, &db_path, "unwatched", merged_at);
         let (mut worker, dir) = outcome_worker(&db_path, "outcome-expiry");
-        let probe = ScriptedProbe::new(Ok(Some(("a".repeat(40), "would have fired".into()))));
+        let probe = ScriptedProbe::new(Ok(Some((
+            "a".repeat(40),
+            OutcomeRegressionKind::FollowUpFix,
+            "would have fired".into(),
+        ))));
         worker.outcome_probe = Box::new(probe.clone());
         // Pre-seeded stamps: the expiry leg must EVICT, not just skip.
         let now = merged_at + TimeDelta::days(8);
@@ -5313,7 +5383,11 @@ outcome_watch_days = 0
             )
             .expect("planning");
         let (mut worker, dir) = outcome_worker(&db_path, "outcome-unmerged");
-        let probe = ScriptedProbe::new(Ok(Some(("a".repeat(40), "unused".into()))));
+        let probe = ScriptedProbe::new(Ok(Some((
+            "a".repeat(40),
+            OutcomeRegressionKind::FollowUpFix,
+            "unused".into(),
+        ))));
         worker.outcome_probe = Box::new(probe.clone());
         worker
             .observe_merged_outcomes(outcome_now() + TimeDelta::hours(1), &mut Vec::new())
@@ -5486,7 +5560,11 @@ outcome_watch_days = 0
             "revert {}: one fixup commit touching 2 of the PR's files",
             &sha[..7]
         );
-        let probe = ScriptedProbe::new(Ok(Some((sha.clone(), summary.clone()))));
+        let probe = ScriptedProbe::new(Ok(Some((
+            sha.clone(),
+            OutcomeRegressionKind::Revert,
+            summary.clone(),
+        ))));
         worker.outcome_probe = Box::new(probe.clone());
         let mut o1 = Vec::new();
         worker
@@ -5560,8 +5638,11 @@ outcome_watch_days = 0
         let sha = "b".repeat(40);
         let summary = "revert bbbb: one fixup commit touching 2 of the PR's files".to_string();
         let (mut worker, dir) = outcome_worker(&db_path, "outcome-followup-restart");
-        worker.outcome_probe =
-            Box::new(ScriptedProbe::new(Ok(Some((sha.clone(), summary.clone())))));
+        worker.outcome_probe = Box::new(ScriptedProbe::new(Ok(Some((
+            sha.clone(),
+            OutcomeRegressionKind::Revert,
+            summary.clone(),
+        )))));
         worker
             .observe_merged_outcomes(merged_at + TimeDelta::hours(1), &mut Vec::new())
             .expect("observe 1");
@@ -5572,7 +5653,11 @@ outcome_watch_days = 0
         );
         // Restart: fresh worker, fresh throttle, probe answers Some again.
         let (mut worker2, dir2) = outcome_worker(&db_path, "outcome-followup-restart-2");
-        let probe2 = ScriptedProbe::new(Ok(Some((sha.clone(), summary.clone()))));
+        let probe2 = ScriptedProbe::new(Ok(Some((
+            sha.clone(),
+            OutcomeRegressionKind::Revert,
+            summary.clone(),
+        ))));
         worker2.outcome_probe = Box::new(probe2.clone());
         let mut o2 = Vec::new();
         worker2
@@ -5617,6 +5702,7 @@ outcome_watch_days = 0
         let (mut worker, dir) = outcome_worker(&db_path, "outcome-followup-second");
         worker.outcome_probe = Box::new(ScriptedProbe::new(Ok(Some((
             sha1.clone(),
+            OutcomeRegressionKind::Revert,
             summary1.clone(),
         )))));
         worker
@@ -5630,6 +5716,7 @@ outcome_watch_days = 0
         // Next calendar day, a second distinct sha.
         worker.outcome_probe = Box::new(ScriptedProbe::new(Ok(Some((
             sha2.clone(),
+            OutcomeRegressionKind::FollowUpFix,
             summary2.clone(),
         )))));
         let mut o2 = Vec::new();

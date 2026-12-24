@@ -22,7 +22,7 @@ CARGO := $(DOCKER) run --rm \
 	-v $(REGISTRY_VOL):/usr/local/cargo/registry \
 	--entrypoint cargo $(RUST_IMAGE)
 
-.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs foreman foreman-logs egress-smoke judge eval prod-tranche alignment replay replay-harvest sync-trilium foreman-journal
+.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs foreman foreman-logs egress-smoke judge eval harvest prod-tranche alignment replay replay-harvest sync-trilium foreman-journal
 
 # M5 operator-side LLM judge: score an exported laya dataset through the live
 # OpenJev decision model (omlx /v1/systemone on 192.168.0.7:8088 — a host
@@ -95,6 +95,21 @@ eval:
 		-e OPENJEV_API_KEY=$${OPENJEV_API_KEY:-} \
 		--entrypoint python3 $(RUST_IMAGE) \
 		scripts/run_eval.py all
+
+# P3 of the modulation plan (scripts/harvest_behaviors.py): the review-side
+# behavior harvest — joins verdicts, findings, outcome regressions and run
+# stats from a `factory export laya` file into the per-model behavior dataset
+# (eval/behaviors-<stamp>.jsonl, gitignored like the tranche exports) the
+# modulation profiles are authored from. One-shot python3 in the runner image,
+# repo mounted path-identically — NO network (a pure file join, unlike
+# judge/eval which reach the LAN model server). Default input: the newest full
+# eval/tranche-*.jsonl, else eval/laya-*.jsonl; the script errors cleanly when
+# none exists. ARGS='<export.jsonl> [--out PATH]' to pin input/output.
+harvest:
+	$(DOCKER) run --rm \
+		-v $(CURDIR):$(CURDIR) -w $(CURDIR) \
+		--entrypoint python3 $(RUST_IMAGE) \
+		scripts/harvest_behaviors.py $(ARGS)
 
 # G9: the sampled production-traffic tranche — export the live laya corpus,
 # sample a fraction of it (default 5%: the midpoint of the course's 1-10%
