@@ -9,6 +9,7 @@ pub mod event;
 pub mod finding;
 pub mod plan;
 pub mod repo;
+pub mod requirement;
 pub mod state;
 pub mod tier;
 pub mod trust;

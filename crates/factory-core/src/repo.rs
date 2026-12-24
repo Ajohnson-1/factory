@@ -292,10 +292,12 @@ fn default_modulation_shadow() -> bool {
 /// silently dropped knob.
 ///
 /// Ships dark: `None` (no table) or `enabled = false` means no profile
-/// resolution and byte-identical launches. `enabled = true` with `shadow`
-/// (the default) resolves the matched profile and records it without
-/// injecting; `shadow = false` is the owner's deliberate flip to live
-/// injection, only after P3/P4 evidence.
+/// resolution, no evidence gates, and byte-identical launches.
+/// `enabled = true` with `shadow` (the default) resolves the matched
+/// profile and records it without injecting, and evaluates the P2
+/// evidence gates recording their firings without refusing; `shadow =
+/// false` is the owner's deliberate flip that makes gate refusals bind
+/// (P1 profile injection stays inert until the P3/P4 evidence gate).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModulationCfg {
@@ -307,7 +309,13 @@ pub struct ModulationCfg {
     /// Shadow mode (default true): with `enabled = true` but `shadow`, the
     /// orchestrator resolves the matched profile and records it (run row +
     /// trace annotation) and injects nothing. `shadow = false` is the
-    /// deliberate flip to live injection.
+    /// deliberate flip to live behavior. P1 profile injection stays inert
+    /// either way until the P3/P4 evidence gate; what the flip DOES turn
+    /// on today is the P2 evidence gates (modulation plan §3): `shadow`
+    /// records every gate firing (`VerdictGateRefused { refused: false }`)
+    /// without refusing, `shadow = false` makes refusals bind (implementer
+    /// re-dispatch + `Escalated { verdict_gate }` on a spent budget,
+    /// reviewer non-binding + round re-run, complex-plan re-plan).
     #[serde(default = "default_modulation_shadow")]
     pub shadow: bool,
     /// The modulation tree directory (holding `lock.toml` + `profiles/`), as

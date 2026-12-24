@@ -158,6 +158,7 @@ fn event_name(event: &TaskEvent) -> &'static str {
         OutcomeRegression { .. } => "OutcomeRegression",
         FollowUpProposed { .. } => "FollowUpProposed",
         ModulationResolved { .. } => "ModulationResolved",
+        VerdictGateRefused { .. } => "VerdictGateRefused",
         CancelRequested => "CancelRequested",
     }
 }
@@ -186,6 +187,16 @@ pub fn apply(task: &Task, event: &TaskEvent) -> Result<Task, TransitionError> {
     // transitions. Placed after the terminal guard, so terminal states
     // still reject it — a resolution is only meaningful for a live run.
     if matches!(event, TaskEvent::ModulationResolved { .. }) {
+        return Ok(task.clone());
+    }
+    // The evidence-gate refusal is an observation too (P2 of the modulation
+    // plan): from any NON-terminal state it records that a gate fired and
+    // never transitions — the enforcement (re-dispatch, non-binding, park)
+    // is the orchestrator's reaction to the record, and the park itself is
+    // the separate `Escalated { VerdictGate }` event with its own arm
+    // below. Same placement after the terminal guard: a refusal is only
+    // meaningful for a live run.
+    if matches!(event, TaskEvent::VerdictGateRefused { .. }) {
         return Ok(task.clone());
     }
     let mut t = task.clone();
@@ -1098,6 +1109,61 @@ mod tests {
             injected: false,
         };
         // No-op self-transition from non-terminal states: nothing moves.
+        let open = to_pr_open();
+        for t in [
+            Task::new(),
+            to_plan_approval(),
+            open.clone(),
+            ev(
+                &open,
+                &CiStarted {
+                    head_sha: "sha1".into(),
+                },
+            ),
+        ] {
+            let before = t.state;
+            let t = ev(&t, &observation());
+            assert_eq!(t.state, before, "no-op from {:?}", before);
+            assert!(!t.state.is_terminal());
+        }
+        // Terminal states reject it.
+        let merged = through(
+            to_pr_open(),
+            &[
+                CiStarted {
+                    head_sha: "sha1".into(),
+                },
+                ReviewStarted {
+                    head_sha: "sha1".into(),
+                },
+                FindingsConsolidated {
+                    head_sha: "sha1".into(),
+                    blocking: 0,
+                },
+                Merged { sha: "sha1".into() },
+            ],
+        );
+        let err = apply(&merged, &observation()).unwrap_err();
+        assert_eq!(err, TransitionError::Terminal(TaskState::Merged));
+        let cancelled = ev(&open, &CancelRequested);
+        let err = apply(&cancelled, &observation()).unwrap_err();
+        assert_eq!(err, TransitionError::Terminal(TaskState::Cancelled));
+    }
+
+    #[test]
+    fn verdict_gate_refused_is_a_noop_from_any_non_terminal_state() {
+        // P2 evidence gate (the modulation plan): the refusal record is an
+        // OBSERVATION — it never transitions. Enforcement is the
+        // orchestrator's reaction (re-dispatch / non-binding / the separate
+        // `Escalated { VerdictGate }` park), so the state machine only has
+        // to keep the record legal from live states and reject it from
+        // terminal ones — the exact `ModulationResolved` shape.
+        let observation = || VerdictGateRefused {
+            run_id: "factory-task1-implementer-1".into(),
+            gate: "implementer_evidence".into(),
+            reason: "no test file in the diff".into(),
+            refused: true,
+        };
         let open = to_pr_open();
         for t in [
             Task::new(),

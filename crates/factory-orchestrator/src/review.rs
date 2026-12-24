@@ -38,6 +38,7 @@ use crate::flow::{
     stage_tool_disclosure, AGENT_TIMEOUT_SECS,
 };
 use crate::flow::{Deps, FlowError, StepOutcome};
+use crate::gates;
 use crate::worker::escalation_summary;
 
 // ---------------------------------------------------------------- decision
@@ -154,6 +155,22 @@ enum RoleEnd {
         role: String,
         escalate: bool,
         tier_raise: Option<RiskTier>,
+        /// P2: the evidence gate fired but did NOT refuse (shadow mode, or
+        /// the role's refusal budget is spent) — the verdict binds as
+        /// usual; `dispatch_round` records the firing as
+        /// `VerdictGateRefused { refused: false }` for the P3 harvest.
+        gate_refusal: Option<(String, String)>,
+    },
+    /// P2: the evidence gate refused the verdict (live, budget available):
+    /// NOTHING binds — no finding rows, no verdict row — so the round
+    /// stays open and the next tick re-dispatches the role, whose prompt
+    /// carries the refusal message (the model cannot find its own errors:
+    /// the message tells it where).
+    Refused {
+        run_id: String,
+        role: String,
+        gate: String,
+        reason: String,
     },
 }
 
@@ -1149,6 +1166,26 @@ fn dispatch_round(
 
     let interrupt_detail = serde_json::to_string(&InterruptReason::ProcessExit { code: None })?;
     let failure_detail = serde_json::to_string(&FailureKind::Agent)?;
+    // P2 evidence gate (policy-gated on `[repos.modulation]`): the round's
+    // touched paths (the R2 production-diff condition) and each pending
+    // role's unanswered refusal note (the re-dispatch prompt carries it —
+    // the model cannot find its own errors, only correct them when told
+    // where). Dark => no git call, no scan: the dispatch stays
+    // byte-identical to the pre-feature shape.
+    let gate_policy = gates::GatePolicy::of(cfg);
+    let touched = if gate_policy.enabled {
+        // A git failure degrades the gate input, never the dispatch: an
+        // empty touched list makes the R2 condition unfireable (the safe
+        // direction — a refused round is worse than an ungated one).
+        factory_git::touched_paths(worktree, &cfg.base_branch).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let replay = if gate_policy.enabled {
+        store.replay(task_id)?
+    } else {
+        Vec::new()
+    };
     let mut handles: Vec<JoinHandle<Result<RoleEnd, StoreError>>> = Vec::new();
     let step = ReviewStep::DispatchReviewers {
         roles: pending.iter().map(|(n, _)| n.clone()).collect(),
@@ -1163,7 +1200,7 @@ fn dispatch_round(
         let attempt = store.next_attempt(task_id, &name)?;
         let run_id = format!("factory-task{task_id}-{name}-{attempt}");
         store.start_run(task_id, &run_id, attempt, &name)?;
-        let (mut launch, prompt) = role_launch_and_prompt(
+        let (mut launch, mut prompt) = role_launch_and_prompt(
             cfg,
             prompts_dir,
             traces_dir,
@@ -1181,12 +1218,30 @@ fn dispatch_round(
         // Progressive tool disclosure (gap 7): stage the pinned overlay
         // + block for this reviewer; catalog missing = None = baseline.
         launch.tool_disclosure = stage_tool_disclosure(prompts_dir, traces_dir, task_id);
+        // P2: a refused verdict re-dispatches with its refusal message —
+        // the role's most recent unanswered refusal (nothing has
+        // consolidated over it) rides the prompt.
+        if gate_policy.enabled {
+            if let Some(note) = gates::latest_unanswered_refusal(
+                &replay,
+                &format!("factory-task{task_id}-{name}-"),
+                |ev| matches!(ev, TaskEvent::FindingsConsolidated { .. }),
+            ) {
+                prompt.push_str(&format!(
+                    "\n\n## Evidence-gate refusal (your previous verdict did not bind)\n\n\
+                     {note}\n\nFix exactly what it names in this run — the verdict is \
+                     cross-checked against the run trace and the round's diff before it \
+                     binds.\n"
+                ));
+            }
+        }
         let store = store.clone();
         let traces = traces_dir.to_path_buf();
         let sha = sha.to_string();
         let interrupt_detail = interrupt_detail.clone();
         let failure_detail = failure_detail.clone();
         let redactions = traces_redactions.to_vec();
+        let touched = touched.clone();
         handles.push(std::thread::spawn(move || {
             reviewer_run(
                 &store,
@@ -1200,6 +1255,8 @@ fn dispatch_round(
                 &interrupt_detail,
                 &failure_detail,
                 redactions,
+                gate_policy,
+                touched,
             )
         }));
     }
@@ -1327,12 +1384,58 @@ fn dispatch_round(
                     "task {task_id}: reviewer run {run_id} failed (bad verdict)"
                 )?;
             }
+            RoleEnd::Refused {
+                run_id,
+                role,
+                gate,
+                reason,
+            } => {
+                // P2: the evidence gate refused the verdict (live, budget
+                // available) — nothing binds (no finding rows, no verdict
+                // row), so the round stays open and the next tick
+                // re-dispatches the role with this message in its prompt.
+                watch_append(
+                    store,
+                    task_id,
+                    &TaskEvent::VerdictGateRefused {
+                        run_id: run_id.clone(),
+                        gate,
+                        reason,
+                        refused: true,
+                    },
+                    &format!("verdict_gate:{run_id}"),
+                    out,
+                )?;
+                writeln!(
+                    out,
+                    "task {task_id}: reviewer {role} run {run_id} verdict refused by the \
+                     evidence gate — nothing binds; the round re-runs with the refusal message"
+                )?;
+            }
             RoleEnd::Verdict {
                 run_id,
                 role,
                 escalate,
                 tier_raise,
+                gate_refusal,
             } => {
+                // P2: the gate fired without refusing (shadow, or the
+                // refusal budget is spent) — record the firing for the P3
+                // harvest; the verdict binds as usual.
+                if let Some((gate, reason)) = gate_refusal {
+                    watch_append(
+                        store,
+                        task_id,
+                        &TaskEvent::VerdictGateRefused {
+                            run_id: run_id.clone(),
+                            gate,
+                            reason,
+                            refused: false,
+                        },
+                        &format!("verdict_gate:{run_id}"),
+                        out,
+                    )?;
+                }
                 writeln!(
                     out,
                     "task {task_id}: reviewer run {run_id} verdict recorded"
@@ -1394,6 +1497,8 @@ fn reviewer_run(
     interrupt_detail: &str,
     failure_detail: &str,
     traces_redactions: Vec<(String, String)>,
+    policy: gates::GatePolicy,
+    touched: Vec<String>,
 ) -> Result<RoleEnd, StoreError> {
     let omp = OmpAdapter::new(DockerSandbox, traces_dir.to_path_buf(), traces_redactions);
     let result = match omp.run_role(launch, prompt, AGENT_TIMEOUT_SECS) {
@@ -1427,6 +1532,40 @@ fn reviewer_run(
             )?;
             match parse_reviewer(&result.output, name, sha) {
                 Ok(verdict) => {
+                    // P2 evidence gate (policy-gated): the verdict is
+                    // cross-checked against the run trace (verification
+                    // evidence for runtime claims) and the round's diff
+                    // (test-only findings, blocking consistency) BEFORE it
+                    // binds. A refusal — live, budget available — binds
+                    // NOTHING: no finding rows, no verdict row; the round
+                    // stays open and the next tick re-dispatches with the
+                    // refusal message in the prompt. Shadow or spent
+                    // budget: the firing rides back as `gate_refusal`
+                    // (recorded `refused: false`) and the verdict binds.
+                    let gate_refusal = if policy.enabled {
+                        // An unreadable trace reads as "nothing executed"
+                        // — the gate's honest answer for a stream that
+                        // shows no verification (write_trace failure
+                        // already failed the run; this is defensive).
+                        let trace_text = std::fs::read_to_string(trace).unwrap_or_default();
+                        gates::reviewer_evidence_gate(&verdict, &trace_text, &touched).err()
+                    } else {
+                        None
+                    };
+                    if let Some(r) = &gate_refusal {
+                        let spent = gates::refusal_budget_spent(
+                            &store.replay(task_id)?,
+                            &format!("factory-task{task_id}-{name}-"),
+                        );
+                        if gates::gate_decision(&policy, spent).refused {
+                            return Ok(RoleEnd::Refused {
+                                run_id: run_id.to_string(),
+                                role: name.to_string(),
+                                gate: r.gate.to_string(),
+                                reason: r.reason.clone(),
+                            });
+                        }
+                    }
                     for f in reviewer_findings(&verdict, name, sha) {
                         // UNIQUE (task, head, file, line, class): three
                         // reviewers, one work item (8A §2).
@@ -1446,6 +1585,7 @@ fn reviewer_run(
                         role: name.to_string(),
                         escalate: verdict.status == "escalate",
                         tier_raise,
+                        gate_refusal: gate_refusal.map(|r| (r.gate.to_string(), r.reason)),
                     })
                 }
                 Err(_) => {
@@ -1586,6 +1726,12 @@ pub fn spot_audit_pass(
         &interrupt_detail,
         &failure_detail,
         redactions,
+        // P2: the spot audit is ADVISORY — it writes rows under a merged
+        // (terminal) sha that no readiness predicate can read, so the
+        // evidence gate never evaluates here: a refused audit verdict
+        // would bind nothing anyway, and the audit's job is the record.
+        gates::GatePolicy::dark(),
+        Vec::new(),
     )? {
         RoleEnd::Verdict { .. } => {
             // The verdict row reviewer_run just wrote is the answer; the
@@ -1598,9 +1744,11 @@ pub fn spot_audit_pass(
                 .count();
             Ok((approved, n))
         }
-        RoleEnd::Interrupted(_) | RoleEnd::Failed(_) => Err(FlowError::Plan(format!(
-            "spot audit {run_id}: reviewer {role_name} ended without a verdict"
-        ))),
+        RoleEnd::Interrupted(_) | RoleEnd::Failed(_) | RoleEnd::Refused { .. } => {
+            Err(FlowError::Plan(format!(
+                "spot audit {run_id}: reviewer {role_name} ended without a verdict"
+            )))
+        }
     }
 }
 
@@ -1707,6 +1855,11 @@ fn reviewer_prompt(
         s.push_str("\n## Criterion checks (orchestrator-executed evidence)\n");
         s.push_str(criterion_evidence);
     }
+    // P2: the verdict evidence gates are part of the round contract — the
+    // orchestrator enforces them mechanically (the `gates` module), and
+    // the reviewer is told the contract up front (the model cannot find
+    // its own errors: the rules name what the gate checks).
+    s.push_str(gates::REVIEWER_GATE_RULES);
     Ok(format!("{base}{s}"))
 }
 
@@ -1791,6 +1944,9 @@ fn user_tester_prompt(
             s.push_str(&format!("- {c}\n"));
         }
     }
+    // P2: the same verdict evidence-gate contract as the code reviewers —
+    // the black-box role's verdicts bind the same round.
+    s.push_str(gates::REVIEWER_GATE_RULES);
     Ok(format!("{base}{s}"))
 }
 
@@ -3856,13 +4012,14 @@ secrets = []
             "",
         )
         .expect("prompt");
-        // Byte-identical to the pre-feature prompt: base + the
-        // orchestrator constraint block + the plan + the criteria, and
-        // nothing else. This pin IS the backward-compat guarantee: a plan
-        // without declared checks produces today's prompt, byte for byte.
+        // Byte-exact shape: base + the orchestrator constraint block + the
+        // plan + the criteria + the P2 verdict evidence-gate rules (the
+        // contract every reviewer prompt now carries — the gates module
+        // enforces it mechanically). This pin IS the contract guarantee:
+        // a plan without declared checks produces exactly this prompt.
         let expected = format!(
             // The base file ends `\n`; the constraint block starts `\n\n` —
-            // three newlines between them is the exact pre-feature shape.
+            // three newlines between them is the exact shape.
             "ROLE TEXT\n\n\n## Round constraints (orchestrator-owned)\n\
              - frozen head SHA: `sha123` — `/work` is checked out at exactly this commit.\n\
              - judge `git diff master...sha123` plus full-file reads of every touched file.\n\
@@ -3871,13 +4028,14 @@ secrets = []
              - the review guide is mounted read-only at `/review-guide`; apply its README path map and name the docs applied, or write `no area doc matched` in the summary.\n\
              - tier: `Tier2`.\n\
              \n## Approved plan (hash `deadbeef`)\n\n{body}\n\
-             \n## Acceptance criteria\n\n- green\n"
+             \n## Acceptance criteria\n\n- green\n{}",
+            gates::REVIEWER_GATE_RULES
         );
         assert_eq!(prompt, expected);
 
-        // With evidence, the section appends after everything else,
-        // verbatim: the relation pins placement without re-pinning the
-        // base bytes a second time.
+        // With evidence, the section appends between the criteria and the
+        // gate-rules block, verbatim: the relation pins placement without
+        // re-pinning the base bytes a second time.
         let evidence = "- green\n  check: cargo test\n  recorded: PASS (exit 0)\n";
         let with = reviewer_prompt(
             cfg,
@@ -3889,9 +4047,15 @@ secrets = []
             evidence,
         )
         .expect("prompt with evidence");
+        let without_rules = prompt
+            .strip_suffix(gates::REVIEWER_GATE_RULES)
+            .expect("the gate rules close the prompt");
         assert_eq!(
             with,
-            format!("{prompt}\n## Criterion checks (orchestrator-executed evidence)\n{evidence}")
+            format!(
+                "{without_rules}\n## Criterion checks (orchestrator-executed evidence)\n{evidence}{}",
+                gates::REVIEWER_GATE_RULES
+            )
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

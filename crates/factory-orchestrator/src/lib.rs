@@ -18,6 +18,7 @@
 
 pub mod cleanup;
 pub mod flow;
+pub mod gates;
 pub mod review;
 pub mod worker;
 

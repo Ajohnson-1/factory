@@ -257,10 +257,18 @@ base_branch = "master"
 #   matched to (role, effective primary) and records it as a
 #   `ModulationResolved` event in the task event log; it injects nothing.
 #   This is the measurable-before-launching state P1 ships in.
-# - `shadow = false` => **no effect until P2**: the knob is inert in P1
-#   (`resolve_modulation` never reads it), so a run still records and injects
-#   nothing. Live injection of the matched profile's bounded sections is a
-#   P2+ behavior gated on P3/P4 evidence — not a knob to flip casually.
+# - `shadow = false` => P1 profile injection is STILL inert (the
+#   `ModulationResolved` record keeps `injected: false`; live injection of
+#   the matched profile's bounded sections is a P3/P4-evidence-gated
+#   behavior, not a knob to flip casually) — but the P2 evidence gates
+#   (modulation plan §3) go LIVE: implementer `done` verdicts are
+#   cross-checked against the run trace + diff (one refusal per task, then
+#   `Escalated { verdict_gate }`), reviewer verdicts against verification
+#   evidence + production-path citations + blocking consistency (refusal =
+#   the verdict does not bind, the round re-runs with the refusal message),
+#   and complex plans (> 20K chars or > 5 `REQ-*`) are refused without a
+#   complete `REQ-*` → check matrix. `shadow = true` keeps all three
+#   recording (`VerdictGateRefused { refused: false }`) without refusing.
 # - Profiles are SHA-256 pinned in `modulation/lock.toml`; an unpinned or
 #   mismatched profile is a hard load failure, never a silent fallback.
 # - `modulation/**` is a protected path on the factory entry: guard policy is
