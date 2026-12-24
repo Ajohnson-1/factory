@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 600" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif">
+  <rect x="0" y="0" width="960" height="600" fill="#0f172a"/>
+  <text x="480" y="34" text-anchor="middle" fill="#f1f5f9" font-size="19" font-weight="700">P2 — evidence-gated verdicts (modulation plan §3)</text>
+  <text x="480" y="54" text-anchor="middle" fill="#94a3b8" font-size="12">the gate reads the run trace and the diff — never the verdict's self-report</text>
+
+  <!-- policy bar -->
+  <rect x="40" y="70" width="880" height="46" rx="8" fill="#1e293b" stroke="#334155"/>
+  <text x="56" y="90" fill="#e2e8f0" font-size="12" font-weight="700">policy — [repos.modulation] (dark by default)</text>
+  <text x="56" y="107" fill="#94a3b8" font-size="11">no table / enabled=false ⇒ gates never evaluate · shadow=true ⇒ fire recorded, verdict binds · shadow=false ⇒ refusals bind</text>
+
+  <!-- gate 1: implementer -->
+  <rect x="40" y="132" width="280" height="252" rx="10" fill="#1e293b" stroke="#6366f1" stroke-width="1.5"/>
+  <text x="180" y="156" text-anchor="middle" fill="#a5b4fc" font-size="13" font-weight="700">1 · implementer evidence gate</text>
+  <text x="180" y="173" text-anchor="middle" fill="#64748b" font-size="10">done verdicts · one refusal per task</text>
+  <line x1="56" y1="182" x2="304" y2="182" stroke="#334155"/>
+  <text x="56" y="200" fill="#cbd5e1" font-size="11" font-weight="600">cross-checks</text>
+  <text x="56" y="217" fill="#94a3b8" font-size="10.5">· checks_run claims ⊆ trace-executed cmds</text>
+  <text x="56" y="233" fill="#94a3b8" font-size="10.5">· a repo gate command actually ran</text>
+  <text x="56" y="249" fill="#94a3b8" font-size="10.5">· diff adds/updates a test (path ∪ marker)</text>
+  <line x1="56" y1="260" x2="304" y2="260" stroke="#334155"/>
+  <text x="56" y="278" fill="#4ade80" font-size="10.5">clean ⇒ verdict binds, drive continues</text>
+  <text x="56" y="295" fill="#f87171" font-size="10.5">refuse ⇒ re-dispatch w/ refusal packet</text>
+  <text x="56" y="311" fill="#f87171" font-size="10.5">2nd failure ⇒ Escalated { verdict_gate }</text>
+  <text x="56" y="333" fill="#64748b" font-size="10">bar: diff-covering tests — the repo suite</text>
+  <text x="56" y="347" fill="#64748b" font-size="10">alone passed 48/51 guidance-fixed bugs</text>
+  <text x="56" y="368" fill="#475569" font-size="9.5">§9.5: self-report is gameable; trace is not</text>
+
+  <!-- gate 2: reviewer -->
+  <rect x="340" y="132" width="280" height="252" rx="10" fill="#1e293b" stroke="#6366f1" stroke-width="1.5"/>
+  <text x="480" y="156" text-anchor="middle" fill="#a5b4fc" font-size="13" font-weight="700">2 · reviewer verdict gates</text>
+  <text x="480" y="173" text-anchor="middle" fill="#64748b" font-size="10">per role · refusal = verdict does not bind</text>
+  <line x1="356" y1="182" x2="604" y2="182" stroke="#334155"/>
+  <text x="356" y="200" fill="#cbd5e1" font-size="11" font-weight="600">cross-checks</text>
+  <text x="356" y="217" fill="#94a3b8" font-size="10.5">R1 changes + blocking_defect ⇒ a command</text>
+  <text x="366" y="231" fill="#94a3b8" font-size="10.5">ran in the trace (verification evidence)</text>
+  <text x="356" y="248" fill="#94a3b8" font-size="10.5">R2 all findings test-only ⇒ prod diff needs</text>
+  <text x="366" y="262" fill="#94a3b8" font-size="10.5">a traced production path</text>
+  <text x="356" y="279" fill="#94a3b8" font-size="10.5">R3 blocking consistency at the blocking==0</text>
+  <text x="366" y="293" fill="#94a3b8" font-size="10.5">seam (demotion shapes refused)</text>
+  <line x1="356" y1="304" x2="604" y2="304" stroke="#334155"/>
+  <text x="356" y="322" fill="#4ade80" font-size="10.5">clean ⇒ findings + verdict row bind</text>
+  <text x="356" y="339" fill="#f87171" font-size="10.5">refuse ⇒ nothing binds; round re-runs with</text>
+  <text x="366" y="353" fill="#f87171" font-size="10.5">the refusal message in the prompt</text>
+  <text x="356" y="372" fill="#475569" font-size="9.5">§9.6: consistency gates survive self-preference</text>
+
+  <!-- gate 3: plan matrix -->
+  <rect x="640" y="132" width="280" height="252" rx="10" fill="#1e293b" stroke="#6366f1" stroke-width="1.5"/>
+  <text x="780" y="156" text-anchor="middle" fill="#a5b4fc" font-size="13" font-weight="700">3 · complexity-gated matrix</text>
+  <text x="780" y="173" text-anchor="middle" fill="#64748b" font-size="10">plan verdicts · cycle budget bounds re-plans</text>
+  <line x1="656" y1="182" x2="904" y2="182" stroke="#334155"/>
+  <text x="656" y="200" fill="#cbd5e1" font-size="11" font-weight="600">cross-checks</text>
+  <text x="656" y="217" fill="#94a3b8" font-size="10.5">complex = body &gt; 20 000 chars (p75 of the</text>
+  <text x="666" y="231" fill="#94a3b8" font-size="10.5">104-plan prod distribution) or &gt; 5 REQ-*</text>
+  <text x="656" y="248" fill="#94a3b8" font-size="10.5">complex ⇒ every REQ-* the plan states maps</text>
+  <text x="666" y="262" fill="#94a3b8" font-size="10.5">to a row: id + requirement + check command</text>
+  <line x1="656" y1="274" x2="904" y2="274" stroke="#334155"/>
+  <text x="656" y="292" fill="#4ade80" font-size="10.5">matrix renders into the hash-bound body</text>
+  <text x="656" y="308" fill="#64748b" font-size="10">(## Requirements / ## Shared Contracts /</text>
+  <text x="656" y="322" fill="#64748b" font-size="10">## Acceptance &amp; Verification — approval binds)</text>
+  <text x="656" y="340" fill="#f87171" font-size="10.5">refuse ⇒ nothing stored; re-plan prompt</text>
+  <text x="666" y="354" fill="#f87171" font-size="10.5">carries the refusal note from the replay</text>
+  <text x="656" y="372" fill="#475569" font-size="9.5">parse_planner validates rows; planner.md teaches</text>
+
+  <!-- arrows into the bus -->
+  <line x1="180" y1="384" x2="180" y2="424" stroke="#6366f1" stroke-width="1.5"/>
+  <line x1="480" y1="384" x2="480" y2="424" stroke="#6366f1" stroke-width="1.5"/>
+  <line x1="780" y1="384" x2="780" y2="424" stroke="#6366f1" stroke-width="1.5"/>
+  <polygon points="180,432 175,422 185,422" fill="#6366f1"/>
+  <polygon points="480,432 475,422 485,422" fill="#6366f1"/>
+  <polygon points="780,432 775,422 785,422" fill="#6366f1"/>
+
+  <!-- event bus -->
+  <rect x="40" y="436" width="880" height="66" rx="10" fill="#1e1b4b" stroke="#6366f1" stroke-width="1.5"/>
+  <text x="480" y="460" text-anchor="middle" fill="#c7d2fe" font-size="13" font-weight="700">VerdictGateRefused { run_id, gate, reason, refused } — the only channel (AGENTS.md #2)</text>
+  <text x="480" y="480" text-anchor="middle" fill="#a5b4fc" font-size="11">state no-op observation from any non-terminal state (the ModulationResolved shape) · reason cites the missing locus</text>
+  <text x="480" y="496" text-anchor="middle" fill="#818cf8" font-size="10.5">refused=false ⇒ shadow or spent budget (recorded, verdict binds) · refused=true ⇒ the verdict did not bind</text>
+
+  <!-- footer -->
+  <text x="480" y="536" text-anchor="middle" fill="#64748b" font-size="11">enforcement stays orchestrator-side: re-dispatch, non-binding, and the park are the daemon's reaction to the record —</text>
+  <text x="480" y="552" text-anchor="middle" fill="#64748b" font-size="11">agents never decide policy · P3 harvests the event log to price the gates before any shadow=false flip</text>
+  <text x="480" y="580" text-anchor="middle" fill="#475569" font-size="10">factory · plans/pi-modulator-modulation-plan-2026-12-23.md §3 P2 · §9.5/§9.6/§9.7 bindings</text>
+</svg>

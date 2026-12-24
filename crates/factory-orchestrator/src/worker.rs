@@ -43,6 +43,7 @@ use crate::flow::{
     drive_implementation, planner_once, yolo_approve, Deps, FlowError, PlannerCycle, StepOutcome,
     MAX_PLAN_CYCLES,
 };
+use crate::gates;
 use crate::review::{drive_review_cycle, observe_merge, spot_audit_pass, PrPoll};
 
 /// Lease heartbeat cadence while a drive is in flight (12A §4).
@@ -449,8 +450,37 @@ fn drive_plan_cycle(
             scope_paths,
             acceptance_criteria,
             protected_path_decls,
+            matrix_refusal,
+            run_id,
             ..
         } => {
+            // P2 complexity gate (modulation plan §3): a complex plan
+            // without the `REQ-*` → check matrix. LIVE: record the
+            // refusal, store NOTHING — the next tick re-plans (the attempt
+            // counter spends the cycle budget via `planner_cycle_budget`;
+            // `planner_once` injects the refusal note from the replay).
+            // Shadow: record `refused: false` and the plan proceeds. Dark
+            // never evaluates (`matrix_refusal` is None).
+            if let Some(note) = matrix_refusal {
+                let refused = gates::GatePolicy::of(cfg).live();
+                d.store.record(
+                    task_id,
+                    &TaskEvent::VerdictGateRefused {
+                        run_id: run_id.clone(),
+                        gate: gates::GATE_PLAN.to_string(),
+                        reason: note,
+                        refused,
+                    },
+                    &format!("verdict_gate:{run_id}"),
+                )?;
+                if refused {
+                    writeln!(
+                        o,
+                        "task {task_id}: plan refused by the complexity gate — re-planning"
+                    )?;
+                    return Ok(StepOutcome::Waiting);
+                }
+            }
             let plan_id = d.store.insert_plan_version(
                 task_id,
                 &hash,
@@ -980,6 +1010,9 @@ pub fn escalation_summary(
         }
         EscalationReason::PrClosedUnmerged => format!(
             "reopen the PR on GitHub (or push a replacement on the task branch), then `factory escalate resume` to continue the watch; `factory escalate abandon` rejects — reason: {reason_name}"
+        ),
+        EscalationReason::VerdictGate => format!(
+            "fix the evidence the refusal above names (run the named checks, add the test covering the diff), then `factory escalate resume` to re-dispatch — or `factory takeover` to drive by hand — reason: {reason_name}"
         ),
     };
     s.push_str(&format!("- {recommendation}\n"));

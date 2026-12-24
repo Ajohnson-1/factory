@@ -173,6 +173,37 @@ pub enum TaskEvent {
         /// owner flips `shadow = false` and the block rides the prompt.
         injected: bool,
     },
+    /// An evidence gate refused a verdict (P2 of the modulation plan,
+    /// `plans/pi-modulator-modulation-plan-2026-12-23.md` §3): the
+    /// orchestrator cross-checked the run's verdict against the run trace
+    /// and the diff — never the verdict's self-report — and found the
+    /// evidence missing (unbacked `checks_run` claims, a runtime-defect
+    /// claim with no verification, test-only findings against a production
+    /// diff, a blocking→limitation demotion, or a complex plan with no
+    /// `REQ-*` → check matrix). `reason` is the refusal message: it cites
+    /// the specific missing locus (the pi-modulator `{{missing_…}}` pattern
+    /// — models cannot find their own errors, only correct them when told
+    /// where) and rides into the re-dispatch prompt. `refused` is false in
+    /// shadow mode (the gate fired and recorded, the verdict still binds)
+    /// and false once the per-role refusal budget is spent (recorded for
+    /// the P3 harvest, the verdict binds and the existing round machinery
+    /// decides). Like `ModulationResolved` an OBSERVATION: a no-op
+    /// self-transition from any NON-terminal state; terminal states reject
+    /// it. Enforcement — the re-dispatch, the non-binding, the park — is
+    /// the orchestrator's reaction to this event, never a state transition
+    /// of its own (AGENTS.md non-negotiable #2: the event enum is the only
+    /// channel).
+    VerdictGateRefused {
+        run_id: String,
+        /// Which gate fired: `implementer_evidence`, `reviewer_evidence`,
+        /// or `plan_matrix` (the `gates` module's constants).
+        gate: String,
+        /// The refusal message — the specific missing loci, one per line.
+        reason: String,
+        /// False = recorded without refusing (shadow mode, or the refusal
+        /// budget is spent); true = the verdict did not bind.
+        refused: bool,
+    },
     /// Legal from every non-terminal state.
     CancelRequested,
 }
@@ -222,6 +253,13 @@ pub enum EscalationReason {
     /// watch parks — resume continues only once the PR is open again
     /// (reopened or replaced on the task branch), abandon rejects.
     PrClosedUnmerged,
+    /// The implementer evidence gate refused the run's `done` verdict and
+    /// the one-refusal budget is already spent (P2 of the modulation
+    /// plan): the re-dispatch produced a second gate-failing verdict, so
+    /// the task parks for a human instead of looping the model against the
+    /// gate (the budget-gate precedent, 12A §10). The refusal message
+    /// rides the escalation packet — it names the missing loci.
+    VerdictGate,
 }
 
 /// The stored form of an event. `dedup_key` carries a UNIQUE index so
@@ -287,6 +325,26 @@ mod tests {
         let json = serde_json::to_value(&e).expect("serializes");
         assert_eq!(json["type"], "follow_up_proposed");
         assert_eq!(json["followup_task_id"], 99);
+        let back: TaskEvent = serde_json::from_value(json).expect("deserializes");
+        assert_eq!(back, e);
+    }
+
+    #[test]
+    fn verdict_gate_refused_serde_roundtrip() {
+        // P2 evidence gate: the event is stable wire format (task_events
+        // table + Laya export) — the field names and the snake_case tag
+        // are the contract P3's harvest joins on.
+        let e = TaskEvent::VerdictGateRefused {
+            run_id: "factory-task7-implementer-1".into(),
+            gate: "implementer_evidence".into(),
+            reason: "no test file in the diff".into(),
+            refused: true,
+        };
+        let json = serde_json::to_value(&e).expect("serializes");
+        assert_eq!(json["type"], "verdict_gate_refused");
+        assert_eq!(json["run_id"], "factory-task7-implementer-1");
+        assert_eq!(json["gate"], "implementer_evidence");
+        assert_eq!(json["refused"], true);
         let back: TaskEvent = serde_json::from_value(json).expect("deserializes");
         assert_eq!(back, e);
     }

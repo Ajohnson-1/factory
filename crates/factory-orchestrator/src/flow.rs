@@ -12,6 +12,7 @@
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
+use crate::gates;
 use chrono::Utc;
 use factory_agent::{
     parse_implementer, parse_planner, ImplementerVerdict, OmpAdapter, OmpLaunch, RunStatus,
@@ -22,6 +23,7 @@ use factory_core::event::{EscalationReason, FailureKind, InterruptReason, Record
 use factory_core::finding::{Finding, FindingClass};
 use factory_core::plan::{hash_body, scope_drift};
 use factory_core::repo::RepoConfig;
+use factory_core::requirement::RequirementRow;
 use factory_core::state::{TaskState, TransitionError};
 use factory_core::tier::RiskTier;
 use factory_exec::{
@@ -284,6 +286,7 @@ pub fn map_tier(tier: &str) -> Result<RiskTier, FlowError> {
 /// the approval binding checkable. The title is the body's FIRST heading:
 /// it rides inside the hash, so approving the plan approves the exact
 /// PR/commit title that ships ([`plan_title`] reads it back out).
+#[allow(clippy::too_many_arguments)]
 pub fn assemble_plan_md(
     title: &str,
     summary: &str,
@@ -291,8 +294,39 @@ pub fn assemble_plan_md(
     protected_path_decls: &[String],
     acceptance_criteria: &[String],
     criterion_checks: &[CriterionCheck],
+    requirements: &[RequirementRow],
+    shared_contracts: &[String],
 ) -> String {
-    let mut md = format!("# {title}\n\n## Plan\n\n{summary}\n\n## Scope\n\n");
+    let mut md = format!("# {title}\n\n## Plan\n\n{summary}\n\n");
+    // P2 plan-format sections (modulation plan §3): the requirement
+    // matrix + shared contracts ride INSIDE the hash (the same binding
+    // reason as the criterion checks — approving the plan approves
+    // exactly the requirements and checks that bind). Rendered only when
+    // the verdict carried them: an absent matrix leaves the body
+    // byte-identical to the pre-feature shape (the criterion-checks
+    // precedent), so existing rows and dark repos are untouched.
+    if !requirements.is_empty() {
+        md.push_str("## Requirements\n\n");
+        for r in requirements {
+            md.push_str(&format!("- {}: {}\n", r.id, r.requirement));
+        }
+        md.push('\n');
+    }
+    if !shared_contracts.is_empty() {
+        md.push_str("## Shared Contracts\n\n");
+        for c in shared_contracts {
+            md.push_str(&format!("- {c}\n"));
+        }
+        md.push('\n');
+    }
+    if !requirements.is_empty() {
+        md.push_str("## Acceptance & Verification\n\n");
+        for r in requirements {
+            md.push_str(&format!("- {} → check: `{}`\n", r.id, r.check));
+        }
+        md.push('\n');
+    }
+    md.push_str("## Scope\n\n");
     for p in scope_paths {
         md.push_str(&format!("- `{p}`\n"));
     }
@@ -1777,6 +1811,7 @@ fn confirm_verdict(task_id: u64, head: &str, plan: &PlanRow) -> ImplementerVerdi
         ),
         how_to_revert: None,
         visuals: None,
+        checks_run: None,
     }
 }
 
@@ -1992,7 +2027,22 @@ pub fn drive_implementation(
     let (verdict, visuals) = match confirmed_verdict {
         Some(verdict) => (verdict, Vec::new()),
         None => {
+            // P2 evidence gate policy, resolved once: it shapes the
+            // implementer prompt (the gate contract is taught ONLY when the
+            // gates are enabled) and the post-verdict gate loop below.
+            let gate_policy = gates::GatePolicy::of(cfg);
             let base_prompt = read_prompt_file(prompts_dir, "implementer.md")?;
+            // P2: the evidence-gate contract (`checks_run` + the refusal
+            // budget) rides the prompt ONLY when the gates are enabled — a
+            // dark repo's implementer prompt stays byte-identical to the
+            // pre-P2 shape (prompt-induced drift is measured, never
+            // injected). The contract lives in `gates::IMPLEMENTER_GATE_RULES`,
+            // not in the static `prompts/implementer.md`.
+            let base_prompt = if gate_policy.enabled {
+                format!("{base_prompt}{}", gates::IMPLEMENTER_GATE_RULES)
+            } else {
+                base_prompt
+            };
             // M6 P2 (cybernetic A2): the same repo drift rate the approve voice
             // printed, arriving beside the declared scope at the moment the delta is
             // written. Advisory by construction: an aggregate-read failure removes
@@ -2014,7 +2064,7 @@ pub fn drive_implementation(
                 drift_note.as_deref(),
                 skills_block.as_deref(),
             );
-            let verdict = match run_implementer_attempt(
+            let (mut verdict, mut gate_run_id, mut gate_trace) = match run_implementer_attempt(
                 store,
                 &rec,
                 omp,
@@ -2032,12 +2082,152 @@ pub fn drive_implementation(
                     finish_drive(&launched)?;
                     return Ok(StepOutcome::Escalated);
                 }
-                AttemptOutcome::Done { verdict } => verdict,
+                AttemptOutcome::Done {
+                    verdict,
+                    run_id,
+                    trace_path,
+                } => (verdict, run_id, trace_path),
             };
+            // P2 evidence gate (modulation plan §3, policy-gated on
+            // `[repos.modulation]`): the `done` verdict is cross-checked
+            // against the commands ACTUALLY EXECUTED in the run trace and
+            // the diff — never the verdict's self-report (§9.5). A refusal
+            // cites the specific missing loci; the budget is ONE per task
+            // (the replay-counted `VerdictGateRefused` records), so the
+            // first refusal re-dispatches in-drive with the refusal packet
+            // and a second gate-failing verdict parks `Escalated` instead
+            // of looping the model against the gate. Shadow records the
+            // firing (`refused: false`) and the verdict binds; dark never
+            // evaluates. The PR-confirm path skips the gate by
+            // construction (no agent run, no trace — the human confirmed).
+            if gate_policy.enabled && verdict.status == "done" {
+                let impl_prefix = format!("factory-task{task_id}-implementer-");
+                loop {
+                    // An unreadable trace reads as "nothing executed" —
+                    // the gate's honest answer for a stream that shows no
+                    // verification (write_trace failure already failed the
+                    // run, so this is the defensive half only).
+                    let trace_text = std::fs::read_to_string(&gate_trace).unwrap_or_default();
+                    // Git-failure doctrine: an infra hiccup never refuses —
+                    // a failed `touched_paths`/`git_workdir` yields `None`,
+                    // and the gate skips its diff-dependent condition 3 (the
+                    // trace conditions 1-2 still enforce).
+                    let touched = factory_git::touched_paths(&worktree, &cfg.base_branch).ok();
+                    let diff = factory_git::git_workdir(
+                        &worktree,
+                        &["diff", &format!("origin/{}...HEAD", cfg.base_branch)],
+                    )
+                    .ok();
+                    match gates::implementer_evidence_gate(
+                        &cfg.checks,
+                        &verdict,
+                        &trace_text,
+                        touched.as_deref(),
+                        diff.as_deref(),
+                    ) {
+                        Ok(()) => break,
+                        Err(refusal) => {
+                            let spent =
+                                gates::refusal_budget_spent(&store.replay(task_id)?, &impl_prefix);
+                            let decision = gates::gate_decision(&gate_policy, spent);
+                            rec.record_keyed(
+                                &format!("verdict_gate:{gate_run_id}"),
+                                TaskEvent::VerdictGateRefused {
+                                    run_id: gate_run_id.clone(),
+                                    gate: refusal.gate.to_string(),
+                                    reason: refusal.reason.clone(),
+                                    refused: decision.refused,
+                                },
+                            )?;
+                            if decision.refused {
+                                writeln!(
+                                    out,
+                                    "task {task_id}: evidence gate refused the implementer \
+                                     verdict ({}) — one re-dispatch carrying the refusal message",
+                                    refusal.gate
+                                )?;
+                                let refusal_prompt = format!(
+                                    "{impl_prompt}\n\n## Evidence-gate refusal — fix exactly \
+                                     these\n\n{}\n",
+                                    refusal.reason
+                                );
+                                match run_implementer_attempt(
+                                    store,
+                                    &rec,
+                                    omp,
+                                    cfg,
+                                    prompts_dir,
+                                    llm_endpoint.as_deref(),
+                                    traces_dir,
+                                    task_id,
+                                    &worktree,
+                                    &refusal_prompt,
+                                    tier,
+                                    &mut launched,
+                                )? {
+                                    AttemptOutcome::Escalated => {
+                                        finish_drive(&launched)?;
+                                        return Ok(StepOutcome::Escalated);
+                                    }
+                                    AttemptOutcome::Done {
+                                        verdict: v2,
+                                        run_id: r2,
+                                        trace_path: t2,
+                                    } => {
+                                        verdict = v2;
+                                        gate_run_id = r2;
+                                        gate_trace = t2;
+                                    }
+                                }
+                            } else if !gate_policy.shadow {
+                                // Live, budget spent: the re-dispatch
+                                // produced a second gate-failing verdict —
+                                // park for a human instead of refusing
+                                // again (the budget-gate precedent, 12A
+                                // §10). The refusal message rides the
+                                // packet: it names the missing loci.
+                                let events = store.replay(task_id)?;
+                                rec.record_keyed(
+                                    &format!("escalated:{task_id}:gate:{gate_run_id}"),
+                                    TaskEvent::Escalated {
+                                        reason: EscalationReason::VerdictGate,
+                                    },
+                                )?;
+                                store.write_escalation(
+                                    task_id,
+                                    "verdict_gate",
+                                    &crate::worker::escalation_summary(
+                                        EscalationReason::VerdictGate,
+                                        &[refusal.reason],
+                                        &events,
+                                    ),
+                                )?;
+                                writeln!(
+                                    out,
+                                    "task {task_id}: evidence gate refused twice — parked \
+                                     Escalated (the refusal budget is one per task)"
+                                )?;
+                                finish_drive(&launched)?;
+                                return Ok(StepOutcome::Escalated);
+                            } else {
+                                // Shadow: recorded, the verdict binds.
+                                writeln!(
+                                    out,
+                                    "task {task_id}: evidence gate fired (shadow — recorded, \
+                                     verdict binds)"
+                                )?;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             // Visual-evidence claims, validated against the worktree right here
             // (the claim is never trusted): mermaid passes through as fenced
             // markdown, images must exist under the task's record-doc images dir.
             // Invalid claims drop with a warning — visuals never gate the drive.
+            // Collected AFTER the evidence gate so the visuals are the
+            // binding verdict's (a refused verdict's claims never render).
             let visuals = collect_visuals(
                 &worktree,
                 task_id,
@@ -2119,7 +2309,10 @@ pub fn drive_implementation(
                     }
                 }
             }
-            (verdict, visuals)
+            // The boxed verdict moves out: downstream (record docs,
+            // summary line, PR body) takes the plain verdict exactly as
+            // the PR-confirm arm produces it.
+            (*verdict, visuals)
         }
     };
 
@@ -2568,8 +2761,16 @@ pub fn drive_implementation(
 /// its accounting — including a bad verdict, which genuinely FAILS the run
 /// (12A §4: exited-0-but-unparseable is `Failed`, kind `Agent`).
 enum AttemptOutcome {
-    /// The run completed and its verdict parsed.
-    Done { verdict: ImplementerVerdict },
+    /// The run completed and its verdict parsed. `run_id` + `trace_path`
+    /// ride along for the P2 evidence gate: the gate reads the run trace
+    /// (the commands actually executed), never the verdict's self-report.
+    /// The verdict is boxed to keep the variant sizes close (the
+    /// `large_enum_variant` lint — `Escalated` is a unit).
+    Done {
+        verdict: Box<ImplementerVerdict>,
+        run_id: String,
+        trace_path: String,
+    },
     /// A gate refused the dispatch: `BudgetExhausted` (dormant raw caps,
     /// see [`escalate_budget`]) or the results gate `Escalated {
     /// ResultsGate }` (see [`escalate_results_gate`]) recorded with its
@@ -2758,7 +2959,14 @@ fn run_implementer_attempt(
                     });
                 }
             };
-            Ok(AttemptOutcome::Done { verdict })
+            // The run id + trace path ride for the P2 evidence gate (the
+            // gate reads the trace's executed commands, never the
+            // verdict's self-report).
+            Ok(AttemptOutcome::Done {
+                verdict: Box::new(verdict),
+                run_id,
+                trace_path: trace.to_string(),
+            })
         }
         RunStatus::Failed => {
             store.finish_run(
@@ -3439,6 +3647,15 @@ pub enum PlannerCycle {
         /// parses back — this field mirrors the verdict for callers that
         /// persist or re-assemble plan versions.
         criterion_checks: Vec<CriterionCheck>,
+        /// P2 complexity gate (modulation plan §3): `Some(note)` when the
+        /// plan is complex (over the size or requirement threshold) but
+        /// carries no complete `REQ-*` → check matrix — the note is the
+        /// refusal message the re-plan sees. `None` = the plan passed the
+        /// gate (or the gate is dark and never evaluated). The CALLER
+        /// decides the consequence from the policy: live refuses (record +
+        /// re-plan, nothing stored), shadow records `refused: false` and
+        /// the plan proceeds.
+        matrix_refusal: Option<String>,
     },
 }
 
@@ -3488,6 +3705,25 @@ pub fn planner_once(
             text.push_str(&format!("\n- {n}\n"));
         }
     }
+    // P2 plan gate: an unanswered complexity-gate refusal rides the next
+    // planner run (the replay is the source of truth — a refusal a
+    // `PlanGenerated` has superseded is history, never re-injected). The
+    // model cannot find its own errors: the note names the missing matrix
+    // rows, and this run is the correction opportunity.
+    if gates::GatePolicy::of(cfg).enabled {
+        if let Some(note) = gates::latest_unanswered_refusal(
+            &store.replay(task_id)?,
+            &format!("factory-task{task_id}-planner-"),
+            |ev| matches!(ev, TaskEvent::PlanGenerated { .. }),
+        ) {
+            text.push_str(&format!(
+                "\n\n## Plan gate refusal (your previous plan did not bind)\n\n{note}\n\n\
+                 Re-plan: carry the `requirements` matrix (rows of {{id, requirement, check}}) \
+                 and the `shared_contracts` the refusal names — the plan is refused again \
+                 without them.\n"
+            ));
+        }
+    }
     // The planner always escaped `agent_runs` (budget.rs's "known accounting
     // gap"): planning tokens were invisible to `usage()`, the budget gate,
     // and the Laya export, while implementer/reviewer/pr-agent runs were all
@@ -3533,6 +3769,8 @@ pub fn planner_once(
             let protected = verdict.protected_path_decls.clone().unwrap_or_default();
             let criteria = verdict.acceptance_criteria.clone().unwrap_or_default();
             let criterion_checks = verdict.criterion_checks.clone().unwrap_or_default();
+            let requirements = verdict.requirements.clone().unwrap_or_default();
+            let shared_contracts = verdict.shared_contracts.clone().unwrap_or_default();
             if scope_paths.is_empty() || criteria.is_empty() {
                 return Err(FlowError::Plan(
                     "plan verdict carries no scope_paths or acceptance_criteria".into(),
@@ -3545,8 +3783,20 @@ pub fn planner_once(
                 &protected,
                 &criteria,
                 &criterion_checks,
+                &requirements,
+                &shared_contracts,
             );
             let hash = hash_body(&body);
+            // P2 complexity gate (policy-gated): a complex plan must carry
+            // the `REQ-*` → check matrix. The gate reads the ASSEMBLED
+            // body (the rendered sections are the machine-checkable form)
+            // and the verdict's structured rows; the refusal note rides
+            // the re-plan through the replay. Dark => never evaluated.
+            let matrix_refusal = if gates::GatePolicy::of(cfg).enabled {
+                factory_core::requirement::plan_matrix_gate(&body, &requirements)
+            } else {
+                None
+            };
             Ok(PlannerCycle::Plan {
                 run_id: launch.container_name.clone(),
                 body,
@@ -3556,6 +3806,7 @@ pub fn planner_once(
                 acceptance_criteria: criteria,
                 protected_path_decls: protected,
                 criterion_checks,
+                matrix_refusal,
             })
         }
         other => Err(FlowError::Plan(format!(
@@ -3692,9 +3943,55 @@ fn plan_and_approve(
                 // canonical carrier); the cycle field mirrors the verdict —
                 // nothing else in the interactive loop consumes them.
                 criterion_checks: _,
+                // P2 complexity gate: the caller decides the consequence
+                // (live refuses + re-plans; shadow records and proceeds).
+                matrix_refusal,
                 run_id,
             } => {
                 launched.push(run_id.clone());
+                if let Some(note) = matrix_refusal {
+                    let refused = gates::GatePolicy::of(cfg).live();
+                    rec.record_keyed(
+                        &format!("verdict_gate:{run_id}"),
+                        TaskEvent::VerdictGateRefused {
+                            run_id: run_id.clone(),
+                            gate: gates::GATE_PLAN.to_string(),
+                            reason: note,
+                            refused,
+                        },
+                    )?;
+                    if refused {
+                        // The plan does not bind: nothing stored, the
+                        // cycle budget spends, and the next run's prompt
+                        // carries the refusal note (injected by
+                        // `planner_once` from the replay).
+                        if cycles >= MAX_PLAN_CYCLES {
+                            rec.record(
+                                "planner_run_failed",
+                                TaskEvent::AgentRunFailed {
+                                    run_id: format!("factory-task{}-planner-{seq}", rec.task_id),
+                                    kind: FailureKind::BudgetExhaustion,
+                                },
+                            )?;
+                            finish_drive(launched)?;
+                            return Ok(ApprovalPhase::Finished(RunOutcome {
+                                pr: None,
+                                state: rec.state()?,
+                                plan_hash: String::new(),
+                                pr_url: String::new(),
+                            }));
+                        }
+                        cycles += 1;
+                        writeln!(
+                            out,
+                            "task {}: plan refused by the complexity gate — re-planning \
+                             (cycle {} of {MAX_PLAN_CYCLES})",
+                            rec.task_id, cycles
+                        )?;
+                        continue;
+                    }
+                    // Shadow: recorded `refused: false`, the plan proceeds.
+                }
                 version += 1;
                 // The plan body becomes a stored row BEFORE it is an event:
                 // approval binds to `(row id, hash)` and the daemon reads
@@ -4033,6 +4330,8 @@ mod tests {
             &protected,
             &criteria,
             &[],
+            &[],
+            &[],
         );
         let b = assemble_plan_md(
             "Add the field",
@@ -4040,6 +4339,8 @@ mod tests {
             &scope,
             &protected,
             &criteria,
+            &[],
+            &[],
             &[],
         );
         assert_eq!(hash_body(&a), hash_body(&b));
@@ -4057,12 +4358,15 @@ mod tests {
                 &scope,
                 &protected,
                 &criteria,
+                &[],
+                &[],
                 &[]
             ))
         );
         assert!(a.contains("add a field") && a.contains("src/api/**") && a.contains("Dockerfile"));
         assert!(a.contains("cargo test green"));
-        let no_protected = assemble_plan_md("Add the field", "x", &scope, &[], &criteria, &[]);
+        let no_protected =
+            assemble_plan_md("Add the field", "x", &scope, &[], &criteria, &[], &[], &[]);
         assert!(no_protected.contains("- none"));
         assert_ne!(hash_body(&a), hash_body(&no_protected));
     }
@@ -4075,8 +4379,8 @@ mod tests {
             criterion: "cargo test green".into(),
             command: "cargo test --workspace".into(),
         }];
-        let without = assemble_plan_md("T", "sum", &scope, &[], &criteria, &[]);
-        let with = assemble_plan_md("T", "sum", &scope, &[], &criteria, &checks);
+        let without = assemble_plan_md("T", "sum", &scope, &[], &criteria, &[], &[], &[]);
+        let with = assemble_plan_md("T", "sum", &scope, &[], &criteria, &checks, &[], &[]);
         // The section renders after the criteria: criterion + command,
         // verbatim (the approval surface shows exactly what runs).
         assert!(with.contains("## Criterion checks"));
@@ -4087,7 +4391,7 @@ mod tests {
         // Zero checks ⇒ byte-identical to the pre-change assembly.
         assert_eq!(
             without,
-            assemble_plan_md("T", "sum", &scope, &[], &criteria, &[])
+            assemble_plan_md("T", "sum", &scope, &[], &criteria, &[], &[], &[])
         );
         // Malformed entries drop deterministically inside assembly: empty
         // command, multi-line command, empty criterion ⇒ no section at
@@ -4107,7 +4411,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            assemble_plan_md("T", "sum", &scope, &[], &criteria, &malformed),
+            assemble_plan_md("T", "sum", &scope, &[], &criteria, &malformed, &[], &[]),
             without
         );
         // The criteria parser still sees only the criteria section: the
@@ -4123,7 +4427,16 @@ mod tests {
             criterion: "green".into(),
             command: "cargo test".into(),
         }];
-        let body = assemble_plan_md("T", "sum", &s(&["src/**"]), &[], &s(&["green"]), &checks);
+        let body = assemble_plan_md(
+            "T",
+            "sum",
+            &s(&["src/**"]),
+            &[],
+            &s(&["green"]),
+            &checks,
+            &[],
+            &[],
+        );
         // Scope-drift and protected-path deltas append AFTER the body: the
         // section survives intact — the approved commands ride every
         // extension of the same plan.
@@ -4212,9 +4525,20 @@ mod tests {
             &[],
             &s(&["green", "marker"]),
             &checks,
+            &[],
+            &[],
         );
         // No declared checks ⇒ empty block (prompt byte-identical to before).
-        let plain = assemble_plan_md("T", "sum", &s(&["src/**"]), &[], &s(&["green"]), &[]);
+        let plain = assemble_plan_md(
+            "T",
+            "sum",
+            &s(&["src/**"]),
+            &[],
+            &s(&["green"]),
+            &[],
+            &[],
+            &[],
+        );
         assert_eq!(
             criterion_evidence_block(&store, id, "sha1", &plain).unwrap(),
             ""
@@ -4279,6 +4603,8 @@ mod tests {
             &s(&["src/api/**"]),
             &[],
             &s(&["green"]),
+            &[],
+            &[],
             &[],
         );
         let paths = s(&["Makefile", ".github/workflows/ci.yml"]);
@@ -5483,6 +5809,8 @@ secrets = []
             &[],
             &s(&["green"]),
             &[],
+            &[],
+            &[],
         );
         assert_eq!(plan_title(&body), "Add the dark-mode toggle");
         // No title heading at all (legacy `# Plan` body): first prose
@@ -5518,6 +5846,7 @@ secrets = []
             risk: None,
             how_to_revert: None,
             visuals: None,
+            checks_run: None,
         };
         assert_eq!(summary_line(&v), "Built it. With details.");
         v.summary = None;
@@ -5539,6 +5868,8 @@ secrets = []
             &[],
             &s(&["green"]),
             &[],
+            &[],
+            &[],
         );
         let plan = PlanRow {
             id: 1,
@@ -5555,6 +5886,7 @@ secrets = []
             risk: Some("none".into()),
             how_to_revert: Some("git revert".into()),
             visuals: None,
+            checks_run: None,
         };
         let visuals = vec![PrVisual::Mermaid {
             source: "graph TD; A-->B".into(),

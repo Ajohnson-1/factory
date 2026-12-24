@@ -15,6 +15,7 @@
 
 use factory_core::criterion::CriterionCheck;
 use factory_core::finding::{Finding, FindingClass, Severity};
+use factory_core::requirement::{valid_req_id, RequirementRow};
 use factory_exec::{
     CacheVolume, DockerSandbox, EgressDest, ExecError, Mount, NetworkPolicy, TaskSpec,
 };
@@ -145,6 +146,77 @@ pub fn extract_run_usage(stdout_jsonl: &str) -> RunUsage {
     }
     usage.tool_calls = if starts > 0 { starts } else { ends };
     usage
+}
+
+/// One tool call actually executed in a run, scraped from the omp JSONL
+/// trace (P2 of the modulation plan: the evidence gate reads THIS, never
+/// the verdict's self-report). `name` is the wire `toolName`; `command`
+/// is `args.command` for the shell tools (`bash`/`sh`); `path` is
+/// `args.path` for the file tools that carry one (`read`, `write`,
+/// `grep`, `glob`, `find`). The stream schema is verified against the
+/// shipped binary and pinned by `scripts/check_process.py` (G8):
+/// `tool_execution_start {type, toolCallId, toolName, args, intent?}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    pub name: String,
+    pub command: Option<String>,
+    pub path: Option<String>,
+}
+
+/// The tools that EXECUTE something (the reviewer gate's verification
+/// evidence: a runtime/semantic defect claim with no executed call is
+/// unverified — static reads do not verify runtime behavior). `eval`
+/// executes code too; its args carry no `command`, so it contributes a
+/// name-only call. The vocabulary is the G8-pinned omp tool registry
+/// (`scripts/check_process.py` `KNOWN_TOOLS`: `bash`/`eval`, no `sh`) —
+/// adding a name is a deliberate act with a diff trail, never a quiet fix.
+pub const EXEC_TOOLS: &[&str] = &["bash", "eval"];
+
+/// Scrape the tool calls out of a trace file's text (`write_trace`'s
+/// output: optional `# omp session` header + the JSONL stream + the
+/// `--- stderr ---` separator + stderr). Parsing discipline mirrors
+/// `scripts/check_process.py` (G8): split at the separator, skip the
+/// header and every unparseable line (redaction substitutes
+/// `[redacted:name]` but keeps JSON valid; a stderr line that happens to
+/// parse is inert without a `tool_execution_start` type). Only
+/// `tool_execution_start` events count — an event that fired IS an
+/// execution; `tool_execution_end`/`update` add nothing the gate needs.
+pub fn extract_tool_calls(trace: &str) -> Vec<ToolCall> {
+    let stream = trace
+        .split_once("\n--- stderr ---\n")
+        .map(|(head, _)| head)
+        .unwrap_or(trace);
+    let mut out = Vec::new();
+    for line in stream.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Ok(event) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if event["type"].as_str() != Some("tool_execution_start") {
+            continue;
+        }
+        let Some(name) = event["toolName"].as_str() else {
+            continue;
+        };
+        let args = event.get("args");
+        let command = args
+            .and_then(|a| a.get("command"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let path = args
+            .and_then(|a| a.get("path"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        out.push(ToolCall {
+            name: name.to_string(),
+            command,
+            path,
+        });
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -946,6 +1018,21 @@ pub struct PlannerVerdict {
     /// like any verdict shape error.
     #[serde(default)]
     pub criterion_checks: Option<Vec<CriterionCheck>>,
+    /// The plan requirement matrix (P2 of the modulation plan): each row
+    /// binds a `REQ-*` requirement to the deterministic command that
+    /// verifies it. Lenient at the field level (absent = `None` = the
+    /// pre-feature shape); malformed ROWS fail `parse_planner` like any
+    /// verdict shape error — bad id shape (`REQ-` prefix contract), empty
+    /// `requirement`/`check`, multi-line `check`, or duplicate ids. The
+    /// orchestrator's complexity gate demands the matrix on complex plans
+    /// and renders it into the hash-bound body.
+    #[serde(default)]
+    pub requirements: Option<Vec<RequirementRow>>,
+    /// The plan's shared contracts (P2 of the modulation plan): the
+    /// interfaces slices agree on, as prose lines. Lenient (absent =
+    /// `None`); rendered into the plan body when present.
+    #[serde(default)]
+    pub shared_contracts: Option<Vec<String>>,
 }
 
 /// Parsed implementer verdict; `status` is `"done"` or `"blocked"`.
@@ -962,6 +1049,15 @@ pub struct ImplementerVerdict {
     /// invalid claims are dropped, never fail the stage.
     #[serde(default)]
     pub visuals: Option<Vec<VisualEvidence>>,
+    /// The verification commands the run executed (P2 of the modulation
+    /// plan): the implementer's structured `checks_run`. Lenient like
+    /// `visuals` (absent = `None` = the pre-feature shape) — but the
+    /// orchestrator's evidence gate NEVER trusts the self-report: it
+    /// cross-checks every claim against the commands actually executed in
+    /// the run trace (`extract_tool_calls`), and an unbacked claim is a
+    /// refusal citing the claim.
+    #[serde(default)]
+    pub checks_run: Option<Vec<String>>,
 }
 
 /// One visual-evidence item from the implementer verdict. Lenient on
@@ -989,14 +1085,51 @@ pub struct VisualEvidence {
 
 pub fn parse_planner(text: &str) -> Result<PlannerVerdict, RuntimeError> {
     let value = extract_verdict_json(text)?;
-    let verdict: PlannerVerdict = serde_json::from_value(value)
+    let mut verdict: PlannerVerdict = serde_json::from_value(value)
         .map_err(|e| RuntimeError::Parse(format!("planner verdict: {e}")))?;
     match verdict.status.as_str() {
-        "plan" | "ask" => Ok(verdict),
-        other => Err(RuntimeError::Parse(format!(
-            "planner status {other:?} is not plan|ask"
-        ))),
+        "plan" | "ask" => {}
+        other => {
+            return Err(RuntimeError::Parse(format!(
+                "planner status {other:?} is not plan|ask"
+            )));
+        }
     }
+    // The requirement matrix rows are shape-validated here (the same
+    // discipline as `criterion_checks`: a malformed entry is a verdict
+    // shape error, never a silently dropped row). The complexity gate
+    // downstream decides WHETHER a complex plan must carry them.
+    if let Some(reqs) = &mut verdict.requirements {
+        let mut seen: Vec<&str> = Vec::new();
+        for r in reqs.iter() {
+            if !valid_req_id(&r.id) {
+                return Err(RuntimeError::Parse(format!(
+                    "requirement id {:?} is not REQ-<suffix> (the matrix id contract)",
+                    r.id
+                )));
+            }
+            if r.requirement.trim().is_empty() {
+                return Err(RuntimeError::Parse(format!(
+                    "requirement {} carries an empty `requirement`",
+                    r.id
+                )));
+            }
+            if r.check.trim().is_empty() || r.check.contains('\n') {
+                return Err(RuntimeError::Parse(format!(
+                    "requirement {} check must be one non-empty line (got {:?})",
+                    r.id, r.check
+                )));
+            }
+            if seen.contains(&r.id.as_str()) {
+                return Err(RuntimeError::Parse(format!(
+                    "duplicate requirement id {:?}",
+                    r.id
+                )));
+            }
+            seen.push(&r.id);
+        }
+    }
+    Ok(verdict)
 }
 
 pub fn parse_implementer(text: &str) -> Result<ImplementerVerdict, RuntimeError> {
@@ -1272,6 +1405,8 @@ mod tests {
                 protected_path_decls: Some(vec!["Makefile".into()]),
                 acceptance_criteria: Some(vec!["cargo test green".into()]),
                 criterion_checks: None,
+                requirements: None,
+                shared_contracts: None,
             }
         );
         // A verdict WITHOUT title still parses (None) — the orchestrator
@@ -1389,6 +1524,116 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bare.visuals, None);
+    }
+
+    #[test]
+    fn parse_implementer_checks_run_lenient() {
+        // P2: `checks_run` is the structured verification claim. Present
+        // => parsed; absent => None (the pre-feature shape still parses —
+        // the evidence gate reads the TRACE, never this field, so a
+        // missing field is never a parse failure).
+        let with = "```json\n{\"status\":\"done\",\"summary\":\"built it\",\
+            \"evidence\":\"green\",\"risk\":\"none\",\"how_to_revert\":\"revert\",\
+            \"checks_run\":[\"make test\",\"cargo clippy --workspace\"]}\n```";
+        let v = parse_implementer(with).unwrap();
+        assert_eq!(
+            v.checks_run,
+            Some(vec![
+                "make test".to_string(),
+                "cargo clippy --workspace".into()
+            ])
+        );
+        let bare = parse_implementer(
+            "```json\n{\"status\":\"done\",\"summary\":\"x\",\"evidence\":\"y\",\
+            \"risk\":\"z\",\"how_to_revert\":\"w\"}\n```",
+        )
+        .unwrap();
+        assert_eq!(bare.checks_run, None);
+    }
+
+    #[test]
+    fn parse_planner_requirements_matrix() {
+        // The matrix rows parse and validate: good rows survive, a bad id
+        // shape / empty field / duplicate id / multi-line check is a
+        // verdict shape error (the same discipline as criterion_checks).
+        let good = "```json\n{\"status\":\"plan\",\"tier\":\"tier2\",\"summary\":\"s\",\
+            \"scope_paths\":[\"src/**\"],\"acceptance_criteria\":[\"green\"],\
+            \"requirements\":[{\"id\":\"REQ-1\",\"requirement\":\"gate refuses\",\
+            \"check\":\"cargo test -p factory-orchestrator\"}],\
+            \"shared_contracts\":[\"GateRefusal carries the locus\"]}\n```";
+        let v = parse_planner(good).unwrap();
+        let reqs = v.requirements.expect("requirements");
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].id, "REQ-1");
+        assert_eq!(reqs[0].check, "cargo test -p factory-orchestrator");
+        assert_eq!(
+            v.shared_contracts,
+            Some(vec!["GateRefusal carries the locus".to_string()])
+        );
+        // Absent fields => None (byte-identical pre-feature shape).
+        let bare = parse_planner(
+            "```json\n{\"status\":\"plan\",\"tier\":\"tier1\",\"summary\":\"s\",\
+             \"scope_paths\":[\"src/**\"],\"acceptance_criteria\":[\"green\"]}\n```",
+        )
+        .unwrap();
+        assert_eq!(bare.requirements, None);
+        assert_eq!(bare.shared_contracts, None);
+        // Malformed rows fail the parse.
+        for bad in [
+            "{\"id\":\"R-1\",\"requirement\":\"x\",\"check\":\"c\"}", // id shape
+            "{\"id\":\"REQ-1\",\"requirement\":\"\",\"check\":\"c\"}", // empty requirement
+            "{\"id\":\"REQ-1\",\"requirement\":\"x\",\"check\":\"\"}", // empty check
+            "{\"id\":\"REQ-1\",\"requirement\":\"x\",\"check\":\"a\\nb\"}", // multi-line
+        ] {
+            let text = format!(
+                "```json\n{{\"status\":\"plan\",\"tier\":\"tier1\",\"summary\":\"s\",\
+                 \"scope_paths\":[\"src/**\"],\"acceptance_criteria\":[\"g\"],\
+                 \"requirements\":[{bad}]}}\n```"
+            );
+            assert!(
+                matches!(parse_planner(&text), Err(RuntimeError::Parse(_))),
+                "bad row must fail: {bad}"
+            );
+        }
+        // Duplicate ids fail.
+        let dup = "```json\n{\"status\":\"plan\",\"tier\":\"tier1\",\"summary\":\"s\",\
+            \"scope_paths\":[\"src/**\"],\"acceptance_criteria\":[\"g\"],\
+            \"requirements\":[{\"id\":\"REQ-1\",\"requirement\":\"a\",\"check\":\"c\"},\
+            {\"id\":\"REQ-1\",\"requirement\":\"b\",\"check\":\"d\"}]}\n```";
+        assert!(matches!(parse_planner(dup), Err(RuntimeError::Parse(_))));
+    }
+
+    #[test]
+    fn extract_tool_calls_reads_the_trace_stream() {
+        // The G8-pinned stream shape: header line, JSONL events, the
+        // stderr separator. Only `tool_execution_start` counts; shell
+        // tools carry `args.command`, file tools `args.path`.
+        let trace = concat!(
+            "# omp session abc123\n",
+            "{\"type\":\"session\",\"id\":\"abc123\"}\n",
+            "{\"type\":\"tool_execution_start\",\"toolCallId\":\"t1\",\"toolName\":\"bash\",\
+             \"args\":{\"command\":\"make test\"},\"intent\":\"run tests\"}\n",
+            "{\"type\":\"tool_execution_end\",\"toolCallId\":\"t1\",\"toolName\":\"bash\",\
+             \"result\":{},\"isError\":false}\n",
+            "{\"type\":\"tool_execution_start\",\"toolCallId\":\"t2\",\"toolName\":\"read\",\
+             \"args\":{\"path\":\"src/main.rs\"}}\n",
+            "not json at all\n",
+            "--- stderr ---\n",
+            "{\"type\":\"tool_execution_start\",\"toolCallId\":\"x\",\"toolName\":\"bash\",\
+             \"args\":{\"command\":\"rm -rf /\"}}\n",
+        );
+        let calls = extract_tool_calls(trace);
+        assert_eq!(calls.len(), 2, "only the stream's start events count");
+        assert_eq!(calls[0].name, "bash");
+        assert_eq!(calls[0].command.as_deref(), Some("make test"));
+        assert_eq!(calls[0].path, None);
+        assert_eq!(calls[1].name, "read");
+        assert_eq!(calls[1].path.as_deref(), Some("src/main.rs"));
+        assert_eq!(calls[1].command, None);
+        // An empty/absent stream yields nothing (the gate refuses on an
+        // empty trace — an unreadable one reads as "nothing executed").
+        assert!(extract_tool_calls("").is_empty());
+        assert!(extract_tool_calls("# omp session x\n").is_empty());
     }
 
     const FROZEN_SHA: &str = "aa11bb22cc";

@@ -83,7 +83,7 @@ commentary, no tool calls, no tool-call markup.
 A plan:
 
 ```json
-{"status":"plan","tier":"tier1|tier2|tier3","title":"<one-line PR title>","summary":"<full plan markdown>","scope_paths":["glob/pattern/**"],"protected_path_decls":["glob/pattern"],"acceptance_criteria":["observable check","..."],"criterion_checks":[{"criterion":"<verbatim acceptance criterion>","command":"<deterministic command>"}]}
+{"status":"plan","tier":"tier1|tier2|tier3","title":"<one-line PR title>","summary":"<full plan markdown>","scope_paths":["glob/pattern/**"],"protected_path_decls":["glob/pattern"],"acceptance_criteria":["observable check","..."],"criterion_checks":[{"criterion":"<verbatim acceptance criterion>","command":"<deterministic command>"}],"requirements":[{"id":"REQ-1","requirement":"<what the change must do>","check":"<deterministic command verifying it>"}],"shared_contracts":["<contract shared across slices>"]}
 ```
 
 or an ask:
@@ -118,6 +118,22 @@ or an ask:
   `test -f` — observable assertions expressed as commands); criteria
   that cannot be command-verified stay prose without a check. Never
   duplicate criterion text.
+- `requirements` — the requirement matrix: rows of
+  `{"id":"REQ-1","requirement":"<what the change must do>","check":"<deterministic command verifying it>"}`.
+  Ids are `REQ-1`, `REQ-2`, … (unique, `REQ-` prefix); each row binds ONE
+  deterministic check command (the same verification discipline as
+  `criterion_checks`). The matrix renders into the plan body as the
+  `## Requirements` / `## Acceptance & Verification` sections (inside the
+  hash — approval binds it), and the implementer references the rows its
+  checks verify. **Complexity gate:** a plan over 20 000 characters or
+  over 5 requirements is REFUSED without a complete matrix — every `REQ-*`
+  the plan states (in prose or in rows) must map to a row with a check;
+  the refusal names the missing ids and the plan re-runs with the refusal
+  message. Complex plans: write the matrix. Short plans: optional.
+- `shared_contracts` — optional. The contracts slices of the plan agree
+  on (interfaces, data shapes, event names crossing slice boundaries),
+  one string each; renders as the `## Shared Contracts` section. Empty
+  array when the plan has no cross-slice contracts.
 - `tier` — review-scrutiny level: `tier1` mechanical (docs, comments,
   trivial single-file edits, no behavior change); `tier2` normal feature
   or fix work in ordinary code; **any touched protected path ⇒ `tier3`**,
