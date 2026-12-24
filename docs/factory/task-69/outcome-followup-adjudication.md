@@ -53,6 +53,19 @@ Adjudication: no regression in task 69's merged work.
 
 The observation stands only as a file-overlap fact — `e881808c5716f8714fad74e61c79fa8fa68e9469` did touch 4 of PR #79's 19 files after the merge; that fact is true and needs no correction. It does not indicate a behavior change: all four shared files changed insertions-only, task 69's code paths are byte-identical, the modulation mechanism ships dark by construction, and the workspace suite is green. The "land a fix" branch does not apply; the "document" branch does. No code, config, CI, or workflow changes ship with this record; `e881808` stands as merged.
 
+## Addendum — second flag `808b5ab` (PR #89, modulation P2): same adjudication
+
+The outcome loop raised a second `OutcomeRegression` on task 69 on 2026-12-24: `808b5ab8dd9376bb3782a124bfdd659851da70fd` — "modulation: P2 evidence-gated verdicts — trace-verified checks, reviewer gates, plan matrix (#89)", master 2026-12-24 — touching 4 of PR #79's files (`config/repos.toml`, `crates/factory-core/src/repo.rs`, `crates/factory-orchestrator/src/flow.rs`, `crates/factory-orchestrator/src/worker.rs`). It wrote escalation id=195 and **no follow-up task**: the one-follow-up-per-source guard (`tasks_origin_task_id_uq`, `crates/factory-store/src/sqlite.rs`) found task 69 already carries task 77, so the observation is recorded but not re-tasked.
+
+**Adjudication: no regression — identical to `e881808`.** The P2 merge is additive modulation feature work (the §3 evidence gates), it ships dark (no active `[repos.modulation]` table — the registry block stays commented), and it touches none of task 69's logic:
+
+- The P2 diff adds/removes **zero** lines referencing task 69's `yolo`/`SILENT`/`diagram`/`packet_subject` tokens in the four overlap files; its 23 deletions across them are all P2's own modulation edits (the P1 shadow-doc rewording, the `assemble_plan_md` matrix signature, the `Box<verdict>` variant change).
+- `crates/factory-discord/` (task 69's SILENT-packet half) and `crates/factory-store/` (yolo settings persistence) are **not touched by P2 at all** — the same two crates the P1 adjudication found untouched.
+- Task 69's artifacts are intact on master: `yolo_mode = true` (`config/repos.toml:22`), the `diagram.rs`/SILENT embeds, the `yolo_approve` path.
+- Workspace suite green at master post-P2: **991 passed / 0 failed**, clippy `-Dwarnings` clean, `cargo fmt --all` applied.
+
+The observation stands only as a file-overlap fact; it indicates no behavior change. `808b5ab` stands as merged. This addendum was recorded by the owner's assistant session after the P2 merge (the guard blocked a second follow-up task, so it rides as a record rather than a task); the heuristic-tightening observation below applies unchanged to both flags.
+
 ## Owner observation (deliberately out of scope)
 
 Tightening the heuristic (minimum overlap count, revert-only reporting, or a semantic filter) would be a 12A §2 spec change (`docs/specs/**` is protected — its own task + owner decision). Noted as an observation; not actioned here.
