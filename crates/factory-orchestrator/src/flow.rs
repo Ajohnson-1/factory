@@ -2682,8 +2682,12 @@ fn run_implementer_attempt(
     // P1 modulation (shadow): resolve the policy profile for this run and
     // record it. After the dispatch gates (a gated run records nothing),
     // before start_run (a hard failure leaves no run row). Injects nothing
-    // — P1 is shadow-only; the return value is deliberately ignored.
-    let _ = resolve_modulation(cfg, "implementer", &run_id, rec);
+    // — P1 is shadow-only. The `?` propagates a RECORD rejection (a wiring
+    // bug: the event is a state no-op by construction, so rejection means
+    // the no-op arm or the state matrix is wrong); load/resolve failures
+    // are already best-effort `Ok(None)` inside the helper. The resolved
+    // block is deliberately unused in P1 (no injection path yet).
+    let _resolved_block = resolve_modulation(cfg, "implementer", &run_id, rec)?;
     store.start_run(task_id, &run_id, attempt, "implementer")?;
     rec.record_keyed(
         &format!("impl:{run_id}"),
