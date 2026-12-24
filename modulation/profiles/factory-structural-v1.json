@@ -1,0 +1,36 @@
+{
+  "schema": "factory-modulation-profile/v1",
+  "profile_id": "factory-structural-v1",
+  "version": 1,
+  "match": {
+    "roles": ["implementer", "correctness", "security", "maintainability"],
+    "models": []
+  },
+  "calibration": {
+    "review_tendency": "Qwen4 over-approves: it logs real defects as non-blocking notes and approves defective diffs. Evidence: PathGuided era-2 vanilla bug-catch recall 10/27 (PG-MOD-2026-12-06-QWEN4); factory tranche 2026-12-23, 13 of 34 approved tasks took a follow-up commit touching the PR's files inside the 7-day outcome window. Treat an 'approve' that leaves residual doubt as a prompt to re-examine, not a clean bill of health."
+  },
+  "sections": [
+    {
+      "id": "evidence-contract",
+      "roles": ["implementer"],
+      "max_tokens": 200,
+      "text": "Before declaring done: name the checks you actually ran and at least one test that covers your diff. The completion gate cross-checks your claims against the commands recorded in the run trace, not against your report alone. A done verdict with no executed verification, or with no new/updated test covering the diff, is refused once and re-dispatched with the specific missing item."
+    },
+    {
+      "id": "seam-audit",
+      "roles": ["correctness", "security", "maintainability"],
+      "max_tokens": 200,
+      "text": "Before forming a verdict, audit the caller seams outside the diff: for each changed function, check its callers and confirm the change does not break their contracts. A verdict that reads only the diff misses cross-file regressions. Record a real defect as a blocking finding, not an advisory note; demoting a defect to a note is the failure mode this review exists to catch."
+    }
+  ],
+  "gates": [],
+  "provenance": {
+    "source": "factory P1 modulation plan — structural seed profile; structural contracts + calibration data per plans/pi-modulator-modulation-plan-2026-12-23.md §7.4.2 and §9.9 (model-specific prose was found not to beat a shared structural default).",
+    "authored": "2026-12-24",
+    "references": [
+      "plans/pi-modulator-modulation-plan-2026-12-23.md",
+      "PathGuided Workhorses (https://pathguided.com/reports/workhorses)",
+      "PathGuided PG-MOD-2026-12-06-QWEN4 (https://pathguided.com/models/updates/2026-12-06-qwen4-35b-a3b-era2)"
+    ]
+  }
+}

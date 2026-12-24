@@ -184,6 +184,13 @@ pub struct RepoConfig {
     /// keeps pre-M6 registry files byte-compatible.
     #[serde(default)]
     pub models: Option<ModelCfg>,
+    /// Behavioral-policy modulation (P1 of the modulation plan,
+    /// `plans/pi-modulator-modulation-plan-2026-12-23.md`): the optional
+    /// `[repos.modulation]` sub-table. `None` = today's behavior — no profile
+    /// is resolved and launches are byte-identical. `#[serde(default)]` keeps
+    /// pre-plan registry files byte-compatible.
+    #[serde(default)]
+    pub modulation: Option<ModulationCfg>,
 }
 
 fn default_cargo() -> bool {
@@ -266,6 +273,49 @@ pub struct ModelCfg {
     /// `config/repos.toml`, not mechanically enforced here.
     #[serde(default)]
     pub fallback: Vec<String>,
+}
+
+/// `shadow` defaults to true for [`ModulationCfg`]: the safe mode. A registry
+/// that turns modulation on without saying otherwise gets record-only
+/// resolution, never live injection.
+fn default_modulation_shadow() -> bool {
+    true
+}
+
+/// The optional `[repos.modulation]` sub-table (P1 of the modulation plan):
+/// whether and how the orchestrator resolves behavioral-policy profiles for
+/// this repo's roles. factory-core carries the knobs verbatim — the profile
+/// tree itself is loaded, validated, and SHA-256 pin-checked by the
+/// `factory-modulation` crate, which this crate does not depend on (the
+/// dependency runs the other way, at the orchestrator seam). Strict like the
+/// rest of the registry: an invented key is a parse failure, never a
+/// silently dropped knob.
+///
+/// Ships dark: `None` (no table) or `enabled = false` means no profile
+/// resolution and byte-identical launches. `enabled = true` with `shadow`
+/// (the default) resolves the matched profile and records it without
+/// injecting; `shadow = false` is the owner's deliberate flip to live
+/// injection, only after P3/P4 evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModulationCfg {
+    /// Master switch. The table's presence alone does not enable modulation;
+    /// `enabled = true` is an explicit opt-in (the feature ships dark like
+    /// the absence of `[repos.models]`). Default false.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Shadow mode (default true): with `enabled = true` but `shadow`, the
+    /// orchestrator resolves the matched profile and records it (run row +
+    /// trace annotation) and injects nothing. `shadow = false` is the
+    /// deliberate flip to live injection.
+    #[serde(default = "default_modulation_shadow")]
+    pub shadow: bool,
+    /// The modulation tree directory (holding `lock.toml` + `profiles/`), as
+    /// the daemon sees it. A relative path resolves against the repo's
+    /// `checkout`; the orchestrator owns that resolution
+    /// (`factory-modulation` takes the final path). Required: a modulation
+    /// table without a tree to load is a typo, not a default.
+    pub profile_dir: PathBuf,
 }
 
 /// The post-merge outcome-watch window when the registry omits
@@ -676,6 +726,7 @@ secrets = ["DISCORD_BOT_TOKEN", "DISCORD_LOGIN_CLIENT_SECRET", "PROVIDER_OPENAI_
             spot_audit_every: None,
             deploy: None,
             models: None,
+            modulation: None,
         }
     }
 
@@ -1405,6 +1456,80 @@ secrets = ["DISCORD_BOT_TOKEN", "DISCORD_LOGIN_CLIENT_SECRET", "PROVIDER_OPENAI_
             parse_registry(&out).expect("registry re-parses"),
             repos,
             "the models table survives the roundtrip"
+        );
+    }
+
+    #[test]
+    fn modulation_subtable_absent_partial_and_full_parse() {
+        // P1: `[repos.modulation]` is OPTIONAL — absence is today's behavior
+        // (no profile resolution, byte-identical launches), so a pre-plan
+        // registry file parses byte-identically.
+        let repos = parse_registry(EXAMPLE).expect("registry parses");
+        assert_eq!(repos[0].modulation, None);
+        // Full: the header form the registry file documents.
+        let text = format!(
+            "{EXAMPLE}\n[repos.modulation]\nenabled = true\nshadow = true\nprofile_dir = \"modulation\"\n"
+        );
+        let repos = parse_registry(&text).expect("full modulation table parses");
+        let m = repos[0]
+            .modulation
+            .as_ref()
+            .expect("modulation table present");
+        assert!(m.enabled);
+        assert!(m.shadow);
+        assert_eq!(m.profile_dir, std::path::PathBuf::from("modulation"));
+        // Defaults: `enabled` defaults false (ships dark), `shadow` defaults
+        // true (the safe mode). Only `profile_dir` is required.
+        let text = format!("{EXAMPLE}\n[repos.modulation]\nprofile_dir = \"modulation\"\n");
+        let repos = parse_registry(&text).expect("minimal modulation table parses");
+        let m = repos[0]
+            .modulation
+            .as_ref()
+            .expect("modulation table present");
+        assert!(
+            !m.enabled,
+            "enabled defaults false — the table alone is dark"
+        );
+        assert!(m.shadow, "shadow defaults true — the safe mode");
+    }
+
+    #[test]
+    fn modulation_table_rejects_invented_keys() {
+        // Strict like the rest of the registry: an invented key fails the
+        // load, never a silently dropped knob.
+        let text = format!(
+            "{EXAMPLE}\n[repos.modulation]\nenabled = true\nprofile_dir = \"modulation\"\nshadoww = true\n"
+        );
+        let err = parse_registry(&text).expect_err("invented modulation key must fail");
+        assert!(err.to_string().contains("shadoww"), "{err}");
+    }
+
+    #[test]
+    fn modulation_table_requires_profile_dir() {
+        // `profile_dir` is the one required key: a modulation table without a
+        // tree to load is a typo, not a default.
+        let text = format!("{EXAMPLE}\n[repos.modulation]\nenabled = true\n");
+        assert!(
+            parse_registry(&text).is_err(),
+            "missing profile_dir must fail the load"
+        );
+    }
+
+    #[test]
+    fn modulation_table_roundtrips_through_toml() {
+        let text = format!(
+            "{EXAMPLE}\n[repos.modulation]\nenabled = true\nshadow = false\nprofile_dir = \"modulation\"\n"
+        );
+        let repos = parse_registry(&text).expect("registry parses");
+        let out = toml::to_string(&Registry {
+            repos: repos.clone(),
+            settings: None,
+        })
+        .expect("registry serializes");
+        assert_eq!(
+            parse_registry(&out).expect("registry re-parses"),
+            repos,
+            "the modulation table survives the roundtrip"
         );
     }
 }

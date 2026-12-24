@@ -152,6 +152,27 @@ pub enum TaskEvent {
     FollowUpProposed {
         followup_task_id: u64,
     },
+    /// Modulation profile resolution (P1 of the modulation plan,
+    /// `plans/pi-modulator-modulation-plan-2026-12-23.md`): the
+    /// orchestrator resolved a behavioral-policy profile for this run's
+    /// `(role, model)` and recorded what it would inject. P1 ships
+    /// shadow-only — `injected` is false (the block is recorded, never
+    /// injected); the P2+ `shadow = false` flip sets it true. An
+    /// observation: a no-op self-transition from any NON-terminal state
+    /// (terminal states reject it — a resolution is only meaningful for a
+    /// live run), and the record P3 harvests to quantify "would
+    /// modulation have changed anything."
+    ModulationResolved {
+        run_id: String,
+        profile_id: String,
+        /// The section ids the render included (the block's composition).
+        sections: Vec<String>,
+        /// Estimated tokens of the rendered block (the cap-bounded size).
+        estimated_tokens: u32,
+        /// False in P1 (shadow: recorded, not injected); true once the
+        /// owner flips `shadow = false` and the block rides the prompt.
+        injected: bool,
+    },
     /// Legal from every non-terminal state.
     CancelRequested,
 }

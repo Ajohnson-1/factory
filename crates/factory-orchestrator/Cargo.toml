@@ -16,6 +16,7 @@ factory-git = { path = "../factory-git" }
 factory-github = { path = "../factory-github" }
 factory-agent = { path = "../factory-agent" }
 factory-verify = { path = "../factory-verify" }
+factory-modulation = { path = "../factory-modulation" }
 
 [dev-dependencies]
 rusqlite.workspace = true

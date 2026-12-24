@@ -8,6 +8,7 @@ members = [
     "crates/factory-exec",
     "crates/factory-git",
     "crates/factory-github",
+    "crates/factory-modulation",
     "crates/factory-verify",
     "crates/factory-deploy",
     "crates/factory-cli",

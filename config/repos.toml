@@ -160,6 +160,8 @@ protected_paths = [
   "crates/factory-agent/**",
   "crates/factory-deploy/**",
   "crates/factory-tui/**",
+  "crates/factory-modulation/**",
+  "modulation/**",
 ]
 env_allowlist = ["PATH", "HOME", "CARGO_TARGET_DIR", "GIT_TERMINAL_PROMPT", "PI_CODING_AGENT_DIR"]
 required_checks = ["policy-recheck"]
@@ -234,6 +236,36 @@ base_branch = "master"
 # (the container gets a staged copy), so a typo'd model fails at runtime
 # with omp's `Model ... not found` (exit 1) — the failover trigger,
 # recorded in the per-attempt trace, not a startup error.
+
+# Behavioral-policy modulation (P1 of the modulation plan,
+# plans/pi-modulator-modulation-plan-2026-12-23.md) — the optional
+# `[repos.modulation]` sub-table. UNCOMMENT and edit to turn it on for the
+# `[[repos]]` entry above; the mechanism ships dark (no entry carries the
+# table, so every role launches byte-identically). An invented key inside
+# the table fails the registry load (strict `deny_unknown_fields`):
+#
+# [repos.modulation]
+# enabled = true              # default false — the table alone is dark
+# shadow = true               # default true — resolve + record, inject nothing
+# profile_dir = "modulation"  # required; the modulation tree (lock.toml +
+#                             # profiles/), relative to this repo's `checkout`
+#
+# Semantics (factory-core `ModulationCfg` + the factory-modulation crate):
+# - `enabled = false` (or no table) => no profile resolution; launches are
+#   byte-identical to today.
+# - `enabled = true, shadow = true` => the orchestrator resolves the profile
+#   matched to (role, effective primary) and records it as a
+#   `ModulationResolved` event in the task event log; it injects nothing.
+#   This is the measurable-before-launching state P1 ships in.
+# - `shadow = false` => **no effect until P2**: the knob is inert in P1
+#   (`resolve_modulation` never reads it), so a run still records and injects
+#   nothing. Live injection of the matched profile's bounded sections is a
+#   P2+ behavior gated on P3/P4 evidence — not a knob to flip casually.
+# - Profiles are SHA-256 pinned in `modulation/lock.toml`; an unpinned or
+#   mismatched profile is a hard load failure, never a silent fallback.
+# - `modulation/**` is a protected path on the factory entry: guard policy is
+#   policy, so a task PR touching it must declare the delta (13A §2 applied
+#   to ourselves). See modulation/schema.md for the profile format.
 
 # discord-bot: the Discord bot app (Node 22, jest + node --test gates; no
 # GitHub CI workflows — the `checks` below ARE the gate). Added 2026-12-09

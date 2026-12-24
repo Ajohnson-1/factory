@@ -85,4 +85,4 @@ jobs:
         # reproduces the local gate instead of drifting from it.
         run: |
           docker run --rm -v "$PWD":/work -w /work rust:1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc \
-            bash -c "apt-get update && apt-get install -y --no-install-recommends git ca-certificates ripgrep python3 && cargo test -p factory-exec -p factory-verify -p factory-core -p factory-orchestrator -p factory-cli"
+            bash -c "apt-get update && apt-get install -y --no-install-recommends git ca-certificates ripgrep python3 && cargo test -p factory-exec -p factory-verify -p factory-core -p factory-modulation -p factory-orchestrator -p factory-cli"
