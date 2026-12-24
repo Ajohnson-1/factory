@@ -1214,6 +1214,10 @@ fn dispatch_round(
             tier,
             &criterion_evidence,
             llm_endpoint,
+            // The SAME policy that enforces this round's verdicts shapes
+            // the prompt: taught == enforced (a dark round is never told
+            // of a refusal that cannot come).
+            gate_policy,
         )?;
         // Progressive tool disclosure (gap 7): stage the pinned overlay
         // + block for this reviewer; catalog missing = None = baseline.
@@ -1696,6 +1700,11 @@ pub fn spot_audit_pass(
         tier,
         &criterion_evidence,
         llm_endpoint,
+        // The spot audit is advisory (rows under a terminal sha the gate
+        // never binds): it rides the dark policy for BOTH teaching and
+        // enforcement, so its prompt never carries a refusal contract it
+        // does not enforce.
+        gates::GatePolicy::dark(),
     )?;
     // Progressive tool disclosure (gap 7): stage the pinned overlay +
     // block for this spot-audit reviewer; catalog missing = None.
@@ -1813,6 +1822,7 @@ fn reviewer_launch(
 /// criterion-evidence block for this exact SHA (empty when the plan
 /// declares no bound checks — the prompt then stays byte-identical to the
 /// pre-feature shape).
+#[allow(clippy::too_many_arguments)]
 fn reviewer_prompt(
     cfg: &RepoConfig,
     prompts_dir: &std::path::Path,
@@ -1821,6 +1831,7 @@ fn reviewer_prompt(
     sha: &str,
     tier: RiskTier,
     criterion_evidence: &str,
+    gate_policy: gates::GatePolicy,
 ) -> Result<String, FlowError> {
     let base = read_prompt_file(prompts_dir, role.prompt_file())?;
     let mut s = String::from("\n\n## Round constraints (orchestrator-owned)\n");
@@ -1855,11 +1866,16 @@ fn reviewer_prompt(
         s.push_str("\n## Criterion checks (orchestrator-executed evidence)\n");
         s.push_str(criterion_evidence);
     }
-    // P2: the verdict evidence gates are part of the round contract — the
-    // orchestrator enforces them mechanically (the `gates` module), and
-    // the reviewer is told the contract up front (the model cannot find
-    // its own errors: the rules name what the gate checks).
-    s.push_str(gates::REVIEWER_GATE_RULES);
+    // P2: the verdict evidence gates are part of the round contract — but
+    // taught ONLY when they are enabled. A dark repo's prompt stays
+    // byte-identical to the pre-P2 shape: telling a reviewer about a
+    // refusal that never comes invites self-censorship, and prompt-induced
+    // drift is exactly what P2 measures, never injects. Shadow teaches the
+    // contract (firings are recorded); the orchestrator enforces it
+    // mechanically (the `gates` module).
+    if gate_policy.enabled {
+        s.push_str(gates::REVIEWER_GATE_RULES);
+    }
     Ok(format!("{base}{s}"))
 }
 
@@ -1922,6 +1938,7 @@ fn user_tester_prompt(
     plan: &PlanRow,
     sha: &str,
     tier: RiskTier,
+    gate_policy: gates::GatePolicy,
 ) -> Result<String, FlowError> {
     let base = read_prompt_file(prompts_dir, role.prompt_file())?;
     let mut s = String::from("\n\n## Round constraints (orchestrator-owned)\n");
@@ -1945,8 +1962,11 @@ fn user_tester_prompt(
         }
     }
     // P2: the same verdict evidence-gate contract as the code reviewers —
-    // the black-box role's verdicts bind the same round.
-    s.push_str(gates::REVIEWER_GATE_RULES);
+    // taught ONLY when the gates are enabled (a dark repo's prompt stays
+    // byte-identical to the pre-P2 shape).
+    if gate_policy.enabled {
+        s.push_str(gates::REVIEWER_GATE_RULES);
+    }
     Ok(format!("{base}{s}"))
 }
 
@@ -1972,6 +1992,7 @@ fn role_launch_and_prompt(
     tier: RiskTier,
     criterion_evidence: &str,
     llm_endpoint: Option<&str>,
+    gate_policy: gates::GatePolicy,
 ) -> Result<(OmpLaunch, String), FlowError> {
     match role {
         AgentRole::UserTester => {
@@ -1984,7 +2005,7 @@ fn role_launch_and_prompt(
                 attempt,
                 llm_endpoint,
             )?;
-            let prompt = user_tester_prompt(prompts_dir, role, plan, sha, tier)?;
+            let prompt = user_tester_prompt(prompts_dir, role, plan, sha, tier, gate_policy)?;
             Ok((launch, prompt))
         }
         _ => {
@@ -1997,8 +2018,16 @@ fn role_launch_and_prompt(
                 attempt,
                 llm_endpoint,
             )?;
-            let prompt =
-                reviewer_prompt(cfg, prompts_dir, role, plan, sha, tier, criterion_evidence)?;
+            let prompt = reviewer_prompt(
+                cfg,
+                prompts_dir,
+                role,
+                plan,
+                sha,
+                tier,
+                criterion_evidence,
+                gate_policy,
+            )?;
             Ok((launch, prompt))
         }
     }
@@ -3976,7 +4005,7 @@ secrets = []
     }
 
     #[test]
-    fn reviewer_prompt_criterion_evidence_is_appended_and_empty_is_byte_identical() {
+    fn reviewer_prompt_gate_rules_are_policy_gated_and_criterion_evidence_is_appended() {
         use factory_core::repo::parse_registry;
         let repos = parse_registry(TRI_REVIEWER_REGISTRY).expect("registry parses");
         let cfg = repos.iter().find(|r| r.name == "demo").expect("demo entry");
@@ -4002,7 +4031,9 @@ secrets = []
             scope_paths: vec![],
             protected_path_decls: vec![],
         };
-        let prompt = reviewer_prompt(
+        // The demo fixture carries no [repos.modulation] => dark.
+        assert!(!gates::GatePolicy::of(cfg).enabled, "demo fixture is dark");
+        let dark = reviewer_prompt(
             cfg,
             &dir,
             AgentRole::CorrectnessReviewer,
@@ -4010,14 +4041,15 @@ secrets = []
             "sha123",
             RiskTier::Tier2,
             "",
+            gates::GatePolicy::dark(),
         )
-        .expect("prompt");
-        // Byte-exact shape: base + the orchestrator constraint block + the
-        // plan + the criteria + the P2 verdict evidence-gate rules (the
-        // contract every reviewer prompt now carries — the gates module
-        // enforces it mechanically). This pin IS the contract guarantee:
-        // a plan without declared checks produces exactly this prompt.
-        let expected = format!(
+        .expect("dark prompt");
+        // Byte-exact shape of a DARK repo's reviewer prompt: base + the
+        // orchestrator constraint block + the plan + the criteria, and
+        // NOTHING else — no verdict-gate contract rides a prompt whose
+        // gates never run (item 1: prompt-induced drift is measured, never
+        // injected). This pin IS the dark guarantee.
+        let dark_expected = format!(
             // The base file ends `\n`; the constraint block starts `\n\n` —
             // three newlines between them is the exact shape.
             "ROLE TEXT\n\n\n## Round constraints (orchestrator-owned)\n\
@@ -4028,16 +4060,17 @@ secrets = []
              - the review guide is mounted read-only at `/review-guide`; apply its README path map and name the docs applied, or write `no area doc matched` in the summary.\n\
              - tier: `Tier2`.\n\
              \n## Approved plan (hash `deadbeef`)\n\n{body}\n\
-             \n## Acceptance criteria\n\n- green\n{}",
-            gates::REVIEWER_GATE_RULES
+             \n## Acceptance criteria\n\n- green\n"
         );
-        assert_eq!(prompt, expected);
+        assert_eq!(dark, dark_expected);
+        assert!(
+            !dark.contains("Verdict evidence gates"),
+            "a dark prompt never teaches the gate contract"
+        );
 
-        // With evidence, the section appends between the criteria and the
-        // gate-rules block, verbatim: the relation pins placement without
-        // re-pinning the base bytes a second time.
+        // Evidence appends after the criteria, still no rules (dark).
         let evidence = "- green\n  check: cargo test\n  recorded: PASS (exit 0)\n";
-        let with = reviewer_prompt(
+        let dark_with = reviewer_prompt(
             cfg,
             &dir,
             AgentRole::CorrectnessReviewer,
@@ -4045,15 +4078,52 @@ secrets = []
             "sha123",
             RiskTier::Tier2,
             evidence,
+            gates::GatePolicy::dark(),
         )
-        .expect("prompt with evidence");
-        let without_rules = prompt
-            .strip_suffix(gates::REVIEWER_GATE_RULES)
-            .expect("the gate rules close the prompt");
+        .expect("dark prompt with evidence");
         assert_eq!(
-            with,
+            dark_with,
             format!(
-                "{without_rules}\n## Criterion checks (orchestrator-executed evidence)\n{evidence}{}",
+                "{dark_expected}\n## Criterion checks (orchestrator-executed evidence)\n{evidence}"
+            )
+        );
+
+        // Enabled (shadow or live): the gate-rules block closes the prompt,
+        // and evidence appends between the criteria and the rules.
+        let enabled = gates::GatePolicy {
+            enabled: true,
+            shadow: true,
+        };
+        let lit = reviewer_prompt(
+            cfg,
+            &dir,
+            AgentRole::CorrectnessReviewer,
+            &plan,
+            "sha123",
+            RiskTier::Tier2,
+            "",
+            enabled,
+        )
+        .expect("enabled prompt");
+        assert_eq!(
+            lit,
+            format!("{dark_expected}{}", gates::REVIEWER_GATE_RULES)
+        );
+        let lit_with = reviewer_prompt(
+            cfg,
+            &dir,
+            AgentRole::CorrectnessReviewer,
+            &plan,
+            "sha123",
+            RiskTier::Tier2,
+            evidence,
+            enabled,
+        )
+        .expect("enabled prompt with evidence");
+        assert_eq!(
+            lit_with,
+            format!(
+                "{dark_expected}\n## Criterion checks (orchestrator-executed evidence)\n{evidence}{}",
                 gates::REVIEWER_GATE_RULES
             )
         );
@@ -4464,8 +4534,15 @@ secrets = []
             protected_path_decls: vec![],
         };
         let sha = "c".repeat(40);
-        let prompt = user_tester_prompt(&dir, AgentRole::UserTester, &plan, &sha, RiskTier::Tier2)
-            .expect("prompt");
+        let prompt = user_tester_prompt(
+            &dir,
+            AgentRole::UserTester,
+            &plan,
+            &sha,
+            RiskTier::Tier2,
+            gates::GatePolicy::dark(),
+        )
+        .expect("prompt");
         // The base role prompt rides first.
         assert!(prompt.starts_with("# fixture user-testing role\n"));
         // Frozen-SHA constraint, echo requirement, RO-worktree build note.
@@ -4489,6 +4566,8 @@ secrets = []
         // the black-box role gets neither.
         assert!(!prompt.contains("git diff"), "{prompt}");
         assert!(!prompt.contains("/review-guide"), "{prompt}");
+        // Item 1: a dark user-tester prompt never teaches the gate contract.
+        assert!(!prompt.contains("Verdict evidence gates"), "{prompt}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4534,6 +4613,7 @@ secrets = []
             RiskTier::Tier2,
             "",
             None,
+            gates::GatePolicy::of(&cfg),
         )
         .expect("user-testing branch");
         assert_eq!(launch.container_name, "factory-task9-user-testing-1");
@@ -4554,6 +4634,7 @@ secrets = []
             RiskTier::Tier2,
             "",
             None,
+            gates::GatePolicy::of(&cfg),
         )
         .expect("correctness branch");
         assert_eq!(launch.container_name, "factory-task9-correctness-1");

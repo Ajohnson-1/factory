@@ -74,24 +74,6 @@ the same rule class: `risk` is the worst-case blast radius if shipped;
 missing or empty `evidence`, `risk`, or `how_to_revert` fails the stage
 the same way missing evidence does.
 
-## Evidence gate (orchestrator-enforced)
-
-The `checks_run` field is the structured version of that evidence: the
-exact verification commands you executed, as a JSON array. The
-orchestrator cross-checks it against the commands ACTUALLY EXECUTED in
-your run trace — never the self-report — so a claim the trace does not
-back is a refusal. A `done` verdict is also refused when the trace shows
-no repo-gate command executed, or when the diff adds/updates no test
-covering the change (the repo suite alone is the wrong bar: guidance-fixed
-bugs routinely already pass it). When the plan carries a `REQ-*`
-requirement matrix, reference the rows your checks verify in `summary`.
-
-You get exactly ONE refusal per task: the re-dispatch prompt carries the
-refusal message, which names the specific missing loci — fix exactly what
-it names (models cannot find their own errors, only correct them when told
-where). A second gate-failing verdict parks the task `Escalated` for a
-human instead of looping you against the gate.
-
 Visual evidence rides the `visuals` field: mermaid diagrams
 (`kind: "mermaid"`, fenced source) whenever they help the reviewer see
 the change, and for UI work a screenshot COMMITTED under
@@ -115,7 +97,7 @@ End your final message with **exactly one** fenced ` ```json ` block —
 the last thing in the message, nothing after it:
 
 ```json
-{"status":"done|blocked","summary":"<what you built; declare any plan deviation here>","evidence":"<exact commands + observed counts/exit codes + would-not-catch note>","checks_run":["<exact command you executed>","<another>"],"risk":"<worst-case blast radius>","how_to_revert":"<revert commit / config flip / feature flag>","visuals":[{"kind":"mermaid","source":"graph TD; A-->B","caption":"optional"},{"kind":"image","path":"docs/factory/task-N/images/shot.png","caption":"optional"}]}
+{"status":"done|blocked","summary":"<what you built; declare any plan deviation here>","evidence":"<exact commands + observed counts/exit codes + would-not-catch note>","risk":"<worst-case blast radius>","how_to_revert":"<revert commit / config flip / feature flag>","visuals":[{"kind":"mermaid","source":"graph TD; A-->B","caption":"optional"},{"kind":"image","path":"docs/factory/task-N/images/shot.png","caption":"optional"}]}
 ```
 
 - `done` — plan implemented, checks green, committed on the branch.
@@ -132,10 +114,6 @@ the last thing in the message, nothing after it:
   doc. An image outside that directory or absent from the commit is
   dropped with a warning — visuals never fail the stage, but a dropped
   screenshot leaves the reviewer without a picture.
-- `checks_run` — the exact verification commands you executed (one string
-  each). The evidence gate cross-checks them against the run trace: list
-  only what you actually ran, and run the repo's gate commands (the
-  Evidence gate section above is the contract).
 
 Any final message not ending in a single ` ```json ` block fails the
 stage.

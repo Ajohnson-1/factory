@@ -25,6 +25,16 @@
 //! `refused: false`) without refusing — the P1 shadow doctrine (measure
 //! before launching) applied to enforcement.
 //!
+//! Git-failure doctrine (one rule, both gates): an infra hiccup never
+//! refuses a verdict. The conditions that depend on the failed input are
+//! skipped; the ones that do not still enforce. The reviewer gate degrades
+//! `touched` to empty (its diff condition R2 becomes unfireable); the
+//! implementer gate receives `None` for touched/diff (its diff condition 3
+//! is skipped) while the trace conditions 1-2 still run. Only ACTUAL
+//! refusals (`refused: true`) spend the budget or carry a re-dispatch
+//! note — a shadow firing is recorded for the P3 harvest, never treated
+//! as a refusal.
+//!
 //! Everything here is pure (verdict + trace text + diff → decision), so
 //! the gates are testable without docker, from captured streams — the
 //! same discipline as the rest of the crate's decision cores.
@@ -42,14 +52,27 @@ pub const GATE_REVIEWER: &str = "reviewer_evidence";
 pub const GATE_PLAN: &str = "plan_matrix";
 
 /// The reviewer verdict-contract rules the round constraint block carries
-/// (appended to every reviewer prompt — the same orchestrator-owned
-/// constraint region as the frozen-SHA echo rule). Teaches the contract
-/// the gates enforce; the enforcement itself is policy-gated.
+/// (appended to reviewer prompts ONLY when the gates are enabled — the
+/// same orchestrator-owned constraint region as the frozen-SHA echo rule;
+/// a dark repo's prompt stays byte-identical to the pre-P2 shape). Teaches
+/// the contract the gates enforce; the enforcement itself is policy-gated.
 pub const REVIEWER_GATE_RULES: &str = "\n## Verdict evidence gates (orchestrator-enforced)\n\n\
-- A `changes` verdict asserting a `blocking_defect` is cross-checked against your run trace: a runtime/semantic defect claim with no executed command (no build/test/repro run) is refused once and the round re-runs. Static reads do not verify runtime behavior — run something.\n\
+- A `changes` verdict asserting a `blocking_defect` is cross-checked against your run trace: a runtime/semantic defect claim with no executed VERIFICATION command (no build/test/repro/check run) is refused once and the round re-runs. Static reads (`git diff`, `git log`, file reads) do not verify runtime behavior — run something.\n\
 - Findings citing only test/evidence files while the diff touches production code are refused: trace the production path from the test flaw, or cite the production defect site.\n\
 - Severity and class must agree on blocking-ness: `blocking`/`security` severity requires class `blocking_defect`; a `changes` verdict must carry at least one finding that blocks the round; an `approve` verdict carries none. A blocking→limitation demotion is refused once — it is exactly how `blocking == 0` gets faked past the state machine.\n\
 - A refusal cites the specific missing locus; the re-run sees the refusal message. Fix exactly what it names.\n";
+
+/// The implementer verdict-contract rules appended to the implementer
+/// prompt ONLY when the gates are enabled (a dark repo's prompt stays
+/// byte-identical to the pre-P2 shape). The structured `checks_run` field
+/// and the enforcement narrative live here — not in the static
+/// `prompts/implementer.md` — so the refusal contract is taught exactly
+/// where it is enforced, and prompt-induced drift is measured, never
+/// injected into a dark repo.
+pub const IMPLEMENTER_GATE_RULES: &str = "\n## Evidence gate (orchestrator-enforced)\n\n\
+- Add a `checks_run` field to your verdict JSON: an array of the exact verification commands you executed (one string each). The orchestrator cross-checks it against the commands ACTUALLY EXECUTED in your run trace — never the self-report — so a claim the trace does not back is a refusal.\n\
+- A `done` verdict is also refused when the trace shows no repo-gate command executed, or when the diff adds/updates no test covering the change (the repo suite alone is the wrong bar: guidance-fixed bugs routinely already pass it). When the plan carries a `REQ-*` requirement matrix, reference the rows your checks verify in `summary`.\n\
+- You get exactly ONE refusal per task: the re-dispatch prompt carries the refusal message, which names the specific missing loci — fix exactly what it names (models cannot find their own errors, only correct them when told where). A second gate-failing verdict parks the task `Escalated` for a human instead of looping you against the gate.\n";
 
 /// The gate policy for one repo, derived from `[repos.modulation]`.
 /// Dark (no table, or `enabled = false`) = the gates never evaluate:
@@ -119,26 +142,31 @@ pub fn gate_decision(policy: &GatePolicy, budget_spent: bool) -> GateDecision {
     }
 }
 
-/// Whether this role's one-refusal budget is spent: any
-/// `VerdictGateRefused` recorded for a run whose id starts with
-/// `run_prefix` (the `factory-task<id>-<role>-` convention). Scoped per
-/// (task, role) — deliberately coarser than per-round: the gate nudges a
-/// role once per task, and the sha-level refinement is P4's A/B question,
-/// not a guess baked in here.
+/// Whether this role's one-refusal budget is spent: any ACTUAL refusal
+/// (`refused: true`) recorded for a run whose id starts with `run_prefix`
+/// (the `factory-task<id>-<role>-` convention). A shadow firing
+/// (`refused: false`) is recorded for the P3 harvest but never spends the
+/// budget — "nudge a role once per task" means one ACTUAL refusal, so a
+/// mid-task `shadow = false` flip still gets its one refusal. Scoped per
+/// (task, role) — deliberately coarser than per-round: the sha-level
+/// refinement is P4's A/B question, not a guess baked in here.
 pub fn refusal_budget_spent(replay: &[Recorded], run_prefix: &str) -> bool {
     replay.iter().any(|r| {
         matches!(
             &r.event,
-            TaskEvent::VerdictGateRefused { run_id, .. } if run_id.starts_with(run_prefix)
+            TaskEvent::VerdictGateRefused { run_id, refused, .. }
+                if run_id.starts_with(run_prefix) && *refused
         )
     })
 }
 
-/// The most recent refusal for `run_prefix` that nothing has superseded
-/// yet — the note the re-dispatch prompt carries. `superseded` decides
-/// staleness: a `PlanGenerated` after a plan refusal, or a
-/// `FindingsConsolidated` after a reviewer refusal, closes the loop the
-/// refusal was about (the refusal is history, never re-injected).
+/// The most recent ACTUAL refusal (`refused: true`) for `run_prefix` that
+/// nothing has superseded yet — the note the re-dispatch prompt carries.
+/// A shadow firing (`refused: false`) never carries a note (the verdict
+/// bound; there is nothing to correct). `superseded` decides staleness: a
+/// `PlanGenerated` after a plan refusal, or a `FindingsConsolidated` after
+/// a reviewer refusal, closes the loop the refusal was about (the refusal
+/// is history, never re-injected).
 pub fn latest_unanswered_refusal(
     replay: &[Recorded],
     run_prefix: &str,
@@ -147,7 +175,8 @@ pub fn latest_unanswered_refusal(
     let idx = replay.iter().rposition(|r| {
         matches!(
             &r.event,
-            TaskEvent::VerdictGateRefused { run_id, .. } if run_id.starts_with(run_prefix)
+            TaskEvent::VerdictGateRefused { run_id, refused, .. }
+                if run_id.starts_with(run_prefix) && *refused
         )
     })?;
     let stale = replay[idx + 1..].iter().any(|r| superseded(&r.event));
@@ -172,6 +201,64 @@ fn tokens(cmd: &str) -> Vec<&str> {
 
 fn tokens_subset(a: &[&str], b: &[&str]) -> bool {
     !a.is_empty() && a.iter().all(|t| b.contains(t))
+}
+
+/// Does an executed command look like VERIFICATION (the R1 evidence
+/// bar)? A bare `git diff`/`git log`/file read is a static read, not a
+/// run; the gate wants an executed command carrying a verification verb
+/// (test/check/build/repro/cargo/make/pytest/…) as a whole token, or a
+/// known multi-word form (`go test`, `npm test`, …). Token equality (not
+/// substring) keeps `git checkout` from matching the verb `check`.
+fn looks_like_verification(command: &str) -> bool {
+    const VERBS: &[&str] = &[
+        "test", "tests", "check", "checks", "build", "builds", "repro", "cargo", "make", "pytest",
+        "jest", "vitest", "mocha", "ctest",
+    ];
+    const PHRASES: &[&str] = &[
+        "go test",
+        "npm test",
+        "yarn test",
+        "npm run test",
+        "make test",
+        "make check",
+        "cargo test",
+        "cargo check",
+        "cargo build",
+    ];
+    let lower = command.to_ascii_lowercase();
+    if PHRASES.iter().any(|p| lower.contains(*p)) {
+        return true;
+    }
+    lower
+        .split(|c: char| c.is_whitespace() || matches!(c, '&' | '|' | ';' | '(' | ')' | '<' | '>'))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| {
+            t.trim_start_matches("./")
+                .trim_end_matches(|c: char| !c.is_alphanumeric())
+        })
+        .any(|t| VERBS.contains(&t))
+}
+
+/// `needle` occurs in `hay` at a position whose preceding byte is not an
+/// identifier character (or is the string start) — the test-marker
+/// boundary fix: `it(` inside `split(` (preceded by `l`) does NOT count,
+/// a statement-start `it(` does. Only the preceding byte is checked
+/// (markers like `def test_` are prefixes, not whole words).
+fn preceded_by_non_ident(hay: &str, needle: &str) -> bool {
+    let mut from = 0;
+    while let Some(rel) = hay[from..].find(needle) {
+        let at = from + rel;
+        if at == 0 {
+            return true;
+        }
+        let c = hay[..at].chars().next_back().unwrap();
+        if !(c.is_alphanumeric() || c == '_' || c == '$') {
+            return true;
+        }
+        from = at + 1;
+    }
+    false
 }
 
 /// The diff's added lines (a `+` line that is not a `+++` header),
@@ -233,7 +320,10 @@ const TEST_MARKERS: &[&str] = &[
 ///    verified nothing against the repo's bar); or
 /// 3. the diff adds/updates no test (path heuristic OR test-code marker
 ///    in added lines — the diff-covering bar, because the repo suite
-///    alone already passed 48/51 guidance-fixed bugs).
+///    alone already passed 48/51 guidance-fixed bugs). `None` touched/diff
+///    (git/infra failure) skips condition 3 — the trace conditions 1-2
+///    still enforce (the git-failure doctrine: an infra hiccup never
+///    refuses; only the diff-dependent condition drops).
 ///
 /// Every failing condition lands in ONE message (the budget is one
 /// refusal — the re-dispatch must see the whole picture), each line
@@ -243,8 +333,8 @@ pub fn implementer_evidence_gate(
     checks: &[String],
     verdict: &ImplementerVerdict,
     trace: &str,
-    touched: &[String],
-    diff: &str,
+    touched: Option<&[String]>,
+    diff: Option<&str>,
 ) -> Result<(), GateRefusal> {
     if verdict.status != "done" {
         return Ok(());
@@ -304,22 +394,26 @@ pub fn implementer_evidence_gate(
         }
     }
 
-    // 3. The diff must add/update a test covering the change.
-    let has_test_path = touched.iter().any(|p| is_test_or_evidence_path(p));
-    let has_test_marker = diff_added_lines(diff)
-        .iter()
-        .any(|l| TEST_MARKERS.iter().any(|m| l.contains(m)));
-    if !has_test_path && !has_test_marker {
-        let locus = if touched.is_empty() {
-            "nothing (no committed changes — commit the work before the verdict)".to_string()
-        } else {
-            format!("{} path(s), none of them tests", touched.len())
-        };
-        lines.push(format!(
-            "no test covering the diff: the change touches {locus} with no test file \
-             added/updated and no test code in the diff — the repo suite alone is the wrong bar \
-             (guidance-fixed bugs routinely already pass it); add a test that covers the diff"
-        ));
+    // 3. The diff must add/update a test covering the change. Git/infra
+    //    failure (`None`) skips this condition — the trace conditions
+    //    1-2 still enforce (the git-failure doctrine).
+    if let (Some(touched), Some(diff)) = (touched, diff) {
+        let has_test_path = touched.iter().any(|p| is_test_or_evidence_path(p));
+        let has_test_marker = diff_added_lines(diff)
+            .iter()
+            .any(|l| TEST_MARKERS.iter().any(|m| preceded_by_non_ident(l, m)));
+        if !has_test_path && !has_test_marker {
+            let locus = if touched.is_empty() {
+                "nothing (no committed changes — commit the work before the verdict)".to_string()
+            } else {
+                format!("{} path(s), none of them tests", touched.len())
+            };
+            lines.push(format!(
+                "no test covering the diff: the change touches {locus} with no test file \
+                 added/updated and no test code in the diff — the repo suite alone is the wrong bar \
+                 (guidance-fixed bugs routinely already pass it); add a test that covers the diff"
+            ));
+        }
     }
 
     if lines.is_empty() {
@@ -365,19 +459,25 @@ pub fn reviewer_evidence_gate(
     touched: &[String],
 ) -> Result<(), GateRefusal> {
     let mut lines: Vec<String> = Vec::new();
-    let executed_something = extract_tool_calls(trace)
+    // R1's evidence bar: an executed command that looks like VERIFICATION
+    // (a verification verb), not merely any exec — a reviewer's `git
+    // diff`/`git log` are static reads and do not verify a runtime claim.
+    let executed_verification = extract_tool_calls(trace)
         .iter()
-        .any(|c| EXEC_TOOLS.contains(&c.name.as_str()));
+        .filter(|c| EXEC_TOOLS.contains(&c.name.as_str()))
+        .filter_map(|c| c.command.as_deref())
+        .any(looks_like_verification);
 
     // R1: runtime claim without verification evidence.
-    if verdict.status == "changes" && !executed_something {
+    if verdict.status == "changes" && !executed_verification {
         for f in &verdict.findings {
             if f.class == "blocking_defect" {
                 lines.push(format!(
                     "runtime-claim-unverified: `changes` asserts a blocking_defect at \
-                     `{}:{}` but the run trace shows no executed command — a runtime/semantic \
-                     defect claim needs verification evidence (run a build/test/repro); static \
-                     reads do not verify runtime behavior",
+                     `{}:{}` but the run trace shows no executed verification command (no \
+                     build/test/repro/check run) — a runtime/semantic defect claim needs \
+                     verification evidence; static reads (git diff, git log, file reads) do \
+                     not verify runtime behavior",
                     f.file, f.line
                 ));
             }
@@ -413,7 +513,16 @@ pub fn reviewer_evidence_gate(
         .iter()
         .filter(|f| finding_blocks(f))
         .count();
-    if verdict.status == "changes" && blocking_count == 0 && !verdict.findings.is_empty() {
+    // R3a exempts `human_question` findings: that class routes to the
+    // human (8A §2 AskPending parks the task), it is not a limitation
+    // class, and the human-routing path already owns that shape — refusing
+    // it would waste a reviewer cycle and risk dropping the routing.
+    let has_human_question = verdict.findings.iter().any(|f| f.class == "human_question");
+    if verdict.status == "changes"
+        && blocking_count == 0
+        && !verdict.findings.is_empty()
+        && !has_human_question
+    {
         lines.push(format!(
             "blocking-demoted: status `changes` but no finding blocks the round (all {} \
              finding(s) are limitations) — a `changes` verdict must carry at least one finding \
@@ -546,8 +655,8 @@ mod tests {
             &["make test".to_string()],
             &v,
             &trace_reads_only(),
-            &["crates/x/tests/t.rs".to_string()],
-            "+#[test] fn t() {}",
+            Some(&["crates/x/tests/t.rs".to_string()]),
+            Some("+#[test] fn t() {}"),
         )
         .unwrap_err();
         assert_eq!(err.gate, GATE_IMPLEMENTER);
@@ -567,8 +676,8 @@ mod tests {
             ],
             &v,
             &trace_with("ls -la"),
-            &["crates/x/tests/t.rs".to_string()],
-            "+#[test] fn t() {}",
+            Some(&["crates/x/tests/t.rs".to_string()]),
+            Some("+#[test] fn t() {}"),
         )
         .unwrap_err();
         assert!(
@@ -592,8 +701,8 @@ mod tests {
             &["make test".to_string()],
             &v,
             &trace_with("make test"),
-            &["src/main.rs".to_string()],
-            "+fn helper() {}",
+            Some(&["src/main.rs".to_string()]),
+            Some("+fn helper() {}"),
         )
         .unwrap_err();
         assert!(
@@ -613,8 +722,8 @@ mod tests {
             &["make test".to_string()],
             &v,
             &trace_with("make test"),
-            &["crates/x/tests/t.rs".to_string()],
-            "+fn prod() {}",
+            Some(&["crates/x/tests/t.rs".to_string()]),
+            Some("+fn prod() {}"),
         )
         .is_ok());
     }
@@ -629,8 +738,8 @@ mod tests {
             &["make test".to_string()],
             &v,
             &trace_with("make test"),
-            &["crates/x/src/lib.rs".to_string()],
-            "+#[cfg(test)]\n+mod tests {\n+    #[test]\n+    fn t() {}\n+}",
+            Some(&["crates/x/src/lib.rs".to_string()]),
+            Some("+#[cfg(test)]\n+mod tests {\n+    #[test]\n+    fn t() {}\n+}"),
         )
         .is_ok());
     }
@@ -640,7 +749,10 @@ mod tests {
         // `blocked` is the honest-block path (the human re-plans); there
         // is no done-claim to verify.
         let v = impl_verdict("blocked", None);
-        assert!(implementer_evidence_gate(&["make test".to_string()], &v, "", &[], "",).is_ok());
+        assert!(
+            implementer_evidence_gate(&["make test".to_string()], &v, "", Some(&[]), Some(""))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -652,8 +764,8 @@ mod tests {
             &["make test".to_string()],
             &v,
             &trace_reads_only(),
-            &["src/main.rs".to_string()],
-            "+fn helper() {}",
+            Some(&["src/main.rs".to_string()]),
+            Some("+fn helper() {}"),
         )
         .unwrap_err();
         assert!(err.reason.contains("unbacked claim"), "{}", err.reason);
@@ -964,5 +1076,157 @@ mod tests {
         ] {
             assert!(!is_test_or_evidence_path(p), "{p} is production");
         }
+    }
+
+    // ---- review-pass fixes (items 2-6): one failing-then-green each ----
+
+    #[test]
+    fn reviewer_gate_r1_requires_a_verification_command() {
+        // Item 2: R1's bar is an executed VERIFICATION command, not merely
+        // any exec. A reviewer's `git diff`/`git log` are static reads — a
+        // `changes` + blocking_defect verdict with only those in the trace
+        // is refused (before the fix R1 fired only on zero exec, so this
+        // passed). `git checkout` must NOT match the verb `check`.
+        let v = reviewer_verdict(
+            "changes",
+            vec![finding("src/main.rs", 42, "blocking", "blocking_defect")],
+        );
+        let static_reads = format!(
+            "{}{}",
+            trace_with("git diff master...sha123"),
+            trace_with("git log --oneline")
+        );
+        let err =
+            reviewer_evidence_gate(&v, &static_reads, &["src/main.rs".to_string()]).unwrap_err();
+        assert!(
+            err.reason.contains("runtime-claim-unverified"),
+            "{}",
+            err.reason
+        );
+        // `git checkout` does not satisfy R1 (token equality, not substring).
+        let checkout = reviewer_evidence_gate(
+            &v,
+            &trace_with("git checkout sha123"),
+            &["src/main.rs".to_string()],
+        )
+        .unwrap_err();
+        assert!(
+            checkout.reason.contains("runtime-claim-unverified"),
+            "{}",
+            checkout.reason
+        );
+        // A verification command satisfies R1.
+        assert!(reviewer_evidence_gate(
+            &v,
+            &trace_with("cargo test"),
+            &["src/main.rs".to_string()]
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn implementer_gate_test_markers_require_non_identifier_boundary() {
+        // Item 3: `it(` is a substring of `split(`, `test(` of `latest(`.
+        // A diff line with only those must NOT satisfy the diff-covering
+        // test condition (the §9.5 bar leaks through a substring).
+        let v = impl_verdict("done", None);
+        for leak in ["+const x = a.split(\",\");", "+const latest = greatest(n);"] {
+            let err = implementer_evidence_gate(
+                &["make test".to_string()],
+                &v,
+                &trace_with("make test"),
+                Some(&["src/main.rs".to_string()]),
+                Some(leak),
+            )
+            .unwrap_err();
+            assert!(
+                err.reason.contains("no test covering"),
+                "{leak}: {}",
+                err.reason
+            );
+        }
+        // A statement-start `it(...)` IS a test marker => passes.
+        assert!(implementer_evidence_gate(
+            &["make test".to_string()],
+            &v,
+            &trace_with("make test"),
+            Some(&["src/main.rs".to_string()]),
+            Some("+  it(\"renders\", () => {});"),
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn reviewer_gate_r3a_exempts_human_question() {
+        // Item 4: a `changes` verdict whose only findings are
+        // `human_question` routes to the human (8A §2 AskPending) — R3a
+        // must NOT mislabel it a limitation and refuse.
+        let v = reviewer_verdict(
+            "changes",
+            vec![finding("src/main.rs", 3, "minor", "human_question")],
+        );
+        assert!(reviewer_evidence_gate(&v, "", &["src/main.rs".to_string()]).is_ok());
+        // A `changes` verdict with only NON-human_question limitations is
+        // still refused (the demotion shape R3a owns).
+        let demoted = reviewer_verdict(
+            "changes",
+            vec![finding(
+                "src/main.rs",
+                3,
+                "minor",
+                "non_blocking_suggestion",
+            )],
+        );
+        assert!(reviewer_evidence_gate(&demoted, "", &["src/main.rs".to_string()]).is_err());
+    }
+
+    #[test]
+    fn refusal_budget_ignores_shadow_records() {
+        // Item 5: a shadow firing (`refused: false`) must NOT spend the
+        // one-refusal budget — only an ACTUAL refusal does. Otherwise a
+        // mid-task `shadow = false` flip would park without ever getting
+        // its one refusal. A shadow firing also never carries a note.
+        let shadow_only = vec![refusal("factory-task1-correctness-1", GATE_REVIEWER, false)];
+        assert!(!refusal_budget_spent(
+            &shadow_only,
+            "factory-task1-correctness-"
+        ));
+        let actual = vec![refusal("factory-task1-correctness-1", GATE_REVIEWER, true)];
+        assert!(refusal_budget_spent(&actual, "factory-task1-correctness-"));
+        let sup = |e: &TaskEvent| matches!(e, TaskEvent::FindingsConsolidated { .. });
+        assert!(
+            latest_unanswered_refusal(&shadow_only, "factory-task1-correctness-", sup).is_none()
+        );
+    }
+
+    #[test]
+    fn implementer_gate_git_failure_skips_only_the_diff_condition() {
+        // Item 6 doctrine: git/infra failure never refuses — the
+        // diff-dependent condition (3) is skipped (touched/diff = None);
+        // the trace conditions (1-2) still enforce.
+        let v = impl_verdict("done", Some(vec!["make test"]));
+        // Unbacked claim + git failure => still refused (condition 1 runs),
+        // and the refusal does NOT cite the (skipped) test condition.
+        let err = implementer_evidence_gate(
+            &["make test".to_string()],
+            &v,
+            &trace_reads_only(),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.reason.contains("unbacked claim"), "{}", err.reason);
+        assert!(!err.reason.contains("no test covering"), "{}", err.reason);
+        // Clean trace (claim backed, gate run) + git failure => passes
+        // (condition 3 skipped, conditions 1-2 satisfied).
+        let v2 = impl_verdict("done", Some(vec!["make test"]));
+        assert!(implementer_evidence_gate(
+            &["make test".to_string()],
+            &v2,
+            &trace_with("make test"),
+            None,
+            None,
+        )
+        .is_ok());
     }
 }

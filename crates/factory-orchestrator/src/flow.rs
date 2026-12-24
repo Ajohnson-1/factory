@@ -2027,7 +2027,22 @@ pub fn drive_implementation(
     let (verdict, visuals) = match confirmed_verdict {
         Some(verdict) => (verdict, Vec::new()),
         None => {
+            // P2 evidence gate policy, resolved once: it shapes the
+            // implementer prompt (the gate contract is taught ONLY when the
+            // gates are enabled) and the post-verdict gate loop below.
+            let gate_policy = gates::GatePolicy::of(cfg);
             let base_prompt = read_prompt_file(prompts_dir, "implementer.md")?;
+            // P2: the evidence-gate contract (`checks_run` + the refusal
+            // budget) rides the prompt ONLY when the gates are enabled — a
+            // dark repo's implementer prompt stays byte-identical to the
+            // pre-P2 shape (prompt-induced drift is measured, never
+            // injected). The contract lives in `gates::IMPLEMENTER_GATE_RULES`,
+            // not in the static `prompts/implementer.md`.
+            let base_prompt = if gate_policy.enabled {
+                format!("{base_prompt}{}", gates::IMPLEMENTER_GATE_RULES)
+            } else {
+                base_prompt
+            };
             // M6 P2 (cybernetic A2): the same repo drift rate the approve voice
             // printed, arriving beside the declared scope at the moment the delta is
             // written. Advisory by construction: an aggregate-read failure removes
@@ -2085,7 +2100,6 @@ pub fn drive_implementation(
             // firing (`refused: false`) and the verdict binds; dark never
             // evaluates. The PR-confirm path skips the gate by
             // construction (no agent run, no trace — the human confirmed).
-            let gate_policy = gates::GatePolicy::of(cfg);
             if gate_policy.enabled && verdict.status == "done" {
                 let impl_prefix = format!("factory-task{task_id}-implementer-");
                 loop {
@@ -2094,17 +2108,22 @@ pub fn drive_implementation(
                     // verification (write_trace failure already failed the
                     // run, so this is the defensive half only).
                     let trace_text = std::fs::read_to_string(&gate_trace).unwrap_or_default();
-                    let touched = factory_git::touched_paths(&worktree, &cfg.base_branch)?;
+                    // Git-failure doctrine: an infra hiccup never refuses —
+                    // a failed `touched_paths`/`git_workdir` yields `None`,
+                    // and the gate skips its diff-dependent condition 3 (the
+                    // trace conditions 1-2 still enforce).
+                    let touched = factory_git::touched_paths(&worktree, &cfg.base_branch).ok();
                     let diff = factory_git::git_workdir(
                         &worktree,
                         &["diff", &format!("origin/{}...HEAD", cfg.base_branch)],
-                    )?;
+                    )
+                    .ok();
                     match gates::implementer_evidence_gate(
                         &cfg.checks,
                         &verdict,
                         &trace_text,
-                        &touched,
-                        &diff,
+                        touched.as_deref(),
+                        diff.as_deref(),
                     ) {
                         Ok(()) => break,
                         Err(refusal) => {

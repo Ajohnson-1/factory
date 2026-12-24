@@ -167,8 +167,10 @@ pub struct ToolCall {
 /// evidence: a runtime/semantic defect claim with no executed call is
 /// unverified — static reads do not verify runtime behavior). `eval`
 /// executes code too; its args carry no `command`, so it contributes a
-/// name-only call.
-pub const EXEC_TOOLS: &[&str] = &["bash", "sh", "eval"];
+/// name-only call. The vocabulary is the G8-pinned omp tool registry
+/// (`scripts/check_process.py` `KNOWN_TOOLS`: `bash`/`eval`, no `sh`) —
+/// adding a name is a deliberate act with a diff trail, never a quiet fix.
+pub const EXEC_TOOLS: &[&str] = &["bash", "eval"];
 
 /// Scrape the tool calls out of a trace file's text (`write_trace`'s
 /// output: optional `# omp session` header + the JSONL stream + the
