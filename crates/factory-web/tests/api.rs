@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use factory_core::event::{EscalationReason, TaskEvent};
+use factory_core::event::{EscalationReason, OutcomeRegressionKind, TaskEvent};
 use factory_core::finding::{Finding, FindingClass, Severity};
 use factory_core::repo::parse_registry;
 use factory_core::tier::RiskTier;
@@ -231,6 +231,7 @@ fn metrics_endpoint_matches_status_aggregate_and_judge_block() {
             &TaskEvent::OutcomeRegression {
                 observed_sha: "beef123".into(),
                 summary: "reverted".into(),
+                kind: None,
             },
             &format!("outcome-{regressed_id}-beef123"),
         )
@@ -375,6 +376,7 @@ fn task_list_views_and_terminal_filters() {
             &TaskEvent::OutcomeRegression {
                 observed_sha: "beef456".into(),
                 summary: "reverted".into(),
+                kind: Some(OutcomeRegressionKind::Revert),
             },
             &format!("outcome-{a}-beef456"),
         )
@@ -454,7 +456,14 @@ fn task_list_views_and_terminal_filters() {
     let (_, detail) = get(port, &format!("/api/tasks/{a}"));
     assert_eq!(detail["row"]["id"], a);
     assert!(!detail["timeline"].as_array().unwrap().is_empty());
-    assert_eq!(detail["outcome_packets"].as_array().unwrap().len(), 1);
+    let packets = detail["outcome_packets"].as_array().unwrap();
+    assert_eq!(packets.len(), 1);
+    // P3 review round 1: the structured regression `kind` must survive the
+    // detail endpoint (it was dropped via `..`). A real kind serializes to
+    // its snake_case tag; a dropped key reads as Value::Null, which this
+    // assertion cannot be faked by.
+    assert_eq!(packets[0]["kind"].as_str(), Some("revert"));
+    assert_eq!(packets[0]["observed_sha"].as_str(), Some("beef456"));
     let verbs: Vec<String> = detail["verbs"]
         .as_array()
         .unwrap()

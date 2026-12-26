@@ -414,6 +414,7 @@ verification_overhead_ratio_max = 3.0
                 &TaskEvent::OutcomeRegression {
                     observed_sha: "beef".into(),
                     summary: "reverted".into(),
+                    kind: None,
                 },
                 &format!("outcome-{id1}-beef"),
             )

@@ -130,7 +130,7 @@ pub struct RepoConfig {
     /// within N days of `Merged` the outcome observer watches the base
     /// branch for reverts / follow-up fixes / CI regressions on the PR's
     /// touched files
-    /// and records `OutcomeRegression { observed_sha, summary }`.
+    /// and records `OutcomeRegression { observed_sha, summary, kind }`.
     /// `#[serde(default)]` IS permitted: absence removes nothing — the
     /// getter answers with [`DEFAULT_OUTCOME_WATCH_DAYS`], so the watch
     /// stays enabled and pre-M5 registry files stay byte-compatible.

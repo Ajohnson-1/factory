@@ -1915,6 +1915,7 @@ fn outcome_observations(log: &[Recorded]) -> Vec<FollowupObservation> {
             TaskEvent::OutcomeRegression {
                 observed_sha,
                 summary,
+                ..
             } => Some(FollowupObservation {
                 at: rec.at.to_rfc3339(),
                 observed_sha: observed_sha.clone(),
@@ -5807,6 +5808,7 @@ secrets = []
                     &TaskEvent::OutcomeRegression {
                         observed_sha: sha.into(),
                         summary: summary.into(),
+                        kind: Some(factory_core::event::OutcomeRegressionKind::FollowUpFix),
                     },
                     &factory_core::event::outcome_dedup_key(id, sha),
                 )

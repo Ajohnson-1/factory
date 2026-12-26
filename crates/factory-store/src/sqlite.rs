@@ -6165,6 +6165,7 @@ CREATE TABLE IF NOT EXISTS agent_runs (
                     &OutcomeRegression {
                         observed_sha: observed_sha.into(),
                         summary: "reverted by follow-up commit".into(),
+                        kind: None,
                     },
                     &outcome_dedup_key(id, observed_sha),
                 )

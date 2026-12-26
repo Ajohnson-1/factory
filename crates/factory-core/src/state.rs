@@ -1001,6 +1001,7 @@ mod tests {
         let observation = || OutcomeRegression {
             observed_sha: "deadbeef".into(),
             summary: "reverted by follow-up commit".into(),
+            kind: None,
         };
         let t = ev(&merged, &observation());
         assert_eq!(t, merged, "self-transition: nothing moves");
