@@ -22,7 +22,7 @@ CARGO := $(DOCKER) run --rm \
 	-v $(REGISTRY_VOL):/usr/local/cargo/registry \
 	--entrypoint cargo $(RUST_IMAGE)
 
-.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs foreman foreman-logs egress-smoke judge eval harvest prod-tranche alignment replay replay-harvest sync-trilium foreman-journal
+.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs foreman foreman-logs egress-smoke judge eval harvest prod-tranche alignment replay replay-harvest ab-modulation sync-trilium foreman-journal
 
 # M5 operator-side LLM judge: score an exported laya dataset through the live
 # OpenJev decision model (omlx /v1/systemone on 192.168.0.7:8088 — a host
@@ -186,6 +186,34 @@ replay-harvest:
 		-e OPENJEV_BASE_URL=$${OPENJEV_BASE_URL:-} \
 		--entrypoint python3 $(RUST_IMAGE) \
 		scripts/replay_reviewers.py harvest $(ARGS)
+
+# P4 modulation A/B arm: profiled (P1 profile sections + the P2 reviewer
+# gate contract) vs vanilla (the dark prompt state) for ONE reviewer role,
+# over the SAME frozen cases (eval/replay-cases.jsonl) with the SAME
+# scoring imported from replay_reviewers.py and the SAME KEEP gate:
+# KEEP iff profiled overall >= floor AND capability passes did not drop
+# (the anti-mask rule — a profile that trades a capability reversal for a
+# known-good gain fails; §9.4 prices the reversal risk at 2.8%). The
+# profile tree is read-only and pin-verified (an unpinned/mismatched
+# profile is exit 2, never a fallback); config/repos.toml is NEVER read or
+# written — the live [repos.modulation] table stays the owner's decision
+# (plan §9.9.1). Exit 0 KEEP / 1 REJECT / 2 infrastructure; the TSV report
+# (eval/ab-modulation-report-*.tsv, gitignored) pins the instrument
+# (script shas, gate-rules sha, profile pins, case sha, role, min_score,
+# gate verdict, per-case reversals). NOT wired into CI: pre-merge operator
+# act, same standing as `make replay`. Reviewer roles only.
+# ARGS='<flags>'; e.g. `make ab-modulation ARGS='--role security'`.
+ab-modulation:
+	$(DOCKER) run --rm --network=host \
+		-v $(CURDIR):$(CURDIR) -w $(CURDIR) \
+		$(if $(wildcard /opt/discordmod/.env),-v /opt/discordmod/.env:/opt/discordmod/.env:ro,) \
+		-e FACTORY_LLM_API_BASE=$${FACTORY_LLM_API_BASE:-} \
+		-e FACTORY_LLM_MODEL=$${FACTORY_LLM_MODEL:-} \
+		-e FACTORY_LLM_API_KEY=$${FACTORY_LLM_API_KEY:-} \
+		-e OPENJEV_API_KEY=$${OPENJEV_API_KEY:-} \
+		-e OPENJEV_BASE_URL=$${OPENJEV_BASE_URL:-} \
+		--entrypoint python3 $(RUST_IMAGE) \
+		scripts/ab_modulation.py $(ARGS)
 
 build:
 	$(CARGO) build --workspace
