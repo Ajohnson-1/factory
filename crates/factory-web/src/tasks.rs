@@ -237,10 +237,11 @@ pub fn detail(state: &WebState, id: u64) -> Response {
             TaskEvent::OutcomeRegression {
                 observed_sha,
                 summary,
-                ..
+                kind,
             } => Some(json!({
                 "observed_sha": observed_sha,
                 "summary": summary,
+                "kind": kind,
                 "at": r.at.to_rfc3339(),
             })),
             _ => None,
