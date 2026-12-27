@@ -29,7 +29,8 @@ Pinned surface — the contracts the modulation profiles are authored on:
 * green_regression — a test that fails after an earlier pass is a regression;
   the exit status is read from details.exitCode (isError alone is not trusted
   for a non-zero test exit).
-* summarize — per-role folding; main — one parseable record per trace.
+* summarize — per-role and per-model folding; main — one parseable record per
+  trace, with null DB fields and a warning when the DB is unavailable.
 """
 
 import importlib.util
@@ -494,6 +495,23 @@ class MiscTest(unittest.TestCase):
             self.assertEqual(first["duration_secs"], 12)
             second = by_trace["factory-task2-planner-1.trace.txt"]
             self.assertIsNone(second["duration_secs"])
+
+    def test_main_missing_db_warns_and_writes_null_run_fields(self):
+        with tempfile.TemporaryDirectory() as d:
+            trace_dir = os.path.join(d, "traces")
+            os.mkdir(trace_dir)
+            write_trace(trace_dir, "factory-task1-implementer-1.trace.txt", [
+                start("1", "read", path="a"), end("1", "read"),
+            ])
+            out = os.path.join(d, "out.jsonl")
+            rc = h.main([trace_dir, "--db", os.path.join(d, "missing.sqlite3"),
+                         "--out", out])
+            self.assertEqual(rc, 0)
+            with open(out, encoding="utf-8") as fh:
+                rec = json.loads(fh.readline())
+            for field in ("run_id", "tokens", "duration_secs", "started_at",
+                          "finished_at", "run_status"):
+                self.assertIsNone(rec[field])
 
     def test_main_missing_source_is_an_error_not_a_crash(self):
         with tempfile.TemporaryDirectory() as d:

@@ -47,8 +47,9 @@ failure counts.
 Each record carries the last assistant `model` and `token_tail` (the last
 assistant message's `usage.totalTokens`, with the same component fallback as
 `factory-agent`) plus DB-derived `tokens`, `duration_secs`, and run timestamps
-from `agent_runs` (§8.5). Missing DB values stay `None`; wall time is never
-inferred from inconsistent trace timestamps.
+from `agent_runs` (§8.5). If the DB is unavailable, the harvest warns and
+leaves DB fields `None`; wall time is never inferred from inconsistent trace
+timestamps.
 
 Output: `eval/build-habits-<stamp>.jsonl` (one record per run, gitignored
 like the tranche exports) + per-role and per-model summaries on stdout.
@@ -568,6 +569,14 @@ def harvest_run(path, run_meta=None):
     rec = {"trace": os.path.basename(path)}
     rec.update(parse_trace_name(stem))
     rec.update(trace_meta)
+    rec.update({
+        "run_id": None,
+        "tokens": None,
+        "duration_secs": None,
+        "started_at": None,
+        "finished_at": None,
+        "run_status": None,
+    })
     if run_meta is not None:
         rec.update(run_meta)
     rec.update(baseline_signals(calls))
@@ -744,7 +753,8 @@ def main(argv=None, out_dir=None):
                          "(default: $FACTORY_TRACES_DIR or "
                          "/mnt/coldStorage/factory-traces)")
     ap.add_argument("--db", default=DEFAULT_DB,
-                    help="factory SQLite DB for agent_runs timing and tokens "
+                    help="optional factory SQLite DB for agent_runs timing and "
+                         "tokens; read failures warn and leave DB fields null "
                          "(default: $FACTORY_DB or /var/lib/factory/factory.sqlite3)")
     ap.add_argument("--out", default=None,
                     help="write the dataset here instead of "
@@ -760,9 +770,10 @@ def main(argv=None, out_dir=None):
     try:
         run_index = load_agent_runs(args.db)
     except (OSError, sqlite3.Error) as err:
-        print("harvest-build: cannot read agent_runs from %s (%s)" %
-              (args.db, err), file=sys.stderr)
-        return 1
+        print("harvest-build: warning: cannot read agent_runs from %s (%s); "
+              "emitting records with null DB fields" % (args.db, err),
+              file=sys.stderr)
+        run_index = None
     records = harvest_records(source, run_index)
     if records is None:
         print("harvest-build: %s is not a dir or file" % source,
