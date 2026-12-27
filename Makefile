@@ -22,8 +22,7 @@ CARGO := $(DOCKER) run --rm \
 	-v $(REGISTRY_VOL):/usr/local/cargo/registry \
 	--entrypoint cargo $(RUST_IMAGE)
 
-.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs foreman foreman-logs egress-smoke judge eval harvest prod-tranche alignment replay replay-harvest sync-trilium foreman-journal
-.PHONY: ab-modulation
+.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs foreman foreman-logs egress-smoke judge eval harvest harvest-build prod-tranche alignment replay replay-harvest sync-trilium foreman-journal
 
 # M5 operator-side LLM judge: score an exported laya dataset through the live
 # OpenJev decision model (omlx /v1/systemone on 192.168.0.7:8088 — a host
@@ -332,3 +331,4 @@ foreman-journal:
 		-v $(HOME)/.omp/agent/mcp.json:$(HOME)/.omp/agent/mcp.json:ro \
 		--entrypoint python3 $(RUST_IMAGE) \
 		scripts/foreman_journal.py
+.PHONY: ab-modulation
