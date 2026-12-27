@@ -508,11 +508,16 @@ def load_review_guide(guide_dir=None):
     return docs
 
 
-def build_user_block(case, review_guide_docs):
+def build_user_block(case, review_guide_docs, constraint_suffix=""):
     """The constraint block: mirrors review.rs reviewer_prompt (frozen SHA,
     base branch, diff instruction, head_sha echo rule, plan body + hash,
     acceptance criteria) adapted for replay — the worktree is NOT mounted,
-    the frozen diff is provided verbatim, and the review guide is inlined."""
+    the frozen diff is provided verbatim, and the review guide is inlined.
+
+    `constraint_suffix` is inserted at the structural live-constraint
+    boundary, after acceptance criteria and BEFORE replay-only frozen-diff,
+    full-file, and review-guide sections. It is empty on the vanilla path.
+    """
     head_sha = case["head_sha"]
     s = "\n\n## Round constraints (orchestrator-owned)\n"
     s += ("- frozen head SHA: `%s` — this is the ONLY commit under review; "
@@ -538,6 +543,8 @@ def build_user_block(case, review_guide_docs):
         s += "\n## Acceptance criteria\n\n"
         for c in criteria:
             s += "- %s\n" % c
+    if constraint_suffix:
+        s += constraint_suffix
     s += "\n## Frozen diff (`git diff %s...%s`)\n\n" % (
         case.get("base_branch", "master"), head_sha)
     s += "```diff\n%s\n```\n" % case["diff"].rstrip("\n")
@@ -556,10 +563,12 @@ def build_user_block(case, review_guide_docs):
     return s
 
 
-def build_messages(case, role_prompt, review_guide_docs):
+def build_messages(case, role_prompt, review_guide_docs,
+                   constraint_suffix=""):
     return [
         {"role": "system", "content": role_prompt},
-        {"role": "user", "content": build_user_block(case, review_guide_docs)},
+        {"role": "user", "content": build_user_block(
+            case, review_guide_docs, constraint_suffix=constraint_suffix)},
     ]
 
 
