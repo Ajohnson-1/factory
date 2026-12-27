@@ -431,6 +431,9 @@ fn load_registry(config: Option<PathBuf>) -> Vec<RepoConfig> {
 /// daemon's own credential is a trace-redaction value (11A §6) and must
 /// not be re-read from the ladder after the choice was made.
 fn resolve_gh(token_file: Option<PathBuf>) -> (GitHub, String) {
+    // Optional distinct reviewer identity for PR comments (post_comment).
+    // Absent => None => comments fall back to the owner token (additive).
+    let comment_token = resolve_comment_token();
     if let Some(tf) = pick_option_exists(
         token_file,
         "FACTORY_TOKEN_FILE",
@@ -440,13 +443,41 @@ fn resolve_gh(token_file: Option<PathBuf>) -> (GitHub, String) {
             Ok(t) => t.trim().to_string(),
             Err(e) => die(format!("token file {}: {e}", tf.display())),
         };
-        (GitHub::from_token(content.clone()), content)
+        (
+            GitHub::from_token_with_comment_token(content.clone(), comment_token),
+            content,
+        )
     } else if let Ok(token) = std::env::var("GITHUB_TOKEN") {
         let content = token.clone();
-        (GitHub::from_token(token), content)
+        (
+            GitHub::from_token_with_comment_token(token, comment_token),
+            content,
+        )
     } else {
         die("no GitHub token: pass --token-file or set GITHUB_TOKEN".into());
     }
+}
+
+/// The comment-identity token CONTENT for [`resolve_gh`]: the
+/// `FACTORY_REVIEWER_TOKEN_FILE` knob, then `/run/secrets/github_reviewer_token`
+/// — the same file-ladder shape as the owner token, minus the env-only fallback.
+/// Optional: absent/empty yields `None`, so PR comments fall back to the owner
+/// token and the daemon behaves exactly as before until a reviewer token is
+/// mounted. Never staged into a task container (11A §2), like the owner cred.
+fn resolve_comment_token() -> Option<String> {
+    if let Some(tf) = pick_option_exists(
+        None,
+        "FACTORY_REVIEWER_TOKEN_FILE",
+        &["/run/secrets/github_reviewer_token"],
+    ) {
+        if let Ok(t) = std::fs::read_to_string(&tf) {
+            let t = t.trim().to_string();
+            if !t.is_empty() {
+                return Some(t);
+            }
+        }
+    }
+    None
 }
 
 /// The runtime model endpoint as a firewall destination: `host[:port]`
