@@ -24,7 +24,9 @@ Detectors (per run):
   mismatches (`anchor_mismatch`) and range/partial-write rejections
   (`partial_write`: "the body restates lines", "range is off"). omp's edit
   patch format rejects a payload that does not match the file; both are
-  build-habit signals (§3 P3 detectors 3 and 4).
+  build-habit signals (§3 P3 detectors 3 and 4). Anchor mismatches also
+  produce per-file streaks: interleaved edits to other files do not reset
+  them, while a successful or non-anchor edit of the same file does.
 * hygiene — conflict markers (`<<<<<<<` / `>>>>>>>`) and debug leftovers
   (`dbg!`, `console.log`, `debugger`, `breakpoint(`) in the content the run
   wrote or edited (§3 P3 detector 5: pre-commit hygiene).
@@ -42,16 +44,18 @@ Detectors (per run):
 Plus the §7.3 baseline signals: tool-call count, bash share, edit/write
 failure counts.
 
-The model dimension is a trace join that lands when `[repos.models]` pins
-diverge (§7.1): the fleet is single-model (Qwen4) today and the traces carry
-no model, so this dataset is per-run / per-role, exactly the §7.3 shape.
+Each record carries the last assistant `model` and `token_tail` (the last
+assistant message's `usage.totalTokens`, with the same component fallback as
+`factory-agent`) plus DB-derived `tokens`, `duration_secs`, and run timestamps
+from `agent_runs` (§8.5). Missing DB values stay `None`; wall time is never
+inferred from inconsistent trace timestamps.
 
 Output: `eval/build-habits-<stamp>.jsonl` (one record per run, gitignored
-like the tranche exports) + a per-role summary on stdout. stdlib only (mirrors
-`judge_openjev.py` / `harvest_behaviors.py`).
+like the tranche exports) + per-role and per-model summaries on stdout.
+stdlib only (mirrors `judge_openjev.py` / `harvest_behaviors.py`).
 
 Usage:
-    python3 scripts/harvest_build_habits.py [TRACE_DIR_OR_FILE] [--out PATH]
+    python3 scripts/harvest_build_habits.py [TRACE_DIR_OR_FILE] [--db PATH] [--out PATH]
     make harvest-build                   # newest FACTORY_TRACES_DIR corpus
     make harvest-build ARGS='/mnt/coldStorage/factory-traces --out eval/x.jsonl'
 """
@@ -60,6 +64,7 @@ import argparse
 import json
 import os
 import re
+import sqlite3
 import sys
 from datetime import datetime, timezone
 
@@ -68,6 +73,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Default corpus location: the daemon's trace dir (compose.yaml
 # FACTORY_TRACES_DIR). Overridable by env or the positional argument.
 DEFAULT_TRACE_DIR = os.environ.get("FACTORY_TRACES_DIR") or "/mnt/coldStorage/factory-traces"
+DEFAULT_DB = os.environ.get("FACTORY_DB") or "/var/lib/factory/factory.sqlite3"
 
 # --- shell-patch tokenization ------------------------------------------------
 
@@ -224,18 +230,37 @@ def extract_result_text(result):
     return ""
 
 
+def usage_token_count(usage):
+    """Total tokens from one omp usage object, using the factory fallback."""
+    total = usage.get("totalTokens")
+    if isinstance(total, int) and not isinstance(total, bool):
+        return total
+    count = 0
+    for key in ("input", "output", "cacheRead", "cacheWrite"):
+        value = usage.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            count += value
+    return count
+
+
 def parse_trace(path):
-    """Ordered tool calls from one trace file.
+    """Return (ordered tool calls, trace metadata) from one trace file.
 
     Joins `tool_execution_start` (toolName + args) with its matching
     `tool_execution_end` (isError + result) by toolCallId, preserving start
     order. A `# omp session ...` header and malformed/partial lines are
-    skipped (traces are append-only; a torn last line is normal).
+    skipped (traces are append-only; a torn last line is normal). The exact
+    `--- stderr ---` separator ends stdout; stderr is never parsed as events.
+    Metadata records the last assistant model/provider and its token tail.
     """
     calls = []
     by_id = {}
+    metadata = {"model": None, "provider": None, "token_tail": None}
     with open(path, "r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
+            line = line.rstrip("\n")
+            if line == "--- stderr ---":
+                break
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
@@ -245,6 +270,17 @@ def parse_trace(path):
                 continue
             if not isinstance(ev, dict):
                 continue
+            message = ev.get("message")
+            if isinstance(message, dict) and message.get("role") == "assistant":
+                model = message.get("model")
+                if isinstance(model, str):
+                    metadata["model"] = model
+                provider = message.get("provider")
+                if isinstance(provider, str):
+                    metadata["provider"] = provider
+                usage = message.get("usage")
+                if isinstance(usage, dict):
+                    metadata["token_tail"] = usage_token_count(usage)
             etype = ev.get("type")
             if etype == "tool_execution_start":
                 call = {
@@ -277,7 +313,7 @@ def parse_trace(path):
                     # successful calls keeps a full-corpus run at seconds
                     # instead of ~a minute (tool results can be 100s of KB).
                     call["result_text"] = extract_result_text(result)
-    return calls
+    return calls, metadata
 
 
 def parse_trace_name(stem):
@@ -353,11 +389,34 @@ def detect_serial_reads(calls):
             "serial_reads": serial}
 
 
+def edit_file(c):
+    """The edit target from omp's path arg or `[file#hash]` patch header."""
+    args = c["args"]
+    path = args.get("path")
+    if isinstance(path, str) and path:
+        return path
+    patch = args.get("input")
+    if isinstance(patch, str):
+        header = patch.split("\n", 1)[0].strip()
+        match = re.match(r"^\[(.*)#[0-9A-Fa-f]+\]$", header)
+        if match:
+            return match.group(1)
+    return None
+
+
 def analyze_edit_errors(calls):
     by_category = {}
     edit_errors = 0
+    streaks = {}
+    max_by_file = {}
+    max_streak = 0
     for c in calls:
-        if c["tool"] != "edit" or not c["error"]:
+        if c["tool"] != "edit":
+            continue
+        file = edit_file(c)
+        if not c["error"]:
+            if file is not None:
+                streaks[file] = 0
             continue
         edit_errors += 1
         cat = "other"
@@ -366,12 +425,25 @@ def analyze_edit_errors(calls):
                 cat = name
                 break
         by_category[cat] = by_category.get(cat, 0) + 1
+        if file is None:
+            continue
+        if cat in ANCHOR_CATEGORIES:
+            streaks[file] = streaks.get(file, 0) + 1
+            max_by_file[file] = max(max_by_file.get(file, 0), streaks[file])
+            max_streak = max(max_streak, streaks[file])
+        else:
+            # A successful edit or a non-anchor failure resets only this file.
+            streaks[file] = 0
     return {
         "total": edit_errors,
         "anchor_mismatch": sum(v for k, v in by_category.items()
                                if k in ANCHOR_CATEGORIES),
         "partial_write": by_category.get("partial_write", 0),
         "by_category": by_category,
+        "anchor_mismatch_streaks": {
+            "max_streak": max_streak,
+            "by_file": max_by_file,
+        },
     }
 
 
@@ -454,14 +526,50 @@ def detect_green_regression(calls):
 
 # --- harvest -------------------------------------------------------------------
 
-def harvest_run(path):
-    """One trace file -> one behavior record."""
-    stem = os.path.basename(path)
-    if stem.endswith(".trace.txt"):
-        stem = stem[: -len(".trace.txt")]
-    calls = parse_trace(path)
+def trace_stem(path):
+    name = os.path.basename(path)
+    if name.endswith(".trace.txt"):
+        return name[: -len(".trace.txt")]
+    return name
+
+
+def load_agent_runs(path):
+    """Read run accounting read-only, indexed by run id and trace stem."""
+    if not os.path.exists(path):
+        raise FileNotFoundError("no factory DB at %s" % path)
+    conn = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
+    try:
+        rows = conn.execute(
+            "SELECT run_id, trace_path, tokens, duration_secs, started_at, "
+            "finished_at, status FROM agent_runs").fetchall()
+    finally:
+        conn.close()
+    by_id = {}
+    by_trace = {}
+    for run_id, trace_path, tokens, duration_secs, started_at, finished_at, status in rows:
+        meta = {
+            "run_id": run_id,
+            "tokens": tokens,
+            "duration_secs": duration_secs,
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "run_status": status,
+        }
+        by_id[run_id] = meta
+        if trace_path:
+            by_trace[trace_stem(trace_path)] = meta
+    return {"by_id": by_id, "by_trace": by_trace}
+
+
+def harvest_run(path, run_meta=None):
+    """One trace file -> one behavior record, joined to DB run accounting."""
+    stem = trace_stem(path)
+    calls, trace_meta = parse_trace(path)
     rec = {"trace": os.path.basename(path)}
     rec.update(parse_trace_name(stem))
+    rec.update(trace_meta)
+    if run_meta is not None:
+        rec.update(run_meta)
     rec.update(baseline_signals(calls))
     rec["shell_patch"] = detect_shell_patch(calls)
     rec["serial_reads"] = detect_serial_reads(calls)
@@ -471,26 +579,36 @@ def harvest_run(path):
     return rec
 
 
-def harvest_dir(trace_dir):
+def harvest_dir(trace_dir, run_index=None):
     recs = []
     for name in sorted(os.listdir(trace_dir)):
         if not name.endswith(".trace.txt"):
             continue
         path = os.path.join(trace_dir, name)
         try:
-            recs.append(harvest_run(path))
+            run_meta = None
+            if run_index is not None:
+                stem = trace_stem(path)
+                run_meta = (run_index["by_trace"].get(stem)
+                            or run_index["by_id"].get(stem))
+            recs.append(harvest_run(path, run_meta))
         except OSError as err:
             print("warning: %s: unreadable (%s)" % (name, err),
                   file=sys.stderr)
     return recs
 
 
-def harvest_records(source):
+def harvest_records(source, run_index=None):
     """A trace dir or a single trace file -> records."""
     if os.path.isdir(source):
-        return harvest_dir(source)
+        return harvest_dir(source, run_index)
     if os.path.isfile(source):
-        return [harvest_run(source)]
+        run_meta = None
+        if run_index is not None:
+            stem = trace_stem(source)
+            run_meta = (run_index["by_trace"].get(stem)
+                        or run_index["by_id"].get(stem))
+        return [harvest_run(source, run_meta)]
     return None
 
 
@@ -512,7 +630,12 @@ _SUMMARY_SIGNALS = [
     ("max_read_streak", ("serial_reads", "max_streak"), "max"),
     ("edit_errors", ("edit_errors", "total"), "sum"),
     ("anchor_mismatch", ("edit_errors", "anchor_mismatch"), "sum"),
+    ("max_anchor_mismatch_streak", ("edit_errors", "anchor_mismatch_streaks", "max_streak"), "max"),
     ("partial_write", ("edit_errors", "partial_write"), "sum"),
+    ("total_tokens", ("tokens",), "sum"),
+    ("max_token_tail", ("token_tail",), "max"),
+    ("total_duration_secs", ("duration_secs",), "sum"),
+    ("max_duration_secs", ("duration_secs",), "max"),
     ("conflict_markers", ("hygiene", "conflict_markers"), "sum"),
     ("debug_leftovers", ("hygiene", "debug_leftovers"), "sum"),
     ("test_runs", ("green_regression", "test_runs"), "sum"),
@@ -533,33 +656,41 @@ def _get(rec, path):
     return cur if isinstance(cur, (int, float)) else 0
 
 
-def summarize(records):
-    """Per-role aggregation (the §7.3 shape)."""
-    by_role = {}
+def _summarize_groups(records, group_key, group_label):
+    by_group = {}
     for r in records:
-        agg = by_role.setdefault(r["role"], {})
-        for label, path, mode in _SUMMARY_SIGNALS:
+        group = r.get(group_key) or "unknown"
+        agg = by_group.setdefault(group, {})
+        for signal_label, path, mode in _SUMMARY_SIGNALS:
             if mode == "count":
-                agg[label] = agg.get(label, 0) + 1
+                agg[signal_label] = agg.get(signal_label, 0) + 1
                 continue
             val = _get(r, path)
             if mode == "sum":
-                agg[label] = agg.get(label, 0) + val
+                agg[signal_label] = agg.get(signal_label, 0) + val
             elif mode == "max":
-                agg[label] = max(agg.get(label, val), val)
+                agg[signal_label] = max(agg.get(signal_label, val), val)
             elif mode == "weighted_avg":
                 tc = r.get("tool_calls", 0)
                 agg["_share_num"] = agg.get("_share_num", 0) + val * tc
                 agg["_share_den"] = agg.get("_share_den", 0) + tc
     rows = []
-    for role in sorted(by_role):
-        agg = by_role[role]
+    for group in sorted(by_group):
+        agg = by_group[group]
         den = agg.pop("_share_den", 0)
         num = agg.pop("_share_num", 0)
         agg["bash_share"] = round(num / den, 3) if den else 0.0
-        agg["role"] = role
+        agg[group_label] = group
         rows.append(agg)
-    return {"per_role": rows}
+    return rows
+
+
+def summarize(records):
+    """Per-role and per-model aggregation (the §7.3 shape)."""
+    return {
+        "per_role": _summarize_groups(records, "role", "role"),
+        "per_model": _summarize_groups(records, "model", "model"),
+    }
 
 
 def write_records(path, records):
@@ -569,28 +700,33 @@ def write_records(path, records):
 
 
 def print_summary(summary, source, out_path):
-    rows = summary["per_role"]
     print("P3 build-side habit harvest — %s" % source)
-    if not rows:
+    if not summary["per_role"]:
         print("no traces found")
         return
-    cols = ["role", "runs", "tool_calls", "bash_share", "shell_patch_total",
-            "heredoc_uses", "serial_reads", "edit_errors", "anchor_mismatch",
-            "partial_write", "conflict_markers", "debug_leftovers",
-            "test_runs", "green_to_regression"]
-    widths = {"role": 16}
-    header = "  ".join(("%-*s" % (widths.get(c, 9), c)) for c in cols)
-    print(header)
-    for row in rows:
-        cells = []
-        for c in cols:
-            v = row.get(c, 0)
-            if c == "bash_share":
-                cells.append("%-*s" % (widths.get(c, 9), "%.0f%%" % (100 * v)))
-            else:
-                cells.append("%-*s" % (widths.get(c, 9), str(v)))
-        print("  ".join(cells))
-    print()
+    for title, rows, group_label in (
+            ("per-role", summary["per_role"], "role"),
+            ("per-model", summary["per_model"], "model")):
+        print(title)
+        cols = [group_label, "runs", "tool_calls", "bash_share",
+                "shell_patch_total", "heredoc_uses", "serial_reads",
+                "edit_errors", "anchor_mismatch", "max_anchor_mismatch_streak",
+                "partial_write", "conflict_markers", "debug_leftovers",
+                "test_runs", "green_to_regression", "max_duration_secs",
+                "max_token_tail"]
+        widths = {group_label: 16}
+        header = "  ".join(("%-*s" % (widths.get(c, 9), c)) for c in cols)
+        print(header)
+        for row in rows:
+            cells = []
+            for c in cols:
+                v = row.get(c, 0)
+                if c == "bash_share":
+                    cells.append("%-*s" % (widths.get(c, 9), "%.0f%%" % (100 * v)))
+                else:
+                    cells.append("%-*s" % (widths.get(c, 9), str(v)))
+            print("  ".join(cells))
+        print()
     print("note: green_regression is a command-level upper bound — the trace")
     print("      corpus rarely records a test command's exit status and piped")
     print("      output masks the result, so unknown_exit is reported per run;")
@@ -607,6 +743,9 @@ def main(argv=None, out_dir=None):
                     help="trace dir or a single .trace.txt file "
                          "(default: $FACTORY_TRACES_DIR or "
                          "/mnt/coldStorage/factory-traces)")
+    ap.add_argument("--db", default=DEFAULT_DB,
+                    help="factory SQLite DB for agent_runs timing and tokens "
+                         "(default: $FACTORY_DB or /var/lib/factory/factory.sqlite3)")
     ap.add_argument("--out", default=None,
                     help="write the dataset here instead of "
                          "eval/build-habits-<stamp>.jsonl")
@@ -618,7 +757,13 @@ def main(argv=None, out_dir=None):
               "FACTORY_TRACES_DIR" % source, file=sys.stderr)
         return 1
 
-    records = harvest_records(source)
+    try:
+        run_index = load_agent_runs(args.db)
+    except (OSError, sqlite3.Error) as err:
+        print("harvest-build: cannot read agent_runs from %s (%s)" %
+              (args.db, err), file=sys.stderr)
+        return 1
+    records = harvest_records(source, run_index)
     if records is None:
         print("harvest-build: %s is not a dir or file" % source,
               file=sys.stderr)

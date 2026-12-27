@@ -14,15 +14,17 @@ is never touched here).
 Pinned surface — the contracts the modulation profiles are authored on:
 
 * parse_trace — start/end joined by toolCallId in start order; the `# omp
-  session` header and torn lines skipped; result_text captured for errors
-  only.
+  session` header, torn lines, and the exact stderr separator handled;
+  result_text captured for errors only; assistant model/token tail captured.
 * shell_patch — heredoc-write / sed -i / perl -pi / inline-interpreter-write
   classify; a READ-mode `open(` and a scratch redirect do NOT (the §7.3
   over-count + the read-only-reviewer false positives this harvest exists to
   avoid); heredoc bodies are stripped before classification.
 * serial_reads — consecutive reads streak; an interleaved non-read resets.
 * edit errors — "anchors to lines ... never displayed" counts as an anchor
-  mismatch; a range-restatement counts as a partial write.
+  mismatch; a range-restatement counts as a partial write; same-file anchor
+  streaks are keyed by edit target and reset only by that file's success or
+  non-anchor failure.
 * hygiene — conflict markers + debug leftovers in written content.
 * green_regression — a test that fails after an earlier pass is a regression;
   the exit status is read from details.exitCode (isError alone is not trusted
@@ -33,6 +35,7 @@ Pinned surface — the contracts the modulation profiles are authored on:
 import importlib.util
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -65,6 +68,18 @@ def write_trace(dirpath, name, events, header=True):
     return path
 
 
+def write_run_db(dirpath, rows):
+    path = os.path.join(dirpath, "factory.sqlite3")
+    conn = sqlite3.connect(path)
+    conn.execute("""CREATE TABLE agent_runs (
+        run_id TEXT PRIMARY KEY, trace_path TEXT, tokens INTEGER,
+        duration_secs INTEGER, started_at TEXT, finished_at TEXT, status TEXT
+    )""")
+    conn.executemany("INSERT INTO agent_runs VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+    conn.commit()
+    conn.close()
+    return path
+
 def start(cid, tool, **args):
     return {"type": "tool_execution_start", "toolCallId": cid,
             "toolName": tool, "args": args}
@@ -84,7 +99,7 @@ def calls_from(events):
     """Parse an in-memory event list through a temp trace file."""
     with tempfile.TemporaryDirectory() as d:
         path = write_trace(d, "factory-task1-implementer-1.trace.txt", events)
-        return h.parse_trace(path)
+        return h.parse_trace(path)[0]
 
 
 # --- parse_trace ----------------------------------------------------------------
@@ -110,9 +125,35 @@ class ParseTraceTest(unittest.TestCase):
                 fh.write(json.dumps(start("a", "bash", command="ls")) + "\n")
                 fh.write("{truncated\n")  # torn append-only line
                 fh.write(json.dumps(end("a", "bash", exit_code=0)) + "\n")
-            calls = h.parse_trace(path)
+            calls, _ = h.parse_trace(path)
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["tool"], "bash")
+
+    def test_stops_at_stderr_separator(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "factory-task2-planner-1.trace.txt")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(start("stdout", "read", path="x")) + "\n")
+                fh.write("--- stderr ---\n")
+                fh.write(json.dumps(start("stderr", "bash", command="sed -i 's/a/b/' f")) + "\n")
+            calls, _ = h.parse_trace(path)
+        self.assertEqual([c["tool"] for c in calls], ["read"])
+        self.assertEqual(h.detect_shell_patch(calls)["total"], 0)
+
+    def test_extracts_last_assistant_model_and_token_tail(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = write_trace(d, "factory-task2-planner-1.trace.txt", [
+                {"type": "message_start", "message": {
+                    "role": "assistant", "model": "model-a",
+                    "provider": "provider-a", "usage": {"totalTokens": 10}}},
+                {"type": "message_end", "message": {
+                    "role": "assistant", "model": "model-b",
+                    "provider": "provider-b",
+                    "usage": {"input": 2, "output": 3, "cacheRead": 4, "cacheWrite": 5}}},
+            ])
+            _, metadata = h.parse_trace(path)
+        self.assertEqual(metadata, {
+            "model": "model-b", "provider": "provider-b", "token_tail": 14})
 
     def test_error_captures_result_text_success_does_not(self):
         calls = calls_from([
@@ -237,6 +278,40 @@ class EditErrorTest(unittest.TestCase):
         r = h.analyze_edit_errors(calls)
         self.assertEqual(r["partial_write"], 1)
         self.assertEqual(r["anchor_mismatch"], 0)
+
+    def test_same_file_streak_with_interleaved_other_file(self):
+        anchor = "This edit anchors to lines 3 that never displayed"
+        calls = calls_from([
+            start("1", "edit", input="[f.rs#AB]"),
+            end("1", "edit", error=True, text=anchor),
+            start("2", "edit", input="[f.rs#CD]"),
+            end("2", "edit", error=True, text=anchor),
+            start("3", "edit", input="[g.rs#AB]"),
+            end("3", "edit", error=True, text=anchor),
+            start("4", "edit", input="[f.rs#EF]"),
+            end("4", "edit", error=True, text=anchor),
+        ])
+        streaks = h.analyze_edit_errors(calls)["anchor_mismatch_streaks"]
+        self.assertEqual(streaks["max_streak"], 3)
+        self.assertEqual(streaks["by_file"], {"f.rs": 3, "g.rs": 1})
+
+    def test_same_file_reset_on_success_or_partial_write(self):
+        anchor = "This edit anchors to lines 3 that never displayed"
+        calls = calls_from([
+            start("1", "edit", input="[f.rs#AB]"),
+            end("1", "edit", error=True, text=anchor),
+            start("2", "edit", input="[f.rs#CD]"),
+            end("2", "edit", error=True, text="range is off"),
+            start("3", "edit", input="[f.rs#EF]"),
+            end("3", "edit", error=True, text=anchor),
+            start("4", "edit", input="[f.rs#12]"),
+            end("4", "edit"),
+            start("5", "edit", input="[f.rs#34]"),
+            end("5", "edit", error=True, text=anchor),
+        ])
+        streaks = h.analyze_edit_errors(calls)["anchor_mismatch_streaks"]
+        self.assertEqual(streaks["max_streak"], 1)
+        self.assertEqual(streaks["by_file"], {"f.rs": 1})
 
     def test_successful_edit_is_not_an_error(self):
         calls = calls_from([
@@ -374,25 +449,51 @@ class MiscTest(unittest.TestCase):
         # bash_share is tool_calls-weighted: (0.6*10 + 0.4*10) / 20 = 0.5
         self.assertEqual(row["bash_share"], 0.5)
 
+    def test_summarize_folds_per_model(self):
+        recs = [
+            {"role": "implementer", "model": "m1", "tool_calls": 1, "bash_share": 0.0},
+            {"role": "implementer", "model": "m2", "tool_calls": 1, "bash_share": 0.0},
+        ]
+        rows = h.summarize(recs)["per_model"]
+        self.assertEqual([r["model"] for r in rows], ["m1", "m2"])
+        self.assertEqual([r["runs"] for r in rows], [1, 1])
+
     def test_main_writes_one_record_per_trace(self):
         with tempfile.TemporaryDirectory() as d:
             trace_dir = os.path.join(d, "traces")
             os.mkdir(trace_dir)
             write_trace(trace_dir, "factory-task1-implementer-1.trace.txt", [
+                {"type": "message_end", "message": {
+                    "role": "assistant", "model": "Qwen4-test",
+                    "provider": "Sushi", "usage": {"totalTokens": 42}}},
                 start("1", "bash", command="cargo test"),
                 end("1", "bash", exit_code=0),
             ])
             write_trace(trace_dir, "factory-task2-planner-1.trace.txt", [
                 start("1", "read", path="a"), end("1", "read"),
             ])
+            db = write_run_db(d, [
+                ("spot-audit-1", "/old/factory-task1-implementer-1.trace.txt",
+                 100, 12, "2026-01-01T00:00:00Z", "2026-01-01T00:00:12Z", "Completed"),
+                ("factory-task2-planner-1", None, None, None,
+                 "2026-01-01T00:00:00Z", None, "Running"),
+            ])
             out = os.path.join(d, "out.jsonl")
-            rc = h.main([trace_dir, "--out", out])
+            rc = h.main([trace_dir, "--db", db, "--out", out])
             self.assertEqual(rc, 0)
             with open(out, encoding="utf-8") as fh:
                 recs = [json.loads(l) for l in fh if l.strip()]
             self.assertEqual(len(recs), 2)
             roles = {r["role"] for r in recs}
             self.assertEqual(roles, {"implementer", "planner"})
+            by_trace = {r["trace"]: r for r in recs}
+            first = by_trace["factory-task1-implementer-1.trace.txt"]
+            self.assertEqual(first["model"], "Qwen4-test")
+            self.assertEqual(first["token_tail"], 42)
+            self.assertEqual(first["tokens"], 100)
+            self.assertEqual(first["duration_secs"], 12)
+            second = by_trace["factory-task2-planner-1.trace.txt"]
+            self.assertIsNone(second["duration_secs"])
 
     def test_main_missing_source_is_an_error_not_a_crash(self):
         with tempfile.TemporaryDirectory() as d:
