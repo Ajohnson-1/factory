@@ -99,11 +99,34 @@ fn api_err(e: impl std::error::Error) -> String {
 /// built per call so nothing async outlives the hidden runtime.
 pub struct GitHub {
     token: String,
+    /// Optional distinct identity for PR comments ([`GitHub::post_comment`]).
+    /// When `Some`, review/findings comments post as this account instead of
+    /// `token` — separating the reviewer's voice from the PR author's. `None`
+    /// (every constructor except [`GitHub::from_token_with_comment_token`])
+    /// posts comments as `token`, so the field is purely additive.
+    comment_token: Option<String>,
 }
 
 impl GitHub {
     pub fn from_token(token: String) -> Self {
-        Self { token }
+        Self {
+            token,
+            comment_token: None,
+        }
+    }
+
+    /// Like [`GitHub::from_token`], but with a separate comment identity:
+    /// [`GitHub::post_comment`] authenticates as `comment_token` while every
+    /// other operation (PR creation, reads, merge observation) keeps using
+    /// `token`. `comment_token: None` collapses to owner-identity comments.
+    pub fn from_token_with_comment_token(
+        token: String,
+        comment_token: Option<String>,
+    ) -> Self {
+        Self {
+            token,
+            comment_token,
+        }
     }
 
     /// Reads the token from a file (the `--token-file` path; files beat env
@@ -114,6 +137,7 @@ impl GitHub {
             .map_err(|e| GhError::Io(format!("{}: {e}", path.display())))?;
         Ok(Self {
             token: text.trim().to_string(),
+            comment_token: None,
         })
     }
 
@@ -339,8 +363,12 @@ impl GitHub {
         pr_number: u64,
         body: &str,
     ) -> Result<(), GhError> {
+        // Comments ride the distinct reviewer identity when one is configured
+        // (comment_token); otherwise they fall back to the owner token, so the
+        // field is a no-op until a reviewer token file is mounted.
+        let comment_token = self.comment_token.as_deref().unwrap_or(self.token.as_str());
         let octo = octocrab::Octocrab::builder()
-            .personal_token(self.token.clone())
+            .personal_token(comment_token.to_string())
             .build()
             .map_err(|e| GhError::Api(api_err(e)))?;
         let payload = serde_json::json!({ "body": body });
