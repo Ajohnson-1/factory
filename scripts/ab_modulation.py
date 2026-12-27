@@ -34,8 +34,9 @@ the crates):
   the pin is verified BEFORE the file is parsed; an unpinned or mismatched
   profile is a hard failure), renders the role-matched sections under the
   350-token cap (`factory-modulation::render`: sections are atomic —
-  dropped whole, never truncated), and the reviewer prompt carries
-  `gates::REVIEWER_GATE_RULES` — the prompt-visible half of the P2 reviewer
+  dropped whole, never truncated), and the orchestrator-owned
+  round-constraint/user message carries `gates::REVIEWER_GATE_RULES` — the
+  prompt-visible half of the P2 reviewer
   verdict gates (R1 runtime-claim-unverified, R2 test-only-findings, R3
   blocking-consistency), which the orchestrator then enforces mechanically
   on live runs (`gates::reviewer_evidence_gate`). Live P1 injection of the
@@ -150,8 +151,9 @@ DEFAULT_SECTION_TOKEN_CAP = 350
 
 # Python mirror of `gates::REVIEWER_GATE_RULES`
 # (crates/factory-orchestrator/src/gates.rs) — the prompt-visible half of
-# the P2 reviewer verdict gates, appended to the reviewer prompt exactly as
-# review.rs does when the gates are enabled. The mirror is the only
+# the P2 reviewer verdict gates, appended to the orchestrator-owned
+# round-constraint/user block exactly as review.rs does when the gates are
+# enabled. The mirror is the only
 # Rust<->Python seam in this instrument; test_ab_modulation.py parses the
 # Rust literal out of gates.rs and pins equality, so drift surfaces as a
 # test FAIL, never a silently divergent arm. (The implementer counterpart,
@@ -177,6 +179,8 @@ _KNOWN_MATCH_KEYS = {"roles", "models"}
 _KNOWN_SECTION_KEYS = {"id", "roles", "max_tokens", "text"}
 _KNOWN_CALIBRATION_KEYS = {"review_tendency", "review_dev_record"}
 _KNOWN_PROVENANCE_KEYS = {"source", "authored", "references"}
+_KNOWN_GATE_KEYS = {"id", "kind", "params"}
+_U32_MAX = (1 << 32) - 1
 
 
 class ModulationLoadError(Exception):
@@ -217,7 +221,10 @@ def read_lock(path):
             "lock %s: unknown top-level key(s) %s — a typo'd lock is a "
             "parse failure, never an empty pin set"
             % (path, ", ".join(sorted(unknown))))
-    pins = data.get("profiles") or {}
+    pins = data.get("profiles", {})
+    if not isinstance(pins, dict):
+        raise ModulationLoadError(
+            "lock %s: [profiles] must be a string-to-string table" % path)
     for key, value in pins.items():
         if not isinstance(key, str) or not isinstance(value, str):
             raise ModulationLoadError(
@@ -232,90 +239,149 @@ def _validate_str_list(value, what):
     return value
 
 
+def _reject_unknown_keys(value, known, what, file_name):
+    unknown = set(value) - known
+    if unknown:
+        raise ModulationLoadError(
+            "profile %s: unknown %s key(s) %s"
+            % (file_name, what, ", ".join(sorted(unknown))))
+
+
+def _validate_object(value, what, file_name):
+    if not isinstance(value, dict):
+        raise ModulationLoadError(
+            "profile %s: %s is not an object" % (file_name, what))
+    return value
+
+
+def _validate_optional_string(value, what, file_name):
+    # serde Option<String>: missing and null are valid; every other type is
+    # not. In particular, do not coerce falsy values to a default.
+    if value is not None and not isinstance(value, str):
+        raise ModulationLoadError(
+            "profile %s: %s must be a string or null" % (file_name, what))
+
+
+def _validate_u32(value, what, file_name):
+    # serde u32: booleans, floats, negatives, and values above u32::MAX are
+    # load failures, not values to truncate or reinterpret.
+    if (isinstance(value, bool) or not isinstance(value, int)
+            or not 0 <= value <= _U32_MAX):
+        raise ModulationLoadError(
+            "profile %s: %s must be a u32 integer (0..%d)"
+            % (file_name, what, _U32_MAX))
+
+
+def _validate_section(section, file_name):
+    if not isinstance(section, dict):
+        raise ModulationLoadError(
+            "profile %s: a section is not an object" % file_name)
+    _reject_unknown_keys(section, _KNOWN_SECTION_KEYS, "section", file_name)
+    for key in ("id", "text"):
+        if key not in section or not isinstance(section[key], str):
+            raise ModulationLoadError(
+                "profile %s: section missing string field %r"
+                % (file_name, key))
+    if "roles" in section:
+        _validate_str_list(section["roles"],
+                           "profile %s: section %s roles"
+                           % (file_name, section["id"]))
+    if "max_tokens" in section and section["max_tokens"] is not None:
+        _validate_u32(section["max_tokens"],
+                      "section %s max_tokens" % section["id"], file_name)
+
+
+def _validate_gate(gate, file_name):
+    if not isinstance(gate, dict):
+        raise ModulationLoadError(
+            "profile %s: a gate is not an object" % file_name)
+    _reject_unknown_keys(gate, _KNOWN_GATE_KEYS, "gate", file_name)
+    for key in ("id", "kind"):
+        if key not in gate or not isinstance(gate[key], str):
+            raise ModulationLoadError(
+                "profile %s: gate missing string field %r"
+                % (file_name, key))
+    if "params" in gate:
+        params = gate["params"]
+        if not isinstance(params, dict):
+            raise ModulationLoadError(
+                "profile %s: gate params must be an object" % file_name)
+        if any(not isinstance(key, str) for key in params):
+            raise ModulationLoadError(
+                "profile %s: gate params keys must be strings" % file_name)
+        # Values are serde_json::Value by design: any JSON value is valid.
+
+
 def _validate_profile(value, file_name):
-    """Shape-validate one parsed profile against the wire fields this
-    harness consumes (the strict mirror; see _KNOWN_*_KEYS)."""
+    """Validate the complete factory-modulation-profile/v1 wire shape.
+
+    This mirrors every serde field, including fields the harness does not
+    consume (gates, calibration, provenance). Missing fields with
+    `serde(default)` remain optional; present values are validated without
+    `or []`, so a falsy wrong type can never become an empty default.
+    """
     if not isinstance(value, dict):
         raise ModulationLoadError(
             "profile %s: not a JSON object" % file_name)
-    unknown = set(value) - _KNOWN_PROFILE_KEYS
-    if unknown:
-        raise ModulationLoadError(
-            "profile %s: unknown key(s) %s — strict schema, never a "
-            "dropped pin" % (file_name, ", ".join(sorted(unknown))))
+    _reject_unknown_keys(value, _KNOWN_PROFILE_KEYS, "profile", file_name)
     for key in ("schema", "profile_id", "version", "match", "provenance"):
         if key not in value:
             raise ModulationLoadError(
                 "profile %s: missing required field %r" % (file_name, key))
-    if value["schema"] != PROFILE_SCHEMA_V1:
+    if (not isinstance(value["schema"], str)
+            or value["schema"] != PROFILE_SCHEMA_V1):
         raise ModulationLoadError(
             "profile %s: schema %r is not %r"
             % (file_name, value["schema"], PROFILE_SCHEMA_V1))
     profile_id = value["profile_id"]
     if not isinstance(profile_id, str) or not profile_id.strip():
         raise ModulationLoadError("profile %s: empty profile_id" % file_name)
-    if not isinstance(value["version"], int) or isinstance(value["version"], bool):
+    _validate_u32(value["version"], "version", file_name)
+
+    match = _validate_object(value["match"], "match", file_name)
+    _reject_unknown_keys(match, _KNOWN_MATCH_KEYS, "match", file_name)
+    for key in ("roles", "models"):
+        if key in match:
+            _validate_str_list(match[key],
+                               "profile %s: match.%s" % (file_name, key))
+
+    if "calibration" in value and value["calibration"] is not None:
+        calibration = _validate_object(value["calibration"], "calibration",
+                                       file_name)
+        _reject_unknown_keys(calibration, _KNOWN_CALIBRATION_KEYS,
+                             "calibration", file_name)
+        for key in ("review_tendency", "review_dev_record"):
+            if key in calibration:
+                _validate_optional_string(calibration[key],
+                                          "calibration.%s" % key, file_name)
+
+    sections = value.get("sections", [])
+    if not isinstance(sections, list):
         raise ModulationLoadError(
-            "profile %s: version is not an integer" % file_name)
-    match = value["match"]
-    if not isinstance(match, dict):
+            "profile %s: sections must be a list" % file_name)
+    for section in sections:
+        _validate_section(section, file_name)
+
+    gates = value.get("gates", [])
+    if not isinstance(gates, list):
         raise ModulationLoadError(
-            "profile %s: match is not an object" % file_name)
-    unknown = set(match) - _KNOWN_MATCH_KEYS
-    if unknown:
+            "profile %s: gates must be a list" % file_name)
+    for gate in gates:
+        _validate_gate(gate, file_name)
+
+    provenance = _validate_object(value["provenance"], "provenance",
+                                  file_name)
+    _reject_unknown_keys(provenance, _KNOWN_PROVENANCE_KEYS,
+                         "provenance", file_name)
+    if "source" not in provenance or not isinstance(provenance["source"], str):
         raise ModulationLoadError(
-            "profile %s: unknown match key(s) %s"
-            % (file_name, ", ".join(sorted(unknown))))
-    _validate_str_list(match.get("roles") or [],
-                       "profile %s: match.roles" % file_name)
-    _validate_str_list(match.get("models") or [],
-                       "profile %s: match.models" % file_name)
-    calibration = value.get("calibration")
-    if calibration is not None:
-        if not isinstance(calibration, dict):
-            raise ModulationLoadError(
-                "profile %s: calibration is not an object" % file_name)
-        unknown = set(calibration) - _KNOWN_CALIBRATION_KEYS
-        if unknown:
-            raise ModulationLoadError(
-                "profile %s: unknown calibration key(s) %s"
-                % (file_name, ", ".join(sorted(unknown))))
-    provenance = value["provenance"]
-    if not isinstance(provenance, dict):
-        raise ModulationLoadError(
-            "profile %s: provenance is not an object" % file_name)
-    unknown = set(provenance) - _KNOWN_PROVENANCE_KEYS
-    if unknown:
-        raise ModulationLoadError(
-            "profile %s: unknown provenance key(s) %s"
-            % (file_name, ", ".join(sorted(unknown))))
-    if not isinstance(provenance.get("source"), str):
-        raise ModulationLoadError(
-            "profile %s: provenance.source is not a string" % file_name)
-    for section in value.get("sections") or []:
-        if not isinstance(section, dict):
-            raise ModulationLoadError(
-                "profile %s: a section is not an object" % file_name)
-        unknown = set(section) - _KNOWN_SECTION_KEYS
-        if unknown:
-            raise ModulationLoadError(
-                "profile %s: unknown section key(s) %s"
-                % (file_name, ", ".join(sorted(unknown))))
-        for key in ("id", "text"):
-            if not isinstance(section.get(key), str):
-                raise ModulationLoadError(
-                    "profile %s: section missing string field %r"
-                    % (file_name, key))
-        _validate_str_list(section.get("roles") or [],
-                           "profile %s: section %s roles"
-                           % (file_name, section["id"]))
-        max_tokens = section.get("max_tokens")
-        if max_tokens is not None and (
-                not isinstance(max_tokens, int)
-                or isinstance(max_tokens, bool) or max_tokens < 0):
-            raise ModulationLoadError(
-                "profile %s: section %s max_tokens is not a non-negative "
-                "integer" % (file_name, section["id"]))
+            "profile %s: provenance.source must be a string" % file_name)
+    if "authored" in provenance:
+        _validate_optional_string(provenance["authored"],
+                                  "provenance.authored", file_name)
+    if "references" in provenance:
+        _validate_str_list(provenance["references"],
+                           "profile %s: provenance.references" % file_name)
 
 
 def load_profiles(profile_dir):
@@ -412,9 +478,9 @@ def resolve(profiles, role, model):
     `*`-globs. In replay the scored model id is the honest analogue of the
     live effective primary."""
     for profile in profiles:
-        match = profile.get("match") or {}
-        roles = match.get("roles") or []
-        models = match.get("models") or []
+        match = profile.get("match", {})
+        roles = match.get("roles", [])
+        models = match.get("models", [])
         if roles and role not in roles:
             continue
         if not models:
@@ -445,8 +511,8 @@ def render(profile, role, cap=None):
     cap = DEFAULT_SECTION_TOKEN_CAP if cap is None else cap
     parts, included, dropped = [], [], []
     used = 0
-    for section in profile.get("sections") or []:
-        roles = section.get("roles") or []
+    for section in profile.get("sections", []):
+        roles = section.get("roles", [])
         if roles and role not in roles:
             continue
         est = estimate_tokens(section["text"])
@@ -466,23 +532,25 @@ def render(profile, role, cap=None):
 # ------------------------------------------------------------- arm build ----
 
 def build_arm_prompts(role, base_prompt, profiles, model):
-    """(prompts, meta) — arm -> system-prompt text, plus the report meta.
+    """(system-prompts, meta) — arm -> role-prompt text, plus report meta.
 
     vanilla: `base_prompt` byte-identical (the dark state — review.rs
     appends nothing when the gates are dark).
 
     profiled: `base_prompt` + the rendered P1 sections of the profile
     resolved for `(role, model)` (when one resolves and something fits the
-    cap) + `REVIEWER_GATE_RULES` — appended exactly as review.rs appends
-    `gates::REVIEWER_GATE_RULES` when `gate_policy.enabled`, i.e. the
-    enabled state always carries the gate contract even when no profile
-    resolves (the gates are policy-gated on `enabled`, not on a match).
+    cap). The P2 gate contract is NOT appended here: review.rs appends
+    `REVIEWER_GATE_RULES` to the orchestrator-owned round-constraint string,
+    which replay sends as the USER message. `build_arm_message` below puts
+    it there, after the replay constraint block, rather than moving it into
+    the system prompt ahead of replay's no-tools instruction. The enabled
+    state carries the gate contract even when no profile resolves (the gates
+    are policy-gated on `enabled`, not on a match).
 
     The calibration record is never injected (P1 doctrine)."""
     matched = resolve(profiles, role, model)
+    profiled = base_prompt
     if matched is None:
-        render_result = None
-        profiled = base_prompt + REVIEWER_GATE_RULES
         meta = {
             "resolved_profile": None,
             "resolved_source": "none — no profile matches (role=%r, "
@@ -493,11 +561,9 @@ def build_arm_prompts(role, base_prompt, profiles, model):
         }
     else:
         render_result = render(matched, role, None)
-        profiled = base_prompt
         if render_result.text:
             profiled += ("\n\n## Behavioral modulation (profile `%s`)\n\n"
                          "%s\n" % (matched["profile_id"], render_result.text))
-        profiled += REVIEWER_GATE_RULES
         meta = {
             "resolved_profile": matched["profile_id"],
             "resolved_source": "%s (file %s, sha256 %s)" % (
@@ -510,6 +576,22 @@ def build_arm_prompts(role, base_prompt, profiles, model):
         }
     prompts = {"vanilla": base_prompt, "profiled": profiled}
     return prompts, meta
+
+
+def build_arm_message(case, arm, prompts, review_guide):
+    """Build one arm's messages with the live P2 placement preserved.
+
+    `replay_reviewers.build_messages` puts the role prompt in the system
+    message and the orchestrator-owned round-constraint block in the user
+    message. Live `review.rs::reviewer_prompt` appends
+    `gates::REVIEWER_GATE_RULES` to that constraint string when the gates
+    are enabled. The profiled arm therefore appends the same text to the
+    USER message here; the vanilla arm is exactly replay's messages.
+    """
+    messages = build_messages(case, prompts[arm], review_guide)
+    if arm == "profiled":
+        messages[1]["content"] += REVIEWER_GATE_RULES
+    return messages
 
 
 def _file_sha(path):
@@ -591,14 +673,14 @@ def cmd(argv):
     prompts, arm_meta = build_arm_prompts(role, base_prompt, profiles,
                                           args.model)
     if arm_meta["resolved_profile"]:
-        print("ab: profiled arm = %s + sections %s + gate contract "
-              "(profile %s)"
+        print("ab: profiled arm = %s + sections %s; gate contract in user "
+              "constraint block (profile %s)"
               % (prompt_path,
                  ", ".join(arm_meta["included"]) or "(none included)",
                  arm_meta["resolved_source"]))
     else:
-        print("ab: profiled arm = %s + gate contract (%s)"
-              % (prompt_path, arm_meta["resolved_source"]))
+        print("ab: profiled arm = %s; gate contract in user constraint "
+              "block (%s)" % (prompt_path, arm_meta["resolved_source"]))
     print("ab: vanilla arm = %s (dark state, byte-identical)" % prompt_path)
 
     try:
@@ -647,7 +729,7 @@ def cmd(argv):
 
     for lineno, case in scoreable:
         for arm in ARMS:
-            messages = build_messages(case, prompts[arm], review_guide)
+            messages = build_arm_message(case, arm, prompts, review_guide)
             note, passed, verdict = "", False, None
             try:
                 content = chat(args.base_url, args.model, api_key, messages,

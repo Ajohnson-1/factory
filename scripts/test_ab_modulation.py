@@ -27,8 +27,9 @@ What is pinned here (the plan's P4 test strategy):
    crates/factory-orchestrator/src/gates.rs — drift fails here loudly,
    never as a silently divergent arm.
 5. Arm construction: vanilla is byte-identical to the bare prompt; the
-   profiled arm = prompt + rendered sections + gate contract; the gate
-   contract rides the profiled arm even when no profile resolves; the
+   profiled system prompt carries only the rendered P1 sections; the gate
+   contract is appended to the USER round-constraint block, matching live
+   reviewer_prompt placement, even when no profile resolves; the
    calibration record is never injected.
 6. The gate arithmetic end to end: KEEP when profiled holds the floor and
    the capability count; REJECT when the profiled arm trades a capability
@@ -166,8 +167,8 @@ def make_case(cid, group, head, role="security"):
 
 
 class FakeChat:
-    """Injectable transport: routes by arm (the profiled system prompt
-    carries the gate-contract marker) + frozen head SHA. Raises on an
+    """Injectable transport: routes by arm (the profiled USER constraint
+    block carries the gate-contract marker) + frozen head SHA. Raises on an
     unscripted call — a test that scores a case the script forgot fails
     loudly, never silently."""
 
@@ -177,10 +178,9 @@ class FakeChat:
 
     def __call__(self, base_url, model, api_key, messages, timeout):
         self.calls.append(messages)
-        content = messages[0]["content"]
-        arm = "profiled" if GATE_RULES_MARKER in content else "vanilla"
-        match = re.search(r"frozen head SHA: `([0-9a-f]+)`",
-                          messages[1]["content"])
+        constraint = messages[1]["content"]
+        arm = "profiled" if GATE_RULES_MARKER in constraint else "vanilla"
+        match = re.search(r"frozen head SHA: `([0-9a-f]+)`", constraint)
         head = match.group(1) if match else "?"
         key = (arm, head)
         if key not in self.script:
@@ -299,11 +299,9 @@ class LoaderMirror(unittest.TestCase):
         self.assertEqual(profiles[0]["profile_id"], "alpha")
         # Harness-side annotations ride along (never wire fields).
         self.assertEqual(profiles[0]["_source_file"], "alpha.json")
-        self.assertEqual(
-            profiles[0]["_source_sha256"],
-            hashlib.sha256(open(os.path.join(self.tmp, "profiles",
-                                              "alpha.json"), "rb").read()
-                           ).hexdigest())
+        with open(os.path.join(self.tmp, "profiles", "alpha.json"), "rb") as fh:
+            expected_sha = hashlib.sha256(fh.read()).hexdigest()
+        self.assertEqual(profiles[0]["_source_sha256"], expected_sha)
 
     def test_pin_mismatch_is_fatal(self):
         os.makedirs(os.path.join(self.tmp, "profiles"))
@@ -337,6 +335,23 @@ class LoaderMirror(unittest.TestCase):
             fh.write("[profiles\nbroken")
         with self.assertRaises(ab.ModulationLoadError):
             ab.load_profiles(self.tmp)
+
+    def test_malformed_lock_shapes_are_fatal(self):
+        # Wrong TOML types must be ModulationLoadError, never AttributeError
+        # or a silently empty pin set. cmd() turns these into exit 2.
+        cases = [
+            ("profiles = 1\n", "string-to-string table"),
+            ("profiles = \"bad\"\n", "string-to-string table"),
+            ("profiles = []\n", "string-to-string table"),
+            ("[profiles]\nalpha = 1\n", "string = string"),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                with open(os.path.join(self.tmp, "lock.toml"), "w") as fh:
+                    fh.write(text)
+                with self.assertRaises(ab.ModulationLoadError) as ctx:
+                    ab.load_profiles(self.tmp)
+                self.assertIn(expected, str(ctx.exception))
 
     def test_unknown_lock_table_is_fatal(self):
         # A typo'd lock is a parse failure, never an empty pin set.
@@ -385,6 +400,77 @@ class LoaderMirror(unittest.TestCase):
             tree_with_pins(self.tmp, [("alpha.json", profile_json(profile))])
             with self.assertRaises(ab.ModulationLoadError):
                 ab.load_profiles(self.tmp)
+
+    def test_wrong_types_and_ranges_are_fatal(self):
+        # The Rust loader rejects these shapes; the Python mirror must not
+        # turn falsy values into serde defaults or accept out-of-range u32s.
+        cases = [
+            ("negative version", lambda p: p.update(version=-1)),
+            ("version above u32", lambda p: p.update(version=2 ** 32)),
+            ("float version", lambda p: p.update(version=1.5)),
+            ("boolean version", lambda p: p.update(version=True)),
+            ("match roles object", lambda p: p["match"].update(roles={})),
+            ("match models object", lambda p: p["match"].update(models={})),
+            ("match roles null", lambda p: p["match"].update(roles=None)),
+            ("sections false", lambda p: p.update(sections=False)),
+            ("sections null", lambda p: p.update(sections=None)),
+            ("section roles object",
+             lambda p: p["sections"][0].update(roles={})),
+            ("negative section cap",
+             lambda p: p["sections"][0].update(max_tokens=-1)),
+            ("section cap above u32",
+             lambda p: p["sections"][0].update(max_tokens=2 ** 32)),
+            ("boolean section cap",
+             lambda p: p["sections"][0].update(max_tokens=True)),
+            ("gates false", lambda p: p.update(gates=False)),
+            ("gates null", lambda p: p.update(gates=None)),
+            ("gate params list",
+             lambda p: p.update(gates=[{"id": "g", "kind": "k",
+                                        "params": []}])),
+            ("gate invented key",
+             lambda p: p["gates"].append({"id": "g", "kind": "k",
+                                          "colour": "red"})),
+            ("calibration field type",
+             lambda p: p.update(calibration={"review_tendency": 7})),
+            ("calibration invented key",
+             lambda p: p.update(calibration={"colour": "red"})),
+            ("provenance source type",
+             lambda p: p["provenance"].update(source=7)),
+            ("provenance authored type",
+             lambda p: p["provenance"].update(authored=7)),
+            ("provenance references object",
+             lambda p: p["provenance"].update(references={})),
+            ("provenance references null",
+             lambda p: p["provenance"].update(references=None)),
+            ("provenance invented key",
+             lambda p: p["provenance"].update(colour="red")),
+        ]
+        for label, mutate in cases:
+            with self.subTest(label=label):
+                profile = minimal_profile("alpha", sections=[section("x")])
+                mutate(profile)
+                tree_with_pins(self.tmp, [("alpha.json",
+                                           profile_json(profile))])
+                with self.assertRaises(ab.ModulationLoadError):
+                    ab.load_profiles(self.tmp)
+
+    def test_optional_nulls_and_u32_max_are_accepted(self):
+        # Do not over-reject the serde Option/default boundaries while
+        # tightening the mirror.
+        profile = minimal_profile("alpha", sections=[section("x")])
+        profile["version"] = 2 ** 32 - 1
+        profile["calibration"] = {
+            "review_tendency": None, "review_dev_record": None}
+        profile["sections"][0]["max_tokens"] = None
+        profile["gates"] = [{"id": "g", "kind": "k",
+                             "params": {"anything": None}}]
+        profile["provenance"]["authored"] = None
+        profile["provenance"]["references"] = []
+        tree_with_pins(self.tmp, [("alpha.json", profile_json(profile))])
+        profiles = ab.load_profiles(self.tmp)
+        self.assertEqual(profiles[0]["version"], 2 ** 32 - 1)
+        self.assertEqual(profiles[0]["gates"][0]["params"],
+                         {"anything": None})
 
     def test_load_is_deterministic_in_file_order(self):
         tree_with_pins(self.tmp, [
@@ -569,7 +655,7 @@ class ArmConstruction(unittest.TestCase):
                                              "Qwen4")
         self.assertEqual(prompts["vanilla"], self.base)
 
-    def test_profiled_carries_sections_then_gate_contract(self):
+    def test_profiled_carries_sections_in_system_prompt(self):
         profiles = self.loaded(minimal_profile(
             "p", sections=[section("audit", roles=["security"],
                                    text="audit the seams")]))
@@ -579,23 +665,46 @@ class ArmConstruction(unittest.TestCase):
         self.assertTrue(profiled.startswith(self.base))
         self.assertIn("## Behavioral modulation (profile `p`)", profiled)
         self.assertIn("audit the seams", profiled)
-        # The gate contract rides AFTER the sections (review.rs order:
-        # the enabled state appends the rules to the prompt).
-        self.assertLess(profiled.index("audit the seams"),
-                        profiled.index(GATE_RULES_MARKER))
-        self.assertTrue(profiled.endswith(ab.REVIEWER_GATE_RULES))
+        # P1 sections are role-prompt data; P2 gate rules belong to the
+        # orchestrator-owned user constraint block, not this system prompt.
+        self.assertNotIn(GATE_RULES_MARKER, profiled)
         self.assertEqual(meta["resolved_profile"], "p")
         self.assertEqual(meta["included"], ["audit"])
 
-    def test_gate_contract_rides_even_without_a_matching_profile(self):
-        # The enabled state appends the gate rules regardless of profile
+    def test_gate_contract_rides_user_message_without_a_profile_match(self):
+        # The enabled state carries the gate rules regardless of profile
         # resolution (the gates are policy-gated on `enabled`, not a match).
         profiles = self.loaded(minimal_profile("p", roles=["implementer"]))
         prompts, meta = ab.build_arm_prompts("security", self.base, profiles,
                                              "Qwen4")
-        self.assertEqual(prompts["profiled"],
-                         self.base + ab.REVIEWER_GATE_RULES)
+        self.assertEqual(prompts["profiled"], self.base)
+        case = make_case("case-no-match", "known-good", "aaa1111")
+        messages = ab.build_arm_message(case, "profiled", prompts, [])
+        self.assertTrue(messages[1]["content"].endswith(
+            ab.REVIEWER_GATE_RULES))
         self.assertIsNone(meta["resolved_profile"])
+
+    def test_gate_contract_uses_live_constraint_message_path(self):
+        # Message-level parity with review.rs: the profiled arm differs from
+        # vanilla by P1 sections in the system prompt and by REVIEWER_GATE_RULES
+        # appended to the orchestrator-owned USER constraint block. It must
+        # not move that contract into the system prompt ahead of replay's
+        # no-tools instruction.
+        profiles = self.loaded(minimal_profile(
+            "p", sections=[section("audit", roles=["security"],
+                                   text="audit the seams")]))
+        prompts, _ = ab.build_arm_prompts("security", self.base, profiles,
+                                          "Qwen4")
+        case = make_case("case-parity", "known-good", "bbb2222")
+        guide = [("README.md", "guide text")]
+        vanilla = ab.build_arm_message(case, "vanilla", prompts, guide)
+        profiled = ab.build_arm_message(case, "profiled", prompts, guide)
+        self.assertEqual(vanilla, ab.build_messages(case, self.base, guide))
+        self.assertNotIn(GATE_RULES_MARKER, profiled[0]["content"])
+        self.assertEqual(profiled[1]["content"],
+                         vanilla[1]["content"] + ab.REVIEWER_GATE_RULES)
+        self.assertGreater(profiled[1]["content"].index(GATE_RULES_MARKER),
+                           profiled[1]["content"].index("REPLAY MODE"))
 
     def test_calibration_is_never_injected(self):
         # P1 doctrine: calibration is data a gate or a human reads, never
@@ -771,6 +880,24 @@ class InfrastructureExits(unittest.TestCase):
         rc, out, _ = self.h.run({}, min_score="not-a-number")
         self.assertEqual(rc, 2)
         self.assertIn("--min-score", out)
+
+    def test_malformed_lock_shape_exit_2(self):
+        # The reviewer reproduced `profiles = 1` escaping as AttributeError /
+        # status 1. It must be a clean infrastructure error, never a traceback.
+        bad = os.path.join(self.tmp, "bad-lock")
+        os.makedirs(os.path.join(bad, "profiles"))
+        with open(os.path.join(bad, "lock.toml"), "w") as fh:
+            fh.write("profiles = 1\n")
+        h = self.h
+        saved = h.profile_dir
+        h.profile_dir = bad
+        try:
+            rc, out, _ = h.run({})
+        finally:
+            h.profile_dir = saved
+        self.assertEqual(rc, 2)
+        self.assertIn("string-to-string table", out)
+        self.assertNotIn("Traceback", out)
 
     def test_unpinned_profile_tree_exit_2_never_falls_back(self):
         # The pin discipline is mechanical: a hole in the tree is exit 2,
