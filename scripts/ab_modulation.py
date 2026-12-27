@@ -95,6 +95,7 @@ same standing as `make replay`.
 import argparse
 import hashlib
 import json
+import math
 import os
 import sys
 import tomllib
@@ -581,17 +582,22 @@ def build_arm_prompts(role, base_prompt, profiles, model):
 def build_arm_message(case, arm, prompts, review_guide):
     """Build one arm's messages with the live P2 placement preserved.
 
-    `replay_reviewers.build_messages` puts the role prompt in the system
-    message and the orchestrator-owned round-constraint block in the user
-    message. Live `review.rs::reviewer_prompt` appends
-    `gates::REVIEWER_GATE_RULES` to that constraint string when the gates
-    are enabled. The profiled arm therefore appends the same text to the
-    USER message here; the vanilla arm is exactly replay's messages.
+    The structural `constraint_suffix` boundary in replay's user-block
+    builder is the insertion point: after acceptance criteria and before
+    replay-only frozen-diff/full-file/review-guide sections. No user text
+    (including a plan-body heading) is searched or interpreted. Vanilla
+    uses the default empty suffix and is exactly replay's messages.
     """
-    messages = build_messages(case, prompts[arm], review_guide)
-    if arm == "profiled":
-        messages[1]["content"] += REVIEWER_GATE_RULES
-    return messages
+    suffix = REVIEWER_GATE_RULES if arm == "profiled" else ""
+    return build_messages(case, prompts[arm], review_guide,
+                          constraint_suffix=suffix)
+
+
+def hash_review_guide(docs):
+    """SHA-256 of a deterministic, sorted (name, content) guide payload."""
+    payload = json.dumps(sorted(docs), ensure_ascii=False,
+                         separators=(",", ":")).encode("utf-8")
+    return sha256_hex(payload)
 
 
 def _file_sha(path):
@@ -648,9 +654,13 @@ def cmd(argv):
     if args.min_score != "baseline":
         try:
             floor = float(args.min_score)
-        except ValueError:
+        except (ValueError, OverflowError):
             print("ab: ERROR --min-score must be a float or 'baseline', "
                   "got %r" % args.min_score, file=sys.stderr)
+            return 2
+        if not math.isfinite(floor):
+            print("ab: ERROR --min-score must be a finite float or "
+                  "'baseline', got %r" % args.min_score, file=sys.stderr)
             return 2
 
     prompt_file = REVIEWER_PROMPT_FILES[role]
@@ -661,6 +671,7 @@ def cmd(argv):
         return 2
     with open(prompt_path, "r", encoding="utf-8") as fh:
         base_prompt = fh.read()
+    base_prompt_sha = _file_sha(prompt_path)
 
     # The pinned profile tree — a pin failure is fatal (exit 2), never a
     # fallback to "score what parsed".
@@ -716,6 +727,8 @@ def cmd(argv):
           % (args.model, args.base_url, role))
 
     review_guide = load_review_guide(REVIEW_GUIDE_DIR)
+    review_guide_sha = hash_review_guide(review_guide)
+    message_sha = {arm: hashlib.sha256() for arm in ARMS}
     results = {arm: [] for arm in ARMS}
     # Malformed/broken case-file entries count FAIL for BOTH arms (equal
     # handicap; run_eval FAIL convention, same as the replay scorer).
@@ -730,6 +743,11 @@ def cmd(argv):
     for lineno, case in scoreable:
         for arm in ARMS:
             messages = build_arm_message(case, arm, prompts, review_guide)
+            message_payload = json.dumps(
+                {"case_id": case.get("id", "<no id>"), "messages": messages},
+                ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            message_sha[arm].update(message_payload.encode("utf-8"))
+            message_sha[arm].update(b"\n")
             note, passed, verdict = "", False, None
             try:
                 content = chat(args.base_url, args.model, api_key, messages,
@@ -822,6 +840,12 @@ def cmd(argv):
         ("role", role),
         ("cases_file", args.cases),
         ("cases_sha256", cases_sha),
+        ("base_prompt_file", prompt_path),
+        ("base_prompt_sha256", base_prompt_sha),
+        ("review_guide_sha256", review_guide_sha),
+        ("arm_messages_sha256",
+         "vanilla=%s profiled=%s" % (message_sha["vanilla"].hexdigest(),
+                                      message_sha["profiled"].hexdigest())),
         ("profile_dir", args.profile_dir),
         ("profile_tree_pinned", profile_tree),
         ("resolved_profile", arm_meta["resolved_source"]),

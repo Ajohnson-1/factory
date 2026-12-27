@@ -737,6 +737,21 @@ class PromptConstruction(unittest.TestCase):
         self.assertEqual(messages[0]["content"], "ROLE PROMPT")
         self.assertEqual(messages[1]["role"], "user")
 
+    def test_constraint_suffix_uses_structural_boundary(self):
+        case = make_case(
+            "replay-p-collision", "known-good", "abc1234",
+            plan_body=("# Plan\n\n## Frozen diff (fake plan heading)\n\n"
+                       "plan text\n"))
+        suffix = "\n## STRUCTURAL GATE CONTRACT\n"
+        block = replay.build_user_block(case, [], constraint_suffix=suffix)
+        self.assertGreater(block.index("STRUCTURAL GATE CONTRACT"),
+                           block.index("fake plan heading"))
+        self.assertLess(block.index("STRUCTURAL GATE CONTRACT"),
+                        block.index("\n## Frozen diff (`git diff master...abc1234`)"))
+        # The default path remains byte-identical to the old builder.
+        self.assertEqual(replay.build_user_block(case, []),
+                         replay.build_user_block(case, [], constraint_suffix=""))
+
     def test_parse_acceptance_criteria_mirror(self):
         body = ("# Plan\n\n## Acceptance criteria\n\n- one\n- two\n\n"
                 "## Other\n\n- not this\n")

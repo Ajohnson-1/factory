@@ -25,12 +25,13 @@ What is pinned here (the plan's P4 test strategy):
 4. The gate-contract drift guard: the Python REVIEWER_GATE_RULES mirror
    equals the Rust `gates::REVIEWER_GATE_RULES` literal parsed out of
    crates/factory-orchestrator/src/gates.rs — drift fails here loudly,
-   never as a silently divergent arm.
+   never as a silently divergent arm. The profile schema id and render cap
+   are likewise parsed from factory-modulation's profile.rs/render.rs.
 5. Arm construction: vanilla is byte-identical to the bare prompt; the
    profiled system prompt carries only the rendered P1 sections; the gate
-   contract is appended to the USER round-constraint block, matching live
-   reviewer_prompt placement, even when no profile resolves; the
-   calibration record is never injected.
+   contract is inserted at replay's structural constraint boundary before
+   replay-only sections, matching live reviewer_prompt placement, even when
+   no profile resolves; the calibration record is never injected.
 6. The gate arithmetic end to end: KEEP when profiled holds the floor and
    the capability count; REJECT when the profiled arm trades a capability
    reversal for a known-good gain (the §9.4 2.8% reversal rule — equal
@@ -219,7 +220,7 @@ class AbHarness:
             probe=None, expect_model="fake-model"):
         argv = ["--role", role, "--cases", self.cases_path,
                 "--profile-dir", self.profile_dir,
-                "--min-score", min_score,
+                "--min-score=%s" % min_score,
                 "--base-url", "http://fake.invalid/v1",
                 "--model", expect_model]
         argv.extend(extra)
@@ -282,6 +283,19 @@ def parse_rust_str_const(source, name):
             return "".join(out)
         out.append(c)
         j += 1
+
+
+def parse_rust_u32_const(source, name):
+    """Parse a Rust `pub const NAME: u32 = <integer>;` literal."""
+    marker = "pub const %s: u32 = " % name
+    i = source.find(marker)
+    assert i >= 0, "u32 const %s not found" % name
+    j = i + len(marker)
+    end = source.find(";", j)
+    assert end >= 0, "u32 const %s has no terminator" % name
+    value = source[j:end].strip()
+    assert value.isdigit(), "u32 const %s is not an integer: %r" % (name, value)
+    return int(value)
 
 
 # ------------------------------------------------------------- 1. loader ----
@@ -626,9 +640,27 @@ class GateRulesMirror(unittest.TestCase):
         rust = parse_rust_str_const(src, "REVIEWER_GATE_RULES")
         self.assertEqual(ab.REVIEWER_GATE_RULES, rust)
         # And the mirror is the real contract: it opens with the header the
-        # reviewer prompt carries and closes with the refusal-locus rule.
+        # orchestrator-owned USER constraint block carries and closes with
+        # the refusal-locus rule.
         self.assertTrue(ab.REVIEWER_GATE_RULES.startswith("\n## "))
         self.assertIn("Fix exactly what it names.", ab.REVIEWER_GATE_RULES)
+
+
+class RustSchemaDriftGuards(unittest.TestCase):
+    def test_profile_schema_id_matches_rust(self):
+        with open(os.path.join(ab.REPO_ROOT, "crates", "factory-modulation",
+                               "src", "profile.rs"), encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertEqual(ab.PROFILE_SCHEMA_V1,
+                         parse_rust_str_const(src, "PROFILE_SCHEMA"))
+
+    def test_render_cap_matches_rust(self):
+        with open(os.path.join(ab.REPO_ROOT, "crates", "factory-modulation",
+                               "src", "render.rs"), encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertEqual(
+            ab.DEFAULT_SECTION_TOKEN_CAP,
+            parse_rust_u32_const(src, "DEFAULT_SECTION_TOKEN_CAP"))
 
 
 # ------------------------------------------------------ 5. arm build ----
@@ -680,31 +712,69 @@ class ArmConstruction(unittest.TestCase):
         self.assertEqual(prompts["profiled"], self.base)
         case = make_case("case-no-match", "known-good", "aaa1111")
         messages = ab.build_arm_message(case, "profiled", prompts, [])
-        self.assertTrue(messages[1]["content"].endswith(
-            ab.REVIEWER_GATE_RULES))
+        content = messages[1]["content"]
+        self.assertLess(content.index(GATE_RULES_MARKER),
+                        content.index("## Frozen diff"))
         self.assertIsNone(meta["resolved_profile"])
 
     def test_gate_contract_uses_live_constraint_message_path(self):
         # Message-level parity with review.rs: the profiled arm differs from
         # vanilla by P1 sections in the system prompt and by REVIEWER_GATE_RULES
-        # appended to the orchestrator-owned USER constraint block. It must
-        # not move that contract into the system prompt ahead of replay's
-        # no-tools instruction.
+        # inserted at the live constraint-section position. Replay-only frozen
+        # diff/full-file/review-guide sections must remain AFTER the rules.
         profiles = self.loaded(minimal_profile(
             "p", sections=[section("audit", roles=["security"],
                                    text="audit the seams")]))
         prompts, _ = ab.build_arm_prompts("security", self.base, profiles,
                                           "Qwen4")
         case = make_case("case-parity", "known-good", "bbb2222")
+        case["plan_body"] = ("# Plan\n\nDo the thing safely.\n\n"
+                             "## Acceptance criteria\n\n- green tests\n")
+        case["files"] = {"src/gate.py": "TOKEN = \"ghp_x\"\n"}
         guide = [("README.md", "guide text")]
         vanilla = ab.build_arm_message(case, "vanilla", prompts, guide)
         profiled = ab.build_arm_message(case, "profiled", prompts, guide)
         self.assertEqual(vanilla, ab.build_messages(case, self.base, guide))
         self.assertNotIn(GATE_RULES_MARKER, profiled[0]["content"])
-        self.assertEqual(profiled[1]["content"],
-                         vanilla[1]["content"] + ab.REVIEWER_GATE_RULES)
-        self.assertGreater(profiled[1]["content"].index(GATE_RULES_MARKER),
-                           profiled[1]["content"].index("REPLAY MODE"))
+        diff_header = "\n## Frozen diff (`git diff master...bbb2222`)"
+        expected_user = vanilla[1]["content"].replace(
+            diff_header, ab.REVIEWER_GATE_RULES + diff_header, 1)
+        self.assertEqual(profiled[1]["content"], expected_user)
+        gate_pos = profiled[1]["content"].index(GATE_RULES_MARKER)
+        self.assertGreater(gate_pos,
+                           profiled[1]["content"].index("## Acceptance criteria"))
+        self.assertLess(gate_pos,
+                        profiled[1]["content"].index(diff_header))
+        self.assertLess(gate_pos,
+                        profiled[1]["content"].index("## Full-file contents"))
+        self.assertLess(gate_pos,
+                        profiled[1]["content"].index("## Review guide"))
+
+    def test_plan_body_frozen_diff_heading_cannot_capture_insertion(self):
+        # Regression for the marker-based implementation: a heading inside
+        # plan_body is user content, not the structural frozen-diff boundary.
+        profiles = self.loaded(minimal_profile(
+            "p", sections=[section("audit", roles=["security"],
+                                   text="audit the seams")]))
+        prompts, _ = ab.build_arm_prompts("security", self.base, profiles,
+                                          "Qwen4")
+        case = make_case("case-collision", "known-good", "ccc3333")
+        case["plan_body"] = ("# Plan\n\n## Frozen diff (fake plan heading)\n\n"
+                             "Do not insert the gate contract here.\n")
+        guide = [("README.md", "guide text")]
+        vanilla = ab.build_arm_message(case, "vanilla", prompts, guide)
+        profiled = ab.build_arm_message(case, "profiled", prompts, guide)
+        content = profiled[1]["content"]
+        fake_heading = content.index("## Frozen diff (fake plan heading)")
+        gate_pos = content.index(GATE_RULES_MARKER)
+        diff_header = "\n## Frozen diff (`git diff master...ccc3333`)"
+        actual_diff = content.index(diff_header)
+        self.assertGreater(gate_pos, fake_heading)
+        self.assertLess(gate_pos, actual_diff)
+        self.assertEqual(
+            content,
+            vanilla[1]["content"].replace(
+                diff_header, ab.REVIEWER_GATE_RULES + diff_header, 1))
 
     def test_calibration_is_never_injected(self):
         # P1 doctrine: calibration is data a gate or a human reads, never
@@ -881,6 +951,15 @@ class InfrastructureExits(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("--min-score", out)
 
+    def test_non_finite_min_score_exit_2(self):
+        # NaN and infinities must never reach gate_decision: NaN comparisons
+        # are false and could otherwise turn a score drop into KEEP.
+        for value in ("nan", "inf", "-inf"):
+            with self.subTest(value=value):
+                rc, out, _ = self.h.run({}, min_score=value)
+                self.assertEqual(rc, 2)
+                self.assertIn("finite", out)
+
     def test_malformed_lock_shape_exit_2(self):
         # The reviewer reproduced `profiles = 1` escaping as AttributeError /
         # status 1. It must be a clean infrastructure error, never a traceback.
@@ -928,6 +1007,11 @@ class ReportPinning(unittest.TestCase):
 
     def test_meta_pins_the_instrument_and_the_arm(self):
         h = AbHarness(self.tmp, [CAP, KG1])
+        guide_docs = [("area.md", "area doc\n"),
+                      ("README.md", "guide readme\n")]
+        for name, content in guide_docs:
+            with open(os.path.join(h.guide_dir, name), "w") as fh:
+                fh.write(content)
         script = {
             ("vanilla", "aaa1111"): changes_verdict_with_blocking(),
             ("profiled", "aaa1111"): changes_verdict_with_blocking(),
@@ -952,6 +1036,20 @@ class ReportPinning(unittest.TestCase):
             % hashlib.sha256(ab.REVIEWER_GATE_RULES.encode("utf-8"))
             .hexdigest())
         self.assertRegex(meta["cases_sha256"], r"^[0-9a-f]{64}$")
+        # G6 payload identity: the actual base prompt, sorted review-guide
+        # contents, and the exact per-arm message sequences are pinned too.
+        with open(os.path.join(h.tmp, "prompts", "security.md"), "rb") as fh:
+            expected_base_sha = hashlib.sha256(fh.read()).hexdigest()
+        self.assertEqual(meta["base_prompt_sha256"], expected_base_sha)
+        self.assertEqual(meta["base_prompt_file"],
+                         os.path.join(h.tmp, "prompts", "security.md"))
+        expected_guide_payload = json.dumps(
+            sorted(guide_docs), ensure_ascii=False,
+            separators=(",", ":")).encode("utf-8")
+        self.assertEqual(meta["review_guide_sha256"],
+                         hashlib.sha256(expected_guide_payload).hexdigest())
+        self.assertRegex(meta["arm_messages_sha256"],
+                         r"vanilla=[0-9a-f]{64} profiled=[0-9a-f]{64}")
         # The arm's exact policy: profile pin + included sections.
         self.assertIn("alpha.json:", meta["profile_tree_pinned"])
         self.assertIn("alpha", meta["resolved_profile"])
