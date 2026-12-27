@@ -117,6 +117,12 @@ services:
       # uses BatchMode + StrictHostKeyChecking=accept-new (factory-deploy ssh.rs).
       - ${HOME}/.ssh/factory_deploy_ed25519:/root/.ssh/factory_deploy_ed25519:ro
       - ${HOME}/factory-secrets/github_token:/run/secrets/github_token:ro
+      # Optional distinct reviewer identity for PR comments (factory-cli
+      # resolve_comment_token): when this file exists, post_comment rides it so
+      # review findings post as stirmmy-review rather than the PR-author owner
+      # account. The bind source must exist on the host wherever this compose
+      # file is used (docker errors on a missing bind source).
+      - ${HOME}/factory-secrets/github_reviewer_token:/run/secrets/github_reviewer_token:ro
       - ${HOME}/.ssh/known_hosts:/run/secrets/discordmod_known_hosts:ro
     # omp auth files default to their host paths (factory-agent launch); the
     # deploy key is read by the daemon only (/run/secrets), never mounted

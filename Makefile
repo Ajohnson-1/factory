@@ -111,6 +111,25 @@ harvest:
 		--entrypoint python3 $(RUST_IMAGE) \
 		scripts/harvest_behaviors.py $(ARGS)
 
+# P3 of the modulation plan, build-side half (scripts/harvest_build_habits.py):
+# detect build-habit failure modes in the factory's per-run JSONL agent traces
+# (§3 P3) — the trace-side companion to the review-side `harvest` above. The
+# traces live on the daemon's volume, NOT in the repo, so this target (unlike
+# `harvest`) mounts FACTORY_TRACES_DIR read-only and passes it through so the
+# script's default resolves inside the container. The factory-home volume is
+# mounted read-only so agent_runs supplies DB-derived wall time and tokens (§8.5).
+# Output: eval/build-habits-<stamp>.jsonl (gitignored) + per-role/per-model
+# summaries on stdout. ARGS='<trace-dir> [--db PATH] [--out PATH]' to pin I/O.
+FACTORY_TRACES_DIR ?= /mnt/coldStorage/factory-traces
+harvest-build:
+	$(DOCKER) run --rm \
+		-v $(CURDIR):$(CURDIR) -w $(CURDIR) \
+		-v $(FACTORY_TRACES_DIR):$(FACTORY_TRACES_DIR):ro \
+		-v factory_factory-home:/var/lib/factory:ro \
+		-e FACTORY_TRACES_DIR=$(FACTORY_TRACES_DIR) \
+		--entrypoint python3 $(RUST_IMAGE) \
+		scripts/harvest_build_habits.py $(ARGS)
+
 # G9: the sampled production-traffic tranche — export the live laya corpus,
 # sample a fraction of it (default 5%: the midpoint of the course's 1-10%
 # band; widen with ARGS='--fraction 0.1' or env FACTORY_EVAL_SAMPLE_FRACTION),
