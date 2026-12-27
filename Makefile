@@ -22,7 +22,7 @@ CARGO := $(DOCKER) run --rm \
 	-v $(REGISTRY_VOL):/usr/local/cargo/registry \
 	--entrypoint cargo $(RUST_IMAGE)
 
-.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs foreman foreman-logs egress-smoke judge eval harvest prod-tranche alignment replay replay-harvest sync-trilium foreman-journal
+.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs foreman foreman-logs egress-smoke judge eval harvest harvest-build prod-tranche alignment replay replay-harvest sync-trilium foreman-journal
 
 # M5 operator-side LLM judge: score an exported laya dataset through the live
 # OpenJev decision model (omlx /v1/systemone on 192.168.0.7:8088 — a host
@@ -110,6 +110,25 @@ harvest:
 		-v $(CURDIR):$(CURDIR) -w $(CURDIR) \
 		--entrypoint python3 $(RUST_IMAGE) \
 		scripts/harvest_behaviors.py $(ARGS)
+
+# P3 of the modulation plan, build-side half (scripts/harvest_build_habits.py):
+# detect build-habit failure modes in the factory's per-run JSONL agent traces
+# (§3 P3) — the trace-side companion to the review-side `harvest` above. The
+# traces live on the daemon's volume, NOT in the repo, so this target (unlike
+# `harvest`) mounts FACTORY_TRACES_DIR read-only and passes it through so the
+# script's default resolves inside the container. The factory-home volume is
+# mounted read-only so agent_runs supplies DB-derived wall time and tokens (§8.5).
+# Output: eval/build-habits-<stamp>.jsonl (gitignored) + per-role/per-model
+# summaries on stdout. ARGS='<trace-dir> [--db PATH] [--out PATH]' to pin I/O.
+FACTORY_TRACES_DIR ?= /mnt/coldStorage/factory-traces
+harvest-build:
+	$(DOCKER) run --rm \
+		-v $(CURDIR):$(CURDIR) -w $(CURDIR) \
+		-v $(FACTORY_TRACES_DIR):$(FACTORY_TRACES_DIR):ro \
+		-v factory_factory-home:/var/lib/factory:ro \
+		-e FACTORY_TRACES_DIR=$(FACTORY_TRACES_DIR) \
+		--entrypoint python3 $(RUST_IMAGE) \
+		scripts/harvest_build_habits.py $(ARGS)
 
 # G9: the sampled production-traffic tranche — export the live laya corpus,
 # sample a fraction of it (default 5%: the midpoint of the course's 1-10%
