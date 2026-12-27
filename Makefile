@@ -22,7 +22,8 @@ CARGO := $(DOCKER) run --rm \
 	-v $(REGISTRY_VOL):/usr/local/cargo/registry \
 	--entrypoint cargo $(RUST_IMAGE)
 
-.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs foreman foreman-logs egress-smoke judge eval harvest prod-tranche alignment replay replay-harvest ab-modulation sync-trilium foreman-journal
+.PHONY: build test clippy fmt image release-bin runner daemon cli daemon-logs foreman foreman-logs egress-smoke judge eval harvest prod-tranche alignment replay replay-harvest sync-trilium foreman-journal
+.PHONY: ab-modulation
 
 # M5 operator-side LLM judge: score an exported laya dataset through the live
 # OpenJev decision model (omlx /v1/systemone on 192.168.0.7:8088 — a host
