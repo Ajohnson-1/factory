@@ -262,6 +262,10 @@ pub enum TaskAction {
 /// when the lease carried no foreign holder (a crashed same-owner is the
 /// same recovery, minus the `LeaseExpired` append, whose dedup key needs a
 /// previous owner).
+pub(crate) fn drive_licensed(poll: PrPoll) -> bool {
+    matches!(poll, PrPoll::NoPr | PrPoll::Open)
+}
+
 fn plan_for_task(
     state: TaskState,
     claimed: bool,
@@ -1001,6 +1005,13 @@ pub fn escalation_summary(
         EscalationReason::ResultsGate => format!(
             "produce the missing result — open the PR for the task branch, then `factory escalate resume` (resume without a result re-parks); or `factory escalate abandon` to resubmit smaller, or `factory takeover` to drive by hand — reason: {reason_name}"
         ),
+        EscalationReason::FactoryMergeGuard => {
+            let task = events
+                .first()
+                .map(|r| r.task_id.to_string())
+                .unwrap_or_else(|| "<task>".to_string());
+            format!("confirm the merge (`factory merge-confirm {task}` or the packet button) — the daemon verifies the recorded head and closes the row; abandon rejects — reason: {reason_name}")
+        }
         EscalationReason::LoopCap
         | EscalationReason::SecurityFinding
         | EscalationReason::ReviewerDisagreement => {
@@ -2238,7 +2249,7 @@ impl Worker {
                         // closeout did not land (stranded) is never license to
                         // dispatch reviewers — stop on the observation's own
                         // outcome instead of falling through.
-                        if !matches!(poll, PrPoll::Open | PrPoll::NoPr) {
+                        if !drive_licensed(poll) {
                             return Ok(observed);
                         }
                         drive_review_cycle(cfg, d, pa, o)
@@ -2277,7 +2288,7 @@ impl Worker {
                     // closed unmerged all mean STOP: driving re-ran the
                     // implementer onto an already-merged head and pushed
                     // onto the merged PR's branch (tasks 26/28).
-                    if !matches!(poll, PrPoll::NoPr | PrPoll::Open) {
+                    if !drive_licensed(poll) {
                         return Ok(observed);
                     }
                     drive_implementation(cfg, d, o)
@@ -4159,6 +4170,30 @@ is_factory = false
         assert!(narrow.contains("narrow scope"));
         assert!(narrow.contains("src/extra.rs"));
         assert!(escalation_summary(EscalationReason::BudgetCap, &[], &events).contains("abandon"));
+    }
+
+    #[test]
+    fn merged_or_closed_polls_never_license_the_drive() {
+        assert!(drive_licensed(PrPoll::NoPr));
+        assert!(drive_licensed(PrPoll::Open));
+        assert!(!drive_licensed(PrPoll::Merged));
+        assert!(!drive_licensed(PrPoll::ClosedUnmerged));
+    }
+
+    #[test]
+    fn factory_merge_guard_summary_recommends_merge_confirm() {
+        let events = vec![Recorded {
+            seq: 1,
+            task_id: 42,
+            dedup_key: "task:42".into(),
+            at: Utc::now(),
+            event: TaskEvent::PlanningStarted {
+                run_id: "p1".into(),
+            },
+        }];
+        let summary = escalation_summary(EscalationReason::FactoryMergeGuard, &[], &events);
+        assert!(summary.contains("factory merge-confirm 42"), "{summary}");
+        assert!(summary.contains("recorded head"), "{summary}");
     }
 
     #[test]

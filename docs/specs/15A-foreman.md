@@ -41,7 +41,7 @@ never relaxes a mechanical gate (§5.3).
 | 1 | Identity | **Split brain**: Rust watcher owns detection and acts; a separate LLM layer (one-shot omp runs) owns diagnosis, Q&A grounding, and packet prose |
 | 2 | Deployment | **New compose service** `factory-foreman`, shares the factory SQLite volume (WAL, multi-process) |
 | 3 | Triggers | Parked/Escalated; stalled progress; outcome regression; failure storms; infra health. **Not** watched: human-wait states (no nagging), idle capacity |
-| 4 | Authority ceiling | Reversible acts. Autonomous: resume, split, cancel, infra healing, diagnosis, posting. **Human-confirm: open-PR only.** Never: approve, merge, ack security, bypass any gate |
+| 4 | Authority ceiling | Reversible acts. Autonomous: resume, split, cancel, infra healing, diagnosis, posting. **Human-confirm: open-PR and merge-confirm.** Never: approve, merge, ack security, bypass any gate |
 | 5 | Q&A surfaces | Discord (`/ask` + thread questions) and CLI (`factory ask`); agent-grounded answers (logs first, read-only agent dig when the log isn't enough) |
 | 6 | Escalation format | **New richer packet** (hypothesis/evidence/options/recommendation), cluster-level. Existing per-task packets untouched |
 | 7 | Clustering | **One packet per root-cause cluster**; affected tasks listed inside |
@@ -137,7 +137,8 @@ against budget, retryable once).
   into the outbox; the bridge posts the answer to the originating
   channel/thread;
 - new notification kinds (§6) rendered as embeds; the PR-confirm kind
-  carries an **Open PR** button (new verb, §5.2);
+  carries an **Open PR** button (new verb, §5.2), and the `merge_confirm`
+  kind carries **Confirm merge**, **Resume task**, and **Abandon task**;
 - inbound authorization unchanged: guild match + user allowlist
   (14A §7). A question is read-only, but strangers are still ignored —
   fail-closed.
@@ -151,7 +152,10 @@ against budget, retryable once).
 - `factory foreman pause` / `resume` — operator brake: pause suspends
   autonomous acts immediately (diagnosis and Q&A may continue); resume
   lifts it. Pause is the kill switch for §5 acts;
-- `factory open-pr <task>` — the human half of the PR-confirm act (§5.2).
+- `factory open-pr <task>` — the human half of the PR-confirm act (§5.2);
+- `factory merge-confirm <task>` — records `PrMergedConfirmed` for an
+  already-merged PR with a recorded head; terminal/headless rows are refused
+  without an event, and the daemon verifies the head on the next observe.
 
 ### 3.5 State
 
@@ -212,7 +216,9 @@ ts), and is reflected in the next packet/journal entry.
   regardless of who requested it;
 - Write task projections directly, edit repo code, or mount host
   credentials beyond the existing mint paths;
-- Act on a task in `HumanTakeover` (the human has the worktree; period).
+- Act on a task in `HumanTakeover` (the human has the worktree; period);
+- Record `PrMergedConfirmed` or auto-apply a factory-repo merge closeout.
+  Every option on a `factory_merge_guard` episode defers to the human owner.
 
 Tension note (recorded per the grill): decision #10 lets LLM judgment
 pick acts, which sits awkwardly next to repo non-negotiable #4
@@ -276,6 +282,12 @@ tasks 47/50/53") and the per-task packets keep working independently.
 5. Answers cite events/runs by id. Secrets: the answer path consumes
    only redacted traces and store data — the existing redaction inventory
    applies; the foreman adds no new secret source.
+
+Task-scoped agent answers carry the current legal reconciliation verbs. Before
+delivery, the watcher checks action verbs in the prose against that list; an
+out-of-state recommendation is replaced with a deterministic store answer. A
+terminal task therefore says **Human reconciliation required; no task action is
+currently legal** rather than recommending resume or merge confirmation.
 
 ## 8. Security posture
 

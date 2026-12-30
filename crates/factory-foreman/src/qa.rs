@@ -17,7 +17,10 @@
 //!    (task-scoped section or fleet summary — [`build_qa_context`]).
 //!    The final assistant message IS the answer (prose — no verdict
 //!    parse; the run gate `parse_run_output` still applies: the last
-//!    assistant message must end `stopReason: stop`). Source `agent`.
+//!    assistant message must end `stopReason: stop`). Before delivery the
+//!    watcher validates task-scoped action verbs against the current legal
+//!    reconciliation list and replaces an illegal recommendation with a
+//!    deterministic store answer. Source `agent` (or `store` for that guard).
 //!
 //! Both paths deliver identically (the pinned contract):
 //! `foreman_answer_question` (answer row + status flip) + a
@@ -70,7 +73,7 @@ use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use factory_core::budget::Usage;
-use factory_core::state::TaskState;
+use factory_core::state::{reconciliation_verbs, TaskState};
 use factory_exec::DockerSandbox;
 use factory_store::{ForemanQuestion, Store, StoreError, NOTIFY_FOREMAN_ANSWER};
 use serde::{Deserialize, Serialize};
@@ -110,6 +113,102 @@ pub const STATE_QUESTION_TRIGGERS: [&str; 6] = [
 ];
 /// The latest escalation's summary excerpt cap in a store-first answer.
 pub const QA_ESCALATION_EXCERPT: usize = 200;
+
+/// Action verbs the answer engine may encounter in prose. The second
+/// element is the canonical reconciliation verb used by the state machine.
+/// The post-run guard is deliberately conservative: an out-of-state action
+/// verb makes the answer fall back to the store's legal-action answer rather
+/// than trusting free-form model prose.
+const QA_ACTION_VERBS: [(&str, &str); 15] = [
+    ("resume", "resume"),
+    ("abandon", "abandon"),
+    ("cancel", "cancel"),
+    ("takeover", "takeover"),
+    ("take over", "takeover"),
+    ("open-pr", "open-pr"),
+    ("open_pr", "open-pr"),
+    ("open pr", "open-pr"),
+    ("merge-confirm", "merge-confirm"),
+    ("merge_confirm", "merge-confirm"),
+    ("merge confirm", "merge-confirm"),
+    ("confirm merge", "merge-confirm"),
+    ("confirm the merge", "merge-confirm"),
+    ("apply", "merge-confirm"),
+    ("close out", "merge-confirm"),
+];
+
+fn contains_action_verb(text: &str, needle: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    let needle = needle.to_ascii_lowercase();
+    let mut start = 0;
+    while let Some(relative) = text[start..].find(&needle) {
+        let at = start + relative;
+        let end = at + needle.len();
+        let before_ok = at == 0 || !text.as_bytes()[at - 1].is_ascii_alphanumeric();
+        let after_ok = end == text.len() || !text.as_bytes()[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = at + 1;
+    }
+    false
+}
+
+fn legal_action_guidance(state: TaskState, verbs: &[&str]) -> String {
+    if verbs.is_empty() || state.is_terminal() {
+        "Human reconciliation required; no task action is currently legal.".to_string()
+    } else {
+        format!(
+            "Legal reconciliation verbs: {}. Use only one of these verbs; `merge-confirm` requires a recorded PR head and daemon verification.",
+            verbs.join(", ")
+        )
+    }
+}
+
+/// The deterministic answer used when an agent recommendation is not legal
+/// for the scoped task's current state. It never executes the requested act.
+pub fn store_action_answer(store: &Store, task_id: u64) -> Result<String, StoreError> {
+    let task = store.project(task_id)?;
+    let verbs = reconciliation_verbs(&task);
+    Ok(format!(
+        "Task {task_id} is **{:?}**.\n\n{}\n",
+        task.state,
+        legal_action_guidance(task.state, &verbs)
+    ))
+}
+
+/// Validate an agent answer against the scoped task's current legal verbs.
+/// Out-of-state action language is replaced wholesale with the deterministic
+/// store answer; terminal informational answers get an explicit no-action
+/// footer. Fleet-scope answers have no task transition matrix to validate.
+fn validate_agent_answer(
+    store: &Store,
+    scoped: Option<u64>,
+    text: &str,
+) -> Result<(String, &'static str), StoreError> {
+    let Some(id) = scoped else {
+        return Ok((text.to_string(), ANSWER_SOURCE_AGENT));
+    };
+    let task = store.project(id)?;
+    let verbs = reconciliation_verbs(&task);
+    let illegal_action = QA_ACTION_VERBS.iter().any(|(spoken, canonical)| {
+        contains_action_verb(text, spoken) && !verbs.contains(canonical)
+    });
+    if illegal_action {
+        return Ok((store_action_answer(store, id)?, ANSWER_SOURCE_STORE));
+    }
+    if task.state.is_terminal()
+        && !text
+            .to_ascii_lowercase()
+            .contains("human reconciliation required")
+    {
+        return Ok((
+            format!("{text}\n\n{}", legal_action_guidance(task.state, &verbs)),
+            ANSWER_SOURCE_AGENT,
+        ));
+    }
+    Ok((text.to_string(), ANSWER_SOURCE_AGENT))
+}
 
 /// Everything one Q&A run needs, built watcher-side from the store: the
 /// question's identity (for the record) plus the context export the
@@ -423,7 +522,10 @@ fn answer_one_question(
             Ok(QaOne::OverCap)
         }
         Ok(o) => {
-            deliver_answer(store, q, &o.text, ANSWER_SOURCE_AGENT)?;
+            let (text, source) = validate_agent_answer(store, scoped, &o.text)?;
+            deliver_answer(store, q, &text, source)?;
+            // The agent run still counts against the shared budget even when
+            // the guard replaces its prose with a deterministic answer.
             Ok(QaOne::AgentAnswered)
         }
     }
@@ -566,7 +668,12 @@ pub fn store_first_answer(
         "- Tokens spent: {} (tool calls: {})\n",
         usage.tokens, usage.tool_calls
     ));
-    s.push_str("\nAnswered from the store (deterministic; source \"store\").");
+    let verbs = reconciliation_verbs(&task);
+    s.push_str(&format!(
+        "\n{}\n",
+        legal_action_guidance(task.state, &verbs)
+    ));
+    s.push_str("Answered from the store (deterministic; source \"store\").");
     Ok(s)
 }
 
@@ -608,6 +715,14 @@ pub fn build_qa_context(
             s.push_str("\n## scoped task (event #<seq> is the citation handle)\n");
             let row = store.all_tasks()?.into_iter().find(|r| r.id == id);
             s.push_str(&task_section(store, id, row.as_ref())?);
+            let task = store.project(id)?;
+            let verbs = reconciliation_verbs(&task);
+            s.push_str("\n### legal reconciliation actions\n");
+            s.push_str(&format!(
+                "- {}\n",
+                legal_action_guidance(task.state, &verbs)
+            ));
+            s.push_str("- Recommend only the listed verbs; never recommend an action for a terminal task.\n");
         }
         None => {
             s.push_str("\n## fleet summary (no task scoped)\n");
@@ -1333,12 +1448,90 @@ mod tests {
             ctx.prompt
         );
         assert!(ctx.prompt.contains("event log"), "{}", ctx.prompt);
+        assert!(ctx.prompt.contains("legal reconciliation actions"));
+        assert!(ctx.prompt.contains("merge-confirm"));
         // The question row's own task id scopes too (CLI --task style).
         let q2 = ask(&store, "cli:ops", "cli", "why did this fail?", Some(id), "");
         assert_eq!(
             scoped_task(&store, &qrow(&store, q2)).expect("scoped"),
             Some(id)
         );
+    }
+
+    #[test]
+    fn terminal_action_answer_is_replaced_with_human_reconciliation() {
+        let db = TempDb::new("qa-terminal-action");
+        let store = db.open();
+        let id = seed_parked(&store, "parked work", "factory");
+        store
+            .write_escalation(
+                id,
+                "factory_merge_guard",
+                "merged PR needs owner reconciliation",
+            )
+            .expect("merge guard escalation");
+        store
+            .record(id, &TaskEvent::CancelRequested, "cancel:terminal")
+            .expect("cancel");
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::Cancelled
+        );
+        let q = ask(
+            &store,
+            "discord:42",
+            "discord",
+            "Resume and apply merge close out",
+            Some(id),
+            "",
+        );
+        let fake = FakeQaRunner::new("Resume task 49 and apply merge close out now.");
+        let mut buf: Vec<u8> = Vec::new();
+        let report = run_qa_stage(&store, Some(&fake), Utc::now(), &mut buf).expect("stage");
+        assert_eq!(report.answered_agent, 1);
+        assert_eq!(report.answered_store, 0);
+        assert_eq!(fake.call_count(), 1);
+        let answers = store.foreman_answers_for(q).expect("answers");
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].source, ANSWER_SOURCE_STORE);
+        assert!(answers[0].text.contains("Human reconciliation required"));
+        assert!(answers[0].text.contains("Cancelled"));
+        assert!(!answers[0].text.to_ascii_lowercase().contains("resume"));
+        assert!(!answers[0].text.to_ascii_lowercase().contains("apply"));
+        assert!(fake
+            .last_ctx()
+            .expect("context")
+            .prompt
+            .contains("Human reconciliation required"));
+        assert!(!store
+            .replay(id)
+            .expect("replay")
+            .iter()
+            .any(|r| matches!(r.event, TaskEvent::PrMergedConfirmed { .. })));
+    }
+
+    #[test]
+    fn agent_answer_cannot_recommend_a_verb_outside_current_state() {
+        let db = TempDb::new("qa-illegal-verb");
+        let store = db.open();
+        let id = seed_parked(&store, "parked work", "factory");
+        let q = ask(
+            &store,
+            "cli:ops",
+            "cli",
+            &format!("why did task {id} fail?"),
+            Some(id),
+            "",
+        );
+        let fake = FakeQaRunner::new("Next step: takeover the task and drive it by hand.");
+        let mut buf: Vec<u8> = Vec::new();
+        let report = run_qa_stage(&store, Some(&fake), Utc::now(), &mut buf).expect("stage");
+        assert_eq!(report.answered_agent, 1);
+        let answers = store.foreman_answers_for(q).expect("answers");
+        assert_eq!(answers[0].source, ANSWER_SOURCE_STORE);
+        assert!(answers[0].text.contains("Legal reconciliation verbs"));
+        assert!(answers[0].text.contains("merge-confirm"));
+        assert!(!answers[0].text.to_ascii_lowercase().contains("takeover"));
     }
 
     #[test]

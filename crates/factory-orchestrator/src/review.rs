@@ -568,7 +568,7 @@ fn apply_merge_observation(
     // a permanent mismatch stays loud until a human acts (the verbs the
     // warning suggests are state-derived — issue #35). The gate runs
     // BEFORE the factory guard:
-    // the guard's packet promises "resume applies this closeout" — a lie
+    // the guard's packet promises "merge-confirm or resume applies this closeout" — a lie
     // on a stale head — so a factory repo with a mismatched head defers
     // too, with no park.
     let recorded = store.latest_head(task_id)?;
@@ -602,10 +602,11 @@ fn apply_merge_observation(
     // Observe-only on the factory's own repo (M4-review defect 9, owner
     // policy 2026-12-02): a human merged a factory PR on GitHub — do NOT
     // walk the row terminal. The task parks `Escalated { reason:
-    // ReviewerDisagreement }` with a packet saying a merge happened that
-    // the daemon is not authorized to apply; `factory resume`
-    // (EscalationResume) makes the next observe APPLY the closeout (the
-    // resume itself returned the row to its watch state; the following
+    // FactoryMergeGuard }` with a packet saying a merge happened that
+    // the daemon is not authorized to apply; `factory merge-confirm` or
+    // `factory resume` makes the next observe APPLY the closeout (the
+    // `EscalationResume`); the resume itself returned the row to its watch
+    // state; the following
     // observe appends the merged sequence — round-2 item 1),
     // `EscalationAbandon`/takeover leaves the row for the human. The
     // mechanical rule lives here, not in a reviewer verdict (AGENTS.md:
@@ -633,16 +634,16 @@ fn apply_merge_observation(
                         store,
                         task_id,
                         &TaskEvent::Escalated {
-                            reason: factory_core::event::EscalationReason::ReviewerDisagreement,
+                            reason: factory_core::event::EscalationReason::FactoryMergeGuard,
                         },
                         &format!("m3:factory_merge_guard:{task_id}:{}", pr.number),
                         out,
                     )?;
                     if appended {
                         let summary = crate::worker::escalation_summary(
-                            factory_core::event::EscalationReason::ReviewerDisagreement,
+                            factory_core::event::EscalationReason::FactoryMergeGuard,
                             &[format!(
-                                "PR #{n} merged at {sha} on the factory's own repo; the daemon applies merges on other repos but factory master is owner-gated — resume applies this closeout, abandon leaves the row",
+                                "PR #{n} merged at {sha} on the factory's own repo; the daemon applies merges on other repos but factory master is owner-gated — merge-confirm or resume applies this closeout, abandon leaves the row",
                                 n = pr.number
                             )],
                             &replay,
@@ -650,7 +651,7 @@ fn apply_merge_observation(
                         store.write_escalation(task_id, "factory_merge_guard", &summary)?;
                         writeln!(
                             out,
-                            "task {task_id}: factory PR #{} merged at {sha} — merge NOT auto-applied (factory master is owner-gated); packet written; resume to apply, abandon to leave the row",
+                            "task {task_id}: factory PR #{} merged at {sha} — merge NOT auto-applied (factory master is owner-gated); packet written; merge-confirm or resume to apply, abandon to leave the row",
                             pr.number
                         )?;
                     }
@@ -810,18 +811,27 @@ enum GuardPhase {
 fn merge_guard_phase(replay: &[Recorded], task_id: u64, pr_number: u64) -> GuardPhase {
     let key = format!("m3:factory_merge_guard:{task_id}:{pr_number}");
     let guard_seq = replay.iter().find(|r| r.dedup_key == key).map(|r| r.seq);
+    let confirmed_after = |seq| {
+        replay.iter().any(|r| {
+            r.seq > seq
+                && matches!(
+                    r.event,
+                    TaskEvent::EscalationResume | TaskEvent::PrMergedConfirmed { .. }
+                )
+        })
+    };
     match guard_seq {
-        None => GuardPhase::Fresh,
-        Some(seq) => {
-            let resumed_after = replay
-                .iter()
-                .any(|r| r.seq > seq && matches!(r.event, TaskEvent::EscalationResume));
-            if resumed_after {
-                GuardPhase::Resumed
-            } else {
-                GuardPhase::Parked
-            }
+        // A confirm can arrive before any park (for example, a row in
+        // HumanTakeover or another state the observer never schedules).
+        None if replay
+            .iter()
+            .any(|r| matches!(r.event, TaskEvent::PrMergedConfirmed { .. })) =>
+        {
+            GuardPhase::Resumed
         }
+        None => GuardPhase::Fresh,
+        Some(seq) if confirmed_after(seq) => GuardPhase::Resumed,
+        Some(_) => GuardPhase::Parked,
     }
 }
 
@@ -2639,7 +2649,7 @@ mod tests {
     fn merge_guard_phase_reads_replay_exactly() {
         let g = |n: u64| format!("m3:factory_merge_guard:1:{n}");
         let esc = || TaskEvent::Escalated {
-            reason: EscalationReason::ReviewerDisagreement,
+            reason: EscalationReason::FactoryMergeGuard,
         };
         assert_eq!(merge_guard_phase(&[], 1, 9), GuardPhase::Fresh);
         // a guard key for a DIFFERENT pr does not park this merge
@@ -2668,6 +2678,26 @@ mod tests {
             rec(2, "ab:1", TaskEvent::EscalationAbandon),
         ];
         assert_eq!(merge_guard_phase(&abandoned, 1, 9), GuardPhase::Parked);
+        let confirm = |seq, key| {
+            rec(
+                seq,
+                key,
+                TaskEvent::PrMergedConfirmed {
+                    actor: "human".into(),
+                },
+            )
+        };
+        // The marker is the skipped-state apply signal when no guard key
+        // exists; after a park it is the owner decision for this merge.
+        assert_eq!(
+            merge_guard_phase(&[confirm(1, "confirm:1")], 1, 9),
+            GuardPhase::Resumed
+        );
+        let after_confirm = vec![rec(1, &g(9), esc()), confirm(2, "confirm:2")];
+        assert_eq!(merge_guard_phase(&after_confirm, 1, 9), GuardPhase::Resumed);
+        // A marker before the guard key is not a later owner decision.
+        let before_confirm = vec![confirm(1, "confirm:1"), rec(2, &g(9), esc())];
+        assert_eq!(merge_guard_phase(&before_confirm, 1, 9), GuardPhase::Parked);
     }
 
     #[test]
@@ -2768,7 +2798,7 @@ mod tests {
         assert_eq!(merge_guard_phase(&replay, id, 25), GuardPhase::Fresh);
         // PARK: legal from AwaitingMerge now (was `Invalid`, swallowed).
         let esc = TaskEvent::Escalated {
-            reason: EscalationReason::ReviewerDisagreement,
+            reason: EscalationReason::FactoryMergeGuard,
         };
         let gkey = format!("m3:factory_merge_guard:{id}:25");
         assert!(
@@ -3073,6 +3103,15 @@ mod tests {
     fn sha40(prefix: &str) -> String {
         format!("{prefix}{}", "0".repeat(40 - prefix.len()))
     }
+    fn factory_demo_cfg() -> factory_core::repo::RepoConfig {
+        let mut text = TRI_REVIEWER_REGISTRY.to_string();
+        text.push_str("is_factory = true\n");
+        let repos = factory_core::repo::parse_registry(&text).expect("registry parses");
+        repos
+            .into_iter()
+            .find(|r| r.name == "demo")
+            .expect("demo entry")
+    }
 
     /// Walk a fresh task to `AwaitingMerge` through the canonical watch
     /// path, one head per round: head 0 gets `PrCreated`, each later head
@@ -3280,6 +3319,149 @@ mod tests {
     }
 
     #[test]
+    fn task_69_shape_reconciles_to_merged_through_the_human_act() {
+        let cfg = factory_demo_cfg();
+        for (tag, takeover) in [("task69-takeover", true), ("task69-escalated", false)] {
+            let (store, path) = gate_store(tag);
+            let id = store.create_task("task 69 shape", "demo").expect("create");
+            let head = sha40("c5c7ae");
+            let merge = sha40("cdc96b8");
+            walk_heads_to_awaiting_merge(&store, id, 79, std::slice::from_ref(&head), &[0]);
+            if takeover {
+                store
+                    .record(id, &TaskEvent::HumanTakeover, "takeover:69")
+                    .expect("takeover");
+            } else {
+                store
+                    .record(
+                        id,
+                        &TaskEvent::Escalated {
+                            reason: EscalationReason::SecurityFinding,
+                        },
+                        "escalated:69",
+                    )
+                    .expect("escalated");
+            }
+            store
+                .record(
+                    id,
+                    &TaskEvent::PrMergedConfirmed {
+                        actor: "cli:tester".into(),
+                    },
+                    &format!("merge_confirm:{id}:test"),
+                )
+                .expect("human merge confirm");
+            let pr = PrState {
+                number: 79,
+                head_sha: head.clone(),
+                merged: true,
+                closed: true,
+                merge_sha: Some(merge.clone()),
+            };
+            let mut out = Vec::new();
+            let (outcome, poll) =
+                apply_merge_observation(&cfg, &store, id, &pr, &mut out).expect("closeout");
+            assert_eq!(outcome, StepOutcome::Merged, "{tag}");
+            assert_eq!(poll, PrPoll::Merged, "{tag}");
+            assert_eq!(
+                store.project(id).expect("project").state,
+                TaskState::Merged,
+                "{tag}"
+            );
+            let replay = store.replay(id).expect("replay");
+            assert!(
+                matches!(replay.last().map(|r| &r.event), Some(TaskEvent::Merged { sha }) if sha == &merge),
+                "{tag}: {:?}",
+                replay.last().map(|r| &r.event)
+            );
+            assert_eq!(
+                store.latest_head(id).expect("head"),
+                Some((79, head)),
+                "{tag}"
+            );
+            gate_clean(&path);
+        }
+    }
+
+    #[test]
+    fn merge_confirm_with_a_stale_head_defers_without_events() {
+        let cfg = factory_demo_cfg();
+        let (store, path) = gate_store("merge-confirm-stale");
+        let id = store.create_task("stale confirm", "demo").expect("create");
+        let recorded = sha40("77aed57");
+        let stale = sha40("b6bca65");
+        let merge = sha40("7e16f0d");
+        walk_heads_to_awaiting_merge(&store, id, 37, std::slice::from_ref(&recorded), &[0]);
+        store
+            .record(
+                id,
+                &TaskEvent::PrMergedConfirmed {
+                    actor: "cli:tester".into(),
+                },
+                "merge_confirm:stale",
+            )
+            .expect("marker");
+        let before = store.replay(id).expect("replay").len();
+        let pr = PrState {
+            number: 37,
+            head_sha: stale.clone(),
+            merged: true,
+            closed: true,
+            merge_sha: Some(merge),
+        };
+        let mut out = Vec::new();
+        let (outcome, poll) =
+            apply_merge_observation(&cfg, &store, id, &pr, &mut out).expect("defer");
+        assert_eq!(outcome, StepOutcome::Waiting);
+        assert_eq!(poll, PrPoll::Merged);
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::AwaitingMerge
+        );
+        assert_eq!(store.replay(id).expect("replay").len(), before);
+        let log = String::from_utf8(out).expect("utf8");
+        assert!(log.contains(&recorded), "{log}");
+        assert!(log.contains(&stale), "{log}");
+        assert!(log.contains("DEFERRED"), "{log}");
+        gate_clean(&path);
+    }
+
+    #[test]
+    fn factory_repo_never_applies_the_closeout_without_the_human_act() {
+        let cfg = factory_demo_cfg();
+        let (store, path) = gate_store("factory-no-act");
+        let id = store.create_task("factory no act", "demo").expect("create");
+        let head = sha40("aaaaaaa");
+        walk_heads_to_awaiting_merge(&store, id, 37, std::slice::from_ref(&head), &[0]);
+        let pr = PrState {
+            number: 37,
+            head_sha: head,
+            merged: true,
+            closed: true,
+            merge_sha: Some(sha40("ccccccc")),
+        };
+        let mut out = Vec::new();
+        let (outcome, poll) =
+            apply_merge_observation(&cfg, &store, id, &pr, &mut out).expect("guard");
+        assert_eq!(outcome, StepOutcome::Escalated);
+        assert_eq!(poll, PrPoll::Merged);
+        assert_eq!(
+            store.project(id).expect("project").state,
+            TaskState::Escalated
+        );
+        let replay = store.replay(id).expect("replay");
+        assert!(replay.iter().any(|r| matches!(
+            &r.event,
+            TaskEvent::Escalated { reason }
+                if *reason == EscalationReason::FactoryMergeGuard
+        )));
+        assert!(!replay
+            .iter()
+            .any(|r| matches!(r.event, TaskEvent::Merged { .. })));
+        gate_clean(&path);
+    }
+
+    #[test]
     fn open_pr_without_recorded_head_is_adopted() {
         // The results-gate resolution (12A §10: "open the PR, then
         // resume") for the rows the gate parks at pr_number=None: a
@@ -3442,7 +3624,7 @@ mod tests {
     #[test]
     fn factory_repo_with_a_stale_head_defers_without_parking() {
         // The gate fires BEFORE the factory merge guard: the guard's
-        // packet promises "resume applies this closeout" — a lie on a
+        // packet promises "merge-confirm or resume applies this closeout" — a lie on a
         // stale head — so a factory repo with a mismatched merged head
         // defers with a warning and NO Escalated park. (With matching
         // heads the guard is untouched — the cycle test above covers it.)
@@ -3522,7 +3704,7 @@ mod tests {
             .record(
                 id,
                 &TaskEvent::Escalated {
-                    reason: factory_core::event::EscalationReason::ReviewerDisagreement,
+                    reason: factory_core::event::EscalationReason::FactoryMergeGuard,
                 },
                 &format!("m3:factory_merge_guard:{id}:37"),
             )

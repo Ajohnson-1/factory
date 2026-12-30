@@ -124,6 +124,12 @@ pub enum TaskEvent {
     PrOpenConfirmed {
         actor: String,
     },
+    /// The human "the PR is merged; reconcile this row" confirm. Legal
+    /// from every non-terminal state: the row enters the poll-only merge
+    /// lane, and the observer verifies the recorded head before closing it.
+    PrMergedConfirmed {
+        actor: String,
+    },
     /// First-class human takeover (docs/specs/12A).
     HumanTakeover,
     /// Hand back to the agent after a takeover.
@@ -269,6 +275,9 @@ pub enum EscalationReason {
     SecurityFinding,
     ScopeDriftUnresolved,
     ReviewerDisagreement,
+    /// A human merged a factory-owned PR on GitHub. The daemon does not
+    /// auto-apply factory-master closeouts; a human must confirm the merge.
+    FactoryMergeGuard,
     /// The infrastructure-fault bound (M4-review defect 8): persistent
     /// launch/egress/git faults retried in place forever is a silent spin —
     /// this parks the task with a packet when the streak crosses the bound.

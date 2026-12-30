@@ -254,20 +254,31 @@ Two self-modification-specific surfaces:
   self-mod PR) land here, visibly, not silently.
 - **Merge guard (defect 9, owner policy; round-2 fix)**: the factory
   entry is observe-only for merges. A human who merged the PR on GitHub
-  parks the still-watching row: `Escalated { ReviewerDisagreement }`
+  parks the still-watching row: `Escalated { FactoryMergeGuard }`
   under `m3:factory_merge_guard:<task>:<pr>` — `Escalated` is legal from
   every non-terminal state the observer can reach a merged PR from
   (`Approved`/`Implementing`/`ChecksAndReview`/`PrOpen`/`AwaitingMerge`;
   12A: `Escalated` is the human-park event), with the packet written ONCE,
   on the append that created the park. Every later observe reads the
-  replay, never the state column: no resume event after the guard event
+  replay, never the state column: no resume or merge-confirm event after the guard event
   → wait quietly (the packet is not rewritten per tick); an
-  `EscalationResume` AFTER the guard event → the next observe applies
+  `EscalationResume` or `PrMergedConfirmed` AFTER the guard event → the next observe applies
   `merged_closeout` (row → `Merged`, tokens revoked, the real PR number
   in the row) — `factory resume` means "the owner says apply this merge";
   `EscalationAbandon` leaves the row (`Rejected`). Factory master moves
   only by human hands; the daemon transcribes a merge into the ledger
-  only when the human resumes.
+  only when the human resumes or confirms the merge.
+  `factory merge-confirm <task>` (CLI) or the `merge_confirm` packet button records
+  `PrMergedConfirmed` from any non-terminal state, including skipped states such as
+  `HumanTakeover`, `AwaitingAnswer`, and `AwaitingPlanApproval`; the marker enters
+  `AwaitingMerge` and the observer verifies `latest_head` before closeout. Terminal
+  rows and rows without a recorded head are refused without an event. A marker with
+  no guard key is the skipped-state apply signal; a marker before the guard key alone
+  remains parked. The foreman never records `PrMergedConfirmed` or auto-applies this
+  closeout: every option on a `factory_merge_guard` episode defers with the pinned
+  owner-gated reason, including pre-change parks whose escalation row already carries
+  that reason.
+
   **Post-merge drive contract (issues #31/#35/#36, 2026-12-11)**: the
   merge observer returns the poll fact (`PrPoll`) alongside its outcome —
   a merged or closed-unmerged PR stops EVERY drive arm (the pre-fix

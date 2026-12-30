@@ -105,6 +105,12 @@ enum Command {
     /// and opens the PR through the unchanged gate tail (no agent
     /// re-dispatch, no gate bypass). A non-Escalated row is refused.
     OpenPr { task: u64 },
+    /// Confirm that a PR on the factory's own repo was already merged:
+    /// records `PrMergedConfirmed`, moves any non-terminal row to the
+    /// poll-only merge lane, and lets the daemon verify the recorded head
+    /// before applying the merged closeout. Terminal rows and rows without
+    /// a recorded PR head are refused without writing an event.
+    MergeConfirm { task: u64 },
     /// Human override on a review finding (8A §2 false-positive call).
     Finding {
         /// Findings row id (the number the review digest prints).
@@ -861,6 +867,50 @@ fn cmd_ack(db: Option<PathBuf>, task: u64) {
         // CLI fault — print the anomaly, the ack already committed.
         Err(StoreError::Transition(e)) => {
             println!("task {task}: ANOMALY(resume rejected: {e})")
+        }
+        Err(e) => die(format!("task {task}: {e}")),
+    }
+}
+
+fn merge_confirm_gates(store: &Store, task: u64) -> Result<(u64, String), String> {
+    let projection = store
+        .project(task)
+        .map_err(|e| format!("task {task}: {e}"))?;
+    if projection.state.is_terminal() {
+        return Err(format!(
+            "task {task}: merge confirmation refused — row is terminal ({:?})",
+            projection.state
+        ));
+    }
+    let Some((pr_number, head)) = store
+        .latest_head(task)
+        .map_err(|e| format!("task {task}: {e}"))?
+    else {
+        return Err(format!(
+            "task {task}: no recorded PR head — nothing to reconcile"
+        ));
+    };
+    Ok((pr_number, head))
+}
+
+fn cmd_merge_confirm(db: Option<PathBuf>, task: u64) {
+    let store = open_store(db);
+    let (pr_number, head) = match merge_confirm_gates(&store, task) {
+        Ok(facts) => facts,
+        Err(e) => die(e),
+    };
+    let dedup = format!("merge_confirm:{task}:{}", Utc::now().to_rfc3339());
+    match store.record(
+        task,
+        &TaskEvent::PrMergedConfirmed { actor: cli_actor() },
+        &dedup,
+    ) {
+        Ok(true) => println!(
+            "task {task}: merge confirmed for PR #{pr_number} at {head} — daemon verifies the recorded head on the next observe and closes the row"
+        ),
+        Ok(false) => println!("task {task}: this merge confirmation is already recorded"),
+        Err(StoreError::Transition(e)) => {
+            die(format!("task {task}: ANOMALY(merge confirm rejected: {e})"))
         }
         Err(e) => die(format!("task {task}: {e}")),
     }
@@ -2923,6 +2973,7 @@ fn main() {
         Command::Escalate { task, abandon } => cmd_escalate(cli.db, task, abandon),
         Command::Ack { task } => cmd_ack(cli.db, task),
         Command::OpenPr { task } => cmd_open_pr(cli.db, task),
+        Command::MergeConfirm { task } => cmd_merge_confirm(cli.db, task),
         Command::Finding { id, verdict } => {
             let FindingVerdict::FalsePositive = verdict;
             cmd_finding(cli.db, id)
@@ -3786,6 +3837,89 @@ is_factory = true
             )
             .unwrap_err();
         assert!(matches!(err, StoreError::Transition(_)), "{err}");
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn merge_confirm_parses_and_records_the_human_act() {
+        let p = <Cli as clap::Parser>::try_parse_from(["factory", "merge-confirm", "65"])
+            .expect("merge-confirm parses");
+        assert!(matches!(p.cmd, Command::MergeConfirm { task: 65 }));
+        assert!(<Cli as clap::Parser>::try_parse_from(["factory", "merge-confirm"]).is_err());
+
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "factory-cli-merge-confirm-test-{}-{n}.sqlite3",
+            std::process::id(),
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).expect("open temp store");
+        let id = store.create_task("confirmed merge", "r").unwrap();
+        let head = "a".repeat(40);
+        let events = [
+            TaskEvent::PlanningStarted {
+                run_id: "p1".into(),
+            },
+            TaskEvent::PlanGenerated {
+                plan_version_id: 1,
+                hash: "h1".into(),
+                tier: factory_core::tier::RiskTier::Tier2,
+            },
+            TaskEvent::PlanApproved {
+                plan_version_id: 1,
+                actor: "human".into(),
+            },
+            TaskEvent::ImplementationStarted {
+                run_id: "i1".into(),
+            },
+            TaskEvent::PrCreated {
+                pr_number: 7,
+                head_sha: head.clone(),
+            },
+            TaskEvent::Escalated {
+                reason: factory_core::event::EscalationReason::FactoryMergeGuard,
+            },
+        ];
+        for (i, event) in events.iter().enumerate() {
+            store
+                .record(id, event, &format!("merge-confirm-seed-{i}"))
+                .unwrap();
+        }
+        assert_eq!(merge_confirm_gates(&store, id).expect("gates"), (7, head));
+        cmd_merge_confirm(Some(path.clone()), id);
+        assert_eq!(store.project(id).unwrap().state, TaskState::AwaitingMerge);
+        let confirmation = store
+            .replay(id)
+            .unwrap()
+            .into_iter()
+            .find(|r| matches!(r.event, TaskEvent::PrMergedConfirmed { .. }))
+            .expect("merge confirmation recorded");
+        assert!(confirmation
+            .dedup_key
+            .starts_with(&format!("merge_confirm:{id}:")));
+        assert!(matches!(
+            &confirmation.event,
+            TaskEvent::PrMergedConfirmed { actor } if actor.starts_with("cli:")
+        ));
+
+        // Both refusals happen before the append and leave the replay untouched.
+        let headless = store.create_task("headless", "r").unwrap();
+        let before = store.replay(headless).unwrap().len();
+        let err = merge_confirm_gates(&store, headless).unwrap_err();
+        assert!(err.contains("no recorded PR head"), "{err}");
+        assert_eq!(store.replay(headless).unwrap().len(), before);
+
+        let terminal = store.create_task("terminal", "r").unwrap();
+        store
+            .record(terminal, &TaskEvent::CancelRequested, "cancel:terminal")
+            .unwrap();
+        let before = store.replay(terminal).unwrap().len();
+        let err = merge_confirm_gates(&store, terminal).unwrap_err();
+        assert!(err.contains("row is terminal"), "{err}");
+        assert_eq!(store.replay(terminal).unwrap().len(), before);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }

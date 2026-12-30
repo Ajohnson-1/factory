@@ -102,6 +102,8 @@ pub const SPLIT_CAP_PER_TASK: u64 = 1;
 /// The escalation-reason wire name the security gate blocks on
 /// (`EscalationReason::SecurityFinding`'s serde name, 12A).
 pub const SECURITY_REASON: &str = "security_finding";
+/// The escalation-reason wire name the owner-gated factory merge gate blocks on.
+pub const MERGE_GUARD_REASON: &str = "factory_merge_guard";
 /// Audit-row `detail` bound (the option label, pinned).
 pub const AUDIT_DETAIL_CHARS: usize = 120;
 /// Audit-row `reason` bound.
@@ -372,6 +374,11 @@ fn episode_gate(
         return Ok(Some(format!(
             "security gate: {pending} pending security escalation(s)"
         )));
+    }
+    if reason.as_deref() == Some(MERGE_GUARD_REASON) {
+        return Ok(Some(
+            "factory merge guard: owner-gated merge closeout — human act only".to_string(),
+        ));
     }
     // §5.3: never act on a HumanTakeover task.
     if task.state == TaskState::HumanTakeover {
@@ -1233,6 +1240,45 @@ mod tests {
             store.project(task).expect("project").state,
             TaskState::Escalated
         );
+    }
+
+    #[test]
+    fn acts_defer_on_a_factory_merge_guard_reason() {
+        let db = TempDb::new("defer-merge-guard");
+        let store = db.open();
+        let task = seed_parked(&store, "parked work");
+        store
+            .write_escalation(task, MERGE_GUARD_REASON, "owner-gated merge closeout")
+            .expect("escalation row");
+        let v = verdict_with_options(
+            vec![
+                option(ForemanVerb::Resume, "d"),
+                option(ForemanVerb::Cancel, "d"),
+            ],
+            true,
+        );
+        let ep = seed_verdict_episode(&store, task, v);
+        let mut buf: Vec<u8> = Vec::new();
+        let now = Utc::now();
+        let report = run_act_stage(&store, None, &now, &mut buf).expect("stage");
+        assert_eq!(report.executed, 0);
+        assert_eq!(report.deferred, 2, "every option defers");
+        let rows = audit_rows(&store, ep);
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            let act = act_value(row);
+            assert_eq!(act["outcome"], "deferred");
+            assert_eq!(
+                act["reason"],
+                "factory merge guard: owner-gated merge closeout — human act only"
+            );
+            assert_eq!(row.event_dedup, "");
+        }
+        assert!(!store
+            .replay(task)
+            .expect("replay")
+            .iter()
+            .any(|r| r.dedup_key.starts_with("foreman:")));
     }
 
     #[test]

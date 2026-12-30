@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 360" width="900" height="360" role="img" aria-labelledby="title desc">
+  <title id="title">Factory merge-confirm reconciliation flow</title>
+  <desc id="desc">A verified merged PR requires a human marker; a stale head defers without events, and a factory guard waits for owner confirmation.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L8,4 L0,8 Z" fill="var(--border)"/>
+    </marker>
+  </defs>
+  <g font-family="sans-serif" font-size="14" fill="var(--fg)">
+    <rect x="20" y="20" width="190" height="64" rx="8" fill="var(--surface)" stroke="var(--border)"/>
+    <text x="115" y="46" text-anchor="middle">Human merges factory PR</text>
+    <text x="115" y="66" text-anchor="middle" fill="var(--muted)">GitHub merge observation</text>
+
+    <rect x="270" y="20" width="210" height="64" rx="8" fill="var(--surface)" stroke="var(--border)"/>
+    <text x="375" y="46" text-anchor="middle">Recorded head matches?</text>
+    <text x="375" y="66" text-anchor="middle" fill="var(--muted)">latest_head verification</text>
+
+    <rect x="550" y="20" width="310" height="64" rx="8" fill="var(--surface)" stroke="var(--warning)"/>
+    <text x="705" y="46" text-anchor="middle" fill="var(--warning)">DEFER — no events written</text>
+    <text x="705" y="66" text-anchor="middle" fill="var(--muted)">name both heads; row stays put</text>
+
+    <rect x="270" y="140" width="210" height="76" rx="8" fill="var(--surface)" stroke="var(--border)"/>
+    <text x="375" y="166" text-anchor="middle">Factory guard</text>
+    <text x="375" y="187" text-anchor="middle" fill="var(--muted)">Escalated + merge_confirm packet</text>
+    <text x="375" y="204" text-anchor="middle" fill="var(--muted)">no human act yet</text>
+
+    <rect x="550" y="140" width="310" height="76" rx="8" fill="var(--surface)" stroke="var(--accent)"/>
+    <text x="705" y="166" text-anchor="middle">Human: merge-confirm</text>
+    <text x="705" y="187" text-anchor="middle" fill="var(--muted)">PrMergedConfirmed → AwaitingMerge</text>
+    <text x="705" y="204" text-anchor="middle" fill="var(--muted)">CLI or packet button</text>
+
+    <rect x="550" y="270" width="310" height="64" rx="8" fill="var(--surface)" stroke="var(--success)"/>
+    <text x="705" y="296" text-anchor="middle" fill="var(--success)">Observe → Merged</text>
+    <text x="705" y="316" text-anchor="middle" fill="var(--muted)">only after head verification</text>
+
+    <path d="M210 52 H270" stroke="var(--border)" stroke-width="2" marker-end="url(#arrow)"/>
+    <path d="M480 52 H550" stroke="var(--warning)" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="515" y="42" text-anchor="middle" fill="var(--warning)">mismatch</text>
+    <path d="M375 84 V140" stroke="var(--border)" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="390" y="116" fill="var(--muted)">match / no act</text>
+    <path d="M480 178 H550" stroke="var(--accent)" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="515" y="166" text-anchor="middle" fill="var(--accent)">owner act</text>
+    <path d="M705 216 V270" stroke="var(--success)" stroke-width="2" marker-end="url(#arrow)"/>
+    <path d="M375 216 V302 H550" stroke="var(--border)" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="455" y="292" text-anchor="middle" fill="var(--muted)">resume also consumes guard</text>
+  </g>
+</svg>
