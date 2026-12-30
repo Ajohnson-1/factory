@@ -65,9 +65,10 @@ One line of operational semantics each; the state effect is exactly what `apply`
 | `LeaseExpired { previous_owner }` | Lease lapsed without heartbeat. State **unchanged**; resumable, never failure (§3). |
 | `AgentRunFailed { run_id, kind }` | A run genuinely failed with `FailureKind` (§5): `Agent`/`Infrastructure` → state unchanged (retried in place); `Ci`/`Test` → `Implementing` (fix loop, budget-counted); `ReviewerDisagreement`/`SecurityEscalation`/`HumanRejection`/`BudgetExhaustion` → `Escalated` with `pre_escalation` saved. |
 | `BudgetExhausted { budget }` | `Usage::first_exhausted` named a budget (`tokens`/`wall_clock_secs`/`agent_invocations`/`tool_calls`/`ci_reruns`/`pr_updates`/`review_rounds`/`dollars_cents`); from `Implementing`/`ChecksAndReview` → `Escalated`; the reserve then funds reporting (§10). **2026-12-09 (owner directive): hard caps disabled — the dispatch gates no longer fire this event; usage is tracked as a metric only; `budget_exhausted` returns None.** |
-| `Escalated { reason }` | Parked for the human (`EscalationReason`: `LoopCap`, `BudgetCap`, `SecurityFinding`, `ScopeDriftUnresolved`, `ReviewerDisagreement`, `InfraFault`, `PrClosedUnmerged`); origin saved in `pre_escalation`; escalation summary written (§10). On `Escalated`: state unchanged, reason recorded (8A §1.7 labels an apply-parked escalation after the fact). |
+| `Escalated { reason }` | Parked for the human (`EscalationReason`: `LoopCap`, `BudgetCap`, `SecurityFinding`, `ScopeDriftUnresolved`, `ReviewerDisagreement`, `FactoryMergeGuard`, `InfraFault`, `PrClosedUnmerged`); origin saved in `pre_escalation`; escalation summary written (§10). On `Escalated`: state unchanged, reason recorded (8A §1.7 labels an apply-parked escalation after the fact). |
 | `EscalationResume` | Human resolves the escalation by continuing: `Escalated → pre_escalation`. |
 | `EscalationAbandon` | Human resolves the escalation by abandoning: `Escalated → Rejected`. |
+| `PrMergedConfirmed { actor }` | Human confirms that a PR was already merged. Legal from every non-terminal state → `AwaitingMerge`; terminal states refuse it. The observer verifies the recorded PR head before any `Merged` closeout. |
 | `HumanTakeover` | First-class takeover (8A §7, §9 below); legal from `Planning`/`AwaitingAnswer`/`Implementing`/`ChecksAndReview`/`AwaitingMerge`; origin saved in `pre_takeover`. |
 | `AgentResume` | Hand back after takeover: `HumanTakeover → pre_takeover`; the new head SHA (if the human pushed) starts the next verification round (8A §1). |
 | `Merged { sha }` | Human merged; `AwaitingMerge → Merged` (terminal); token revoked (11A §5), container removed. |
@@ -97,6 +98,17 @@ under the next cycle key, so the board can never report `merge_ready` against a 
 (the task-4 failure this edge closes: 7 days of `merge_ready` against a PR closed on
 GitHub, because `PrState` dropped the `state` field and the watch could not tell
 closed from open). The daemon never merges; a human merges, on every repo.
+
+A factory-repo merge is owner-gated. Without a human act the observer parks
+`Escalated { FactoryMergeGuard }` under `m3:factory_merge_guard:<task>:<pr>` and
+writes the `merge_confirm` packet once. `factory merge-confirm <task>` (or the
+packet button) records `PrMergedConfirmed`; from any non-terminal state it enters
+`AwaitingMerge`, and the next observation verifies the recorded head before the
+guard consumes the marker and applies `merged_closeout`. A marker before the guard
+key alone remains parked; a marker after the key, or a marker with no guard key,
+allows closeout. Missing or mismatched heads defer loudly with no new events.
+Terminal rows are never reopened. The foreman cannot record this act: every option
+on a `factory_merge_guard` episode defers to the owner.
 
 ### What `factory export laya` ships (M5; round-1 finding 18)
 
@@ -251,7 +263,7 @@ nothing. In-flight agent runs are not recorded as `AgentRunFailed`; the cancel i
 
 ## 10. Escalation summaries and the cleanup reserve
 
-On `Escalated { reason }` (loop cap, budget cap, results gate, security finding, unresolved scope drift, reviewer disagreement, infrastructure fault, closed-unmerged PR)
+On `Escalated { reason }` (loop cap, budget cap, results gate, security finding, unresolved scope drift, reviewer disagreement, factory merge guard, infrastructure fault, closed-unmerged PR)
 and on `BudgetExhausted { budget }`, the orchestrator MUST write an escalation summary as a store row (beside the
 events) with exactly three sections — this is the human's decision packet:
 
@@ -260,7 +272,8 @@ events) with exactly three sections — this is the human's decision packet:
 2. **What was tried** — derived from the event log: rounds per SHA (`ReviewStarted`/`FindingsConsolidated` pairs),
    fix batches, CI reruns, interrupted attempts with `InterruptReason`, prior escalations on the same task.
 3. **A recommendation** — exactly one of: narrow scope (with the proposed reduced `scope_paths`), take over
-   (`HumanTakeover`), or abandon (`EscalationAbandon`) — plus the reason enum that fired.
+   (`HumanTakeover`), abandon (`EscalationAbandon`), or confirm the merge
+   (`factory merge-confirm <task>` / `PrMergedConfirmed`) — plus the reason enum that fired.
 
 The summary is posted to the PR and printed by `factory status`; a task never silently stops and never loops
 further while escalated.

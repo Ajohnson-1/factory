@@ -77,7 +77,7 @@ impl Default for Task {
 /// print a fixed "(takeover/resume/cancel)" list, but `PrOpen` refuses
 /// both `HumanTakeover` and any resume — the only legal verb there is the
 /// terminal `cancel`). Verb names match the CLI: `takeover`, `resume`,
-/// `abandon`, `cancel`, `open-pr`.
+/// `abandon`, `cancel`, `open-pr`, `merge-confirm`.
 pub fn reconciliation_verbs(task: &Task) -> Vec<&'static str> {
     let mut verbs = Vec::new();
     // `HumanTakeover`'s legal sources (the matrix arm below).
@@ -103,13 +103,22 @@ pub fn reconciliation_verbs(task: &Task) -> Vec<&'static str> {
                 verbs.push("open-pr");
             }
             verbs.push("abandon");
+            // The merge confirm needs no origin: it moves any non-terminal
+            // row into the poll-only merge lane for head verification.
+            verbs.push("merge-confirm");
         }
         // `AgentResume` returns to `pre_takeover` (always set entering it).
-        TaskState::HumanTakeover => verbs.push("resume"),
+        TaskState::HumanTakeover => {
+            verbs.push("resume");
+            verbs.push("merge-confirm");
+        }
         _ => {}
     }
-    // `CancelRequested` is legal from every non-terminal state.
-    verbs.push("cancel");
+    // `CancelRequested` is legal from every non-terminal state. Terminal
+    // rows have no legal reconciliation verbs.
+    if !task.state.is_terminal() {
+        verbs.push("cancel");
+    }
     verbs
 }
 
@@ -152,6 +161,7 @@ fn event_name(event: &TaskEvent) -> &'static str {
         EscalationResume => "EscalationResume",
         EscalationAbandon => "EscalationAbandon",
         PrOpenConfirmed { .. } => "PrOpenConfirmed",
+        PrMergedConfirmed { .. } => "PrMergedConfirmed",
         HumanTakeover => "HumanTakeover",
         AgentResume => "AgentResume",
         Merged { .. } => "Merged",
@@ -342,6 +352,11 @@ pub fn apply(task: &Task, event: &TaskEvent) -> Result<Task, TransitionError> {
                     "PrOpenConfirmed",
                 ))?;
         }
+        // Human confirms an already-merged PR. The terminal guard above
+        // still rejects this event from Merged/Cancelled/Rejected; every
+        // non-terminal row enters the poll-only merge lane. Bookkeeping
+        // origins are deliberately left untouched for replay fidelity.
+        (_, PrMergedConfirmed { .. }) => t.state = TaskState::AwaitingMerge,
 
         (
             s @ (TaskState::Planning
@@ -1292,19 +1307,22 @@ mod tests {
         );
         assert_eq!(
             reconciliation_verbs(&task(TaskState::Escalated)),
-            vec!["abandon", "cancel"],
-            "no origin recorded — resume has nowhere to return"
+            vec!["abandon", "merge-confirm", "cancel"],
+            "no origin recorded — resume has nowhere to return, but merge-confirm is origin-independent"
         );
         let mut escalated = task(TaskState::Escalated);
         escalated.pre_escalation = Some(TaskState::Implementing);
         assert_eq!(
             reconciliation_verbs(&escalated),
-            vec!["resume", "open-pr", "abandon", "cancel"],
+            vec!["resume", "open-pr", "abandon", "merge-confirm", "cancel"],
             "the 15A §5.2 confirm rides the same recorded origin as resume"
         );
         let mut takeover = task(TaskState::HumanTakeover);
         takeover.pre_takeover = Some(TaskState::Implementing);
-        assert_eq!(reconciliation_verbs(&takeover), vec!["resume", "cancel"]);
+        assert_eq!(
+            reconciliation_verbs(&takeover),
+            vec!["resume", "merge-confirm", "cancel"]
+        );
         for state in [
             TaskState::Received,
             TaskState::Planning,
@@ -1334,6 +1352,12 @@ mod tests {
                             actor: "test".into(),
                         },
                     ),
+                    "merge-confirm" => apply(
+                        t,
+                        &PrMergedConfirmed {
+                            actor: "test".into(),
+                        },
+                    ),
                     other => panic!("unknown verb {other}"),
                 };
                 assert!(
@@ -1354,6 +1378,7 @@ mod tests {
             TaskState::PrOpen,
             TaskState::ChecksAndReview,
             TaskState::AwaitingMerge,
+            TaskState::Escalated,
             TaskState::HumanTakeover,
         ] {
             let mut t = task(state);
@@ -1364,6 +1389,50 @@ mod tests {
         let mut escalated = task(TaskState::Escalated);
         escalated.pre_escalation = Some(TaskState::Approved);
         check(&escalated);
+        for state in [TaskState::Merged, TaskState::Cancelled, TaskState::Rejected] {
+            assert!(
+                reconciliation_verbs(&task(state)).is_empty(),
+                "terminal {state:?} has no legal reconciliation verbs"
+            );
+        }
+    }
+
+    #[test]
+    fn pr_merged_confirmed_moves_every_non_terminal_state_to_awaiting_merge() {
+        let confirm = PrMergedConfirmed {
+            actor: "cli:test".into(),
+        };
+        for state in [
+            TaskState::Received,
+            TaskState::Planning,
+            TaskState::AwaitingAnswer,
+            TaskState::AwaitingPlanApproval,
+            TaskState::Approved,
+            TaskState::Implementing,
+            TaskState::PrOpen,
+            TaskState::ChecksAndReview,
+            TaskState::AwaitingMerge,
+            TaskState::Escalated,
+            TaskState::HumanTakeover,
+        ] {
+            let task = Task {
+                state,
+                ..Task::new()
+            };
+            let next = apply(&task, &confirm)
+                .unwrap_or_else(|e| panic!("{state:?} must accept merge confirmation: {e}"));
+            assert_eq!(next.state, TaskState::AwaitingMerge, "{state:?}");
+        }
+        for state in [TaskState::Merged, TaskState::Cancelled, TaskState::Rejected] {
+            let task = Task {
+                state,
+                ..Task::new()
+            };
+            assert!(
+                matches!(apply(&task, &confirm), Err(TransitionError::Terminal(s)) if s == state),
+                "terminal {state:?} must refuse merge confirmation"
+            );
+        }
     }
 
     #[test]

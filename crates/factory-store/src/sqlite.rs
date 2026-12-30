@@ -443,6 +443,7 @@ pub struct TaskRow {
 pub const NOTIFY_ANSWER: &str = "awaiting_answer";
 pub const NOTIFY_PLAN: &str = "awaiting_plan_approval";
 pub const NOTIFY_ESCALATED: &str = "escalated";
+pub const NOTIFY_MERGE_CONFIRM: &str = "merge_confirm";
 pub const NOTIFY_SECURITY: &str = "security_escalation";
 
 /// Foreman notification kinds (15A §6): cluster packets, the human-confirm
@@ -3194,6 +3195,7 @@ impl Store {
         let title = match kind {
             NOTIFY_FOREMAN_CLUSTER => "Foreman cluster packet",
             NOTIFY_FOREMAN_PR_CONFIRM => "Foreman: PR confirmation needed",
+            NOTIFY_MERGE_CONFIRM => "Merge confirmation needed",
             NOTIFY_FOREMAN_SILENT => "Foreman liveness alert",
             NOTIFY_FOREMAN_ANSWER => "Foreman answer",
             NOTIFY_FOREMAN_CLOSEOUT => "Foreman close-out",
@@ -3497,6 +3499,7 @@ fn escalation_short(raw: &str) -> String {
         "ReviewerDisagreement" => "reviewer disagreement".into(),
         "InfraFault" => "infra faults".into(),
         "PrClosedUnmerged" => "PR closed unmerged".into(),
+        "FactoryMergeGuard" => "factory merge guard".into(),
         other => other.to_string(),
     }
 }
@@ -3517,6 +3520,9 @@ fn escalation_problem(raw: &str) -> String {
         "ReviewerDisagreement" => "Reviewers could not converge on a verdict.".into(),
         "InfraFault" => "Infrastructure faults exhausted the retry bound.".into(),
         "PrClosedUnmerged" => "The watched PR was closed without merging.".into(),
+        "FactoryMergeGuard" => {
+            "The PR was merged on the factory's own repo; merge closeout requires human confirmation.".into()
+        }
         other => format!("Escalated ({other})."),
     }
 }
@@ -3530,6 +3536,9 @@ fn escalation_solution(raw: &str, task_id: u64) -> String {
             "Ack the security escalations (button on the security packet, reply `ack`, or `factory ack {task_id}`), or Abandon."
         ),
         "PrClosedUnmerged" => "Reopen or replace the PR, then Resume. Or Abandon.".into(),
+        "FactoryMergeGuard" => format!(
+            "Confirm merge (`factory merge-confirm {task_id}` or button), Resume to apply the closeout, or Abandon to leave the row."
+        ),
         _ => "Resume → daemon retries from the parked state. Abandon → task ends. `factory takeover` drives it by hand.".into(),
     }
 }
@@ -3684,20 +3693,27 @@ fn enqueue_notification(
                 params![task_id as i64],
                 |row| row.get(0),
             )?;
+            let (kind, prefix) =
+                if *reason == factory_core::event::EscalationReason::FactoryMergeGuard {
+                    (NOTIFY_MERGE_CONFIRM, "merge_confirm")
+                } else {
+                    (NOTIFY_ESCALATED, "escalated")
+                };
             (
-                NOTIFY_ESCALATED,
-                format!("notify:{task_id}:escalated:{seq}"),
+                kind,
+                format!("notify:{task_id}:{prefix}:{seq}"),
                 None,
                 Some(format!("{reason:?}")),
             )
         }
         _ => return Ok(()),
     };
-    let (repo, prompt, pr_url): (String, String, Option<String>) = conn.query_row(
-        "SELECT repo, prompt, pr_url FROM tasks WHERE id = ?1",
-        params![task_id as i64],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
+    let (repo, prompt, pr_url, pr_number): (String, String, Option<String>, Option<i64>) = conn
+        .query_row(
+            "SELECT repo, prompt, pr_url, pr_number FROM tasks WHERE id = ?1",
+            params![task_id as i64],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
     let (title, body) = match kind {
         NOTIFY_ANSWER => (
             format!("Answer needed? Task {task_id}"),
@@ -3757,6 +3773,18 @@ fn enqueue_notification(
                     "**Problem:** {subject} ({}) — scope: {scope_txt}; protected: {decl_txt}. Blocked on your approval.\n\
                      **Solution:** Approve → daemon implements. Reject → task ends. Reply `changes …` → re-plan with your notes.",
                     bits.tier
+                ),
+            )
+        }
+        NOTIFY_MERGE_CONFIRM => {
+            let pr = pr_number
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "?".into());
+            (
+                format!("Confirm merge? Task {task_id} — PR #{pr}"),
+                format!(
+                    "**Problem:** PR #{pr} merged on the factory's own repo; the daemon cannot auto-apply the closeout.\n\
+                     **Solution:** Confirm merge (`factory merge-confirm {task_id}` or button), Resume (applies the closeout), or Abandon (leaves the row)."
                 ),
             )
         }
@@ -5416,6 +5444,73 @@ mod tests {
             pending[0].body
         );
         assert!(pending[0].body.contains("src/a.rs"), "{}", pending[0].body);
+    }
+
+    #[test]
+    fn factory_merge_guard_park_enqueues_the_merge_confirm_packet() {
+        let db = TempDb::new("notify-merge-confirm");
+        let store = db.open();
+        let id = store.create_task("factory merge", "factory").unwrap();
+        open_pr(&store, id, &"a".repeat(40));
+        let park = TaskEvent::Escalated {
+            reason: factory_core::event::EscalationReason::FactoryMergeGuard,
+        };
+        assert!(store.record(id, &park, "guard:merge").unwrap());
+        let pending = store.pending_notifications(10).unwrap();
+        let note = pending
+            .iter()
+            .find(|n| n.kind == NOTIFY_MERGE_CONFIRM)
+            .expect("merge confirm packet");
+        assert!(note
+            .dedup_key
+            .starts_with(&format!("notify:{id}:merge_confirm:")));
+        assert!(note.title.contains("PR #7"), "{}", note.title);
+        assert!(note.body.contains("PR #7"), "{}", note.body);
+        assert!(
+            note.body.contains(&format!("factory merge-confirm {id}")),
+            "{}",
+            note.body
+        );
+        assert!(note.body.contains("Resume"), "{}", note.body);
+        assert!(note.body.contains("Abandon"), "{}", note.body);
+        let packet_count = pending
+            .iter()
+            .filter(|n| n.kind == NOTIFY_MERGE_CONFIRM)
+            .count();
+        assert!(!store.record(id, &park, "guard:merge").unwrap());
+        assert_eq!(
+            store
+                .pending_notifications(10)
+                .unwrap()
+                .iter()
+                .filter(|n| n.kind == NOTIFY_MERGE_CONFIRM)
+                .count(),
+            packet_count,
+            "a deduped park must not rewrite the packet"
+        );
+
+        // Other escalation reasons keep the original packet kind. Use a
+        // separate DB because the test helper's dedup keys are not task-scoped.
+        let other_db = TempDb::new("notify-merge-confirm-other");
+        let other_store = other_db.open();
+        let other = other_store.create_task("ordinary park", "factory").unwrap();
+        open_pr(&other_store, other, &"b".repeat(40));
+        other_store
+            .record(
+                other,
+                &TaskEvent::Escalated {
+                    reason: factory_core::event::EscalationReason::LoopCap,
+                },
+                "guard:loop",
+            )
+            .unwrap();
+        let pending = other_store.pending_notifications(10).unwrap();
+        assert!(pending
+            .iter()
+            .any(|n| n.task_id == other && n.kind == NOTIFY_ESCALATED));
+        assert!(!pending
+            .iter()
+            .any(|n| n.task_id == other && n.kind == NOTIFY_MERGE_CONFIRM));
     }
 
     #[test]

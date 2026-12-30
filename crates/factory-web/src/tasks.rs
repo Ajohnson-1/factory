@@ -331,6 +331,11 @@ pub fn detail(state: &WebState, id: u64) -> Response {
             if row.state == TaskState::Escalated && (v == "resume" || v == "abandon") {
                 continue;
             }
+            // The CLI and the action endpoint both refuse a headless merge
+            // confirm; do not advertise it as an immediately actionable button.
+            if v == "merge-confirm" && store.latest_head(id).ok().flatten().is_none() {
+                continue;
+            }
             verbs.push(v.to_string());
         }
     }
@@ -419,6 +424,41 @@ pub fn action(state: &WebState, req: &Request, id: u64) -> Response {
                 Err(e) => store_error(&e),
             }
         }
+        // Merge confirmation uses the CLI's terminal/head prechecks before
+        // recording the same human act; the daemon verifies the head later.
+        "merge-confirm" => {
+            let projection = match store.project(id) {
+                Ok(task) => task,
+                Err(e) => return store_error(&e),
+            };
+            if projection.state.is_terminal() {
+                return Response::error(
+                    409,
+                    &format!(
+                        "merge confirmation refused — row is terminal ({:?})",
+                        projection.state
+                    ),
+                );
+            }
+            let Some((pr_number, head)) = (match store.latest_head(id) {
+                Ok(head) => head,
+                Err(e) => return store_error(&e),
+            }) else {
+                return Response::error(409, "no recorded PR head — nothing to reconcile");
+            };
+            let dedup = format!("merge_confirm:{id}:{}", Utc::now().to_rfc3339());
+            match store.record(id, &TaskEvent::PrMergedConfirmed { actor }, &dedup) {
+                Ok(recorded) => Response::json(
+                    200,
+                    &json!({
+                        "ok": true, "recorded": recorded, "dedup_key": dedup,
+                        "pr_number": pr_number, "head": head,
+                        "message": "daemon verifies the recorded head on the next observe"
+                    }),
+                ),
+                Err(e) => store_error(&e),
+            }
+        }
         // The web cancel does NOT reap the worktree: the web has no
         // docker/git surface; CLI `factory cancel` owns the cleanup
         // (docs/web-ui.md, documented divergence).
@@ -503,5 +543,90 @@ fn record_verb(store: &Store, id: u64, event: &TaskEvent, dedup: &str) -> Respon
             &json!({ "ok": true, "recorded": recorded, "dedup_key": dedup }),
         ),
         Err(e) => store_error(&e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(verb: &str) -> Request {
+        Request {
+            method: "POST".into(),
+            path: String::new(),
+            query: std::collections::BTreeMap::new(),
+            headers: Vec::new(),
+            body: serde_json::to_vec(&json!({ "verb": verb })).unwrap(),
+        }
+    }
+
+    fn seed_with_head(store: &Store) -> u64 {
+        let id = store.create_task("web merge", "factory").unwrap();
+        let events = [
+            TaskEvent::PlanningStarted {
+                run_id: "p1".into(),
+            },
+            TaskEvent::PlanGenerated {
+                plan_version_id: 1,
+                hash: "h1".into(),
+                tier: factory_core::tier::RiskTier::Tier2,
+            },
+            TaskEvent::PlanApproved {
+                plan_version_id: 1,
+                actor: "human".into(),
+            },
+            TaskEvent::ImplementationStarted {
+                run_id: "i1".into(),
+            },
+            TaskEvent::PrCreated {
+                pr_number: 7,
+                head_sha: "a".repeat(40),
+            },
+            TaskEvent::Escalated {
+                reason: factory_core::event::EscalationReason::FactoryMergeGuard,
+            },
+        ];
+        for (i, event) in events.iter().enumerate() {
+            store.record(id, event, &format!("web-seed-{i}")).unwrap();
+        }
+        id
+    }
+
+    #[test]
+    fn merge_confirm_action_records_and_refuses_without_writes() {
+        let path = std::env::temp_dir().join(format!(
+            "factory-web-merge-confirm-{}.sqlite3",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).unwrap();
+        let state = WebState {
+            store: store.clone(),
+            config: None,
+            checkout: std::path::PathBuf::from("/tmp"),
+            actor_header: "x-actor".into(),
+        };
+        let id = seed_with_head(&store);
+        let response = action(&state, &request("merge-confirm"), id);
+        assert_eq!(response.status, 200);
+        assert_eq!(store.project(id).unwrap().state, TaskState::AwaitingMerge);
+
+        let headless = store.create_task("headless", "factory").unwrap();
+        let before = store.replay(headless).unwrap().len();
+        let response = action(&state, &request("merge-confirm"), headless);
+        assert_eq!(response.status, 409);
+        assert_eq!(store.replay(headless).unwrap().len(), before);
+
+        let terminal = store.create_task("terminal", "factory").unwrap();
+        store
+            .record(terminal, &TaskEvent::CancelRequested, "cancel:terminal")
+            .unwrap();
+        let before = store.replay(terminal).unwrap().len();
+        let response = action(&state, &request("merge-confirm"), terminal);
+        assert_eq!(response.status, 409);
+        assert_eq!(store.replay(terminal).unwrap().len(), before);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 }

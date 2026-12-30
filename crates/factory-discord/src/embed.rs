@@ -7,7 +7,7 @@
 
 use factory_store::{
     NotificationRow, NOTIFY_ESCALATED, NOTIFY_FOREMAN_CLUSTER, NOTIFY_FOREMAN_PR_CONFIRM,
-    NOTIFY_PLAN, NOTIFY_SECURITY,
+    NOTIFY_MERGE_CONFIRM, NOTIFY_PLAN, NOTIFY_SECURITY,
 };
 use serde_json::{json, Value};
 
@@ -21,6 +21,8 @@ pub const VERB_ACK: &str = "ack";
 /// 15A §5.2: the human "open the missing PR" confirm on a
 /// `foreman_pr_confirm` packet.
 pub const VERB_OPEN_PR: &str = "open_pr";
+/// Human confirms an already-merged factory PR on a merge-guard packet.
+pub const VERB_MERGE_CONFIRM: &str = "merge_confirm";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedButton {
@@ -47,7 +49,13 @@ pub fn parse_custom_id(raw: &str) -> Option<ParsedButton> {
     let verb = parts.next()?.to_string();
     if !matches!(
         verb.as_str(),
-        VERB_APPROVE | VERB_REJECT | VERB_RESUME | VERB_ABANDON | VERB_ACK | VERB_OPEN_PR
+        VERB_APPROVE
+            | VERB_REJECT
+            | VERB_RESUME
+            | VERB_ABANDON
+            | VERB_ACK
+            | VERB_OPEN_PR
+            | VERB_MERGE_CONFIRM
     ) {
         return None;
     }
@@ -76,10 +84,10 @@ fn trunc(s: &str, max: usize) -> String {
 
 pub(crate) fn color_for(kind: &str) -> u32 {
     match kind {
-        NOTIFY_PLAN => 0x5865F2,      // blurple: a decision is offered
-        NOTIFY_SECURITY => 0xED4245,  // red: merge blocked until ack
-        NOTIFY_ESCALATED => 0xFEE75C, // yellow: parked, needs a human
-        _ => 0x57F287,                // green: question awaiting answer
+        NOTIFY_PLAN => 0x5865F2,     // blurple: a decision is offered
+        NOTIFY_SECURITY => 0xED4245, // red: merge blocked until ack
+        NOTIFY_ESCALATED | NOTIFY_MERGE_CONFIRM => 0xFEE75C, // yellow: human decision needed
+        _ => 0x57F287,               // green: question awaiting answer
     }
 }
 
@@ -105,6 +113,11 @@ pub fn buttons_for(row: &NotificationRow) -> Vec<Value> {
         ],
         NOTIFY_SECURITY => vec![btn(VERB_ACK, "Ack security escalation", 3)],
         NOTIFY_FOREMAN_PR_CONFIRM => vec![btn(VERB_OPEN_PR, "Open PR", 3)],
+        NOTIFY_MERGE_CONFIRM => vec![
+            btn(VERB_MERGE_CONFIRM, "Confirm merge", 3),
+            btn(VERB_RESUME, "Resume task", 3),
+            btn(VERB_ABANDON, "Abandon task", 4),
+        ],
         _ => Vec::new(),
     }
 }
@@ -227,6 +240,16 @@ mod tests {
             ids(&row(NOTIFY_FOREMAN_PR_CONFIRM)),
             vec!["fct:open_pr:42:7:3"]
         );
+        let mut merge = row(NOTIFY_MERGE_CONFIRM);
+        merge.plan_version_id = None;
+        assert_eq!(
+            ids(&merge),
+            vec![
+                "fct:merge_confirm:42:7:0",
+                "fct:resume:42:7:0",
+                "fct:abandon:42:7:0"
+            ]
+        );
         let mut confirm = row(NOTIFY_FOREMAN_PR_CONFIRM);
         confirm.plan_version_id = None;
         assert_eq!(custom_id(VERB_OPEN_PR, &confirm), "fct:open_pr:42:7:0");
@@ -255,6 +278,11 @@ mod tests {
         assert_eq!(p.task_id, 42);
         assert_eq!(p.notification_id, 7);
         assert_eq!(p.plan_version_id, 3);
+        let merged = custom_id(VERB_MERGE_CONFIRM, &r);
+        let p = parse_custom_id(&merged).expect("merge_confirm parses");
+        assert_eq!(p.verb, VERB_MERGE_CONFIRM);
+        assert_eq!(p.task_id, 42);
+        assert_eq!(p.notification_id, 7);
     }
 
     #[test]

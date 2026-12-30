@@ -73,7 +73,8 @@ message attachment (hand-rolled multipart, no GitHub credential in the
 bridge); a packet without chartable data posts plain as before.
 
 Buttons by kind: plan → Approve/Reject; escalated → Resume/Abandon;
-security → Ack; answer → none (free text in thread). A crash between
+`merge_confirm` → Confirm merge/Resume task/Abandon task; security → Ack;
+answer → none (free text in thread). A crash between
 post and record can re-post once on restart (Discord has no
 idempotency key) — accepted in v1; the duplicate is visible, the
 dedup key still bounds it to one extra.

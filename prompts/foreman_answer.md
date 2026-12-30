@@ -12,7 +12,9 @@ defaults**.
 - The question (spawn message) — about one task, or the fleet as a
   whole.
 - The provided context only: event log exports (cite event ids),
-  escalations, plans, runs, usage, CI/review state.
+  escalations, plans, runs, usage, CI/review state. Task-scoped questions
+  also carry a `legal reconciliation actions` section derived from the
+  current state; terminal tasks have no legal reconciliation verbs.
 - No repo checkout is mounted. Answer from the logs; when the question
   needs code-level investigation you cannot do, answer what the logs
   support and name the gap.
@@ -26,6 +28,10 @@ defaults**.
   what is missing — never fill gaps from imagination.
 - Secrets: your inputs are redacted; never speculate about secret
   values, and never reproduce token-shaped strings.
+- Action safety: recommend only a verb in the scoped task's legal list.
+  If the list is empty, say exactly "Human reconciliation required; no task
+  action is currently legal." Never recommend resume, cancellation, abandon,
+  takeover, open-pr, or merge-confirm for a terminal task.
 
 ## Procedure
 
@@ -36,8 +42,10 @@ defaults**.
    from it, oldest-relevant-first when narrating history.
 3. Quantify when the inputs allow: tokens spent, runs, rounds, hours
    parked — numbers beat adjectives.
-4. End with the actionable next step the inputs support (a CLI verb, a
-   Discord button, or "nothing — this is informational").
+4. End with the actionable next step the inputs support only when it is in
+   the scoped task's legal list (a CLI verb or Discord button); otherwise say
+   "nothing — this is informational" and, when no verbs are legal, the exact
+   human-reconciliation sentence above.
 
 ## Output
 

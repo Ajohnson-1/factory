@@ -23,7 +23,7 @@ use crate::client::{DiscordClient, RestClient};
 use crate::config::{BridgeConfig, Permission};
 use crate::embed::{
     buttons_for, parse_custom_id, post_payload, thread_name, VERB_ABANDON, VERB_ACK, VERB_APPROVE,
-    VERB_OPEN_PR, VERB_REJECT, VERB_RESUME,
+    VERB_MERGE_CONFIRM, VERB_OPEN_PR, VERB_REJECT, VERB_RESUME,
 };
 use crate::gateway::{run_gateway, Inbound};
 use crate::BridgeError;
@@ -485,8 +485,8 @@ impl<C: DiscordClient> Bridge<C> {
             VERB_ACK => Permission::Ack,
             // 15A §5.2: the PR-confirm resolves an escalation-side park
             // (ResultsGate) — the same class as Resume/Abandon.
-            VERB_OPEN_PR => Permission::Escalate,
-            // parse_custom_id admits only the six known verbs.
+            VERB_OPEN_PR | VERB_MERGE_CONFIRM => Permission::Escalate,
+            // parse_custom_id admits only the known verbs.
             _ => return Ok(()),
         };
         if !self.config.permission_granted(&author_id, perm) {
@@ -810,6 +810,43 @@ impl<C: DiscordClient> Bridge<C> {
                     acked > 0,
                 ))
             }
+            VERB_MERGE_CONFIRM => {
+                let projection = self.store.project(task_id)?;
+                if projection.state.is_terminal() {
+                    return Ok((
+                        format!(
+                            "Task {task_id}: ANOMALY(merge confirm rejected: terminal state {:?})",
+                            projection.state
+                        ),
+                        false,
+                    ));
+                }
+                if self.store.latest_head(task_id)?.is_none() {
+                    return Ok((
+                        format!("Task {task_id}: no recorded PR head — nothing to reconcile"),
+                        false,
+                    ));
+                }
+                match self.store.record(
+                    task_id,
+                    &TaskEvent::PrMergedConfirmed {
+                        actor: actor.to_string(),
+                    },
+                    &format!("merge_confirm:{task_id}:{}", row.id),
+                ) {
+                    Ok(recorded) => Ok((
+                        format!(
+                            "Task {task_id}: merge confirmed — the daemon verifies the recorded head and applies the closeout"
+                        ),
+                        recorded,
+                    )),
+                    Err(StoreError::Transition(e)) => Ok((
+                        format!("Task {task_id}: ANOMALY(merge confirm rejected: {e})"),
+                        false,
+                    )),
+                    Err(e) => Err(e.into()),
+                }
+            }
             VERB_OPEN_PR => {
                 // 15A §5.2 "Open the missing PR": the human confirm
                 // resolving a ResultsGate park. The daemon's confirm
@@ -1050,7 +1087,9 @@ mod tests {
     use crate::config::Permission;
     use factory_core::event::EscalationReason;
     use factory_core::tier::RiskTier;
-    use factory_store::{NOTIFY_FOREMAN_ANSWER, NOTIFY_FOREMAN_CLUSTER, NOTIFY_FOREMAN_SILENT};
+    use factory_store::{
+        NOTIFY_FOREMAN_ANSWER, NOTIFY_FOREMAN_CLUSTER, NOTIFY_FOREMAN_SILENT, NOTIFY_MERGE_CONFIRM,
+    };
     use serde_json::Value;
     use std::collections::BTreeMap;
     use std::sync::Mutex as StdMutex;
@@ -1990,6 +2029,172 @@ mod tests {
             .unwrap();
         assert_eq!(store.project(id).unwrap().state, TaskState::Escalated);
         id
+    }
+
+    fn park_merge_guard(store: &Store, prompt: &str) -> u64 {
+        let id = store.create_task(prompt, "discordmod").unwrap();
+        let head = "a".repeat(40);
+        let events = [
+            TaskEvent::PlanningStarted {
+                run_id: "r1".into(),
+            },
+            TaskEvent::PlanGenerated {
+                plan_version_id: 1,
+                hash: "h1".into(),
+                tier: RiskTier::Tier2,
+            },
+            TaskEvent::PlanApproved {
+                plan_version_id: 1,
+                actor: "human".into(),
+            },
+            TaskEvent::ImplementationStarted {
+                run_id: "r2".into(),
+            },
+            TaskEvent::PrCreated {
+                pr_number: 79,
+                head_sha: head,
+            },
+            TaskEvent::Escalated {
+                reason: EscalationReason::FactoryMergeGuard,
+            },
+        ];
+        for (i, event) in events.iter().enumerate() {
+            store
+                .record(id, event, &format!("merge-guard-seed-{i}"))
+                .unwrap();
+        }
+        store
+            .write_escalation(id, "factory_merge_guard", "owner-gated merge closeout")
+            .unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn merge_confirm_button_records_the_human_act() {
+        let (store, _p) = temp_store("merge_confirm");
+        let id = park_merge_guard(&store, "confirmed merge");
+        store
+            .foreman_enqueue_notification(
+                NOTIFY_MERGE_CONFIRM,
+                Some(id),
+                "Merge confirmation needed",
+                "",
+            )
+            .unwrap();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge.drain_once().await.unwrap();
+        let row = store
+            .sent_notifications()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.kind == NOTIFY_MERGE_CONFIRM)
+            .expect("merge confirm packet sent");
+        let click = |custom: String, author: &str| Inbound::Button {
+            interaction_id: "i1".into(),
+            interaction_token: "t".into(),
+            author_id: author.into(),
+            guild_id: Some("g1".into()),
+            channel_id: "c1".into(),
+            message_id: row.discord_message_id.clone().unwrap(),
+            custom_id: custom,
+        };
+        // An allowlisted user with no Escalate permission cannot click it.
+        let restricted = Bridge::new(
+            store.clone(),
+            narrowed_config(&[("u1", vec![])]),
+            FakeClient::default(),
+        );
+        restricted
+            .handle_inbound(click(format!("fct:merge_confirm:{id}:{}:0", row.id), "u1"))
+            .await
+            .unwrap();
+        assert_eq!(store.project(id).unwrap().state, TaskState::Escalated);
+        // The authorized click records the marker under the notification-row key.
+        bridge
+            .handle_inbound(click(format!("fct:merge_confirm:{id}:{}:0", row.id), "u1"))
+            .await
+            .unwrap();
+        assert_eq!(store.project(id).unwrap().state, TaskState::AwaitingMerge);
+        let confirmation = store
+            .replay(id)
+            .unwrap()
+            .into_iter()
+            .find(|r| matches!(r.event, TaskEvent::PrMergedConfirmed { .. }))
+            .expect("merge confirmation recorded");
+        assert_eq!(
+            confirmation.dedup_key,
+            format!("merge_confirm:{id}:{}", row.id)
+        );
+        assert_eq!(
+            confirmation.event,
+            TaskEvent::PrMergedConfirmed {
+                actor: "discord:u1".into()
+            }
+        );
+        // A replayed click on the resolved row cannot append another marker.
+        bridge
+            .handle_inbound(click(format!("fct:merge_confirm:{id}:{}:0", row.id), "u1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .replay(id)
+                .unwrap()
+                .iter()
+                .filter(|r| matches!(r.event, TaskEvent::PrMergedConfirmed { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_confirm_button_on_a_terminal_row_prints_the_anomaly() {
+        let (store, _p) = temp_store("merge_confirm_terminal");
+        let id = store.create_task("terminal merge", "discordmod").unwrap();
+        store
+            .record(id, &TaskEvent::CancelRequested, "cancel:terminal")
+            .unwrap();
+        store
+            .foreman_enqueue_notification(
+                NOTIFY_MERGE_CONFIRM,
+                Some(id),
+                "Merge confirmation needed",
+                "",
+            )
+            .unwrap();
+        let bridge = Bridge::new(store.clone(), test_config(), FakeClient::default());
+        bridge.drain_once().await.unwrap();
+        let row = store
+            .sent_notifications()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.kind == NOTIFY_MERGE_CONFIRM)
+            .expect("merge confirm packet sent");
+        bridge
+            .handle_inbound(Inbound::Button {
+                interaction_id: "i1".into(),
+                interaction_token: "t".into(),
+                author_id: "u1".into(),
+                guild_id: Some("g1".into()),
+                channel_id: "c1".into(),
+                message_id: row.discord_message_id.clone().unwrap(),
+                custom_id: format!("fct:merge_confirm:{id}:{}:0", row.id),
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.project(id).unwrap().state, TaskState::Cancelled);
+        assert!(!store
+            .replay(id)
+            .unwrap()
+            .iter()
+            .any(|r| matches!(r.event, TaskEvent::PrMergedConfirmed { .. })));
+        let interactions = bridge.client.interactions.lock().unwrap();
+        assert!(
+            interactions
+                .iter()
+                .any(|(_, content)| content.contains("ANOMALY") && content.contains("terminal")),
+            "{interactions:?}"
+        );
     }
 
     #[tokio::test]
